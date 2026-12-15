@@ -15,7 +15,7 @@ their completed source plan stays read-only, and feature-level extraction is not
 Have task-planner record final completion through its
 PROGRESS_UPDATE mode, supplying the final
 gate outcomes and evidence. Read back the completed PLAN.md and preserve its history.
-If reports or recording are unavailable, use [bounded recovery](../corvus-phase-4/reference/transport-retry.md), then continue to 6b with available results and pending bookkeeping noted; preserve incomplete state. Done when completion is evidenced and recorded or gaps reach a partial summary.
+If reports or recording are unavailable, use [bounded recovery](../corvus-phase-4/reference/transport-retry.md), then continue to 6b with available results and pending bookkeeping noted; preserve incomplete state. Clear `corvus_phase_state` on completion per [corvus-extras](../corvus-extras/SKILL.md#phase-state). Done when completion is evidenced and recorded or gaps reach a partial summary.
 
 Dispatch task-planner once for the entire feature:
 

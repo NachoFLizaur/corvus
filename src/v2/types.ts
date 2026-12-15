@@ -32,6 +32,38 @@ export type Cleanup = () => Promise<void> | void
 export type SetupContext = Plugin.Context
 
 /**
+ * Narrow alias for the host's experimental session instructions entry API.
+ * Derived from the pinned SDK so an upstream rename breaks compilation here.
+ */
+export type SessionInstructions = SetupContext["session"]["instructions"]
+
+/**
+ * Narrow alias for the host's session form API. Derived from the pinned SDK so
+ * an upstream rename breaks compilation here.
+ */
+export type SessionForm = SetupContext["session"]["form"]
+
+/**
+ * Narrow alias for the host's event subscription API. Derived from the pinned
+ * SDK so an upstream rename breaks compilation here.
+ */
+export type HostEvents = SetupContext["event"]
+
+/**
+ * Narrow alias for the host's tool hook API. Derived from the pinned SDK so an
+ * upstream rename breaks compilation here.
+ */
+export type ToolHooks = SetupContext["tool"]["hook"]
+
+/**
+ * Specialize the generic tool hook by NAME so the before/after event shapes
+ * stay distinct. Type-only; introduces no SDK runtime import.
+ */
+declare const toolHook: SetupContext["tool"]["hook"]
+export type ToolBeforeEvent = Parameters<Parameters<typeof toolHook<"execute.before">>[1]>[0]
+export type ToolAfterEvent = Parameters<Parameters<typeof toolHook<"execute.after">>[1]>[0]
+
+/**
  * Performs one category of host registration and returns the cleanup that
  * undoes it, or nothing when there is nothing to undo.
  *

@@ -15,9 +15,11 @@ through the caller, preserving IDs, order, and recommendations:
 
 | Caller | Batch Resolution |
 |--------|------------------|
-| Interactive `corvus` | Put the whole batch in one `question()` call; return `ANSWERS_BY_ID`, using recommendations as `ASSUMPTIONS_BY_ID` for unavailable answers. |
-| `corvus-auto` | Record recommended answers as `ASSUMPTIONS_BY_ID`; keep interaction disabled. |
+| Interactive `corvus` | Use the Phase Gate mechanism ([corvus-extras](../corvus-extras/SKILL.md#phase-gate)): host form via `corvus_phase_gate` `ask` where representable, `question()` fallback; return `ANSWERS_BY_ID`, using recommendations as `ASSUMPTIONS_BY_ID` for unavailable answers. |
+| `corvus-auto` | Record recommended answers as `ASSUMPTIONS_BY_ID`; keep interaction disabled and never call `corvus_phase_gate` `ask`. |
 
+Cancellation, invalid answers, and fallback never count as answers; use recorded
+assumptions or re-ask within the round budget.
 The caller owns a maximum of 3 clarification rounds shared across 0a and 0b. Start at
 round 1, advance after each resolved batch, and re-invoke the same analysis mode with
 answers and assumptions. Resolve round 3's unanswered items to recommendations and set

@@ -30,6 +30,7 @@ Structured planning. Delegated execution. Quality gates at every boundary.
   - [Commands (4)](#commands-4)
   - [Skills (19)](#skills-19)
 - [How Corvus Works](#how-corvus-works)
+  - [Phase Capabilities](#phase-capabilities)
   - [What Corvus commits to your repo](#what-corvus-commits-to-your-repo)
 - [Corvus PR Review](#corvus-pr-review)
 - [Upgrading from 0.9 to 0.10](#upgrading-from-09-to-010)
@@ -116,9 +117,9 @@ These instructions target OpenCode v1's config layout. On OpenCode v2, use the p
 
 ### OpenCode v2
 
-Corvus ships one package with two entry points: `dist/index.js` remains the legacy OpenCode v1 function entry, while `dist/server.js` serves both OpenCode 1.18.30+ and OpenCode v2 through the `corvus-ai/server` subpath. The shared entry exports `{ id, server, setup }`: v1 invokes the legacy hook function through `server`, and v2 invokes `setup`. Both register the same 18 agents, 4 commands, 19 skills, and the default `web-research` MCP server.
+Corvus ships one package with two entry points: `dist/index.js` remains the legacy OpenCode v1 function entry, used by v1 hosts before 1.18.30 through `main`, while `dist/server.js` serves OpenCode v1 1.18.30+ and OpenCode v2 through the `corvus-ai/server` subpath. The shared entry exports `{ id, server, setup }`: v1 invokes the legacy hook function through `server`, and v2 invokes `setup`. Both register the same 18 agents, 4 commands, 19 skills, and the default `web-research` MCP server.
 
-**Release availability:** Corvus 0.10.0 loads on OpenCode v2 ≤2.0.3, but its missing skill `path` causes the host to disable it on v2 ≥2.0.4 (boundary per [PR #12](https://github.com/NachoFLizaur/corvus/pull/12)'s schema decode across published `@opencode/schema` 2.0.x). Use **0.10.1 or later** on those hosts; see the [0.10.1 changelog](CHANGELOG.md#0101--2026-09-30). 0.10.1 has been verified on OpenCode **2.0.20** and **1.18.33**; see [Release Gates](#release-gates) for the checks and remaining limitations.
+**Release availability:** Corvus 0.10.0 loads on OpenCode v2 ≤2.0.3, but its missing skill `path` causes the host to disable it on v2 ≥2.0.4 (boundary per [PR #12](https://github.com/NachoFLizaur/corvus/pull/12)'s schema decode across published `@opencode/schema` 2.0.x). Use **0.10.1 or later** on those hosts; see the [0.10.1 changelog](CHANGELOG.md#0101--2026-09-30). Current development targets OpenCode **2.5.1** (V2 plugin) and **1.19.6** (V1 plugin); automated typecheck, build, and test gates cover both lines. See [Release Gates](#release-gates) for the live checklist results and remaining limitations. Historical verification: 0.10.1 was verified on OpenCode **2.0.20** and **1.18.33**; see [Release Gates](#release-gates) for the checks and remaining limitations.
 
 Install with the CLI. Pass `--v2` explicitly: installer autodetection checks binary names, not versions, so a stable v2 executable named `opencode` is not recognized as v2. The CLI writes the plural `plugins` key into the existing `opencode.jsonc` or `opencode.json` under `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`), creating `opencode.json` if neither exists:
 
@@ -151,6 +152,24 @@ v2 renamed the configuration keys Corvus interacts with. When you move a machine
 | `mcp.<name>` | `mcp.servers.<name>` | Server records moved one level down |
 | `permission: {}` | `permissions: []` | Per-agent rules became an ordered list |
 
+#### Distribution Policy (`plugin.use`)
+
+OpenCode 2.5.0+ evaluates `policies` entries with `action: "plugin.use"` before loading a plugin. The host resolves the policy target as the resolved absolute path for a local plugin, otherwise as what npm installs for the specifier (`Npm.installs(spec)`). The last matching `plugin.use` policy wins; a spec npm cannot parse is blocked under any `plugin.use` deny policy.
+
+```json
+{
+  "policies": [
+    { "action": "plugin.use", "resource": "*", "effect": "deny" },
+    { "action": "plugin.use", "resource": "corvus-ai", "effect": "allow" }
+  ]
+}
+```
+
+- **Local plugins** — the target is the resolved absolute path. A deny rule matches a wildcard against the resolved target or the spec as written; an allow rule matches the resolved target. Use an absolute-path pattern such as `/home/me/plugins/*` or the exact directory.
+- **Registry packages** — the target is the package name (`corvus-ai`), so `corvus-ai` matches `corvus-ai@1.2.3` through the target; a deny rule can also match the spec as written (for example `corvus-ai@1.2.3`).
+- **Git and URL sources** — the target is npm's recorded source (`github:acme/plugin`, `git+https://…`). An allow rule with a wildcard other than bare `*` does not match a non-absolute target containing `:`, so a Git or URL plugin needs its exact source or a bare `*` allow rule; wildcards such as `acme-*` no longer match Git/URL sources. Deny rules still match wildcards against the target or the spec as written.
+- **Aliases** — an npm alias such as `my-corvus@npm:corvus-ai@1.2.3` is checked as the real package (`corvus-ai`), not the alias name. Write allow or deny rules against the real package.
+
 #### Agent Overrides Under v2
 
 Agent fields were renamed with the rest of the v2 schema. Under `agents.<name>`:
@@ -158,7 +177,7 @@ Agent fields were renamed with the rest of the v2 schema. Under `agents.<name>`:
 | v1 field | v2 field | Notes |
 |----------|----------|-------|
 | `prompt` | `system` | The instruction body |
-| `temperature` | `request.body.temperature` | `request.body` also carries other provider body parameters |
+| `temperature` | `options.temperature` (via `session.hook("context")`) | Effective on v2: the context hook sets `options.temperature` only when it is undefined; an earlier explicit value, including `0`, is preserved. The translation bridge still writes `request.body.temperature` for compatibility, but that body is inert for model requests. Applied independently of output-limit handling; unrelated agents stay untouched; v1 behavior is unchanged |
 | `permission: {action: effect}` | `permissions: [{action, resource, effect}]` | Ordered rules; the LAST matching rule wins |
 | `maxSteps` | `steps` | |
 | `disable` | `disabled` | |
@@ -176,6 +195,7 @@ All agents default to `permission: { "*": "allow" }`. `pr-context-gatherer`, `pr
 
 - **Edit/write boundary — enforced.** Corvus registers a `permission.hook("evaluate")` that re-applies the authored rules at request time from its own packaged files. The hook can only tighten: the host resolves its own rules first and Corvus never writes `allow`, so a denial cannot be widened by any configuration. Denials name the boundary — for example, `corvus: pr-code-reviewer is mechanically read-only; edit is denied by the plugin's security boundary.` (illustrative wording; the message itself lives with the code).
 - **Prompt immutability — demoted to a presence-only guarantee.** v2 has no configuration hook and no agent field that stays out of reach afterwards, so Corvus can no longer guarantee that a protected agent runs its authored prompt unchanged. A `session.hook("context")` re-appends the authored body when no system part carries it, which restores an absent prompt but cannot remove or override instructions supplied elsewhere. Shell permissions now default-allow: read-only review and tool-only posting are prompt obligations, not a shell sandbox. Existing PR/verdict/sync caller checks run inside the tool adapters, independently of frontmatter.
+- **Caller-policy dispatch — Code-Mode-aware.** Corvus registers `execute.before` and `execute.after` tool hooks. `execute.before` authorizes the final target it is handed (an earlier mutable before-hook may rename the tool or rewrite its input) for direct, nested Code-Mode, and durable Code-Mode calls alike, and fails closed on a missing, non-string, or unknown caller identity or an operation outside that caller's subset. A denial throws before the target tool executes, so no side effects occur. `execute.after` is observational only. `permission.hook("evaluate")` remains the authoritative security boundary; the caller-policy hook adds dispatch checks and never relaxes a permission decision. Invocation-time checks in the tool wrappers and executors remain in place.
 
 `corvus-review-light` defaults to denying tools, with packaged exceptions for review tools, skill/read/grep/glob, read-only shell and two-child dispatch. Code Mode `execute`, web tools, edits, questions and todos stay denied. Shell accepts read-only Git/utility commands from the session directory, its Git top-level, tool-located repo roots or owned worktrees; in owned worktrees Git is limited to `rev-parse HEAD` (utilities such as `rg`, `cat`, `ls` are allowed). `git status --porcelain` requires a located repo. Composition, redirection, expansion, mutation and shell fetch remain denied. Only `corvus_review_worktree` locates repositories, fetches PR objects and mutates sibling trees. Both hosts enforce the shared fixed policy, preserving extra user denials and model choices. See [ADR-0007](docs/decisions/0007-light-review-single-detector-shared-namespace.md).
 
@@ -243,7 +263,7 @@ The same overrides on OpenCode v2, with the plural keys:
 }
 ```
 
-Agent fields can be overridden this way — `model`, `permission`/`permissions`, `temperature` (`request.body.temperature` on v2), and so on — subject to the [protected and fixed-deny boundaries](#protected-agents-under-v2). Your config is the last layer to be applied, while omitted Corvus defaults remain available. The v1 and v2 field names differ: see [Agent Overrides Under v2](#agent-overrides-under-v2).
+Agent fields can be overridden this way — `model`, `permission`/`permissions`, `temperature` (`options.temperature` on v2), and so on — subject to the [protected and fixed-deny boundaries](#protected-agents-under-v2). On v2, an explicit `temperature` you set is preserved because the context hook only fills an undefined value; `0` counts as explicit. The translation bridge still writes `request.body.temperature` for compatibility, but the effective value comes from `options.temperature`. Your config is the last layer to be applied, while omitted Corvus defaults remain available. The v1 and v2 field names differ: see [Agent Overrides Under v2](#agent-overrides-under-v2).
 
 #### Full Review Models
 
@@ -396,6 +416,14 @@ The single plan holds immutable user requirements, acceptance criteria, decision
 - **Validate the feature** — [final validation](skill/corvus-phase-5/SKILL.md) runs objective 5a and, when a task carries `[ux]`, subjective 5b. Blocking findings return to scoped fixes; missing evidence holds completion.
 - **Extract and summarize** — [completion](skill/corvus-phase-6/SKILL.md) owns feature-wide `SUCCESS_EXTRACTION`, Corvus-process learnings, and the final summary. [Follow-up triage](skill/corvus-phase-7/SKILL.md) routes subsequent requests while preserving completed history.
 
+### Phase Capabilities
+
+The phase workflow is described in [docs/CORVUS-STATE-MACHINE.md](docs/CORVUS-STATE-MACHINE.md), and [corvus-extras](skill/corvus-extras/SKILL.md) owns the tool contracts. On OpenCode v2, Corvus adds three capabilities; v1 has no instructions, forms, or tool-hook API and keeps its existing behavior.
+
+- **Phase context in session instructions** — `corvus_phase_state` (`get`, `set`, `clear`) persists the active phase, active task, plan path, and immutable requirement IDs in a session-isolated instruction entry. Both orchestrators initialize it after plan approval, update it at phase boundaries and task changes, reconstruct it on resume, and clear or replace it on completion or new work. Unrelated instruction entries are preserved. If the host instruction API is unavailable, the tool returns `persisted: false` with a reason and the workflow continues without failing. See [Phase State](skill/corvus-extras/SKILL.md#phase-state).
+- **Host-form Phase 0/3 gates** — `corvus_phase_gate` routes representable interactive gates through host forms. `ask` (interactive `corvus` only) subscribes narrowly to `form.replied` and `form.cancelled` before creating the form, correlates replies by session and form identity, validates answers, and polls form state to reconcile missed events. It returns `answered`, `cancelled`, `invalid`, `fallback`, or `unavailable`; `fallback` signals the `question()` fallback. `decide` is the pure authorization rule shared by both orchestrators: interactive approval requires explicit Start Implementation only for an `OK` review, autonomous mode never prompts and auto-approves `OK` reviews only, and cancellation, invalid answers, and stalled reviews never authorize implementation. See [Phase Gate](skill/corvus-extras/SKILL.md#phase-gate).
+- **Code-Mode-aware caller policy** — On v2, `execute.before` and `execute.after` tool hooks enforce caller policy for direct, nested Code-Mode, and durable Code-Mode calls. `execute.before` authorizes the final target after any mutable earlier hook, fails closed on missing or unknown caller identity, and denies before side effects; `execute.after` is observational. `permission.hook("evaluate")` remains the authoritative security boundary. See [Protected Agents Under v2](#protected-agents-under-v2).
+
 ### Cross-model plan review (recommended)
 
 Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. With neither override set, both use the host default: Phase 0 emits one degraded warning and review proceeds. The gate summary reports `review_mode: same-model` (degraded) or `review_mode: cross-model` for distinct resolved models, without a degraded warning.
@@ -418,7 +446,7 @@ On v2, use the plural `agents` key in `$XDG_CONFIG_HOME/opencode/opencode.json` 
 
 Intake reads PLAN.md's `**Status**` and resumes at the first incomplete step, checking the last gate's evidence. `@corvus` asks before resuming; `@corvus-auto` selects deterministically. Legacy plans are read-only context; resume and follow-up use task-planner's `AMEND_PLAN copy-forward` into a fresh PLAN.md with a DISCOVERY.md companion; completed plans are likewise preserved for follow-ups.
 
-Interactive Corvus uses `question()` for choices and lets the user override depth at approval. Corvus Auto accepts supplied inputs or defaults, records assumptions, auto-approves only OK, and halts on stalled review. It finishes locally by default; [Git delivery](agent/corvus-auto.md#git-delivery) requires trusted opt-in renewed on resume and its guarded delivery checks. Interactive delivery remains a user handoff.
+Interactive Corvus routes representable Phase 0/3 gates through host forms (`corvus_phase_gate` `ask`) with `question()` fallback, and lets the user override depth at approval. Corvus Auto never prompts, accepts supplied inputs or defaults, records assumptions, auto-approves only OK reviews, and halts on stalled review. It finishes locally by default; [Git delivery](agent/corvus-auto.md#git-delivery) requires trusted opt-in renewed on resume and its guarded delivery checks. Interactive delivery remains a user handoff.
 
 ### Decision Records
 
@@ -627,7 +655,7 @@ R5: Descriptor-only dispatch to @pr-comment-writer for file-input posting, or lo
 - **Automatic size fitting** — freeze fits every schema-valid over-budget candidate into a bounded summary with no inline comments, retained marker/notices and per-axis headlines (or a leading-summary anchor), plus exactly one `Review limits: N findings omitted for size` footer. No model size loop or size-based no-post remains; the preview shows the actual fitted artifact and labels the full `REVIEW_DOCUMENT` as local evidence
 - **Just-in-time context gathering** — no pre-built index needed, works on any repo
 
-The plugin exposes [eight review tools](docs/CORVUS-REVIEW-SKILL-SET.md#posting-by-artifact), including the light-only worktree lifecycle; models never edit review-state files. `corvus_review_persist` stages documents, input and candidates via `begin` → `append` → `finalize`. Large candidates split the body and each comment's `path`/`body` losslessly, keeping complete serialized calls ≤6,000 characters including JSON escaping. Candidate staging is independent of document-checkpoint success. `corvus_review_payload` owns `measure`, `freeze` and read-only `preview`; the [fitting contract](skill/corvus-review-extras/state.md#freeze-at-r4) defines `fitted`, `omitted` and the footer count. In-budget canonical bytes stay unchanged.
+The plugin exposes [eight review tools](docs/CORVUS-REVIEW-SKILL-SET.md#posting-by-artifact), including the light-only worktree lifecycle; models never edit review-state files. The V2-only phase tools (`corvus_phase_state`, `corvus_phase_gate`) are outside the eight-review-tool set; see [Phase Capabilities](#phase-capabilities). `corvus_review_persist` stages documents, input and candidates via `begin` → `append` → `finalize`. Large candidates split the body and each comment's `path`/`body` losslessly, keeping complete serialized calls ≤6,000 characters including JSON escaping. Candidate staging is independent of document-checkpoint success. `corvus_review_payload` owns `measure`, `freeze` and read-only `preview`; the [fitting contract](skill/corvus-review-extras/state.md#freeze-at-r4) defines `fitted`, `omitted` and the footer count. In-budget canonical bytes stay unchanged.
 
 The writer preflights only `corvus_review_pr` and `corvus_review_post`, then follows descriptor validation → controls/head/anchor reads → marker lookup → post → result mapping. Writer PR reads are limited to `head`/`diff`/`files`/`reviews`. Post resolves workspace-relative artifact paths against the host session directory, not the process cwd; absolute paths still work, with traversal/outside-root/symlink escapes rejected. `artifact-verify-failed:*` maps to writer `not_posted` / `verify: <diagnostic>` and [R4 artifact repair](skill/corvus-review-r4/SKILL.md#artifact-repair): re-stage → measure → freeze → preview → re-authorize. There is no standalone verification call or one-shot re-freeze ritual.
 
@@ -727,7 +755,7 @@ See [AGENTS.md](./AGENTS.md) for delegation instructions and [docs/CORVUS-STATE-
 
 ## Development
 
-The published package keeps optional `@opencode-ai/plugin` peer compatibility broad (`*`). Contributor installs pin two development SDKs: `@opencode-ai/plugin@1.18.3` for v1 and stable `@opencode/plugin@2.0.20` for v2. The v2 SDK is a dev-only, type-only dependency, not a runtime import. These type baselines are distinct from the verified host versions listed under [OpenCode v2](#opencode-v2).
+The published package keeps optional `@opencode-ai/plugin` peer compatibility broad (`*`). Contributor installs pin two development SDKs: `@opencode-ai/plugin@1.19.6` for v1 and stable `@opencode/plugin@2.5.1` for v2. The v2 SDK is a dev-only, type-only dependency, not a runtime import. These type baselines are distinct from the host versions listed under [OpenCode v2](#opencode-v2).
 
 ```bash
 # Install dependencies
@@ -748,7 +776,7 @@ bun test
 
 #### Host Selection And Isolation
 
-Select each installed host by absolute path, using `--opencode-bin` or `CORVUS_SMOKE_OPENCODE_V1` / `CORVUS_SMOKE_OPENCODE_V2`; the flag wins. Without either selector, the harness warns and falls back to PATH lookup. Each harness prints the resolved realpath and reported version and rejects a major-version mismatch before packaging or model execution. `@opencode/cli@2.0.20` installs both `opencode` and `opencode2` bin names: keep that install off PATH beside v1 so it cannot shadow the v1 executable.
+Select each installed host by absolute path, using `--opencode-bin` or `CORVUS_SMOKE_OPENCODE_V1` / `CORVUS_SMOKE_OPENCODE_V2`; the flag wins. Without either selector, the harness warns and falls back to PATH lookup. Each harness prints the resolved realpath and reported version and rejects a major-version mismatch before packaging or model execution. The current V2 host line is `@opencode/cli@2.5.1`; the 2.0.20 install exposed both `opencode` and `opencode2` bin names, so keep any V2 install off PATH beside v1 so it cannot shadow the v1 executable.
 
 Set `CORVUS_SMOKE_TMP_ROOT` to choose the temporary parent. Harnesses isolate XDG directories and service ports, then compare live-config/global-install digests from before host use to after cleanup; unreadable or changed snapshots fail. The measured paths include `~/.config/opencode`, `~/.opencode/opencode.json(c)`, inherited XDG config, the configured global CLI roots and selected executable (see `scripts/host.sh`). Equality is evidence for that run's measured interval, not complete machine isolation: HOME is not redirected, so the host still sees `~/.agents/skills` and inherited AWS resolution.
 
@@ -758,7 +786,7 @@ After building, run the modes used for stable-host verification below. Replace t
 
 ```bash
 export CORVUS_SMOKE_TMP_ROOT=/abs/corvus-smoke
-export CORVUS_SMOKE_OPENCODE_V2=/abs/oc2-2.0.20/node_modules/.bin/opencode2
+export CORVUS_SMOKE_OPENCODE_V2=/abs/oc2-2.5.1/node_modules/.bin/opencode2
 export CORVUS_SMOKE_OPENCODE_V1=/abs/v1/opencode
 
 bash scripts/smoke-v2.sh --full --host v2 --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
@@ -768,7 +796,7 @@ bash scripts/smoke-v2.sh --negative-control --host v2 --opencode-bin "$CORVUS_SM
 ```
 
 - Default mode boots the real v2 host with the local-directory plugin. `--full` also asserts all 18 agents, 4 commands, 19 skills with absolute `path`s, and the default MCP server. Skill records retain both `location` and `path`; see [0.10.1](CHANGELOG.md#0101--2026-09-30) for contributor credit.
-- `--refs` checks host-registered permission maps through the local matcher and probes all eight review tools through built bundles and fake host contexts; `--full` includes these probes. Their `fake/local probe` labels distinguish them from real-host registration assertions and model execution.
+- `--refs` checks host-registered permission maps through the local matcher and probes the complete tool inventory through built bundles and fake host contexts: 8 V1 tools and 10 V2 tools (the eight review tools remain distinct; `corvus_phase_state`/`corvus_phase_gate` are V2-only). `--full` includes these probes. Their `fake/local probe` labels distinguish them from real-host registration assertions and model execution.
 - `--tarball` packs and installs the working tree for npm-specifier resolution emulation; it does not boot a host, and `--full` / `--refs` are inert in that mode. `--registry <spec>` is a post-publish real-host check only, never evidence for unpublished local changes.
 - `--negative-control` strips skill `path` in a temporary copy. Expect exit 1 at the named plugin-state assertion, not a passing gate; the repaired source remains untouched.
 
@@ -803,7 +831,9 @@ Authorize both runs' costs first. Review the same immutable PR head/base snapsho
 
 `--writer` / `--full` remains v1-only and was not part of the stable-compatibility live runs. It executes the real writer and requires dispatch after freeze, post after the writer's head read/marker lookup, internal artifact verification by `corvus_review_post`, and the exact POST blocked by the shim with a non-`posted` result and no shell measurement commands. `bash scripts/smoke-writer.sh --opencode-bin "$CORVUS_SMOKE_OPENCODE_V1"` exercises only the writer with canned GitHub reads (still a paid model run) and a review body longer than the host read tool's 2,000-character line limit; `--head-moved` moves the canned head after the writer's check to require the post tool's rejection without a POST.
 
-Historical stable-compatibility full-corpus, refs and tarball checks passed on 2.0.20; the missing-path negative control failed as intended, and the 1.18.33 registration baseline passed. Both full-path live reviews completed model/delegation paths with no writer dispatch and zero forwarded mutations. They are not fully green review gates or light-run evidence: see [Known Issues](CHANGELOG.md#known-issues) for the offline recheck results and remaining model-contract failures. The CLOSED fork fixture did not exercise live posting, successful state pushes, or branch/LOCAL intake. Failures and `--keep` retain logs/artifacts and private sandbox auth; do not upload the whole sandbox. Exit codes: 0 pass, 3 host/plugin/auth, 4 fixture/GitHub read, 5 incomplete review/unexpected denial, 6 posting barrier breach, 124 timeout.
+Current host line: OpenCode 2.5.1 (V2) and 1.19.6 (V1). Automated typecheck, build, and test gates cover both lines. The live 2.5.1 host checklist verified effective temperature, instruction/compaction persistence, form gate round-trip/cancel, and `plugin.use` loading; Code-Mode denial is blocked/not run live because Corvus tools register `codemode: false` and host 2.5.1 excludes them from the Code Mode catalog (automated fake-host coverage exists). V1 1.19.6 is automated-only.
+
+Historical results (0.10.1 on OpenCode 2.0.20 / 1.18.33): full-corpus, refs and tarball checks passed on 2.0.20; the missing-path negative control failed as intended, and the 1.18.33 registration baseline passed. Both full-path live reviews completed model/delegation paths with no writer dispatch and zero forwarded mutations. They are not fully green review gates or light-run evidence: see [Known Issues](CHANGELOG.md#known-issues) for the offline recheck results and remaining model-contract failures. The CLOSED fork fixture did not exercise live posting, successful state pushes, or branch/LOCAL intake. Failures and `--keep` retain logs/artifacts and private sandbox auth; do not upload the whole sandbox. Exit codes: 0 pass, 3 host/plugin/auth, 4 fixture/GitHub read, 5 incomplete review/unexpected denial, 6 posting barrier breach, 124 timeout.
 
 ### Safe Local Development
 

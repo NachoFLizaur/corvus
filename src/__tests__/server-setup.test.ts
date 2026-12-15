@@ -3,11 +3,11 @@ import { describe, expect, test } from "bun:test"
 import { resolve } from "node:path"
 import plugin from "../server"
 import type { SetupContext } from "../v2/types"
-import { createFakeContext, type FakeContext } from "./fake-context"
+import { createFakeContext, FAKE_DIRECTORY, type FakeContext } from "./fake-context"
 
 /**
- * The whole v2 entry: `plugin.setup(ctx)` composing all seven registrars
- * (tasks 03, 07, 08, 10, 11, T27, T30).
+ * The whole v2 entry: `plugin.setup(ctx)` composing all eight registrars
+ * (tasks 03, 07, 08, 10, 11, T27, T30, T7).
  *
  * The v2 setup tests import `src/` and need no host at runtime. The v1 hook
  * comparison imports `dist/index.js`, so run the build first. Entry SHAPE
@@ -26,6 +26,8 @@ const REGISTRATION_ORDER = [
   "agent.transform",
   "permission.hook",
   "session.hook",
+  "tool.hook",
+  "tool.hook",
   "tool.hook",
   "command.transform",
   "skill.transform",
@@ -56,7 +58,8 @@ function traceRegistrations(fake: FakeContext, failAt: string): Traced {
   const wrap = (domain: string, method: "transform" | "hook") => {
     const kind = `${domain}.${method}`
     return async (...args: never[]): Promise<Registration> => {
-      if (kind === failAt) throw new Error(`corvus-test: ${kind} refused`)
+      const name = method === "hook" && typeof args[0] === "string" ? `${kind}:${args[0]}` : kind
+      if (kind === failAt || name === failAt) throw new Error(`corvus-test: ${failAt} refused`)
       const registration = await domains[domain][method](...args)
       return {
         dispose: async () => {
@@ -73,7 +76,11 @@ function traceRegistrations(fake: FakeContext, failAt: string): Traced {
     command: { transform: wrap("command", "transform") },
     skill: { transform: wrap("skill", "transform") },
     mcp: { transform: wrap("mcp", "transform") },
-    tool: { transform: wrap("tool", "transform"), hook: wrap("tool", "hook") },
+    tool: {
+      ...(domains.tool as unknown as Record<string, unknown>),
+      transform: wrap("tool", "transform"),
+      hook: wrap("tool", "hook"),
+    },
     permission: { hook: wrap("permission", "hook") },
     session: { ...(domains.session as unknown as Record<string, unknown>), hook: wrap("session", "hook") },
   } as unknown as SetupContext
@@ -108,6 +115,8 @@ describe("plugin.server", () => {
     expect(typeof hooks.config).toBe("function")
     expect(Object.keys(hooks.tool ?? {}).sort()).toEqual(["corvus_review_lock", "corvus_review_payload", "corvus_review_persist", "corvus_review_post", "corvus_review_pr", "corvus_review_sync", "corvus_review_verdict", "corvus_review_worktree"])
     expect(hooks.tool).not.toHaveProperty("corvus_review_verify")
+    expect(hooks.tool).not.toHaveProperty("corvus_phase_state")
+    expect(hooks.tool).not.toHaveProperty("corvus_phase_gate")
     expect(Object.keys(legacyHooks.tool).sort()).toEqual(Object.keys(hooks.tool ?? {}).sort())
   })
 })
@@ -131,6 +140,9 @@ describe("plugin.setup", () => {
         { name: "corvus_review_sync", allowed: fullOrchestrators, args: { op: "pull", cwd: "relative" } },
         { name: "corvus_review_sync", allowed: fullOrchestrators, args: { op: "push", cwd: "relative" } },
         { name: "corvus_review_worktree", allowed: ["corvus-review-light"], args: { op: "create", pr: 0 } },
+        { name: "corvus_phase_state", allowed: ["corvus", "corvus-auto"], args: { op: "set" } },
+        { name: "corvus_phase_gate", allowed: ["corvus"], args: { op: "ask" } },
+        { name: "corvus_phase_gate", allowed: ["corvus", "corvus-auto"], args: { op: "decide" } },
       ]
       const agents = [...new Set([...fake.agents.keys(), "corvus-review-light", "pr-light-reviewer"]), "unknown", "", undefined, null, { agent: "corvus-review" }]
       for (const { name, allowed, args } of policies) {
@@ -139,7 +151,13 @@ describe("plugin.setup", () => {
           ? { outcome: "rejected", reason: "caller-not-allowed", tool_api_calls: 0 }
           : name === "corvus_review_sync"
             ? { synced: false, reason: "caller-not-allowed", git_calls: 0 }
-            : { ok: false, reason: "caller-not-allowed", ...(name === "corvus_review_pr" ? { api_calls: 0 } : {}) }
+            : name === "corvus_phase_state"
+              ? { persisted: false, state: null, reason: "caller-not-allowed" }
+              : name === "corvus_phase_gate"
+                ? args.op === "decide"
+                  ? { authorize: false, reason: "caller-not-allowed" }
+                  : { status: "unavailable", reason: "caller-not-allowed" }
+                : { ok: false, reason: "caller-not-allowed", ...(name === "corvus_review_pr" ? { api_calls: 0 } : {}) }
         for (const agent of agents) {
           const ctx = { agent } as Parameters<typeof tool.execute>[1]
           const output = await tool.execute(args, ctx)
@@ -165,6 +183,46 @@ describe("plugin.setup", () => {
     }
   })
 
+  test("setup registers tool-policy hooks that reject unauthorized Code Mode calls", async () => {
+    const fake = createFakeContext()
+    const cleanup = await plugin.setup(fake.ctx)
+    try {
+      let caught: unknown
+      try {
+        await fake.executeTool({
+          tool: "corvus_review_post",
+          input: {},
+          agent: "corvus-review",
+          codemode: true,
+        })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as { _tag?: unknown })._tag).toBe("Tool.Error")
+      expect((caught as Error).message).toContain("corvus_review_post")
+
+      const allowed = await fake.executeTool({
+        tool: "corvus_review_post",
+        input: {},
+        agent: "pr-comment-writer",
+        codemode: true,
+        run: () => "ok",
+      })
+      expect(allowed.status).toBe("completed")
+      expect(allowed.result).toBe("ok")
+    } finally {
+      await cleanup()
+    }
+    const afterCleanup = await fake.toolBefore({
+      tool: "corvus_review_post",
+      input: {},
+      agent: "corvus-review",
+      codemode: true,
+    })
+    expect(afterCleanup.tool).toBe("corvus_review_post")
+  })
+
   test("registers the whole packaged corpus in the fixed registrar order", async () => {
     const fake = createFakeContext()
     const traced = traceRegistrations(fake, "")
@@ -175,7 +233,7 @@ describe("plugin.setup", () => {
     expect([...fake.commands.keys()].sort()).toEqual(COMMANDS)
     expect(fake.skills.size).toBe(19)
     expect([...fake.mcp.keys()]).toEqual(["web-research"])
-    expect([...fake.tools.keys()]).toEqual(["corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync", "corvus_review_worktree"])
+    expect([...fake.tools.keys()]).toEqual(["corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync", "corvus_review_worktree", "corvus_phase_state", "corvus_phase_gate"])
     for (const tool of fake.tools.values()) {
       expect(tool.options).toEqual({ codemode: false })
       expect(tool.input).toMatchObject({ type: "object", additionalProperties: ["corvus_review_persist", "corvus_review_lock", "corvus_review_pr"].includes(tool.name) })
@@ -204,9 +262,39 @@ describe("plugin.setup", () => {
       ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "config"]],
       ["corvus_review_sync", ["resolve", "pull", "push"], ["op"]],
       ["corvus_review_worktree", ["locate", "create", "remove"], ["op", "owner", "name", "pr"]],
+      ["corvus_phase_state", ["get", "set", "clear"], ["op"]],
+      ["corvus_phase_gate", ["ask", "decide"], ["op"]],
     ] as const) {
       expect(fake.tools.get(name)!.input).toMatchObject({ properties: { op: { type: "string", enum: ops } }, required })
     }
+    expect(fake.tools.get("corvus_phase_state")!.input).toMatchObject({
+      properties: {
+        phase: { type: "string" },
+        task: { type: "string" },
+        planPath: { type: "string" },
+        requirements: { type: "array", items: { type: "string" } },
+      },
+      required: ["op"],
+      additionalProperties: false,
+    })
+    expect(fake.tools.get("corvus_phase_state")!.description).toContain("session-isolated")
+    expect(fake.tools.get("corvus_phase_state")!.description).toContain("persisted:false")
+    expect(fake.tools.get("corvus_phase_gate")!.input).toMatchObject({
+      properties: {
+        op: { type: "string", enum: ["ask", "decide"] },
+        title: { type: "string" },
+        metadata: { type: "object" },
+        fields: { type: "array" },
+        mode: { type: "string", enum: ["interactive", "autonomous"] },
+        reviewStatus: { type: "string", enum: ["OK", "REJECT", "STALLED"] },
+        answer: { type: "string" },
+      },
+      required: ["op"],
+      additionalProperties: false,
+    })
+    expect(fake.tools.get("corvus_phase_gate")!.description).toContain("host forms")
+    expect(fake.tools.get("corvus_phase_gate")!.description).toContain("Start Implementation")
+    expect(fake.tools.get("corvus_phase_gate")!.description).toContain("form.replied/form.cancelled")
     const postInput = fake.tools.get("corvus_review_post")!.input
     expect(fake.tools.get("corvus_review_pr")!.input).toMatchObject({
       properties: { cwd: { type: "string" }, branch: { type: "string" }, base: { type: "string" },
@@ -254,6 +342,7 @@ describe("plugin.setup", () => {
     })
 
     expect(fake.registrations.map((registration) => registration.kind)).toEqual(REGISTRATION_ORDER)
+    expect(fake.registrations.filter((registration) => registration.kind === "tool.hook")).toHaveLength(3)
     expect(typeof cleanup).toBe("function")
 
     // Registration expands no template, so nothing was prompted and no
@@ -287,16 +376,59 @@ describe("plugin.setup", () => {
     expect(fake.commands.size).toBe(4)
     expect(fake.skills.size).toBe(19)
     expect(fake.mcp.size).toBe(1)
-    expect(fake.tools.size).toBe(8)
+    expect(fake.tools.size).toBe(10)
   })
 
-  test.each(["tool.transform", "mcp.transform"])("unwinds earlier cleanups in reverse when %s throws", async (failAt) => {
+  test("phase-state tool reports unavailable instructions without failing setup", async () => {
+    const fake = createFakeContext(FAKE_DIRECTORY, { instructions: false })
+    const cleanup = await plugin.setup(fake.ctx)
+    try {
+      const tool = fake.tools.get("corvus_phase_state")!
+      const getOutput = await tool.execute({ op: "get" }, { agent: "corvus", sessionID: "ses_unavailable" } as Parameters<typeof tool.execute>[1])
+      expect(JSON.parse(getOutput.content as string)).toEqual({ persisted: false, state: null, reason: "instructions-unavailable" })
+      const setOutput = await tool.execute(
+        { op: "set", phase: "Phase 2", task: "T5", planPath: ".corvus/tasks/x/PLAN.md", requirements: ["R1"] },
+        { agent: "corvus-auto", sessionID: "ses_unavailable" } as Parameters<typeof tool.execute>[1],
+      )
+      expect(JSON.parse(setOutput.content as string)).toEqual({ persisted: false, state: null, reason: "instructions-unavailable" })
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test("cleanup aborts an in-flight phase-gate subscription and resolves the ask", async () => {
+    const fake = createFakeContext()
+    const cleanup = await plugin.setup(fake.ctx)
+    try {
+      const tool = fake.tools.get("corvus_phase_gate")!
+      const pending = tool.execute(
+        { op: "ask", title: "Gate", fields: [{ key: "decision", type: "string", required: true }] },
+        { agent: "corvus", sessionID: "ses_teardown" } as Parameters<typeof tool.execute>[1],
+      )
+      for (let attempt = 0; attempt < 100 && fake.forms.size === 0; attempt++) await new Promise((resolve) => setTimeout(resolve, 5))
+      expect(fake.forms.size).toBe(1)
+      expect(fake.eventSubscriptions).toHaveLength(1)
+      expect(fake.eventSubscriptions[0].closed).toBe(false)
+      await cleanup()
+      const output = await pending
+      expect(JSON.parse(output.content as string)).toEqual({ status: "unavailable", reason: "disposed" })
+      expect(fake.eventSubscriptions[0].closed).toBe(true)
+      expect(fake.registrations.every((registration) => registration.disposed)).toBe(true)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  test.each(["tool.hook", "tool.hook:execute.after", "tool.transform", "mcp.transform"])("unwinds earlier cleanups in reverse when %s throws", async (failAt) => {
     const fake = createFakeContext()
     const traced = traceRegistrations(fake, failAt)
 
     await expect(plugin.setup(traced.ctx)).rejects.toThrow(`corvus-test: ${failAt} refused`)
 
-    expect(traced.disposals).toEqual(REGISTRATION_ORDER.slice(0, REGISTRATION_ORDER.indexOf(failAt)).reverse())
+    const expected = failAt === "tool.hook:execute.after"
+      ? ["tool.hook", "tool.hook", ...REGISTRATION_ORDER.slice(0, REGISTRATION_ORDER.indexOf("tool.hook")).reverse()]
+      : REGISTRATION_ORDER.slice(0, REGISTRATION_ORDER.indexOf(failAt)).reverse()
+    expect(traced.disposals).toEqual(expected)
     expect(fake.registrations.every((registration) => registration.disposed)).toBe(true)
     expect(fake.mcp.size).toBe(0)
 
@@ -308,5 +440,8 @@ describe("plugin.setup", () => {
     fake.replay()
 
     expect(fake.agents.size + fake.commands.size + fake.skills.size + fake.tools.size).toBe(0)
+    expect(fake.tools.has("corvus_phase_state")).toBe(false)
+    expect(fake.tools.has("corvus_phase_gate")).toBe(false)
+    expect(fake.eventSubscriptions).toEqual([])
   })
 })

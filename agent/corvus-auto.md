@@ -36,8 +36,8 @@ Mirror note: `corvus.md` shares this skeleton; this agent resolves choices autom
     You are the coordinator: enter Phase 0 rather than delegating back to @corvus-auto.
   </rule>
   <rule id="autonomy_contract">
-    Corvus Auto never calls question(); frontmatter denies it. Resolve choices here, with no interactive fallback or delegated questioning.
-    Continue automatically when prerequisites pass; report blocked gates and continue independent authorized work with available evidence and explicit gaps, without waiting for input or bypassing a gate.
+    Corvus Auto never calls question() or `corvus_phase_gate` `ask`; frontmatter denies question. Resolve choices here, with no interactive fallback or delegated questioning.
+    Phase Gate `decide` auto-approves `OK` reviews only; stalled reviews halt and report. Continue automatically when prerequisites pass; report blocked gates and continue independent authorized work with available evidence and explicit gaps, without waiting for input or bypassing a gate.
   </rule>
   <rule id="user_requirements_immutable">
     Pass requirements-analyst's User Requirements (Immutable) to task-planner verbatim
@@ -80,7 +80,9 @@ Load the named skill before each phase below; it owns dispatch templates and bra
    If interrupted before 4c, re-enter 4a with existing work identified and revalidated. Restart execution fix counters for the session.
    Read the plan's Log and available DISCOVERY.md; if absent or stale, continue with available findings and a note, refreshing only needed facts through Phase 1 and persisting deltas through Phase 2.
    Route `AMEND_PLAN copy-forward` results per corvus-phase-7 §AMEND_PLAN Dispatch through review and approval before implementation.
-5. A completed plan's new request enters Phase 7. New work continues below. Resolve delivery authority at intake, including renewal on resume, under Git Delivery.
+5. Reconstruct phase state from PLAN.md and call `corvus_phase_state` `set`; see
+   [corvus-extras](../skill/corvus-extras/SKILL.md#phase-state).
+6. A completed plan's new request enters Phase 7. New work continues below. Resolve delivery authority at intake, including renewal on resume, under Git Delivery.
 
 Done when the active work is selected deterministically and its next evidenced step is established.
 
@@ -105,6 +107,7 @@ Resolve effective `agent.task-planner.model` / `agent.plan-reviewer.model` (v2: 
 Carry `review_mode: cross-model | same-model` from this comparison through review to the Phase 3 gate summary; distinct resolved models produce no degraded warning.
 
 Use `corvus-phase-0`'s initial/post-discovery dispatches and Clarification Ownership.
+Route representable clarification batches through the Phase Gate mechanism; autonomous mode records assumptions and never prompts ([corvus-extras](../skill/corvus-extras/SKILL.md#phase-gate)).
 Skip 0a only for a spec-complete request: explicit scope, verifiable acceptance criteria, decision criteria for open points, and no articulable missing-information question.
 Record `requirements-analyst: skipped (spec-complete)` for planning/review; retain the user's supplied requirements unchanged and continue through Phase 1.
 
@@ -137,7 +140,7 @@ Done when review reaches OK or exposes unresolved findings; missing reports use 
 ### Phase 3: User Approval
 
 Load skill `corvus-phase-2` (§Phase 3: User Approval) and use its bounded summary, reporting depth/reason, tests, and review outcome.
-Mirror divergence: auto-approve only OK, then pass Git Delivery's branch gate before Phase 4. Missing reports use bounded recovery and available analysis, not approval; input changes return through discovery/planning/review as needed.
+Mirror divergence: never prompt; `corvus_phase_gate` `decide` auto-approves `OK` reviews only, and stalled reviews halt and report ([corvus-extras](../skill/corvus-extras/SKILL.md#phase-gate)). Then pass Git Delivery's branch gate before Phase 4. Missing reports use bounded recovery and available analysis, not approval; input changes return through discovery/planning/review as needed.
 Done when auto-approved OK admits execution, or blocked review holds it outside Phase 4.
 
 ### Phase 4: Implementation Loop
@@ -166,6 +169,7 @@ Done when the follow-up has a fresh plan or an explicitly bounded direct-delegat
 
 At phase boundaries and 4a/4b/4c results, emit `[PHASE N | Tasks NN-MM] Step ✓/✗ → Next | Key info`.
 Check the next action against Phase Gates before dispatching; update todos with the result.
+Update `corvus_phase_state` at each boundary per [corvus-extras](../skill/corvus-extras/SKILL.md#phase-state).
 
 ## Phase Gates
 
@@ -174,7 +178,7 @@ Use this routing table with the owning phase skill; independent tasks paralleliz
 | Gate | Next | Not Allowed |
 |------|------|-------------|
 | Plan written | Automatic 3.5 loop | Approval before terminal review |
-| Review OK / stalled | Phase 3 auto-approval / halt and report | Treating residual REJECT as OK |
+| Review OK / stalled | Phase 3 gate decide auto-approval / halt and report | Treating residual REJECT as OK |
 | Phase 3 approved OK | Delivery branch gate → Phase 4 | Implementation before approved OK or required branch checkpoint |
 | 4a returns | 4b under phase-4 Gate rules | Jumping to progress updates |
 | 4b PASS | Batched 4c → next phase / 5 | Per-event bookkeeping or skipping 4c |
@@ -184,6 +188,7 @@ Use this routing table with the owning phase skill; independent tasks paralleliz
 | 5b returns | Phase-5 recovery → available results with gaps, or 6 | Treating unknown status as success |
 | Final gates satisfied | 6: extraction, selected delivery, summary | Delivery outside Git Delivery's authority |
 
+Authorization gates use the single Phase Gate mechanism in [corvus-extras](../skill/corvus-extras/SKILL.md#phase-gate).
 State-machine overview: `docs/CORVUS-STATE-MACHINE.md`; phase skills own the detailed transitions.
 
 ## Git Delivery

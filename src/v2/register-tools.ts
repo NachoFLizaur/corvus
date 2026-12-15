@@ -3,17 +3,22 @@ import { createReviewToolExecutors } from "../review-payload"
 import { createPostExecutor } from "../review-post"
 import { createPersistExecutor } from "../review-persist"
 import { createLockExecutor } from "../review-lock"
-import { createPrExecutor, isPrCallerAllowed } from "../review-pr"
+import { createPrExecutor } from "../review-pr"
+import { isPhaseGateCallerAllowed, isPhaseStateCallerAllowed, toolOp } from "../caller-policy"
 import { createVerdictExecutor } from "../review-verdict"
 import { createSyncExecutor } from "../review-sync"
 import { createWorktreeExecutor, lightPrDirectory, lightReviewDirectory } from "../review-worktree"
 import { isReviewCallerAllowed } from "../review-callers"
+import { z } from "zod"
+import { createFormGateExecutor, formGateArgs, formGateDescription } from "./form-gate"
+import { createPhaseStateExecutor, phaseStateArgs } from "./phase-state"
 import type { Registrar, SetupContext } from "./types"
 
 type ToolDraft = Parameters<Parameters<SetupContext["tool"]["transform"]>[0]>[0]
 
 /**
- * One transform contributes eight name-keyed tools. The host's draft.add upserts
+ * One transform contributes ten name-keyed tools (eight review tools plus two
+ * V2-only phase tools). The host's draft.add upserts
  * by name, so replay replaces rather than duplicates them. codemode:false keeps
  * all directly callable under their own permission keys, even when execute is
  * denied. Host location is captured before registration; the shared executors
@@ -30,6 +35,11 @@ export const registerTools: Registrar = async (ctx) => {
   const verdict = createVerdictExecutor(reviewStateRoot, {}, { cwd: directory })
   const sync = createSyncExecutor({ cwd: directory })
   const worktree = createWorktreeExecutor({ cwd: directory })
+  const phaseState = createPhaseStateExecutor(() => ctx.session?.instructions)
+  const gate = createFormGateExecutor({
+    getFormApi: () => ctx.session?.form,
+    getEventApi: () => ctx.event,
+  })
   const registration = await ctx.tool.transform((draft: ToolDraft) => {
     draft.add({
       name: "corvus_review_payload",
@@ -185,9 +195,7 @@ export const registerTools: Registrar = async (ctx) => {
        * Tool arguments cannot override this check; no option disables it.
        */
       execute: async (args: unknown, ctx) => {
-        const op = args !== null && typeof args === "object" ? Object.getOwnPropertyDescriptor(args, "op")?.value : undefined
-        const allowed = isPrCallerAllowed(ctx?.agent, op)
-        if (!allowed) return { content: JSON.stringify({ ok: false, reason: "caller-not-allowed", api_calls: 0 }) }
+        if (!isReviewCallerAllowed("corvus_review_pr", ctx?.agent, args)) return { content: JSON.stringify({ ok: false, reason: "caller-not-allowed", api_calls: 0 }) }
         const cwd = lightPrDirectory(directory, args, ctx?.agent)
         return { content: await (cwd === directory ? pr : createPrExecutor({ cwd }))(args) }
       },
@@ -269,8 +277,35 @@ export const registerTools: Registrar = async (ctx) => {
       /** Host ctx.agent is checked before I/O by the shared executor; no input bypasses light-only admission. */
       execute: async (args: unknown, ctx) => ({ content: await worktree(args, ctx?.agent) }),
     })
+    draft.add({
+      name: "corvus_phase_state",
+      description: "Persist session-isolated Corvus phase context in V2 session instructions. Ops: get (report current state), set (replace state with phase, task, planPath, requirements), clear (remove corvus's entry). State fields: active phase, active task, plan path, immutable requirement IDs. Returns { persisted, state, reason? }; persisted:false with a reason when the host instruction API is unavailable. Only corvus and corvus-auto may call it; unrelated instruction entries are preserved.",
+      input: z.toJSONSchema(z.strictObject(phaseStateArgs)),
+      options: { codemode: false },
+      /** Host agent identity is checked before instruction I/O; only the two orchestrators pass. Missing/unknown callers fail closed, without an argument bypass. */
+      execute: async (args: unknown, ctx) => {
+        if (!isPhaseStateCallerAllowed(ctx?.agent)) return { content: JSON.stringify({ persisted: false, state: null, reason: "caller-not-allowed" }) }
+        return { content: JSON.stringify(await phaseState(args, ctx?.sessionID)) }
+      },
+    })
+    draft.add({
+      name: "corvus_phase_gate",
+      description: formGateDescription,
+      input: z.toJSONSchema(z.strictObject(formGateArgs)),
+      options: { codemode: false },
+      /** Host agent identity is checked before form I/O; ask is interactive corvus only, decide allows both orchestrators. Missing/unknown callers fail closed, without an argument bypass. */
+      execute: async (args: unknown, ctx) => {
+        const op = toolOp(args)
+        if (!isPhaseGateCallerAllowed(ctx?.agent, op)) {
+          return { content: JSON.stringify(op === "decide" ? { authorize: false, reason: "caller-not-allowed" } : { status: "unavailable", reason: "caller-not-allowed" }) }
+        }
+        if (op === "decide") return { content: JSON.stringify(gate.decide(args)) }
+        return { content: JSON.stringify(await gate.ask(args, ctx?.sessionID)) }
+      },
+    })
   })
   return async () => {
+    gate.dispose()
     try {
       await registration.dispose()
     } catch (error) {

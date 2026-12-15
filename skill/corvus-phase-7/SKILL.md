@@ -78,7 +78,7 @@ Use task-planner's AMEND_PLAN input and preservation contract; for add-fix-tasks
 ## Full Restart
 
 Acknowledge the prior feature as complete and start [Phase 0](../corvus-phase-0/SKILL.md)
-for the new feature. Have task-planner create its own PLAN.md through Phase 2; earlier
+for the new feature. Replace `corvus_phase_state` for the new work per [corvus-extras](../corvus-extras/SKILL.md#phase-state). Have task-planner create its own PLAN.md through Phase 2; earlier
 findings are context, not inherited approval.
 Done when the new feature has entered the normal workflow with a separate plan destination.
 

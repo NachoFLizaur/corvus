@@ -50,13 +50,23 @@ function readOwnVersion() {
 
 const CORVUS_AGENTS = [
   'corvus.md',
+  'corvus-auto.md',
+  'corvus-review.md',
+  'corvus-review-auto.md',
+  'corvus-review-light.md',
   'code-explorer.md',
   'code-implementer.md',
   'code-quality.md',
   'task-planner.md',
+  'plan-reviewer.md',
   'requirements-analyst.md',
   'ux-dx-quality.md',
   'researcher.md',
+  'security-reviewer.md',
+  'pr-context-gatherer.md',
+  'pr-code-reviewer.md',
+  'pr-light-reviewer.md',
+  'pr-comment-writer.md',
 ];
 
 const CORVUS_COMMANDS = [
@@ -76,6 +86,16 @@ const CORVUS_SKILLS = [
   'corvus-phase-7',
   'corvus-extras',
   'frontend-design',
+  'deep-research',
+  'web-search',
+  'corvus-review-extras',
+  'corvus-review-r0',
+  'corvus-review-r1',
+  'corvus-review-r2',
+  'corvus-review-r3',
+  'corvus-review-r4',
+  'corvus-review-r5',
+  'corvus-review-light',
 ];
 
 // ---------------------------------------------------------------------------
@@ -146,7 +166,8 @@ ${BOLD}Options:${RESET}
                  Pass --v2 explicitly: binary names do not establish host versions.
                  Hosts >=2.0.4 need corvus-ai 0.10.1 or later
                  (boundary per PR #12's decode across published @opencode/schema 2.0.x).
-                 Verified on OpenCode 2.0.20;
+                 Current host line: OpenCode 2.5.1 (automated gates; live checklist
+                 recorded in release validation);
                  see README "OpenCode v2" for release availability.
   ${BOLD}--global${RESET}       Target ~/.config/opencode/opencode.json instead of local
                  (implied by --v2, which always targets the global v2 config)
@@ -1022,6 +1043,17 @@ async function uninstall() {
 // ---------------------------------------------------------------------------
 // Migrate flow
 // ---------------------------------------------------------------------------
+
+/**
+ * True only for the AGENTS.md Corvus ships. Require the packaged title and
+ * identity sentence together so an unrelated AGENTS.md that mentions Corvus is
+ * preserved by migration.
+ */
+function isCorvusAgentsMd(content) {
+  return /^#\s+OpenCode Custom Agents\s*$/m.test(content)
+    && content.includes('Corvus is a Bun-based OpenCode plugin');
+}
+
 async function migrateFlow() {
   const targetPath = getTargetPath();
   const targetLabel = v2Mode ? 'global v2' : globalInstall ? 'global' : 'local';
@@ -1060,9 +1092,10 @@ async function migrateFlow() {
   // Also check for AGENTS.md in config dir
   const agentsMd = path.join(configDir, 'AGENTS.md');
   if (fs.existsSync(agentsMd)) {
-    // Only remove if it looks like a corvus AGENTS.md
+    // Only remove the AGENTS.md Corvus ships (manual installs copy it into the
+    // config dir). An unrelated AGENTS.md that merely mentions Corvus must survive.
     const content = fs.readFileSync(agentsMd, 'utf8');
-    if (content.includes('corvus') || content.includes('Corvus')) {
+    if (isCorvusAgentsMd(content)) {
       filesToRemove.push(agentsMd);
     }
   }
@@ -1148,19 +1181,25 @@ async function migrateFlow() {
 
   const { data, raw, existed } = readConfig(targetPath);
 
+  // Dry run never writes, including when there was nothing to remove above.
+  if (dryRun) {
+    if (v2Mode) {
+      infoV2Plan(planV2Entry(data, targetPath), targetPath);
+      noteV1PluginKey(data, targetPath, 'Remove it once you no longer run OpenCode v1.');
+    } else if (Array.isArray(data.plugin) && findPluginEntry(data.plugin) !== -1) {
+      info(`Plugin "corvus-ai" is already in ${targetPath}`);
+    } else {
+      info(`Would add "${PLUGIN_ENTRY}" to ${targetPath}`);
+    }
+    process.stdout.write('\n');
+    info('Dry run complete. No files were changed.');
+    process.stdout.write('\n');
+    process.exit(0);
+  }
+
   if (v2Mode) {
     const plan = planV2Entry(data, targetPath);
     noteV1PluginKey(data, targetPath, 'Remove it once you no longer run OpenCode v1.');
-
-    // Only reachable in a dry run when there was nothing to remove above; the v2 path
-    // must not write in that case (the v1 path keeps its existing behavior here).
-    if (dryRun) {
-      infoV2Plan(plan, targetPath);
-      process.stdout.write('\n');
-      info('Dry run complete. No files were changed.');
-      process.stdout.write('\n');
-      process.exit(0);
-    }
 
     if (plan.upToDate) {
       ok(`"${V2_PLUGIN_ENTRY}" is already in the plugins array.`);

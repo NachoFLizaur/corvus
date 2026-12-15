@@ -469,6 +469,31 @@ describe("prompt structure", () => {
     expect(reviewTools).toHaveLength(8)
     expect(namedTools).toEqual([...reviewTools].sort())
   })
+  test("phase-state lifecycle is canonical in corvus-extras and pointed to by orchestrators and phase skills", () => {
+    const corpus = readCorpus()
+    const section = requiredSection(corpus["skill/corvus-extras/SKILL.md"], "Phase State")
+    for (const token of ["corvus_phase_state", "get", "set", "clear", "PLAN.md", "persisted: false", "session", "unrelated"]) {
+      expect(section).toContain(token)
+    }
+    for (const path of ["agent/corvus.md", "agent/corvus-auto.md", "skill/corvus-phase-2/SKILL.md", "skill/corvus-phase-4/SKILL.md", "skill/corvus-phase-6/SKILL.md", "skill/corvus-phase-7/SKILL.md"]) {
+      expect(corpus[path]).toContain("corvus-extras/SKILL.md#phase-state")
+    }
+    expect(reviewTools).toHaveLength(8)
+    expect(reviewTools).not.toContain("corvus_phase_state")
+  })
+  test("phase gate mechanism is canonical in corvus-extras and pointed to by orchestrators and phase skills", () => {
+    const corpus = readCorpus()
+    const section = requiredSection(corpus["skill/corvus-extras/SKILL.md"], "Phase Gate")
+    for (const token of ["corvus_phase_gate", "ask", "decide", "form.replied", "form.cancelled", "question()", "Start Implementation", "Autonomous mode", "stalled", "session", "form identity", "fallback", "never authorize", "V2-only", "V1"]) {
+      expect(section).toContain(token)
+    }
+    for (const path of ["agent/corvus.md", "agent/corvus-auto.md", "skill/corvus-phase-0/SKILL.md", "skill/corvus-phase-2/SKILL.md"]) {
+      expect(corpus[path]).toContain("corvus-extras/SKILL.md#phase-gate")
+    }
+    expect(readFileSync(resolve(root, "docs/CORVUS-STATE-MACHINE.md"), "utf8")).toContain("corvus-extras/SKILL.md#phase-gate")
+    expect(reviewTools).toHaveLength(8)
+    expect(reviewTools).not.toContain("corvus_phase_gate")
+  })
   /** Oracle: the owning schema and precedence sections, read before seeding.
    * Missing notices or a fifth layer fails with no rollout/mode exemption; no disk writes. */
   test("state notices leave exactly four action-precedence layers", () => {

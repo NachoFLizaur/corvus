@@ -37,7 +37,7 @@ Its local-only default and trusted Git-delivery opt-in belong to that agent; int
     You are the coordinator: enter Phase 0 rather than delegating back to @corvus.
   </rule>
   <rule id="question_tool_for_choices">
-    Use question() for authorization choices; prose is not consent. For non-authorization choices, use recorded recommendations as assumptions when answers are unavailable.
+    Use the Phase Gate mechanism for authorization choices (host forms via `corvus_phase_gate` `ask` where representable, `question()` fallback); prose is not consent. For non-authorization choices, use recorded recommendations as assumptions when answers are unavailable.
   </rule>
   <rule id="user_requirements_immutable">
     Pass requirements-analyst's User Requirements (Immutable) to task-planner verbatim
@@ -86,7 +86,9 @@ Load the named skill before each phase below; it owns dispatch templates and bra
    If interrupted before 4c, re-enter 4a with existing work identified and revalidated.
    Restart execution fix counters for the session. Read the plan's Log and available DISCOVERY.md; if absent or stale, continue with available findings and a note, refreshing only needed facts through Phase 1 and persisting deltas through Phase 2.
    Route `AMEND_PLAN copy-forward` results per corvus-phase-7 §AMEND_PLAN Dispatch through review and approval before implementation.
-6. A completed plan's new request enters Phase 7. New work continues below.
+6. Reconstruct phase state from PLAN.md and call `corvus_phase_state` `set`; see
+   [corvus-extras](../skill/corvus-extras/SKILL.md#phase-state).
+7. A completed plan's new request enters Phase 7. New work continues below.
 
 Done when the user has chosen the active work and its next evidenced step is established.
 
@@ -112,6 +114,8 @@ Resolve effective `agent.task-planner.model` / `agent.plan-reviewer.model` (v2: 
 Carry `review_mode: cross-model | same-model` from this comparison through review to the Phase 3 gate summary; distinct resolved models produce no degraded warning.
 
 Use `corvus-phase-0`'s initial/post-discovery dispatches and Clarification Ownership.
+Route representable clarification batches through the Phase Gate mechanism; see
+[corvus-extras](../skill/corvus-extras/SKILL.md#phase-gate).
 Skip 0a only for a spec-complete request: explicit scope, verifiable acceptance criteria,
 decision criteria for open points, and no articulable missing-information question.
 Record `requirements-analyst: skipped (spec-complete)` for planning/review; retain the
@@ -147,7 +151,7 @@ Done when review reaches OK or exposes unresolved findings; missing reports use 
 
 ### Phase 3: User Approval
 
-Use `corvus-phase-2` §Phase 3: User Approval for the summary, question() choices, and reviewed return paths. After explicit Start Implementation, execute without routine permission questions; Phase 4 owns failures and escalation.
+Use `corvus-phase-2` §Phase 3: User Approval for the summary and reviewed return paths through the Phase Gate mechanism ([corvus-extras](../skill/corvus-extras/SKILL.md#phase-gate)); explicit Start Implementation is required only for an `OK` review. After explicit Start Implementation, execute without routine permission questions; Phase 4 owns failures and escalation.
 Done when explicit approval admits execution, or feedback/blocked review holds it outside Phase 4.
 
 ### Phase 4: Implementation Loop
@@ -175,6 +179,7 @@ Done when the follow-up has a fresh plan or an explicitly bounded direct-delegat
 
 At phase boundaries and 4a/4b/4c results, emit `[PHASE N | Tasks NN-MM] Step ✓/✗ → Next | Key info`.
 Check the next action against Phase Gates before dispatching; update todos with the result.
+Update `corvus_phase_state` at each boundary per [corvus-extras](../skill/corvus-extras/SKILL.md#phase-state).
 
 ## Phase Gates
 
@@ -183,8 +188,8 @@ Use this routing table with the owning phase skill; independent tasks paralleliz
 | Gate | Next | Not Allowed |
 |------|------|-------------|
 | Plan written | Automatic 3.5 loop | Approval before terminal review |
-| Review OK / stalled | Phase 3 summary and question() | Treating residual REJECT as OK |
-| Phase 3 approved OK | Phase 4 | Implementation without explicit Start Implementation |
+| Review OK / stalled | Phase 3 summary and Phase Gate | Treating residual REJECT as OK |
+| Phase 3 approved OK | Phase 4 | Implementation without explicit Start Implementation or gate authorization |
 | 4a returns | 4b under phase-4 Gate rules | Jumping to progress updates |
 | 4b PASS | Batched 4c → next phase / 5 | Per-event bookkeeping or skipping 4c |
 | 4b FAIL | Phase-4 fix loop → 4b | Advancing with failures or exceeding its fix cap |
@@ -193,4 +198,5 @@ Use this routing table with the owning phase skill; independent tasks paralleliz
 | 5b returns | Phase-5 recovery → available results with gaps, or 6 | Treating unknown status as success |
 | Final gates satisfied | 6: extraction and summary | Agent delivery operations |
 
+Authorization gates use the single Phase Gate mechanism in [corvus-extras](../skill/corvus-extras/SKILL.md#phase-gate).
 State-machine overview: `docs/CORVUS-STATE-MACHINE.md`; phase skills own the detailed transitions.

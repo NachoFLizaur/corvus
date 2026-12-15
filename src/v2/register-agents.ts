@@ -25,7 +25,7 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * Replay safety (why appending cannot duplicate): `AgentEditor.update` UPSERTS
  * onto whatever is already in the draft — on a replay against a draft that still
  * holds a previous application, `draft.agents.get(id)` returns the existing agent
- * and mutations ACCUMULATE (`core/src/agent.ts:74-85`). Scalar fields are
+ * and mutations ACCUMULATE (`core/src/agent.ts:80-85`). Scalar fields are
  * therefore idempotent by construction (assigning the same value twice is a
  * no-op), but `permissions` is an array and a bare append would double it. So
  * `appendRules` first drops every rule value-equal to one this registration is
@@ -53,10 +53,11 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * `server.ts` unwinding a failed `setup()`).
  *
  * User-wins is NOT implemented here and must never be re-added: host user-config
- * plugins run in `post`, AFTER package plugins, and already overwrite agent fields
- * and append their own rules (`core/src/config/plugin/agent.ts:99-117`). The v1
- * merge (`src/index.ts:33-51`) exists only because the v1 `config` hook had no
- * such ordering; porting it would make corvus win over the user.
+ * plugins run in `post`, AFTER package plugins (`core/src/plugin/internal.ts:269`),
+ * and already overwrite agent fields and append their own rules
+ * (`core/src/config/plugin/agent.ts:63-107`). The v1 merge (`src/index.ts:33-51`)
+ * exists only because the v1 `config` hook had no such ordering; porting it would
+ * make corvus win over the user.
  */
 
 /** The `AgentEditor` the host hands to a `ctx.agent.transform` callback. */
@@ -113,23 +114,22 @@ function translateCorpus(corpus: ReturnType<typeof loadAgents>): TranslatedAgent
 /**
  * APPEND corvus's rules, never assign the array.
  *
- * Assigning `permissions` would wipe both halves of the host baseline that
- * `update` seeds on an absent id: the five `Info.default` rules
- * (`schema/src/agent.ts:39-53`) and the four absolute-path `external_directory`
- * allows for shell/tool output, tmp, and config (`core/src/agent.ts:59-64`).
- * `splice` rewrites the contents in place, keeping the array identity the draft
- * handed us.
+ * Assigning `permissions` would wipe the host baseline that `update` seeds on an
+ * absent id: the four `Info.default` rules (`schema/src/agent.ts:48-62`, rules at
+ * `:55-60`). 2.5.1's agent service seeds no additional `external_directory`
+ * rules (`core/src/agent.ts:80-85`). `splice` rewrites the contents in place,
+ * keeping the array identity the draft handed us.
  *
  * Discarding a retained rule that is value-equal to one being appended is safe
  * even when the discarded rule is a HOST baseline rule. Corvus's block is always
  * appended at the END, and the host evaluates rulesets last-match-wins
- * (`core/src/permission.ts:87-97`). So an earlier duplicate B of an appended rule
- * R is already fully shadowed by R: every `(action, resource)` pair B matches, R
- * matches identically, and R is later. Removing B therefore cannot change any
- * decision — it only stops the array from growing on each replay. (In the current
- * corpus the case does not arise at all: no authored rule is value-equal to a
- * baseline rule — the closest pairs differ in effect, e.g. authored
- * `external_directory: "allow"` vs baseline `{external_directory, "*", "ask"}`.)
+ * (`core/src/permission/policy.ts:104-112`). So an earlier duplicate B of an
+ * appended rule R is already fully shadowed by R: every `(action, resource)` pair
+ * B matches, R matches identically, and R is later. Removing B therefore cannot
+ * change any decision — it only stops the array from growing on each replay. (In
+ * the current corpus the only value-equal pair is the authored wildcard allow
+ * matching baseline rule 0; every other authored rule differs from the four
+ * baseline rules.)
  */
 function appendRules(agent: DraftAgent, rules: readonly Rule[]): void {
   if (rules.length === 0) return
@@ -143,14 +143,15 @@ function appendRules(agent: DraftAgent, rules: readonly Rule[]): void {
  *
  * Each field is written only when the translation carries it. For `mode` that is
  * mandatory rather than stylistic: it is a REQUIRED host field that `Info.default`
- * seeds with `"primary"` (`schema/src/agent.ts:44`), so writing `undefined` would
- * both fail the type and corrupt the draft. Presence is the only guard — there is
- * deliberately no "already set" check, so every replay reasserts corvus's authored
- * value over whatever a previous application left behind.
+ * seeds with `"primary"` (`schema/src/agent.ts:39`, `:53`), so writing `undefined`
+ * would both fail the type and corrupt the draft. Presence is the only guard —
+ * there is deliberately no "already set" check, so every replay reasserts
+ * corvus's authored value over whatever a previous application left behind.
  *
  * `temperature` is assigned INTO `request.body`. Replacing `request` or
  * `request.body` wholesale would drop the `settings`/`headers`/`body` structure the
- * host seeded (`schema/src/agent.ts:43`) along with anything already written there.
+ * host seeded (`schema/src/agent.ts:27`, `:52`) along with anything already
+ * written there.
  */
 function applyFields(agent: DraftAgent, fields: V2AgentFields): void {
   if (fields.description !== undefined) agent.description = fields.description

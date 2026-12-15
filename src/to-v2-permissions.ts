@@ -3,9 +3,9 @@ import type { Rule } from "./v2/types"
 /**
  * Pure v1 → v2 permission translation. No I/O, no draft access, no console.
  *
- * Stable hook contract: `@opencode/plugin@2.0.20`,
- * `dist/promise/permission.d.ts:6-17`, exposes action/resources and effect.
- * Translation originated in `core/src/v1/config/migrate.ts:89-115` — a
+ * Stable hook contract: `@opencode/plugin@2.5.1`,
+ * `dist/promise/permission.d.ts:7-16`, exposes action/resources and effect.
+ * Translation originated in `core/src/v1/config/migrate.ts:19-41` — a
  * historical host-source reference, not shipped in the stable SDK or proof
  * from its declarations that the current host uses the same migration:
  *
@@ -14,16 +14,16 @@ import type { Rule } from "./v2/types"
  * - action keys are renamed onto their v2 tool names before the rule is emitted.
  *
  * Rule ORDER is load-bearing: the host evaluates rulesets with `findLast`
- * (last match wins, `core/src/permission.ts:87-97`), so `write`/`patch` both
- * collapsing to `edit` is safe as long as the original key order survives.
+ * (last match wins, `core/src/permission/policy.ts:104-112`), so `write`/`patch`
+ * both collapsing to `edit` is safe as long as the original key order survives.
  */
 
-/** The three effects a host rule may carry (`schema/src/agent.ts` `Rule.effect`). */
+/** The three effects a host rule may carry (`@opencode/schema@2.5.1` `dist/permission.js:40-45`). */
 const EFFECTS: readonly Rule["effect"][] = ["allow", "deny", "ask"]
 
 /**
- * v1 action → v2 tool action, mirroring `normalizeAction`
- * (`core/src/v1/config/migrate.ts:110-115`). Actions absent from this table pass
+ * v1 action → v2 tool action, mirroring `normalizeAction` and `renamedTool`
+ * (`core/src/v1/config/migrate.ts:29-41`). Actions absent from this table pass
  * through unchanged — including the six corpus actions that have no v2 tool
  * (`list`, `todowrite`, `todoread`, `codesearch`, `lsp`, `doom_loop`), which the
  * host accepts harmlessly because `Rule.action` is a free string.
@@ -33,6 +33,9 @@ const ACTION_RENAMES: Readonly<Record<string, string>> = {
   task: "subagent",
   write: "edit",
   patch: "edit",
+  apply_patch: "edit",
+  experimental_image_generate: "generate_image",
+  experimental_video_generate: "generate_video",
 }
 
 /** Rename one v1 permission action onto its v2 tool action. */
@@ -63,8 +66,10 @@ function describe(value: unknown): string {
  * `action: { resource: effect }` (one level deep). Returns `[]` for a missing
  * permission block so callers can omit `permissions` entirely.
  *
- * Nullish entry values are skipped, mirroring the host's `if (!rule) continue`
- * guard. Every other non-conforming value THROWS instead of being skipped —
+ * Nullish entry values are skipped as a defensive convenience; 2.5.1's
+ * `permissions` migration (`core/src/v1/config/migrate.ts:19-26`) assumes
+ * decoded v1 entries are non-null, while corvus's loader can see YAML nulls.
+ * Every other non-conforming value THROWS instead of being skipped —
  * deliberately stricter than the host, which silently drops `false`, `0`, and
  * `""`. A malformed permission block in the corvus corpus is a packaging bug,
  * and the registrar (task 07) decides whether to isolate the agent or abort.

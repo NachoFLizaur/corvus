@@ -66,9 +66,9 @@ describe("v1 chat.params output budget", () => {
 
 describe("v2 session context output budget", () => {
   test.each([
-    ["openai", "gpt-5", {}],
-    ["github-copilot", "gpt-5", {}],
-    ["github-copilot", "claude-sonnet-4", { maxTokens: 32_000 }],
+    ["openai", "gpt-5", { temperature: 0.2 }],
+    ["github-copilot", "gpt-5", { temperature: 0.2 }],
+    ["github-copilot", "claude-sonnet-4", { temperature: 0.2, maxTokens: 32_000 }],
   ] as const)("respects host output-limit policy for %s / %s", async (providerID, id, expected) => {
     const fake = createFakeContext()
     const input = { agent: "corvus-review-auto", model: { providerID, id }, options: {} }
@@ -122,7 +122,7 @@ describe("v2 session context output budget", () => {
     const cleanup = await registerHooks(fake.ctx)
     try {
       const context = await fake.context({ agent })
-      expect(context).toEqual({ ...before, options: { maxTokens: 32_000 } })
+      expect(context).toEqual({ ...before, options: { temperature: 0.2, maxTokens: 32_000 } })
     } finally {
       await cleanup?.()
     }
@@ -132,7 +132,10 @@ describe("v2 session context output budget", () => {
     const fake = createFakeContext()
     const cleanup = await registerHooks(fake.ctx)
     expect(fake.registrations).toEqual([{ kind: "session.hook", disposed: false }])
-    expect((await fake.context({ agent: "corvus-review-auto" })).options).toEqual({ maxTokens: 32_000 })
+    expect((await fake.context({ agent: "corvus-review-auto" })).options).toEqual({
+      temperature: 0.2,
+      maxTokens: 32_000,
+    })
     if (!cleanup) throw new Error("Expected an output-budget hook disposer")
 
     await cleanup()

@@ -4,15 +4,16 @@ import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
 import { toV2Permissions } from "../to-v2-permissions"
 import type { Rule } from "../v2/types"
+import { INFO_DEFAULT_RULES } from "./fake-context"
 
 /**
  * Matcher and rule-evaluation fidelity (task 06, risk R2).
  *
  * `evaluate-rules.ts` is a MIRROR of the host's own matcher
- * (`core/src/util/wildcard.ts:3-13`) and evaluation order
- * (`core/src/permission.ts:87-97`). Divergence would be silent — corvus would
- * think it had denied something the host allows, or vice versa — so these tables
- * pin the behaviours where a re-implementation is most likely to drift:
+ * (`core/src/util/wildcard.ts:4-15`) and evaluation order
+ * (`core/src/permission/policy.ts:104-112`). Divergence would be silent — corvus
+ * would think it had denied something the host allows, or vice versa — so these
+ * tables pin the behaviours where a re-implementation is most likely to drift:
  * the `" .*"` trailing-argument special case, regex-special escaping, and
  * last-match-wins. Re-verify against the host source on every SDK bump.
  */
@@ -128,5 +129,25 @@ describe("evaluateRules", () => {
     expect(evaluateRules(explorer, "shell", "ls")).toBe("allow")
     expect(evaluateRules(explorer, "shell", "ls src")).toBe("allow")
     expect(evaluateRules(explorer, "shell", "lsof")).toBe("allow")
+  })
+
+  test("pins the 2.5.1 four-rule baseline and its last-match outcomes", () => {
+    expect(INFO_DEFAULT_RULES).toHaveLength(4)
+    expect(INFO_DEFAULT_RULES.some((rule) => rule.action === "external_directory")).toBe(false)
+
+    expect(evaluateRules(INFO_DEFAULT_RULES, "read", "src/index.ts")).toBe("allow")
+    expect(evaluateRules(INFO_DEFAULT_RULES, "read", ".env")).toBe("ask")
+    expect(evaluateRules(INFO_DEFAULT_RULES, "read", ".env.local")).toBe("ask")
+    expect(evaluateRules(INFO_DEFAULT_RULES, "read", ".env.example")).toBe("allow")
+    expect(evaluateRules(INFO_DEFAULT_RULES, "edit", "src/index.ts")).toBe("allow")
+  })
+
+  test("mirrors the 2.5.1 explicit-action exception for artifact_publish", () => {
+    const wildcardAllow: Rule = { action: "*", resource: "*", effect: "allow" }
+    const explicitAllow: Rule = { action: "artifact_publish", resource: "*", effect: "allow" }
+
+    expect(evaluateRules([wildcardAllow], "artifact_publish", "x")).toBeUndefined()
+    expect(evaluateRules([wildcardAllow, explicitAllow], "artifact_publish", "x")).toBe("allow")
+    expect(evaluateRules([{ action: "*", resource: "*", effect: "deny" }], "artifact_publish", "x")).toBe("deny")
   })
 })

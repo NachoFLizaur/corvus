@@ -10,7 +10,7 @@ import type { Registrar, SetupContext } from "./types"
  * v1 `Object.prototype.hasOwnProperty.call(config.mcp, "web-research")` guard
  * (`src/index.ts`), and it is a trustworthy oracle here only because of host
  * ordering: `ConfigMcpPlugin` sits in the host's `pre` list
- * (`core/src/plugin/internal.ts:239`), so the user's own `mcp.servers` entries are
+ * (`core/src/plugin/internal.ts:217`), so the user's own `mcp.servers` entries are
  * ALREADY in the draft by the time a package plugin's transform runs. Unlike
  * agents and skills — where user config runs `post` and wins by overwriting —
  * nothing runs after corvus to undo an MCP write, so the guard is the whole
@@ -35,11 +35,10 @@ import type { Registrar, SetupContext } from "./types"
  * but can never silently redirect or re-enable a server the user configured
  * deliberately. The one user intent the guard cannot see is a `false` override,
  * which the host models as a REMOVAL rather than an entry, so `get` reports
- * nothing; in the reference host `set` short-circuits on that set
- * (`core/src/mcp/index.ts:693-696`), which makes the write a no-op. That is
- * defense in depth, not something this registrar relies on — the reference
- * checkout is older than the pinned beta SDK (risk R3), and the guard above stands
- * on the `pre`-ordering fact alone.
+ * nothing; in 2.5.1 `set` short-circuits on that set
+ * (`core/src/mcp/index.ts:1322-1325`), which makes the write a no-op. That is
+ * defense in depth, not something this registrar relies on — the guard above
+ * stands on the `pre`-ordering fact alone.
  *
  * What disables this control: a user entry named `web-research` disables the
  * default registration, which is precisely its purpose. There is no flag, cache,
@@ -48,10 +47,13 @@ import type { Registrar, SetupContext } from "./types"
  * failed `setup()`).
  *
  * ABSENT KEY, deliberately: no `disabled` is emitted. v1 wrote `enabled: true`,
- * but v2's `Mcp.LocalConfig` has no `enabled` field at all
- * (`@opencode-ai/schema/dist/mcp.d.ts`); the host's own v1 migration maps
- * `enabled` to `disabled = enabled === undefined ? undefined : !enabled`
- * (`core/src/v1/config/migrate.ts:196`), so the faithful translation of
+ * but 2.5.1's `Mcp.LocalConfig` has no `enabled` field at all — its fields are
+ * required `type` and `command`, plus optional `cwd`, `environment`, `disabled`,
+ * `codemode`, `timeout`, `protocol`, and `pool`
+ * (`@opencode/schema@2.5.1` `dist/mcp.js:21-38`; `packages/schema/src/mcp.ts:26-43`).
+ * The host's own v1 migration maps `enabled` to
+ * `disabled = enabled === undefined ? undefined : !enabled`
+ * (`core/src/v1/config/migrate.ts:92`), so the faithful translation of
  * `enabled: true` is the key being absent, not `disabled: false`.
  */
 
@@ -77,9 +79,9 @@ export const registerMcp: Registrar = async (ctx) => {
   const registration: Registration = await ctx.mcp.transform((draft: McpDraft) => {
     if (draft.get(SERVER_NAME) !== undefined) return
     // A FRESH config per application, never a shared module-level object: the
-    // host clones on `set` (`core/src/mcp/index.ts:695`) but nothing in the
-    // contract promises it will, and a shared object would let one draft's
-    // `update` rewrite what a later `set` contributes.
+    // host clones on `set` (`core/src/mcp/index.ts:1325`, `cloneConfig` at `:204`)
+    // but nothing in the contract promises it will, and a shared object would let
+    // one draft's `update` rewrite what a later `set` contributes.
     draft.set(SERVER_NAME, { type: "local", command: [...COMMAND] })
   })
 

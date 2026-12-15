@@ -23,9 +23,11 @@
 #                        but INERT with --tarball: every one of those assertions
 #                        requires a host boot, which that mode forbids.
 #   --refs               evaluate sibling reference reads from registered agent
-#                        maps with the local host matcher, AND probe all eight review
-#                        tools (including payload/preview and post rejection) on
-#                        both hosts via `scripts/probe-tools.ts` (included in
+#                        maps with the local host matcher, AND probe the complete
+#                        tool inventory (8 V1 / 10 V2 tools: eight review tools
+#                        plus phase-state and phase-gate on V2; including
+#                        payload/preview and post rejection)
+#                        on both hosts via `scripts/probe-tools.ts` (included in
 #                        --full). The v2 protocol has no tool listing
 #                        (`command.list`/`skill.list`/`mcp.list` exist; no tool group)
 #                        and `opencode2 debug` covers only agents/config/paths, so
@@ -123,7 +125,8 @@ Usage: bash scripts/smoke-v2.sh [--full] [--refs] [--tarball | --registry <spec>
   --full              also assert the whole packaged corpus is registered
                       (agents, commands, skills, default MCP server, and refs;
                       accepted but INERT with --tarball)
-  --refs              probe sibling reference reads and all eight review tools on
+  --refs              probe sibling reference reads and the complete tool inventory
+                      (8 V1 / 10 V2 tools; eight review tools remain distinct) on
                       both hosts (also INERT with --tarball)
   --tarball           npm-specifier resolution emulation (no host boot)
   --registry <spec>   POST-PUBLISH ONLY real-host load of an npm specifier
@@ -675,14 +678,15 @@ assert_reference_readability() {
     die "reference-readability probe failed"
 }
 
-# All eight review tools on both hosts. No host listing exists for plugin tools (see
-# the --refs note in the header), so the oracle is the loaded install root's own
-# built bundles driven through the registration tests' host double, plus a
-# functional measure → fitted freeze → preview → wrong-digest post rejection in a
-# throwaway workspace; the post leg must report zero tool API calls.
+# Complete tool inventory on both hosts (8 V1 / 10 V2 tools; eight review tools
+# remain distinct). No host listing exists for plugin tools (see the --refs note in
+# the header), so the oracle is the loaded install root's own built bundles driven
+# through the registration tests' host double, plus a functional measure → fitted
+# freeze → preview → wrong-digest post rejection in a throwaway workspace; the post
+# leg must report zero tool API calls.
 assert_review_tools() {
   local SMOKE_EVIDENCE_KIND='fake/local probe'
-  section "--refs: review tools on both hosts (dist/server.js setup + dist/index.js hooks)"
+  section "--refs: tool inventory on both hosts (dist/server.js setup + dist/index.js hooks)"
   local installed_root
   installed_root="$(loaded_install_root)" || die "could not determine the loaded install root"
   [[ -f "$installed_root/dist/server.js" && -f "$installed_root/dist/index.js" ]] ||

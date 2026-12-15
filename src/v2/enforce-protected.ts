@@ -21,20 +21,23 @@ import type { Registrar, Rule, SetupContext } from "./types"
  *
  * Oracle: `policies`, built ONCE at setup from the PACKAGED `agent/*.md` corpus.
  * The draft is deliberately NOT the oracle. Host user-config plugins run in `post`,
- * after package plugins, and overwrite agent fields and append their own rules
- * (`core/src/config/plugin/agent.ts:99-117`), so by request time the draft may
- * carry a widened policy. Only a snapshot taken from corvus's own files is
- * authoritative, which is why this registrar re-reads the corpus instead of
- * consulting `ctx.agent` or trusting what `register-agents.ts` wrote.
+ * after package plugins (`core/src/plugin/internal.ts:269`), and overwrite agent
+ * fields and append their own rules (`core/src/config/plugin/agent.ts:63-107`), so
+ * by request time the draft may carry a widened policy. Only a snapshot taken from
+ * corvus's own files is authoritative, which is why this registrar re-reads the
+ * corpus instead of consulting `ctx.agent` or trusting what `register-agents.ts`
+ * wrote.
  *
  * Read timing relative to mutations: the corpus is read before either hook is
  * registered; permission/context callbacks are pure over that snapshot, so
  * config reloads cannot change what the boundary
  * enforces. The host fires `permission.evaluate` AFTER completing its own rule
- * evaluation: at `core/src/permission.ts:170` a `deny` from the host's configured
- * rules returns early, so the hook is never reached for an already-denied request;
- * `:173` computes the effect as `effects.includes("ask") ? "ask" : "allow"` and
- * `:174` triggers the hook with it. Therefore `e.effect ∈ {"allow", "ask"}` at hook
+ * evaluation: at `core/src/permission.ts:251-252` a `deny` from the host's
+ * configured rules returns early, so the hook is never reached for an
+ * already-denied request; `:257` computes the effect with
+ * `PermissionPolicy.evaluateAll` and `:258-267` triggers the hook with it.
+ * Because the base deny returned early and fallback never overrides deny/allow
+ * (`core/src/permission/policy.ts:97-102`), `e.effect ∈ {"allow", "ask"}` at hook
  * time and the hook can only TIGHTEN — it has no way to observe, let alone
  * reverse, a host deny. Corvus never writes `"allow"`: doing so would loosen a
  * host `ask` into an unattended allow, turning a boundary into a bypass.
@@ -75,7 +78,8 @@ import type { Registrar, Rule, SetupContext } from "./types"
 interface ProtectedPolicy {
   /**
    * Authored rules in frontmatter order — order IS the precedence model, since
-   * `evaluateRules` mirrors the host's last-match-wins `findLast`.
+   * `evaluateRules` mirrors the host's last-match-wins `findLast`
+   * (`core/src/permission/policy.ts:104-112`).
    */
   readonly rules: readonly Rule[]
   /** The authored prompt body, pushed by the context hook when absent. */

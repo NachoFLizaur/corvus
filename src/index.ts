@@ -11,7 +11,7 @@ import { createReviewToolExecutors } from "./review-payload"
 import { createPostExecutor } from "./review-post"
 import { createPersistExecutor } from "./review-persist"
 import { createLockExecutor } from "./review-lock"
-import { createPrExecutor, isPrCallerAllowed } from "./review-pr"
+import { createPrExecutor } from "./review-pr"
 import { createVerdictExecutor } from "./review-verdict"
 import { createSyncExecutor } from "./review-sync"
 import { createWorktreeExecutor, lightPrDirectory, lightReviewDirectory } from "./review-worktree"
@@ -262,8 +262,7 @@ const plugin: Plugin = async (input) => {
          * Tool arguments cannot override this check; no option disables it.
          */
         execute: async (args, ctx) => {
-          const allowed = isPrCallerAllowed(ctx?.agent, args.op)
-          if (!allowed) return JSON.stringify({ ok: false, reason: "caller-not-allowed", api_calls: 0 })
+          if (!isReviewCallerAllowed("corvus_review_pr", ctx?.agent, args)) return JSON.stringify({ ok: false, reason: "caller-not-allowed", api_calls: 0 })
           const cwd = lightPrDirectory(directory, args, ctx?.agent)
           return (cwd === directory ? pr : createPrExecutor({ cwd }))(args)
         },

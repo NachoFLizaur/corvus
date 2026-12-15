@@ -1,3 +1,4 @@
+import { Agent } from "@opencode/schema/agent"
 import { describe, expect, mock, spyOn, test } from "bun:test"
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -7,14 +8,14 @@ import { loadAgents } from "../load-agents"
 import { agentDir, commandDir, root, skillDir } from "../paths"
 import { toV2Permissions } from "../to-v2-permissions"
 import { evaluateRules } from "../evaluate-rules"
-import type { Cleanup } from "../v2/types"
+import type { Cleanup, Rule } from "../v2/types"
 import { registerAgents } from "../v2/register-agents"
-import { BASELINE_RULES, createFakeContext, defaultInfo } from "./fake-context"
+import { BASELINE_RULES, createFakeContext, defaultInfo, INFO_DEFAULT_RULES } from "./fake-context"
 
 /**
  * Agent registration against a host double (task 07).
  *
- * The fake draft seeds the host's nine baseline permission rules and its
+ * The fake draft seeds the host's four baseline permission rules and its
  * `request.{settings,headers,body}` triple, which is what makes the two guardrail
  * violations observable: assigning `permissions` would drop the baseline, and
  * replacing `request.body` would drop the host structure. Reload replay is driven
@@ -172,6 +173,16 @@ describe("registerAgents", () => {
     expect(agent.system).toBe(corpus["corvus"].prompt)
   })
 
+  test("pins the 2.5.1 four-rule Agent.Info.default baseline", () => {
+    expect(BASELINE_RULES).toHaveLength(4)
+    expect(INFO_DEFAULT_RULES).toHaveLength(4)
+    expect(BASELINE_RULES.some((rule) => rule.action === "external_directory")).toBe(false)
+    const schemaBaseline: Rule[] = [...Agent.Info.default("fixture" as Parameters<typeof Agent.Info.default>[0]).permissions]
+    const fakeBaseline: Rule[] = [...defaultInfo("fixture").permissions]
+    expect(schemaBaseline).toEqual([...INFO_DEFAULT_RULES])
+    expect(fakeBaseline).toEqual([...INFO_DEFAULT_RULES])
+  })
+
   test("retains nonduplicate baseline rules and appends the authored wildcard once", async () => {
     const fake = createFakeContext()
 
@@ -183,6 +194,7 @@ describe("registerAgents", () => {
     expect(BASELINE_RULES[0]).toEqual({ action: "*", resource: "*", effect: "allow" })
     expect(authored[0]).toEqual(BASELINE_RULES[0])
     const retained = BASELINE_RULES.slice(1)
+    expect(retained).toHaveLength(3)
     expect(permissions.slice(0, retained.length)).toEqual(retained)
     // Corvus's block is the tail, in authored order, because order is precedence.
     expect(permissions.slice(retained.length)).toEqual([...authored])

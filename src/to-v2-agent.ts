@@ -5,16 +5,20 @@ import type { Rule } from "./v2/types"
  * Pure v1 → v2 agent translation. No I/O, no draft access, no console: warnings
  * are RETURNED so the registrar (task 07) owns every side effect.
  *
- * Stable target: `@opencode/plugin@2.0.20`, `dist/promise/agent.d.ts:5-13`,
+ * Stable target: `@opencode/plugin@2.5.1`, `dist/promise/agent.d.ts:5-11`,
  * edits `Agent.Info` (re-exported by `dist/promise/index.d.ts:4`). Corvus maps
  * `prompt → system`, `temperature → request.body.temperature`, and
  * `permission → permissions[]`, carrying `description`, `mode`, and `color`.
+ * The translated `request.body.temperature` is written for compatibility but is
+ * inert for model requests on V2; the effective temperature is applied by
+ * `session.hook("context")` setting `options.temperature` only when undefined
+ * (`src/v2/register-hooks.ts`).
  * Mapping origin: the host's `migrateAgent`,
- * `core/src/v1/config/migrate.ts:134-156` — a historical source reference, not
+ * `core/src/v1/config/migrate.ts:43-64` — a historical source reference, not
  * shipped in the stable SDK or re-verified by its editor declaration.
  */
 
-/** The `mode` values `Agent.Info` accepts (`schema/src/agent.ts:23-54`). */
+/** The `mode` values `Agent.Info` accepts (`schema/src/agent.ts:23-63`). */
 const MODES: readonly V2AgentMode[] = ["subagent", "primary", "all"]
 
 /**
@@ -38,7 +42,7 @@ export type V2AgentMode = "subagent" | "primary" | "all"
 /**
  * The v2 `Agent.Info` subset corvus contributes. Every field is optional: the
  * registrar assigns only what is present, leaving the host's `Info.default`
- * baseline (and its `external_directory` allows) intact.
+ * baseline (four rules in 2.5.1) intact.
  */
 export interface V2AgentFields {
   readonly description?: string
