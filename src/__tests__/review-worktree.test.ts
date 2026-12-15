@@ -310,7 +310,8 @@ describe("worktree both-host boundary", () => {
       } else {
         cleanup = await registerTools(fake.ctx)
         await registerAgents(fake.ctx)
-        expect(fake.tools.size).toBe(8)
+        expect(fake.tools.size).toBe(10)
+        expect([...fake.tools.keys()].filter(name => name.startsWith("corvus_review_"))).toHaveLength(8)
         const tool = fake.tools.get("corvus_review_worktree")!
         call = async (args, agent) => (await tool.execute(args, { agent } as Parameters<typeof tool.execute>[1])).content as string
         // The real v2 host baseline asks for external directories before Corvus

@@ -1,3 +1,4 @@
+import { Mcp } from "@opencode/schema/mcp"
 import { describe, expect, test } from "bun:test"
 import type { Cleanup } from "../v2/types"
 import { registerMcp } from "../v2/register-mcp"
@@ -34,11 +35,38 @@ describe("registerMcp", () => {
 
     expect(written).toEqual({ type: "local", command: ["npx", "-y", "web-research-mcp@0.1.0"] })
 
-    // v2's `LocalConfig` has no `enabled` field, and the host maps v1's
+    // 2.5.1's `LocalConfig` has no `enabled` field, and the host maps v1's
     // `enabled: true` to `disabled: undefined` — so the faithful translation is
     // the key being ABSENT, not `disabled: false`.
     expect(Object.keys(written).sort()).toEqual(["command", "type"])
     expect(fake.registrations.map((registration) => registration.kind)).toEqual(["mcp.transform"])
+  })
+
+  test("emits a valid subset of the 2.5.1 Mcp.LocalConfig fields", async () => {
+    expect(Object.keys(Mcp.LocalConfig.fields).sort()).toEqual([
+      "codemode",
+      "command",
+      "cwd",
+      "disabled",
+      "environment",
+      "pool",
+      "protocol",
+      "timeout",
+      "type",
+    ])
+    expect("enabled" in Mcp.LocalConfig.fields).toBe(false)
+
+    const fake = createFakeContext()
+    await registerMcp(fake.ctx)
+    const written = fake.mcp.get(SERVER)!
+    if (written.type !== "local") throw new Error("expected a local MCP config")
+
+    const decoded = Mcp.LocalConfig.make(written)
+    expect({ type: decoded.type, command: decoded.command }).toEqual({
+      type: "local",
+      command: ["npx", "-y", "web-research-mcp@0.1.0"],
+    })
+    expect(() => Mcp.LocalConfig.make({ type: "local" } as never)).toThrow()
   })
 
   test("leaves a user-configured web-research entry exactly as it is", async () => {

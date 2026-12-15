@@ -6,14 +6,21 @@ import type { Rule } from "./v2/types"
  *
  * INVARIANT — this module is a MIRROR, not a policy.
  *
- * Stable hook contract: `@opencode/plugin@2.0.20`,
- * `dist/promise/permission.d.ts:6-17`, supplies a decision, not its ruleset.
+ * Stable hook contract: `@opencode/plugin@2.5.1`,
+ * `dist/promise/permission.d.ts:7-16`, supplies a decision, not its ruleset.
  * The matcher oracle is separate host source: wildcard compilation
- * `core/src/util/wildcard.ts:3-13` and rule evaluation
- * `core/src/permission.ts:87-97` (`rulesets.flat().findLast(...)`). Those are
- * historical source references, not files shipped in the stable SDK; its type
- * declarations do not verify matcher semantics. The hook re-evaluates corvus's
- * OWN protected-agent policy at hook time by running this matcher over its rules.
+ * `core/src/util/wildcard.ts:4-15` and rule evaluation
+ * `core/src/permission/policy.ts:104-112` (`rules.findLast(...)` in `matchLast`,
+ * with the no-match `ask` fallback at `:133-135`). Those are historical source
+ * references, not files shipped in the stable SDK; its type declarations do not
+ * verify matcher semantics. The hook re-evaluates corvus's OWN protected-agent
+ * policy at hook time by running this matcher over its rules.
+ *
+ * Scope: this mirror models `Wildcard.match`'s default case rule and
+ * `matchLast`'s last-match-wins order, plus 2.5.1's explicit-action exception
+ * (`core/src/permission/policy.ts:62-67`). It does not model the host's
+ * path-action case-insensitivity (`:20-43`); corvus's protected policies use
+ * wildcard/deny rules whose outcomes are unchanged by it.
  *
  * Read timing relative to mutations: none of the inputs are owned by this module.
  * `rules` is a snapshot the caller passes in, and evaluation happens strictly
@@ -41,8 +48,8 @@ import type { Rule } from "./v2/types"
 const REGEX_SPECIALS = /[.+^${}()|[\]\\]/g
 
 /**
- * Wildcard match, byte-faithful to `Wildcard.match(input, pattern)`
- * (`core/src/util/wildcard.ts:3-13`).
+ * Wildcard match, byte-faithful to `Wildcard.match(input, pattern)` with its
+ * default `ignoreCase` (`core/src/util/wildcard.ts:4-15`).
  *
  * Backslashes are normalized to `/` on both sides, regex specials are escaped,
  * then `*` becomes `.*` and `?` becomes `.`. The compiled pattern is anchored and
@@ -50,7 +57,7 @@ const REGEX_SPECIALS = /[.+^${}()|[\]\\]/g
  * case-insensitive there and case-sensitive everywhere else — dormant on darwin
  * but kept so the mirror does not diverge on Windows).
  *
- * SPECIAL CASE (`:11`): a pattern that compiles to a trailing `" .*"` becomes
+ * SPECIAL CASE (`:12`): a pattern that compiles to a trailing `" .*"` becomes
  * `"( .*)?"`, which makes the trailing argument list optional. So the corpus
  * pattern `"ls *"` (`agent/code-explorer.md:13`) compiles to `ls( .*)?` and
  * matches both `ls src` and the bare `ls`; without the special case the bare
@@ -70,12 +77,21 @@ export function matchWildcard(input: string, pattern: string): boolean {
   return new RegExp("^" + escaped + "$", process.platform === "win32" ? "si" : "s").test(normalized)
 }
 
+/** Actions only an explicit allow rule naming them grants (`core/src/permission/policy.ts:62-67`). */
+const EXPLICIT_ACTIONS = ["artifact_publish"]
+
+/** Mirror of the host's `matchesAction` (`core/src/permission/policy.ts:64-67`). */
+function matchesAction(rule: Rule, action: string): boolean {
+  if (rule.effect === "allow" && rule.action !== action && EXPLICIT_ACTIONS.includes(action)) return false
+  return matchWildcard(action, rule.action)
+}
+
 /**
  * Resolve `action` + `resource` against an ordered ruleset.
  *
  * LAST matching rule wins, mirroring the host's `findLast`
- * (`core/src/permission.ts:87-97`) — rule order is the whole precedence model, so
- * callers must preserve the order `toV2Permissions` produced.
+ * (`core/src/permission/policy.ts:104-112`) — rule order is the whole precedence
+ * model, so callers must preserve the order `toV2Permissions` produced.
  *
  * @returns the winning effect, or `undefined` when no rule matches (see the
  * fail-direction note in the module docblock).
@@ -85,5 +101,5 @@ export function evaluateRules(
   action: string,
   resource: string,
 ): Rule["effect"] | undefined {
-  return rules.findLast((rule) => matchWildcard(action, rule.action) && matchWildcard(resource, rule.resource))?.effect
+  return rules.findLast((rule) => matchesAction(rule, action) && matchWildcard(resource, rule.resource))?.effect
 }

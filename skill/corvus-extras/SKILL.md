@@ -51,6 +51,50 @@ Final Validation — pending
 Persistent progress belongs to [Phase 4c](../corvus-phase-4/SKILL.md#4c-record-one-phase-boundary).
 Done when visible todos agree with the current evidenced workflow position.
 
+## Phase State
+
+Persist active phase context in V2 session instructions with `corvus_phase_state`
+(V2-only; V1 has no instructions API). State fields: active phase, active task,
+plan path, and immutable requirement IDs. Ops: `get`, `set`, `clear`.
+
+- Initialize after plan approval and before Phase 4 with `set`; update at each
+  phase boundary (4c) and when the active task changes.
+- On resume, read PLAN.md, reconstruct the state, and call `set`; the tool never
+  parses PLAN.md.
+- On completion (Phase 6), call `clear`. For new work (Phase 7), call `set` to
+  replace the prior state.
+- Entries are keyed by the host session; only the current session's entry is
+  read or written, and unrelated instruction entries are preserved. `clear`
+  removes only corvus's own key.
+- If the tool returns `persisted: false` (missing or failing instruction API),
+  continue without failing and note the gap; there is no in-memory fallback.
+- Only `corvus` and `corvus-auto` may call the tool; other callers fail closed.
+
+Done when the persisted state matches the active plan, phase, task, and immutable
+requirement IDs, or the unavailable-API gap is noted.
+
+## Phase Gate
+
+Use one gate mechanism for Phase 0 clarification and Phase 3 approval. `corvus_phase_gate`
+is V2-only; V1 has no forms API and uses `question()` directly.
+
+- `ask` (interactive `corvus` only; other callers fail closed) creates a host form for a
+  representable gate, subscribes narrowly to `form.replied` and `form.cancelled` before
+  creation, correlates replies by session and form identity, validates answers, and
+  reconciles missed events by polling form state. It returns
+  `{ status: answered | cancelled | invalid | fallback | unavailable, answers?, reason? }`.
+- `decide` (both orchestrators) is the pure gate decision:
+  `{ mode, reviewStatus, answer? } → { authorize, reason }`.
+- Interactive approval requires explicit Start Implementation only for an `OK` review.
+  Autonomous mode never prompts and auto-approves `OK` reviews only.
+- Cancellation, invalid answers, and stalled reviews never authorize implementation.
+- On `fallback` or `unavailable` (missing or failing forms/events API), interactive
+  `corvus` uses the `question()` fallback; `corvus-auto` halts and reports instead of
+  prompting. Never treat a fallback as approval.
+
+Done when the gate result authorizes Phase 4 only through the rules above, or the
+fallback path is recorded.
+
 ## Error Handling
 
 Capture the failing operation, actual error, impact, task/phase, attempted recovery, and

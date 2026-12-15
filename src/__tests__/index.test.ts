@@ -34,6 +34,8 @@ describe("plugin entry point", () => {
     expect(Object.keys(result.tool!.corvus_review_payload.args)).toEqual(["op", "candidatePath", "artifactPath", "expectedSha256"])
     expect(z.safeParse(result.tool!.corvus_review_payload.args.op, "verify").success).toBe(false)
     expect(result.tool).not.toHaveProperty("corvus_review_verify")
+    expect(result.tool).not.toHaveProperty("corvus_phase_state")
+    expect(result.tool).not.toHaveProperty("corvus_phase_gate")
     for (const tool of Object.values(result.tool!)) {
       const schema = z.toJSONSchema(z.object(tool.args))
       expect(schema).toMatchObject({ type: "object", additionalProperties: false })
@@ -120,6 +122,18 @@ describe("plugin entry point", () => {
     const payload = result.tool!.corvus_review_payload
     expect(JSON.parse(await payload.execute({ op: "measure", candidatePath: ".corvus/reviews/candidate.json" }, { agent: "corvus-review" } as Parameters<typeof payload.execute>[1]) as string))
       .toEqual({ ok: false, reason: "invalid-workspace-directory" })
+  })
+
+  test("v1 executor enforces caller policy without a tool-hook API", async () => {
+    const hooks = await plugin({} as any)
+    expect(hooks).not.toHaveProperty("tool.hook")
+    expect(Object.keys(hooks.tool ?? {})).toHaveLength(8)
+    const post = hooks.tool!.corvus_review_post
+    expect(JSON.parse(await post.execute({} as any, { agent: "corvus-review" } as Parameters<typeof post.execute>[1]) as string))
+      .toEqual({ outcome: "rejected", reason: "caller-not-allowed", tool_api_calls: 0 })
+    const pr = hooks.tool!.corvus_review_pr
+    expect(JSON.parse(await pr.execute({ op: "identity" }, { agent: "pr-comment-writer" } as Parameters<typeof pr.execute>[1]) as string))
+      .toEqual({ ok: false, reason: "caller-not-allowed", api_calls: 0 })
   })
 
   test("config hook loads agents", async () => {

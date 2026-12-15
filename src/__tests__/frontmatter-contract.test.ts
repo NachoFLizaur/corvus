@@ -55,6 +55,17 @@ import { LIGHT_BASH_DENIES, LIGHT_BASH_MAP, LIGHT_BASH_ALLOWS, LIGHT_CHILDREN, L
  */
 const AGENT_KEYS: readonly string[] = ["description", "mode", "temperature", "permission", "color"]
 
+/**
+ * The host's V2-native agent keys (`packages/core/src/config/plugin/agent.ts`,
+ * 2.5.1): `nativeKeys = ["permissions", "request", "system", "disabled"]`.
+ *
+ * A V1 agent file carrying any of them is decoded as V2: the host logs only
+ * "ignored unsupported agent fields" and drops the V1 `permission` and
+ * `temperature` keys. Named separately from the generic allowlist so a
+ * mixed-format edit reports the exact flip-trigger keys.
+ */
+const V2_ONLY_AGENT_KEYS: readonly string[] = ["permissions", "request", "system", "disabled"]
+
 /** Present in all 18 agents; a missing one is a silently degraded agent. */
 const REQUIRED_AGENT_KEYS: readonly string[] = ["description", "mode", "temperature", "permission"]
 
@@ -135,6 +146,24 @@ const frontmatterOf = (file: string): Record<string, unknown> => parseFrontmatte
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
+/**
+ * Report every agent file that carries a host V2-only flip-trigger key.
+ *
+ * Oracle: the named `V2_ONLY_AGENT_KEYS` and each file's parsed frontmatter
+ * keys, read after parsing and before any in-memory fixture is compared.
+ * Every violation fails the corpus test unconditionally (no rollout flag
+ * disables it); non-V1 keys outside the named set stay caught by the
+ * allowlist test. Each entry names the file and offending keys so a failure
+ * identifies both without inspecting the fixture.
+ */
+const mixedFormatViolations = (
+  files: readonly (readonly [string, Record<string, unknown>])[],
+): string[] =>
+  files.flatMap(([file, frontmatter]) => {
+    const keys = Object.keys(frontmatter).filter((key) => V2_ONLY_AGENT_KEYS.includes(key))
+    return keys.length > 0 ? [`${file}: ${keys.join(", ")}`] : []
+  })
+
 /** One `` !`cmd` `` site, as the host would capture it from the loaded template. */
 interface InterpolationSite {
   readonly command: string
@@ -211,6 +240,36 @@ describe("agent corpus frontmatter", () => {
 
     expect(unexpected).toEqual([])
     expect(missing).toEqual([])
+  })
+
+  test("rejects any V1 agent file carrying V2-only flip-trigger keys", () => {
+    const corpus = markdownFiles(agentDir).map(
+      (file) => [file, frontmatterOf(resolve(agentDir, file))] as const,
+    )
+    expect(corpus).toHaveLength(18)
+    expect(mixedFormatViolations(corpus)).toEqual([])
+
+    const v1 = {
+      description: "Mixed fixture",
+      mode: "subagent",
+      temperature: 0.1,
+      permission: { "*": "allow" },
+    }
+    const mixed = {
+      ...v1,
+      permissions: { "*": "allow" },
+      request: { temperature: 0.1 },
+      system: "fixture",
+      disabled: false,
+    }
+    expect(mixedFormatViolations([["agent/mixed-fixture.md", mixed]])).toEqual([
+      "agent/mixed-fixture.md: permissions, request, system, disabled",
+    ])
+
+    // One V2-only key added to an otherwise V1 agent also fails, naming the file and key.
+    expect(
+      mixedFormatViolations([["agent/task-planner.md", { ...v1, permissions: { "*": "allow" } }]]),
+    ).toEqual(["agent/task-planner.md: permissions"])
   })
 
   test("keeps mode, color and permission actions inside the authored value sets", () => {

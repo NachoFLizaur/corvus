@@ -11,32 +11,34 @@ interface SkillFrontmatter {
  * One packaged skill, shaped for the OpenCode v2 `SkillEditor.add` contract.
  *
  * Field-for-field the host's own derivation for a `<dir>/SKILL.md` file
- * (`core/src/config/plugin/skill-file.ts:41-57`): `id` is the containing
+ * (`core/src/config/plugin/skill-file.ts:38-61`): `id` is the containing
  * directory's basename, `name` falls back to `id`, `description` is OMITTED
- * rather than set to `undefined` when the frontmatter has none, `location` and
- * `path` are both the absolute path to `SKILL.md`, and `content` is the body
- * verbatim.
+ * rather than set to `undefined` when the frontmatter has none, `path` is the
+ * absolute path to `SKILL.md` (2.5.1 `Skill.Info` is path-only,
+ * `@opencode/schema@2.5.1` `dist/skill.js:16-25`), and `content` is the body
+ * verbatim. `location` is the legacy alias retained for <= 2.0.3 compatibility.
  *
  * WHY TWO KEYS FOR ONE VALUE. `@opencode/schema` renamed the file key of
  * `Skill.Info` from `location` to `path` in OpenCode 2.0.4 (compare
- * `@opencode/schema@2.0.3` and `@2.0.4` `dist/skill.js`). The host decodes what
- * `draft.add` receives with that schema, and a missing required key is a
- * `SchemaError` that DISABLES the whole plugin at startup ("Missing key at
- * [\"path\"]" on >= 2.0.4; "Missing key at [\"location\"]" on <= 2.0.3), taking
- * every agent, command, and the `subagent` tool with it. `Schema.Struct`
- * ignores keys it does not declare, so a record carrying both decodes on every
- * OpenCode 2 release: <= 2.0.3 keeps `location` and drops `path`, >= 2.0.4 the
- * reverse. Emitting both is therefore the ONLY shape that needs no host-version
- * probe (the plugin API exposes none for the schema) and cannot regress either
- * side. Drop `location` only once <= 2.0.3 is out of support. (Dual-key design:
- * PR #12 by @clopca / issue #10; the registrar types the record against the
- * stable 2.0.20 `Skill.Info`, and schema regression coverage rejects the old
- * location-only shape.)
+ * `@opencode/schema@2.0.3` and `@2.0.4` `dist/skill.js`; 2.5.1 remains
+ * path-only). The host decodes what `draft.add` receives with that schema, and a
+ * missing required key is a `SchemaError` that DISABLES the whole plugin at
+ * startup ("Missing key at [\"path\"]" on >= 2.0.4; "Missing key at
+ * [\"location\"]" on <= 2.0.3), taking every agent, command, and the `subagent`
+ * tool with it. `Schema.Struct` ignores keys it does not declare, so a record
+ * carrying both decodes on every OpenCode 2 release: <= 2.0.3 keeps `location`
+ * and drops `path`, >= 2.0.4 the reverse. Emitting both is therefore the ONLY
+ * shape that needs no host-version probe (the plugin API exposes none for the
+ * schema) and cannot regress either side. Drop `location` only once <= 2.0.3 is
+ * out of support. (Dual-key design: PR #12 by @clopca / issue #10; the registrar
+ * types the record against the stable 2.5.1 `Skill.Info`, and schema regression
+ * coverage rejects the old location-only shape.)
  *
- * `slash` and `autoinvoke` are deliberately absent. The host derives them from a
- * `slash` key or an `opencode/slash` / `opencode/autoinvoke` metadata entry
- * (`skill-file.ts:45-46`); no corpus file carries either, so emitting them would
- * invent policy the corpus never authored.
+ * `autoinvoke` is deliberately absent. The host derives it from an
+ * `opencode/autoinvoke` metadata entry or `disable-model-invocation`
+ * (`skill-file.ts:48-50`); no corpus file carries either, so emitting it would
+ * invent policy the corpus never authored. 2.5.1 `Skill.Info` has no `slash`
+ * field.
  */
 export interface SkillRecord {
   readonly id: string
@@ -57,7 +59,7 @@ export interface SkillRecord {
  * returns `body.trim()`, which is what the v1 agent and command loaders want and
  * what `src/index.ts` has always shipped; the host keeps a skill body VERBATIM
  * (`gray-matter` strips one `\r` and one `\n` after the closing `---` and nothing
- * else — `gray-matter/index.js:112-122` — and `skill-file.ts:56` passes that
+ * else — `gray-matter/index.js:112-122` — and `skill-file.ts:59` passes that
  * straight through). Every corpus file ends with a newline, so trimming would
  * make `content` differ from the host's derivation on all 18 records. Widening
  * `parseFrontmatter` is not an option here: it is outside this task's file

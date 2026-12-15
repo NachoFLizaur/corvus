@@ -25,10 +25,11 @@ import type { Registrar, SetupContext } from "./types"
  * on replay than the one `setup()` validated.
  *
  * Replay safety (why re-adding cannot duplicate): `SkillEditor.add` is
- * `draft.skills.set(skill.id, {...skill})` (`core/src/skill.ts:99-101`) — a keyed
- * write, not an append. Re-applying this transform against a draft that already
- * holds a previous application overwrites each id with an equal value, so the
- * corpus is contributed exactly once no matter how often the host replays.
+ * `editor.entries.set(skill.id, { info: { ...skill, content: ... }, ... })`
+ * (`core/src/skill.ts:250-252`) — a keyed write, not an append. Re-applying this
+ * transform against a draft that already holds a previous application overwrites
+ * each id with an equal value, so the corpus is contributed exactly once no
+ * matter how often the host replays.
  *
  * Fail direction per consumer: a malformed `SKILL.md` throws out of `loadSkills`,
  * which aborts `setup()` and makes `server.ts` unwind — the HOST sees a failed
@@ -43,7 +44,7 @@ import type { Registrar, SetupContext } from "./types"
  *
  * COLLISION POLICY — user skills win, with no code here. Ids dedupe by `Map.set`
  * and the host's own `ConfigSkillPlugin` runs in the `post` list
- * (`core/src/plugin/internal.ts:268-280`), i.e. AFTER package plugins, so a user
+ * (`core/src/plugin/internal.ts:280-281`), i.e. AFTER package plugins, so a user
  * skill sharing an id simply overwrites the corvus record. Three packaged ids lack
  * the `corvus-` prefix and are therefore the plausible collisions:
  * `deep-research`, `frontend-design`, and `web-search`. They are documented rather

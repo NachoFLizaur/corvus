@@ -110,6 +110,7 @@ Keep runtime completion tracking in session until this batch; Corvus verifies, t
 writes. Compare the returned plan against its pre-dispatch bytes: only task/phase checkboxes,
 Status, one Gates line, and one Log line may change; preserve all other text byte-for-byte.
 <!-- Progress oracle: pre-dispatch plan bytes, the batch, and gate evidence, read before update and checked against the returned diff before advancement. Rejection, missing writes, unauthorized changes, or completed-state regression block transition; no caller bypasses it. -->
+Update `corvus_phase_state` at this boundary per [corvus-extras](../corvus-extras/SKILL.md#phase-state).
 Done when the batch is recorded once and its confined diff is verified; then start the next
 phase or [Phase 5](../corvus-phase-5/SKILL.md) when implementation phases are complete.
 

@@ -147,8 +147,8 @@ describe("package.json", () => {
   })
 
   test("stable v2 SDK is pinned as a dev-only dependency alongside the unchanged v1 SDK", () => {
-    expect(pkg.devDependencies["@opencode/plugin"]).toBe("2.0.20")
-    expect(pkg.devDependencies["@opencode-ai/plugin"]).toBe("1.18.3")
+    expect(pkg.devDependencies["@opencode/plugin"]).toBe("2.5.1")
+    expect(pkg.devDependencies["@opencode-ai/plugin"]).toBe("1.19.6")
     for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
       expect(pkg[field] ?? {}).not.toHaveProperty("@opencode-ai/plugin-v2")
       if (field !== "devDependencies") expect(pkg[field] ?? {}).not.toHaveProperty("@opencode/plugin")

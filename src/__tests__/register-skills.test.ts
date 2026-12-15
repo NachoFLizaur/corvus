@@ -73,9 +73,10 @@ describe("registerSkills", () => {
       expect(String(skill.path).endsWith(`/${id}/SKILL.md`)).toBe(true)
 
       // `path` is the SAME absolute path under the key OpenCode >= 2.0.4 requires
-      // (`@opencode/schema` renamed `location` -> `path` in `Skill.Info`). Both
-      // keys must be present: the host's `Schema.Struct` ignores the one it does
-      // not declare, and dropping either disables the plugin on that side.
+      // (`@opencode/schema` renamed `location` -> `path` in `Skill.Info`; 2.5.1
+      // remains path-only). Both keys must be present: the host's `Schema.Struct`
+      // ignores the one it does not declare, and dropping either disables the
+      // plugin on that side.
       const record = skill as unknown as Record<string, unknown>
       expect({ id, path: record.path }).toEqual({ id, path: location })
 
@@ -94,7 +95,17 @@ describe("registerSkills", () => {
     }
   })
 
-  test("stable Skill.Info rejects every legacy location-only record", () => {
+  test("stable Skill.Info is path-only and rejects every legacy location-only record", () => {
+    expect(Object.keys(Skill.Info.fields).sort()).toEqual([
+      "autoinvoke",
+      "content",
+      "description",
+      "id",
+      "name",
+      "path",
+    ])
+    expect("location" in Skill.Info.fields).toBe(false)
+
     const skills = loadSkills(skillDir)
     expect(skills).toHaveLength(19)
     for (const skill of skills) {

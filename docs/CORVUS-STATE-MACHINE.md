@@ -12,7 +12,7 @@ flowchart TD
     P["Phase 2: Plan — one PLAN.md, depth line + reason → skill/corvus-phase-2/SKILL.md"]
     R["Phase 3.5: Cross-model review loop → skill/corvus-phase-2/SKILL.md"]
     X["PLAN_FIX"]
-    A["Phase 3: Approval gate → skill/corvus-phase-2/SKILL.md"]
+    A["Phase 3: Approval gate via corvus_phase_gate → skill/corvus-phase-2/SKILL.md"]
     subgraph E["Phase 4: Frontier loop → skill/corvus-phase-4/SKILL.md"]
         T["4a: Dispatch slices with disjoint parallel file ownership"]
         Q["4b: Acceptance-only gate"]
@@ -38,10 +38,10 @@ flowchart TD
     R -->|REJECT| X
     X -->|whole-plan re-review; no round cap| R
     R -->|OK or STALLED with unresolved list| A
-    A -->|Start Implementation: OK only| T
+    A -->|Start Implementation: interactive OK only| T
     A -->|Request Changes| P
     A -->|Override Depth: refresh discovery as needed| D
-    A -->|STALLED: no start; auto halts| B
+    A -->|STALLED / cancelled / invalid: no start; auto halts| B
     F -->|3 unsuccessful iterations| B
     U -->|all implementation phases complete| V
     V -->|"PASS + [ux]"| W
@@ -54,8 +54,12 @@ flowchart TD
 
 | Divergence | `corvus` | `corvus-auto` |
 |------------|----------|---------------|
-| Choices / resume | `question()` for choices and resume selection | Recorded assumptions; deterministic resume; no questions |
-| Depth / approval | User may override depth; explicit start after OK | Accept supplied depth or proposal; auto-accept only OK; stalled review halts |
+| Choices / resume | Phase Gate for authorization choices and `question()` for resume selection | Recorded assumptions; deterministic resume; no questions |
+| Depth / approval | User may override depth; explicit Start Implementation only for an OK review via Phase Gate | Accept supplied depth or proposal; never prompts; auto-approves OK only; stalled review halts |
 | Git delivery | User handoff only | Local-only default; trusted opt-in renewed on resume; safeguards in [Git Delivery](../agent/corvus-auto.md#git-delivery) |
+
+Phase gates: both orchestrators use the single Phase Gate mechanism in [corvus-extras](../skill/corvus-extras/SKILL.md#phase-gate) (`corvus_phase_gate` `ask` for interactive host forms with `question()` fallback, `decide` for pure authorization). Replies correlate by session and form identity; cancellation, invalid answers, and stalled reviews never authorize implementation.
+
+Phase context: both orchestrators persist active phase/task, plan path, and immutable requirement IDs in V2 session instructions through `corvus_phase_state` (see [corvus-extras](../skill/corvus-extras/SKILL.md#phase-state)). V1 has no instructions API and continues without persistence.
 
 Legacy `MASTER_PLAN.md` is read-only; use task-planner's `AMEND_PLAN copy-forward` into a fresh PLAN.md for resume or follow-up.

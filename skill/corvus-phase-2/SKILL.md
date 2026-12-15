@@ -94,14 +94,21 @@ Present one bounded summary; detailed tasks stay in the plan:
 ```
 
 For a stalled review, attach the residual fix list unchanged and label it unresolved.
-Interactive corvus calls `question()` directly with header "Reviewed Implementation Plan",
-question "Ready to proceed with this reviewed plan?", and these options:
+Interactive corvus uses the Phase Gate mechanism ([corvus-extras](../corvus-extras/SKILL.md#phase-gate)):
+present the gate through `corvus_phase_gate` `ask` where representable, with `question()`
+fallback (header "Reviewed Implementation Plan", question "Ready to proceed with this
+reviewed plan?"). Options:
 - "Start Implementation" — approve the reviewed plan and begin Phase 4; offer only for `OK`.
 - "Request Changes" — collect feedback, return to Phase 2, and automatically review again.
 - "Override Depth" — collect a replacement depth, refresh discovery as needed, and return
   to Phase 2 and review before presenting this gate again.
 
+Use `corvus_phase_gate` `decide` to confirm authorization: interactive requires explicit
+Start Implementation only for an `OK` review; cancellation, invalid answers, and stalled
+reviews never authorize implementation.
+
 User-directed changes at this gate begin a new plan review, not a stalled-loop continuation: before re-review, reset Review Round to 1, REVIEW HISTORY to [], and Previous Review to none.
 
-corvus-auto auto-approves an `OK` plan without `question()`; its caller owns autonomous policy.
+corvus-auto never prompts; `corvus_phase_gate` `decide` auto-approves `OK` reviews only, and stalled reviews halt and report. Its caller owns autonomous policy.
+On approval, initialize `corvus_phase_state` with the active phase, task, plan path, and immutable requirement IDs per [corvus-extras](../corvus-extras/SKILL.md#phase-state).
 Done when approval admits Phase 4, feedback returns to planning, or unresolved review holds execution.

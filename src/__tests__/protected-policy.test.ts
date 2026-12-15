@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { evaluateRules } from "../evaluate-rules"
 import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
 import { PROTECTED_AGENTS } from "../protected-agents"
+import { toV2Permissions } from "../to-v2-permissions"
 import type { Cleanup } from "../v2/types"
 import { enforceProtected } from "../v2/enforce-protected"
+import { enforceToolPolicy } from "../v2/enforce-tool-policy"
 import { createFakeContext } from "./fake-context"
 
 /**
@@ -12,7 +15,7 @@ import { createFakeContext } from "./fake-context"
  * The hooks are driven DIRECTLY, because that is the only way to observe the two
  * guarantees that matter: the boundary tightens a decision the host already made,
  * and it can never loosen one. The host short-circuits its own `deny` before the
- * hook fires (`core/src/permission.ts:170`), so every incoming effect here is
+ * hook fires (`core/src/permission.ts:251-252`), so every incoming effect here is
  * `allow` or `ask` — the reachable set.
  *
  * The context hook is checked as a PRESENCE guarantee only. Under v2 the authored
@@ -215,6 +218,19 @@ describe("enforceProtected permission boundary", () => {
     expect(agentless.message).toBeUndefined()
   })
 
+  test("pins authored rule order as precedence for every protected policy", () => {
+    for (const agent of PROTECTED_AGENTS) {
+      const rules = toV2Permissions(corpus[agent].permission)
+
+      expect({ agent, edit: evaluateRules(rules, "edit", "src/index.ts") }).toEqual({ agent, edit: "deny" })
+      expect({ agent, read: evaluateRules(rules, "read", "src/index.ts") }).toEqual({ agent, read: "allow" })
+      expect({ agent, reversedEdit: evaluateRules([...rules].reverse(), "edit", "src/index.ts") }).toEqual({
+        agent,
+        reversedEdit: "allow",
+      })
+    }
+  })
+
   test("never writes `allow`: an incoming ask is never relaxed", async () => {
     const fake = createFakeContext()
     await enforceProtected(fake.ctx)
@@ -299,5 +315,66 @@ describe("enforceProtected registration lifecycle", () => {
       effect: "allow",
     })
     expect(decision.effect).toBe("allow")
+  })
+})
+
+describe("enforceProtected ordering with tool policy", () => {
+  test("permission evaluation remains authoritative and tool policy cannot bypass it", async () => {
+    const fake = createFakeContext()
+    const cleanupProtected = asCleanup(await enforceProtected(fake.ctx))
+    const cleanupTool = asCleanup(await enforceToolPolicy(fake.ctx))
+    try {
+      // The permission hook still denies a protected agent's edit.
+      const denied = await fake.evaluate({
+        agent: "pr-code-reviewer",
+        action: "edit",
+        resources: ["src/file.ts"],
+        effect: "allow",
+      })
+      expect(denied.effect).toBe("deny")
+
+      // Permission allows corvus_review_post for protected agents, but the
+      // caller-policy hook still rejects a non-writer before execution.
+      const allowedByPermission = await fake.evaluate({
+        agent: "pr-code-reviewer",
+        action: "corvus_review_post",
+        resources: ["artifact"],
+        effect: "allow",
+      })
+      expect(allowedByPermission.effect).toBe("allow")
+      let caught: unknown
+      try {
+        await fake.toolBefore({
+          tool: "corvus_review_post",
+          input: {},
+          agent: "pr-code-reviewer",
+          codemode: true,
+        })
+      } catch (error) {
+        caught = error
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as { _tag?: unknown })._tag).toBe("Tool.Error")
+      expect((caught as Error).message).toContain("corvus_review_post")
+
+      // The writer passes both the permission boundary and caller policy.
+      const writer = await fake.evaluate({
+        agent: "pr-comment-writer",
+        action: "corvus_review_post",
+        resources: ["artifact"],
+        effect: "allow",
+      })
+      expect(writer.effect).toBe("allow")
+      const event = await fake.toolBefore({
+        tool: "corvus_review_post",
+        input: {},
+        agent: "pr-comment-writer",
+        codemode: true,
+      })
+      expect(event.tool).toBe("corvus_review_post")
+    } finally {
+      await cleanupTool()
+      await cleanupProtected()
+    }
   })
 })

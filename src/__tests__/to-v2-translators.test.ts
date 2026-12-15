@@ -1,3 +1,4 @@
+import { Permission } from "@opencode/schema/permission"
 import { describe, expect, test } from "bun:test"
 import { loadAgents } from "../load-agents"
 import { agentDir, root } from "../paths"
@@ -173,10 +174,31 @@ describe("toV2Permissions", () => {
       { action: "edit", resource: "*", effect: "ask" },
     ])
 
+    // 2.5.1's normalizeAction/renamedTool also map apply_patch and the two
+    // experimental media actions.
+    expect(toV2Permissions({ apply_patch: "deny", experimental_image_generate: "allow", experimental_video_generate: "ask" })).toEqual([
+      { action: "edit", resource: "*", effect: "deny" },
+      { action: "generate_image", resource: "*", effect: "allow" },
+      { action: "generate_video", resource: "*", effect: "ask" },
+    ])
+
     // Already-v2 names and actions with no v2 tool pass through, so the rename is
     // idempotent and safe to re-apply at hook time.
-    for (const action of ["shell", "subagent", "edit", "read", "lsp", "doom_loop", "corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync"])
+    for (const action of ["shell", "subagent", "edit", "read", "lsp", "doom_loop", "generate_image", "generate_video", "corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync"])
       expect(renameAction(action)).toBe(action)
+  })
+
+  test("emits rules that validate under the 2.5.1 Permission.Rule schema", () => {
+    expect(Object.keys(Permission.Rule.fields).sort()).toEqual(["action", "effect", "resource"])
+
+    for (const name of ids) {
+      for (const rule of toV2Permissions(corpus[name].permission)) {
+        const decoded = Permission.Rule.make(rule)
+        expect({ action: decoded.action, resource: decoded.resource, effect: decoded.effect }).toEqual(rule)
+      }
+    }
+
+    expect(() => Permission.Rule.make({ action: "read", resource: "*", effect: "maybe" } as never)).toThrow()
   })
 
   test("returns an empty ruleset for an absent block and skips nullish entries", () => {

@@ -148,3 +148,57 @@ describe("README.md", () => {
     expect(history).toContain("Light's detection prompts are unchanged")
   })
 })
+
+describe("README.md documentation contracts", () => {
+  test("documents plugin.use distribution policy for local, Git, URL and alias sources", () => {
+    expect(readme).toContain("Distribution Policy (`plugin.use`)")
+    expect(readme).toContain("last matching `plugin.use` policy wins")
+    expect(readme).toContain("cannot parse is blocked under any `plugin.use` deny policy")
+    expect(readme).toContain("**Local plugins**")
+    expect(readme).toContain("**Git and URL sources**")
+    expect(readme).toContain("**Aliases**")
+    expect(readme).toContain("github:acme/plugin")
+    expect(readme).toContain("my-corvus@npm:corvus-ai@1.2.3")
+  })
+
+  test("documents effective V2 temperature behavior and precedence", () => {
+    expect(readme).toContain('session.hook("context")')
+    expect(readme).toContain("options.temperature")
+    expect(readme).toContain("including `0`")
+    expect(readme).toContain("independently of output-limit handling")
+    expect(readme).toContain("unrelated agents stay untouched")
+    expect(readme).toContain("v1 behavior is unchanged")
+    expect(readme).not.toContain("| `temperature` | `request.body.temperature` |")
+    expect(readme).not.toContain("`temperature` (`request.body.temperature` on v2)")
+  })
+
+  test("documents phase capabilities and cross-references", () => {
+    expect(readme).toContain("### Phase Capabilities")
+    expect(readme).toContain("corvus_phase_state")
+    expect(readme).toContain("corvus_phase_gate")
+    expect(readme).toContain("execute.before")
+    expect(readme).toContain("execute.after")
+    expect(readme).toContain('permission.hook("evaluate")')
+    expect(readme).toContain("skill/corvus-extras/SKILL.md")
+    expect(readme).toContain("docs/CORVUS-STATE-MACHINE.md")
+  })
+
+  test("states current host lines and keeps historical verification labelled", () => {
+    expect(readme).toContain("OpenCode **2.5.1**")
+    expect(readme).toContain("**1.19.6**")
+    expect(readme).toContain("@opencode/plugin@2.5.1")
+    expect(readme).toContain("@opencode-ai/plugin@1.19.6")
+    expect(readme).toContain("Historical verification")
+    expect(readme).toContain("Historical results (0.10.1 on OpenCode 2.0.20 / 1.18.33)")
+    expect(readme).not.toContain("@opencode/plugin@2.0.20")
+    expect(readme).not.toContain("@opencode-ai/plugin@1.18.3")
+    expect(readme).not.toContain("@opencode/cli@2.0.20")
+    expect(readme).not.toContain("oc2-2.0.20")
+  })
+
+  test("keeps the eight review tools distinct from phase tools", () => {
+    expect(readme).toContain("eight review tools")
+    expect(readme).toContain("outside the eight-review-tool set")
+    expect(readme).toContain("8 V1 tools and 10 V2 tools")
+  })
+})

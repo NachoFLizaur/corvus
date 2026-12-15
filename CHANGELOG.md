@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- V2 session instructions carry Corvus phase context across compaction through the V2-only `corvus_phase_state` tool (`get`, `set`, `clear`), reporting active phase/task, plan path, and immutable requirement IDs. Both orchestrators initialize and update it at phase boundaries, reconstruct it on resume, and clear or replace it on completion or new work; unrelated instruction entries are preserved and an unavailable instruction API degrades to `persisted: false`.
+- Representable Phase 0/3 gates route through host forms via the V2-only `corvus_phase_gate` tool. `ask` (interactive `corvus` only) subscribes narrowly to `form.replied`/`form.cancelled` before creation, correlates replies by session and form identity, validates answers, and reconciles missed events by polling form state; `decide` is the pure authorization rule shared by both orchestrators. Interactive approval requires explicit Start Implementation only for an `OK` review; autonomous mode never prompts and auto-approves `OK` reviews only; cancellation, invalid answers, and stalled reviews never authorize implementation. `question()` remains the fallback.
+- V2 `execute.before`/`execute.after` caller-policy hooks make tool dispatch Code-Mode-aware for direct, nested Code-Mode, and durable Code-Mode calls. `execute.before` authorizes the final target after mutable earlier hooks, fails closed on missing or unknown caller identity, and denies before side effects; `execute.after` is observational. `permission.hook("evaluate")` remains the authoritative security boundary.
+- Documentation for OpenCode 2.5.0+ `plugin.use` distribution policy covering local, registry, Git, URL, and alias plugin sources, including last-match-wins ordering, unparseable-spec blocking, and the exact-source/bare-`*` rule for Git and URL allows.
+
+### Changed
+
+- Development SDK pins move to `@opencode/plugin@2.5.1` (V2) and `@opencode-ai/plugin@1.19.6` (V1); the V1 host floor and release-gate documentation are reconciled with the current host lines. Historical 2.0.20/1.18.33 verification results remain labelled historical.
+- Authored V2 agent temperature is now effective through `session.hook("context")` setting `options.temperature` only when undefined. Earlier explicit values, including `0`, are preserved; temperature is applied independently of output-limit handling; unrelated agents stay untouched; V1 behavior is unchanged. The translation bridge still writes `request.body.temperature` for compatibility, but that body is inert for model requests.
+- The V1→V2 translation seams are re-verified against 2.5.1: skill `path` shape with the legacy `location`+`path` shim, permission last-match/order semantics and baseline rules, and MCP local-config fields.
+- The installer migration inventory now covers all 18 agents, 4 commands, and 19 skills. Migration removes only the Corvus-owned `AGENTS.md` (an unrelated `AGENTS.md` that mentions Corvus is preserved), deletes listed skill directories recursively, and removes parent directories only when empty.
+
+### Fixed
+
+- `--migrate --dry-run` never writes configuration in either v1 or v2 mode, including when no manual Corvus files are found.
+- A corpus-wide frontmatter guard rejects any V1 agent file carrying a V2-native key (`permissions`, `request`, `system`, `disabled`) and reports the offending file and keys; the authoring rule is documented in `AGENTS.md`.
+
 ## 0.11.0 — 2026-12-15
 
 First stable release since 0.10.2. It promotes the 0.11.0 beta line (`@corvus-review-light` and its shared review-state, sync, posting and tool changes, detailed in the 0.11.0-beta entries below) and adds dual-pass full review.
