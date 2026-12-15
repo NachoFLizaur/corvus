@@ -450,6 +450,18 @@ function assembleDocument(input: DocumentInput): string {
  * for a single oversized source line. R2 rejects key collisions or a serialized
  * line that still exceeds the ceiling; neither ceiling has a bypass.
  */
+// JSON.stringify's escaped length (ECMA-262 QuoteJSONString), per code point.
+function jsonCharWidth(text: string, index: number): readonly [length: number, cost: number] {
+  const code = text.charCodeAt(index)
+  if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) return [1, 2]
+  if (code < 0x20) return [1, 6]
+  if (code >= 0xd800 && code <= 0xdfff) {
+    const next = code <= 0xdbff ? text.charCodeAt(index + 1) : NaN
+    return next >= 0xdc00 && next <= 0xdfff ? [2, 2] : [1, 6]
+  }
+  return [1, 1]
+}
+
 function chunks(text: string, depth: number, linesOnly = false): string[] {
   const budget = LINE_LIMIT - depth * 2 - 1
   if (budget < 2) fail("line-too-long")
@@ -460,21 +472,47 @@ function chunks(text: string, depth: number, linesOnly = false): string[] {
     let end = start
     let encodedLength = 2
     while (end < text.length) {
-      const character = String.fromCodePoint(text.codePointAt(end)!)
-      const cost = JSON.stringify(character).length - 2
-      if (end + character.length - start > STRING_LIMIT || encodedLength + cost > budget) break
+      const [length, cost] = jsonCharWidth(text, end)
+      if (end + length - start > STRING_LIMIT || encodedLength + cost > budget) break
       encodedLength += cost
-      end += character.length
+      end += length
+      if (linesOnly && text.charCodeAt(end - 1) === 0x0a) break
     }
     if (end <= start) fail("unbreakable-line")
-    const segment = text.slice(start, end)
-    const newline = linesOnly ? segment.indexOf("\n") : segment.lastIndexOf("\n")
-    if (newline >= 0 && (linesOnly || end < text.length)) end = start + newline + 1
-    else if (end < text.length) end = start + (boundary(segment, segment.length) || segment.length)
+    if (end < text.length && text.charCodeAt(end - 1) !== 0x0a) {
+      const segment = text.slice(start, end)
+      const newline = segment.lastIndexOf("\n")
+      end = newline >= 0 ? start + newline + 1 : start + (boundary(segment, segment.length) || segment.length)
+    }
     output.push(text.slice(start, end))
     start = end
   }
   return output
+}
+
+const HUNK_KEYS = ["diff_hunks", "hunks", "hunk"]
+const CHUNKS_SUFFIX = "_chunks"
+
+function chunkField(key: string, item: JsonValue, depth: number): [string, JsonValue] {
+  const stringArray = Array.isArray(item) && item.every(part => typeof part === "string")
+  const hunk = HUNK_KEYS.includes(key) && (typeof item === "string" || stringArray)
+  if (hunk || ((key.endsWith(CHUNKS_SUFFIX) || key === "hunk_lines") && stringArray)) {
+    const parts = typeof item === "string" ? [item] : item as string[]
+    return [hunk ? "hunk_lines" : key, parts.flatMap(part => chunks(part, depth + 2, hunk || key === "hunk_lines"))]
+  }
+  if (typeof item === "string" && (item.length > STRING_LIMIT
+    || (depth + 1) * 2 + JSON.stringify(key).length + 3 + JSON.stringify(item).length > LINE_LIMIT)) {
+    return [`${key}${CHUNKS_SUFFIX}`, chunks(item, depth + 2)]
+  }
+  return [key, chunkInput(item, depth + 1)]
+}
+
+function potentialCollidingKeys(key: string, outputKey: string): Set<string> {
+  const unchunked = (field: string) => field.endsWith(CHUNKS_SUFFIX) ? field.slice(0, -CHUNKS_SUFFIX.length) : undefined
+  const candidates = new Set<string>([outputKey])
+  for (const field of [unchunked(outputKey), unchunked(key)]) if (field !== undefined) candidates.add(field)
+  if (outputKey === "hunk_lines" || key === "hunk_lines") for (const hunkKey of HUNK_KEYS) candidates.add(hunkKey)
+  return candidates
 }
 
 function chunkInput(value: JsonValue, depth = 0): JsonValue {
@@ -488,19 +526,7 @@ function chunkInput(value: JsonValue, depth = 0): JsonValue {
   const entries: Array<[string, JsonValue]> = []
   const used = new Set<string>()
   for (const [key, item] of Object.entries(value)) {
-    let name = key
-    let next: JsonValue
-    const stringArray = Array.isArray(item) && item.every(part => typeof part === "string")
-    const hunk = ["diff_hunks", "hunks", "hunk"].includes(key) && (typeof item === "string" || stringArray)
-    if (hunk || ((key.endsWith("_chunks") || key === "hunk_lines") && stringArray)) {
-      name = hunk ? "hunk_lines" : key
-      const parts = typeof item === "string" ? [item] : item as string[]
-      next = parts.flatMap(part => chunks(part, depth + 2, hunk || key === "hunk_lines"))
-    } else if (typeof item === "string" && (item.length > STRING_LIMIT
-      || (depth + 1) * 2 + JSON.stringify(key).length + 3 + JSON.stringify(item).length > LINE_LIMIT)) {
-      name = `${key}_chunks`
-      next = chunks(item, depth + 2)
-    } else next = chunkInput(item as JsonValue, depth + 1)
+    const [name, next] = chunkField(key, item as JsonValue, depth)
     if (used.has(name) || (name !== key && Object.hasOwn(value, name))) fail("chunk-field-collision")
     used.add(name)
     entries.push([name, next])
@@ -990,13 +1016,17 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
         part, parts, file: `${randomUUID()}.part`, bytes: Buffer.byteLength(text, "utf8"), sha256: digest(Buffer.from(text, "utf8")) }
       if (!document && !candidate) {
         const items = [...others, record].sort((a, b) => a.part - b.part)
+        const key = args.key as string
         const merged = mergeInputParts(items, items.map(item => item === record ? value : readPart(args.reviewRoot as string, file, item, false, opts)), parts === 1)
-        const entries: Array<[string, JsonValue]> = [[args.key as string, merged]]
-        for (const key of new Set(manifest.received.filter(item => item.key !== args.key).map(item => item.key!))) {
-          const items = manifest.received.filter(item => item.key === key).sort((a, b) => a.part - b.part)
-          entries.push([key, mergeInputParts(items, items.map(item => readPart(args.reviewRoot as string, file, item, false, opts)), items[0].parts === 1)])
+        const [name] = chunkField(key, merged, 0)
+        const colliders = potentialCollidingKeys(key, name)
+        for (const other of new Set(manifest.received.map(item => item.key!))) {
+          if (other === key || !colliders.has(other)) continue
+          const otherItems = manifest.received.filter(item => item.key === other).sort((a, b) => a.part - b.part)
+          const otherMerged = mergeInputParts(otherItems, otherItems.map(item => readPart(args.reviewRoot as string, file, item, false, opts)), otherItems[0].parts === 1)
+          const [otherName] = chunkField(other, otherMerged, 0)
+          if (name === otherName || name === other || otherName === key) fail("chunk-field-collision")
         }
-        chunkInput(Object.fromEntries(entries))
       }
       try {
         stageWrite(args.reviewRoot, `${file}/${record.file}`, text, opts)

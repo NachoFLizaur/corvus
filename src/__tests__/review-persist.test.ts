@@ -523,6 +523,64 @@ describe("review persist staging", () => {
       missing: [{ index: 1, parts: [0, 2] }, { index: 2 }],
     })
   }))
+
+  test("rejects top-level chunk-field collisions on the append that creates them, in either order", () => withFixture(({ opts, reviewRoot }) => {
+    const long = "word ".repeat(400)
+    const pairs: Array<[[string, unknown], [string, unknown]]> = [
+      [["description", long], ["description_chunks", ["a"]]],
+      [["diff_hunks", ["@@ -1 +1 @@\n"]], ["hunk_lines", ["a"]]],
+      [["diff_hunks", ["@@ -1 +1 @@\n"]], ["hunks", "@@ -2 +2 @@\n"]],
+    ]
+    for (const pair of pairs) for (const [first, second] of [pair, [pair[1], pair[0]]]) {
+      const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+      expect(append({ ...session, key: "unrelated", value: "x" }, opts)).toMatchObject({ ok: true })
+      expect(append({ ...session, key: first[0], value: first[1] }, opts)).toMatchObject({ ok: true })
+      expect(append({ ...session, key: second[0], value: second[1] }, opts)).toEqual({ ok: false, reason: "chunk-field-collision" })
+    }
+  }))
+
+  test("accepts a non-hunk diff_hunks value beside hunk_lines and finalizes like a single write", () => withFixture(({ opts, reviewRoot }) => {
+    const input = { diff_hunks: 42, hunk_lines: ["a"] }
+    const direct = written(write_input({ reviewRoot, input }, opts))
+    for (const order of [["diff_hunks", "hunk_lines"], ["hunk_lines", "diff_hunks"]] as const) {
+      const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+      for (const key of order) expect(append({ ...session, key, value: input[key] }, opts)).toMatchObject({ ok: true })
+      expect(finalize({ ...session, expected_keys: [...order] }, opts)).toMatchObject({ ok: true })
+      expect(JSON.parse(fs.readFileSync(direct.path, "utf8"))).toEqual(JSON.parse(direct.text))
+    }
+  }))
+
+  test("append reads only the appended key's parts and possible colliders, not untouched siblings", () => withFixture(({ opts, reviewRoot }) => {
+    const writtenPaths = new Set<string>()
+    const priorReads: string[] = []
+    const io: ReviewPersistFs = {
+      ...fs,
+      renameSync(oldPath: string, newPath: string) {
+        fs.renameSync(oldPath, newPath)
+        if (newPath.endsWith(".part")) writtenPaths.add(newPath)
+      },
+      readFileSync(path: string) {
+        const bytes = fs.readFileSync(path)
+        if (path.endsWith(".part") && !writtenPaths.has(path)) priorReads.push(bytes.toString("utf8"))
+        return bytes
+      },
+    }
+    const counted = { ...opts, fs: io }
+    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, counted)) }
+    for (let key = 0; key < 5; key++) expect(append({ ...session, key: `sibling${key}`, value: `sibling ${key}` }, counted)).toMatchObject({ ok: true })
+    expect(append({ ...session, key: "notes", part: 0, parts: 2, value: "first " }, counted)).toMatchObject({ ok: true })
+    expect(append({ ...session, key: "description", value: "kept" }, counted)).toMatchObject({ ok: true })
+    writtenPaths.clear()
+    priorReads.length = 0
+    expect(append({ ...session, key: "notes", part: 1, parts: 2, value: "second" }, counted)).toMatchObject({ ok: true })
+    expect(priorReads).toEqual(['"first "'])
+    writtenPaths.clear()
+    priorReads.length = 0
+    expect(append({ ...session, key: "description_chunks", value: ["a"] }, counted)).toMatchObject({ ok: true })
+    expect(priorReads).toEqual(['"kept"'])
+    expect(finalize({ ...session, expected_keys: ["sibling0", "sibling1", "sibling2", "sibling3", "sibling4", "notes", "description", "description_chunks"] }, counted))
+      .toMatchObject({ ok: true })
+  }))
 })
 
 type CandidateSession = { reviewRoot: string; staging_id: string }
@@ -882,6 +940,36 @@ describe("review persist structured data", () => {
     expect(parsed.files[0].diff_hunks).toBeUndefined()
     expect(parsed.files[0].hunk_lines.slice(0, 3)).toEqual(["@@ -1 +1 @@\n", "-old\n", "+new\n"])
     expect(parsed.files[0].hunk_lines.join("")).toBe(hunks.join(""))
+    expectLineLimit(result.text)
+  }))
+
+  test("cuts each chunk at the JSON-escaped line budget or the 1,500-unit string limit", () => withFixture(({ opts, reviewRoot }) => {
+    const cases: Array<[string, number]> = [
+      ["a", 1_500], ["é", 1_500], ["€", 1_500], ["\u2028", 1_500], ["\u2029", 1_500],
+      ['"', 946], ["\\", 946], ["\b", 946], ["\f", 946], ["\n", 946], ["\r", 946], ["\t", 946],
+      ["\u0000", 315], ["\u0001", 315], ["\u001f", 315], ["\ud800", 315], ["\udfff", 315],
+      ["👍", 750],
+    ]
+    for (const [character, perChunk] of cases) {
+      const text = character.repeat(perChunk * 2 + 7)
+      const result = written(write_input({ reviewRoot, input: { text } }, opts))
+      const parsed = JSON.parse(result.text)
+      expect(parsed.text_chunks).toEqual([character.repeat(perChunk), character.repeat(perChunk), character.repeat(7)])
+      expectLineLimit(result.text)
+    }
+  }))
+
+  test("splits diff hunks after every newline and cuts overlong hunk lines at the same bounds", () => withFixture(({ opts, reviewRoot }) => {
+    const short = Array.from({ length: 300 }, (_, line) => `+line ${line} "é👍\\\t\u0001"\n`)
+    const long = ["+" + "a".repeat(3_000) + "\n", '"'.repeat(1_000) + "\n", "+tail"]
+    const result = written(write_input({ reviewRoot, input: { files: [{ diff_hunks: [short.join(""), long.join("")] }] } }, opts))
+    const parsed = JSON.parse(result.text)
+    expect(parsed.files[0].hunk_lines).toEqual([
+      ...short,
+      "+" + "a".repeat(1_499), "a".repeat(1_500), "a\n",
+      '"'.repeat(944), '"'.repeat(56) + "\n",
+      "+tail",
+    ])
     expectLineLimit(result.text)
   }))
 
