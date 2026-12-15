@@ -5,7 +5,9 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.12.0 — 2026-12-15
+
+First stable release since 0.10.2. It promotes the 0.11.0 beta line (`@corvus-review-light` and its shared review-state, sync, posting and tool changes, detailed in the 0.11.0-beta entries below; 0.11.0 was never released as stable) and adds dual-pass full review.
 
 ### Added
 
@@ -18,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Full-review GitHub comments omit the internal `[pass:…][unit:…][tier:…]` provenance prefixes, while the local `REVIEW_DOCUMENT` and checkpoints keep them. Plain-pass finding IDs use the short `std` (Standards) and `sec` (Spec/security) unit tokens, for example `logic-standards-plain-std-001`. The new plain/v3 finding-ID shape can change existing `suppressions` id-prefix matches (prefixes like `logic-standards` still match).
 - Checkpoint unit rows reference axis finding IDs rather than duplicating Finding objects; `pass_results` is status-only. Before dispatch, R2 writes `unit_plan` through `write_meta` to the parent-only `<review_root>/<code_head>/unit-plan.yaml`, never the shared detector input. Recovery/rerun units extend the plan before dispatch; undispatched errors retain error rows. The current-head verdict catches dropped tuples, including zero-finding and failed units; failed plan storage records a non-empty `review_context.coverage_gaps` entry so coverage is not full.
 - Document `write_document`/`finalize` return advisory `warnings` from the verdict's document validator without unit-plan or invocation-identity checks, including `invalid-coverage`; warnings never block saving, and finalize returns `sha256`. R3 owns head-verdict computation and one warning/error-triggered repair using finalize digests; failed pre-compute repair still reaches the first head compute, and R4 reuses recorded unchanged-document results. Metadata names a verdict file only after successful compute, and terminal failures use literal operation/diagnostic templates, including unavailable history after a successful compute.
-- ADR-0008 (Accepted) records the dual-pass full-review decision. The README now positions `@corvus-review-light` as fast, low-cost triage that finds fewer defects than full review.
+- ADR-0008 (Proposed) records the dual-pass full-review decision. The README now positions `@corvus-review-light` as fast, low-cost triage that finds fewer defects than full review.
 
 ### Fixed
 

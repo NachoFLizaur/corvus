@@ -46,7 +46,7 @@ describe("full-review documentation matches prompt contracts", () => {
 
   test("public presentation notes distinguish posted prefixes, local provenance and short plain IDs", () => {
     const readmeDetection = read("README.md").split("### Full Review Detection\n")[1]?.split("### When to Use\n")[0] ?? ""
-    const unreleased = read("CHANGELOG.md").split("## Unreleased\n")[1]?.split(/\n## /)[0] ?? ""
+    const unreleased = read("CHANGELOG.md").split(/\n## [^\n]+\n/)[1]?.split(/\n## /)[0] ?? ""
     for (const prose of [readmeDetection, detection, unreleased].map(normalize)) {
       expect(prose).toContain("Full-review GitHub comments omit the internal [pass:…][unit:…][tier:…] provenance prefixes, while the local REVIEW_DOCUMENT and checkpoints keep them")
       expect(prose).toContain("Plain-pass finding IDs use the short std (Standards) and sec (Spec/security) unit tokens, for example logic-standards-plain-std-001")
@@ -61,7 +61,7 @@ describe("full-review documentation matches prompt contracts", () => {
   })
 
   test("document-only persistence warnings trigger the single repair before computing", () => {
-    const unreleased = normalize(read("CHANGELOG.md").split("## Unreleased\n")[1]?.split(/\n## /)[0] ?? "")
+    const unreleased = normalize(read("CHANGELOG.md").split(/\n## [^\n]+\n/)[1]?.split(/\n## /)[0] ?? "")
     expect(unreleased).toContain("Document write_document/finalize return advisory warnings from the verdict's document validator without unit-plan or invocation-identity checks, including invalid-coverage; warnings never block saving, and finalize returns sha256")
     const owner = normalize(read(r3))
     expect(owner).toContain("Document write_document/finalize return advisory warnings from the verdict's document validator without the unit-plan and invocation-identity checks, including invalid-coverage; saving remains non-blocking and finalize returns sha256")
@@ -74,7 +74,7 @@ describe("full-review documentation matches prompt contracts", () => {
 
   test("public checkpoint redesign matches ID rows, status projection and the pre-dispatch plan", () => {
     const readme = normalize(read("README.md")), docs = normalize(reference)
-    const change = normalize(read("CHANGELOG.md").split("## Unreleased\n")[1]?.split(/\n## /)[0] ?? "")
+    const change = normalize(read("CHANGELOG.md").split(/\n## [^\n]+\n/)[1]?.split(/\n## /)[0] ?? "")
     for (const text of [readme, docs, change]) {
       expect(text).toMatch(/Checkpoint unit rows reference (?:axis )?finding IDs.*rather than duplicating Finding objects/)
       expect(text).toContain("unit_plan")
@@ -94,7 +94,7 @@ describe("full-review documentation matches prompt contracts", () => {
   })
 
   test("head-scoped plans preserve detector input and record errors and storage gaps", () => {
-    for (const prose of [reference, read("README.md"), read("CHANGELOG.md").split("## Unreleased\n")[1]?.split(/\n## /)[0] ?? ""].map(normalize)) {
+    for (const prose of [reference, read("README.md"), read("CHANGELOG.md").split(/\n## [^\n]+\n/)[1]?.split(/\n## /)[0] ?? ""].map(normalize)) {
       expect(prose).toContain("<review_root>/<code_head>/unit-plan.yaml")
       expect(prose).toContain("review_context.coverage_gaps")
       expect(prose).toContain("undispatched")
@@ -258,10 +258,10 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(normalize(detection)).toContain("dual-pass.md adds no skill or agent identity")
   })
 
-  test("Unreleased discloses the shared history fix and qualitative trade-off with ADR-0008 Accepted", () => {
+  test("0.12.0 discloses the shared history fix and qualitative trade-off with ADR-0008 Proposed", () => {
     const changelog = read("CHANGELOG.md")
-    expect(changelog).toMatch(/\n## Unreleased\n/)
-    const entry = changelog.split("## Unreleased\n")[1].split(/\n## /)[0]
+    expect(changelog).toMatch(/\n## 0\.12\.0 — \d{4}-\d{2}-\d{2}\n/)
+    const entry = changelog.split(/\n## [^\n]+\n/)[1].split(/\n## /)[0]
     expect(entry).toContain("same-axis, same-dimension")
     expect(entry).toContain("more dispatches and more findings than the previous two-detector flow")
     expect(entry).toContain("history_source")
@@ -269,6 +269,6 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(entry).toContain("shared bug fix also affects light review's history-only round computation")
     expect(entry).toContain("light's detection prompts are unchanged")
     for (const prose of [entry, detection]) expect(prose).not.toMatch(/\$\d|\d+(?:\.\d+)?\s*(?:%|times|minutes)/i)
-    expect(read("docs/decisions/0008-full-review-dual-pass-detection.md")).toMatch(/^status: accepted$/m)
+    expect(read("docs/decisions/0008-full-review-dual-pass-detection.md")).toMatch(/^status: proposed$/m)
   })
 })

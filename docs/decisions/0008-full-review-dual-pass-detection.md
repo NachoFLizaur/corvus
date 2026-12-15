@@ -1,7 +1,7 @@
 ---
 id: ADR-0008
-status: accepted
-date: 2026-12-15
+status: proposed
+date: 2026-12-14
 scope:
   - src/review-verdict.ts
   - src/review-document-shape.ts
