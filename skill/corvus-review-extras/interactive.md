@@ -21,12 +21,12 @@ Emit an intermediate edit decision with the non-empty edit list, then run R3's f
 Use supplied scope or offer question(); without a selection retain the existing review, note that no rerun occurred, and return to the preview without a replacement dispatch. Retain dimension names as the wire vocabulary:
 | Option | rerun_scope | Work via R2 |
 |--------|-------------|-------------|
-| Full Review | architecture, correctness, conventions, security | Both children, subject to configured eligibility |
+| Full Review | architecture, correctness, conventions, security | Both pass styles across all eligible units |
 | Architecture Dimension | architecture | Standards child plus eligible Spec work |
 | Correctness Dimension | correctness | Standards child plus eligible Spec work |
 | Conventions Dimension | conventions | Standards child plus eligible Spec work |
 | Security Child | security | Specialist only: independent security plus eligible Spec security |
 
-Emit decision rerun with the selected non-empty list, empty edits, and a reason. Retain untouched dimensions byte-for-byte in BOTH source_findings.axis_results maps and pass_results; replace only selected dimensions using R2's mapping. Retain untouched IDs and edit overlays; retire overlays tied to replaced findings with an audit note, and preserve independent manual additions. Done when replacement has complete axis/projection evidence and no unrelated result was lost.
+Emit decision rerun with the selected non-empty list, empty edits, and a reason. Retain untouched dimensions byte-for-byte in BOTH source_findings.axis_results maps and status-only pass_results; replace only selected dimensions using R2's mapping, preserving untouched unit_plan tuples and ID-reference unit rows. Retain untouched IDs and edit overlays; retire overlays tied to replaced findings with an audit note, and preserve independent manual additions. Done when replacement has complete axis/status evidence and no unrelated result was lost.
 
 Recompute totals from full axis_results, then run R3 and R4 again, recomputing synthesis, coverage warnings, action, persistence, and action caps. Retry while progress is made; retain user-selected rerun scope and disclose stalled results rather than removing the option by count. Done when available rerun output and limits reach a fresh preview.

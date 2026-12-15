@@ -7,6 +7,9 @@ import yaml from "js-yaml"
 import { measure, type CandidateRequest, type ReviewPayloadFs } from "./review-payload"
 import { isReviewCallerAllowed, REVIEW_CALLERS } from "./review-callers"
 import { hostRelativePath, isLightClassPath, LIGHT_REVIEW_DIRECTORY, reviewNamespaceOf } from "./review-storage-class"
+import { fullReviewPresentation } from "./review-presentation"
+import { isUnitPlan, reviewCheckpointShapeWarnings, type ReviewDocumentShapeWarning } from "./review-document-shape"
+export { localReviewNamespace } from "./review-document-shape"
 
 export type ReviewPersistFs = Omit<ReviewPayloadFs, "writeFileSync"> & {
   writeFileSync(path: string, data: Uint8Array, options: { flag: "wx"; mode: number }): void
@@ -47,6 +50,7 @@ export type PersistRejection = {
 }
 export type WriteResult = PersistRejection | {
   ok: true; path: string; sha256: string; lines: number; bytes: number
+  warnings?: ReviewDocumentShapeWarning[]
 }
 export type ReadDocumentResult = PersistRejection | {
   ok: true; sections: DocumentSection[]; frontmatterYaml: string | null; sha256: string; lines: number
@@ -71,7 +75,7 @@ const KEYS: Record<Operation, readonly string[]> = {
   write_facts: ["reviewRoot", "facts"],
   read_facts: ["reviewRoot"],
 }
-const META_NAMES = new Set(["meta.yaml", "decision.yaml", "completion.yaml", "authorization.yaml", "review-action.yaml"])
+const META_NAMES = new Set(["meta.yaml", "decision.yaml", "completion.yaml", "authorization.yaml", "review-action.yaml", "unit-plan.yaml"])
 const STAGING_KEYS: Record<StagingOperation, readonly string[]> = {
   begin: ["reviewRoot", "headSha", "target", "expected_sections", "frontmatterYaml", "commit_id", "event"],
   append: ["reviewRoot", "staging_id", "index", "part", "parts", "heading", "body", "key", "value", "chunk", "path", "comment", "field", "text", "anchor"],
@@ -88,18 +92,6 @@ const missing = (error: unknown): boolean => isRecord(error) && error.code === "
 const inside = (root: string, path: string): boolean => {
   const suffix = relative(root, path)
   return suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix)
-}
-
-/**
- * Repo spelling and the branch (or detached head SHA) are read before path I/O.
- * Invalid repo/empty branch inputs reject; every non-slug character becomes one
- * hyphen, leaving a single local namespace component. No override disables this
- * derivation; resolveReviewDirectory still enforces filesystem containment.
- */
-export function localReviewNamespace(repo: string, branch: string): string {
-  if (typeof repo !== "string" || !/^[A-Za-z0-9._-]{1,100}$/.test(repo) || /[\r\n]/.test(repo)
-    || repo === "." || repo === ".." || typeof branch !== "string" || branch.length === 0) throw new Error("invalid-review-identity")
-  return `local__${repo}__${branch.replace(/[^A-Za-z0-9._-]/g, "-")}`
 }
 
 class PersistFailure extends Error {
@@ -578,6 +570,7 @@ function execute(op: Operation, input: unknown, opts: PersistOptions, metaNames:
         file = "review-input.json"
         break
       case "write_meta":
+        if (args.name === "unit-plan.yaml" && (!isRecord(args.meta) || Object.keys(args.meta).length !== 1 || !isUnitPlan(args.meta.unit_plan))) fail("invalid-field")
         if (!isRecord(args.meta)) fail("invalid-arguments")
         if (Object.hasOwn(args, "name") && (typeof args.name !== "string" || !metaNames.has(args.name))) fail("unknown-record")
         text = formatYaml(yaml.dump(args.meta, { indent: 2, sortKeys: true, noRefs: true, lineWidth: 1_800 }))
@@ -595,7 +588,9 @@ function execute(op: Operation, input: unknown, opts: PersistOptions, metaNames:
       }
     }
     if (Buffer.from(text, "utf8").toString("utf8") !== text) fail("encoding-error")
-    return persist(targetPath(args.reviewRoot, file, opts, true), text, fs)
+    const warnings = op === "write_document" ? reviewCheckpointShapeWarnings(parseDocument(text), { reviewRoot: args.reviewRoot, code_head: args.headSha as string }) : []
+    const result = persist(targetPath(args.reviewRoot, file, opts, true), text, fs)
+    return result.ok && warnings.length ? { ...result, warnings } : result
   } catch (error) {
     return error instanceof PersistFailure ? error.result : { ok: false, reason: "invalid-arguments" }
   }
@@ -655,12 +650,13 @@ const valueType = (value: JsonValue): string => Array.isArray(value) ? "array" :
 
 /**
  * The shared candidate schema is read before either writer mutates its final
- * target. Both paths use measure's canonical bytes and reject schema failures;
+ * target. Full roots project local provenance before measure on both paths;
+ * light roots bypass projection. Both use canonical bytes and reject schema failures;
  * size violations deliberately remain input to freeze, not persistence failures.
  * No option disables schema validation or routes candidates through input formatting.
  */
 function assembleCandidate(candidate: unknown, reviewRoot: string, opts: PersistOptions): string {
-  const measured = measure(candidate)
+  const measured = measure(lightReviewRoot(reviewRoot, opts) ? candidate : fullReviewPresentation(candidate))
   if ("reason" in measured) fail(measured.reason)
   rejectLightApproval((candidate as CandidateRequest).event, reviewRoot, opts)
   return measured.canonical
@@ -671,9 +667,16 @@ function assembleCandidate(candidate: unknown, reviewRoot: string, opts: Persist
  * full-class APPROVE stays valid. Caller/config cannot disable this path guard. */
 function rejectLightApproval(event: unknown, reviewRoot: string, opts: PersistOptions): void {
   if (event !== "APPROVE") return
+  if (lightReviewRoot(reviewRoot, opts)) fail("artifact-event-not-allowed")
+}
+
+/** Host coordinates select the storage class before candidate measurement or
+ * mutation, sharing the approval guard's oracle. Classification errors propagate
+ * as persistence failures; caller/config cannot opt light into full presentation. */
+function lightReviewRoot(reviewRoot: string, opts: PersistOptions): boolean {
   const { configured, conventional, root, absolute } = reviewLocation(reviewRoot, opts.reviewStateRoot, opts.fs ?? nodeFs)
   const hostRel = hostRelativePath(conventional ? dirname(configured) : configured, absolute, conventional ? dirname(root) : root)
-  if (hostRel !== null && isLightClassPath(hostRel)) fail("artifact-event-not-allowed")
+  return hostRel !== null && isLightClassPath(hostRel)
 }
 
 function candidateHeader(value: Record<string, unknown>): boolean {
@@ -1060,6 +1063,7 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
       ...(manifest.frontmatterYaml !== undefined ? { frontmatterYaml: manifest.frontmatterYaml } : {}) })
       : assembleInput(Object.fromEntries(expected.map((key, index) => [key, assembled[index]])) as JsonValue)
     if (Buffer.from(text, "utf8").toString("utf8") !== text) fail("encoding-error")
+    const warnings = document ? reviewCheckpointShapeWarnings(parseDocument(text), { reviewRoot: args.reviewRoot, code_head: manifest.headSha! }) : []
     const path = targetPath(args.reviewRoot, candidate ? "candidate.json" : document ? `${manifest.headSha}/REVIEW_DOCUMENT.md` : "review-input.json", opts, true)
     const completed = resolve(dirname(directory), `.completed-${randomUUID()}`)
     fs.renameSync(directory, completed)
@@ -1071,7 +1075,7 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
     let cleanup_pending = false
     try { fs.rmSync(completed, { recursive: true, force: true }) } catch { cleanup_pending = true }
     if (candidate) return { ...result, ...(cleanup_pending ? { cleanup_pending } : {}) }
-    return { ...result, ...(document ? { sections: expected.length } : { keys: expected as string[] }), parts: manifest.received.length,
+    return { ...result, ...(warnings.length ? { warnings } : {}), ...(document ? { sections: expected.length } : { keys: expected as string[] }), parts: manifest.received.length,
       staged_bytes: manifest.received.reduce((total, item) => total + item.bytes, 0), ...(cleanup_pending ? { cleanup_pending } : {}) }
   } catch (error) {
     if (error instanceof PersistFailure) return error.result.reason === "not-found" ? { ok: false, reason: "unknown-staging" } : error.result

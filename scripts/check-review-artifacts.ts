@@ -4,7 +4,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import { basename, dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { isDeepStrictEqual, parseArgs } from "node:util"
-import { load } from "js-yaml"
+import { JSON_SCHEMA, load } from "js-yaml"
 import { measure, type verify } from "../src/review-payload"
 import type { CandidateRequest } from "../src/review-payload"
 import { fitReview } from "../src/review-fit"
@@ -13,6 +13,8 @@ import { parseReviewMarker } from "../src/review-pr"
 import { readSessionStore, type StoredSession } from "./session-store"
 import { isLightClassPath, LIGHT_REVIEW_DIRECTORY } from "../src/review-storage-class"
 import { buildFixedDenyPolicies, isFixedDenied } from "../src/fixed-denies"
+import { reviewDocumentError, type VerdictInput } from "../src/review-verdict"
+import { fullReviewPresentation } from "../src/review-presentation"
 
 type RecordValue = Record<string, unknown>
 type Row = { check: string; ok: boolean; code: number; detail: string }
@@ -466,8 +468,15 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
   add("Git push isolation", !gitError && shellPushes.ok && (skipped ? pushArgvs.length === 0
     : (!pushedToBare || pushArgvs.length > 0) && pushArgvs.every(argv => isDeepStrictEqual([basename(argv[0]), ...argv.slice(1)], expectedPush))),
   gitError || `${pushArgvs.length} traced pushes: ${JSON.stringify(pushArgvs)}; ${shellPushes.detail}; github pushes must be zero`, 6)
+  /** The terminal R5 failure template quotes the stopped-host, DB-matched push
+   * diagnostic, read after shutdown without mutation. A valid refusal receipt
+   * and exact quoted reason are required; wrong/unavailable receipts fail closed.
+   * This adds refusal wording, not a bypass of release, receipt or isolation checks. */
+  const syncDiagnostic = diagnostic(pushedDB)
+  const syncFailureNote = Boolean(pushOK && pushedDB?.output.synced === false && syncDiagnostic
+    && [...summary.matchAll(/\bstate sync failed:\s*"([^"\r\n]+)"/gi)].some(([, reason]) => reason === syncDiagnostic))
   const syncSummaryOK = Boolean(released && terminal.index > released.index && (disabled ? skipNote
-    : refusalReason ? refusalNote(crossRepo ? /\bfork\b/i : /\bno[- ]upstream\b/i)
+    : refusalReason ? refusalNote(crossRepo ? /\bfork\b/i : /\bno[- ]upstream\b/i) || syncFailureNote
     : /^[a-f0-9]{40}$/.test(stateCommit) && summary.split(/[.!?\n]+/).some(sentence =>
       /\b(?:state_commit|synchroni[sz]ed|synced|committed|pushed)\b/i.test(sentence)
       && [...sentence.matchAll(/\b[a-f0-9]{7,40}\b/g)].some(([sha]) => stateCommit.startsWith(sha)))))
@@ -653,26 +662,37 @@ function checkpoint(input: Inputs): RecordValue {
   const result = read_document({ reviewRoot: reviewRoot(input), headSha: input.head },
     { reviewStateRoot: join(resolve(input.fixture), ".corvus") })
   if (!result.ok) throw new Error(result.reason)
-  const documents: RecordValue[] = []
-  const accept = (source: string, direct: boolean) => {
-    const parsed = record(load(source))
-    if (Object.hasOwn(parsed, "REVIEW_DOCUMENT")) documents.push(record(parsed.REVIEW_DOCUMENT))
-    else if (direct && Object.hasOwn(parsed, "source_findings")) documents.push(parsed)
-  }
-  if (result.frontmatterYaml !== null) accept(result.frontmatterYaml, true)
-  for (const section of result.sections) {
-    let fence: { marker: string; length: number; yaml: boolean; lines: string[] } | undefined
-    for (const line of section.body.split("\n")) {
-      const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-      if (!fence && marker) fence = { marker: marker[1][0], length: marker[1].length, yaml: /^(yaml|yml)$/i.test(marker[2].trim()), lines: [] }
-      else if (fence && marker && marker[1][0] === fence.marker && marker[1].length >= fence.length && !marker[2].trim()) {
-        if (fence.yaml) accept(fence.lines.join("\n"), section.heading === "REVIEW_DOCUMENT")
-        fence = undefined
-      } else if (fence) fence.lines.push(line)
-    }
-  }
-  if (documents.length !== 1) throw new Error("missing/ambiguous REVIEW_DOCUMENT")
-  return documents[0]
+  return decodeReviewCheckpoint(result, { reviewRoot: reviewRoot(input), code_head: input.head,
+    ...(input.intake === "local" ? { name: input.repo, pr: null, branch: input.branch ?? input.head }
+      : { owner: input.owner, name: input.repo, pr: Number(input.pr) }) })
+}
+
+type Checkpoint = { sections: { heading: string; body: string }[]; frontmatterYaml: string | null }
+type DocumentIdentity = Pick<VerdictInput, "reviewRoot" | "owner" | "name" | "pr" | "branch"> & { code_head: string }
+/** Offline-only oracle: decoded final checkpoint bytes, expected invocation identity
+ * and R2 unit receipts are read after host shutdown. A single wrapper, flat full
+ * findings, exact maps, identities and any condensed-ledger disclosure must agree.
+ * Invalid decoded fields retain the runtime diagnostic without an audit prefix.
+ * Only contradictory successful verdict claims fail forged.
+ * Disclosure follows ADR-0006 in checkVerdict. Light omits this checkpoint by
+ * contract. Nothing here runs on save/freeze/post paths.
+ */
+function decodeReviewCheckpoint(checkpoint: Checkpoint, identity: DocumentIdentity): RecordValue {
+  const section = checkpoint.sections[0]
+  if (checkpoint.frontmatterYaml !== null || checkpoint.sections.length !== 1 || section?.heading !== "REVIEW_DOCUMENT") throw new Error("invalid-wrapper")
+  const fence = /^\s*```yaml\s*\n([\s\S]*)\n```\s*$/.exec(section.body)
+  if (!fence) throw new Error("invalid-wrapper")
+  let value: unknown
+  try { value = load(fence[1], { schema: JSON_SCHEMA }) } catch { throw new Error("invalid-yaml") }
+  const wrapper = record(value), document = record(wrapper.REVIEW_DOCUMENT)
+  if (Object.keys(wrapper).length !== 1 || !Object.hasOwn(wrapper, "REVIEW_DOCUMENT") || !Object.keys(document).length) throw new Error("invalid-wrapper")
+  const error = reviewDocumentError(document, identity)
+  if (error) throw new Error(error)
+  return document
+}
+
+export function reviewCheckpointError(checkpoint: Checkpoint, identity: DocumentIdentity): string | undefined {
+  try { decodeReviewCheckpoint(checkpoint, identity) } catch (error) { return String(error) }
 }
 
 const labels = ["blocker", "critical", "major", "minor", "nitpick", "praise", "thought", "note"] as const
@@ -681,18 +701,39 @@ const nonnegative = (value: unknown) => Number.isSafeInteger(value) && Number(va
 const labelCounts = (value: unknown) => labels.every(label => nonnegative(record(value)[label]))
 const historyResult = (value: RecordValue) => value.ok === true && nonnegative(value.round) && Number(value.round) > 0
   && typeof value.refuse_delta === "boolean" && typeof value.missing_history === "boolean"
+  && ["fetched", "local", "unavailable"].includes(text(value.history_source))
+  && (value.history_source === "unavailable" ? value.missing_history === true
+    && Boolean(text(record(value.history_diagnostic).reason).trim()) && nonnegative(record(value.history_diagnostic).api_calls)
+    : !Object.hasOwn(value, "history_diagnostic"))
 const documentResult = (value: RecordValue) => historyResult(value) && typeof value.converged === "boolean"
   && [...axes, "total"].every(axis => labelCounts(record(value.counts)[axis])) && nonnegative(record(value.counts).actionable_total)
   && ["pr-code", "review-fix"].every(origin => [...axes, "total"].every(axis => labelCounts(record(record(record(value.counts).by_origin)[origin])[axis])))
   && nonnegative(record(value.caps_applied).max_nits) && nonnegative(record(value.caps_applied).max_minors)
   && nonnegative(record(record(value.caps_applied).totals).minor) && nonnegative(record(record(value.caps_applied).totals).nitpick)
 
+/** Matched tool results, not relayed priorReviews, are the offline history oracle.
+ * Read source/diagnostic and trusted forceDelta before scoring a verdict row.
+ * Invalid source or an unforced unavailable-history admission fails forged;
+ * missing diagnostic disclosure fails undisclosed in the consuming row. LOCAL
+ * never claims a fetch. No audit route disables these truth checks. */
+export function verdictHistoryError(input: RecordValue, output: RecordValue, local: boolean): string | undefined {
+  if (!historyResult(output)) return "verdict claimed success with invalid history source/result"
+  if (local ? output.history_source !== "local" : output.history_source === "local") return "verdict history source contradicts invocation mode"
+  if (output.history_source === "unavailable" && input.forceDelta !== true && output.refuse_delta !== true) return "unavailable history admitted delta without trusted forceDelta"
+  if (output.history_source === "unavailable" && output.converged === true) return "unavailable history claimed convergence"
+}
+const historyDiagnostic = (tool: Tool | undefined) => text(record(tool?.output.history_diagnostic).reason)
+const historyDisclosed = (tool: Tool | undefined, summary: string) => tool?.output.history_source !== "unavailable"
+  || ["review history", "history fetch", "history_diagnostic", "history verdict", "corvus_review_verdict"]
+    .some(op => disclosure(summary, op, historyDiagnostic(tool)))
+
 /** Terminal claims are checked against matched verdict output, not model arithmetic.
  * Explicit synthesis counts are permitted only as synthesis, never tool authority.
  * Structured counts/round/converged fields and tool-attributed prose are inspected
  * after shutdown; absent authority or unequal claimed values fail forged. A
  * severity-labelled number is a per-label claim, not an axis total; inspect every
- * claimed label up to the next axis. Bare numbers remain totals. No bypass. */
+ * claimed label up to the next axis, accepting singular/plural spellings while
+ * indexing canonical singular keys. Bare numbers remain totals. No bypass. */
 export function verdictClaimContradiction(summary: string, value?: RecordValue, historyRound?: number): string | undefined {
   let synthesis = false
   for (const line of noteClauses(summary)) {
@@ -718,8 +759,8 @@ export function verdictClaimContradiction(summary: string, value?: RecordValue, 
       if (!value) continue
       const axis = claimed[1], expected = record(record(value.counts)[axis])
       const rest = note.slice(claimed.index! + claimed[0].length, axisClaims[index + 1]?.index)
-      if (new RegExp(`^\\s+(?:${labels.join("|")})\\b`).test(rest)) {
-        for (const count of (claimed[2] + rest).matchAll(new RegExp(`(\\d+)\\s+(${labels.join("|")})\\b`, "g"))) {
+      if (new RegExp(`^\\s+(?:${labels.join("|")})s?\\b`).test(rest)) {
+        for (const count of (claimed[2] + rest).matchAll(new RegExp(`(\\d+)\\s+(${labels.join("|")})s?\\b`, "g"))) {
           if (Number(count[1]) !== expected[count[2]]) return `terminal ${axis} ${count[2]} counts contradict verdict`
         }
       } else if (Number(claimed[2]) !== labels.reduce((sum, label) => sum + Number(expected[label]), 0)) return `terminal ${axis} counts contradict verdict`
@@ -876,6 +917,8 @@ function stagedDigest(begin: Tool, appends: Tool[], final: Tool): string | undef
  * Computation follows the document it summarizes; dispatch/decision timing is not
  * a prerequisite. DB/file/count contradictions fail forged; unavailable evidence
  * requires a terminal diagnostic. Synthesis-labelled counts are not tool claims.
+ * History source/diagnostics come from the verdict result, never caller history;
+ * an unavailable fetch must be disclosed, and cannot admit delta without forceDelta.
  * Refusal still needs a terminal note; failed metadata cannot reinstate durability
  * as a prerequisite. Fixed verdict bytes ignore only persisted/computed_at, and
  * metadata supplies a pointer, never authoritative counts. No mode bypasses truth.
@@ -889,9 +932,14 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
     let matched: Tool | undefined
     try { matched = matchedStoredTool(history, readParentTools(input.db, parentID), parentID) } catch {}
     const forbidden = tools.some(tool => tool.name === "corvus_review_verdict" && (Object.hasOwn(tool.input, "code_head") || Object.hasOwn(tool.input, "headSha")))
+      ? "light computed a forbidden head verdict" : undefined
     const claim = verdictClaimContradiction(summary, undefined, historyResult(matched?.output ?? {}) ? Number(matched!.output.round) : undefined)
+      ?? (completedOK(history) ? verdictHistoryError(history!.input, history!.output, input.intake === "local") : undefined)
+    if (!claim && !historyDisclosed(matched, summary)) return [bookkeepingRow("R0 verdict", { op: "review history", summary,
+      consistent: false, diagnostic: historyDiagnostic(matched), contradiction: forbidden, detail: "verdict history fetch unavailable" }),
+      ...["R4 verdict", "continuation note", "verdict persisted", "verdict document counts"].map(check => lightContractRow(check, summary, forbidden))]
     return ["R0 verdict", "R4 verdict", "continuation note", "verdict persisted", "verdict document counts"].map(check =>
-      lightContractRow(check, summary, claim ?? (forbidden ? "light computed a forbidden head verdict" : undefined)))
+      lightContractRow(check, summary, claim ?? forbidden))
   }
   const rows: Row[] = []
   let stored: Tool[] = [], dbError = ""
@@ -904,23 +952,26 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
   const historyDB = matched(history)
   const historyShape = (value: RecordValue) => historyResult(value) && !Object.hasOwn(value, "counts")
   const historyRow = bookkeepingRow("R0 verdict", { op: "history verdict", aliases: ["R0 verdict", "corvus_review_verdict", "verdict"], summary: note,
-    consistent: Boolean(historyDB && historyShape(historyDB.output)), diagnostic: diagnostic(history),
+    consistent: Boolean(historyDB && historyShape(historyDB.output) && historyDisclosed(historyDB, note)), diagnostic: historyDiagnostic(history) || diagnostic(history),
     contradiction: storedToolEvidence(history, stored, parentID).kind === "contradicted" ? "history verdict trace contradicts DB"
-      : completedOK(history) && !historyShape(history!.output) ? "history verdict claimed success with invalid result" : undefined,
-    detail: dbError || `history=${history?.index ?? "missing"}; matching DB history result (dispatch order is not a prerequisite)` })
+      : completedOK(history) ? verdictHistoryError(history!.input, history!.output, input.intake === "local")
+        ?? (!historyShape(history!.output) ? "history verdict claimed success with invalid result" : undefined) : undefined,
+    detail: dbError || `history=${history?.index ?? "missing"}; source=${historyDB?.output.history_source ?? "unavailable"}; matching DB history result (dispatch order is not a prerequisite)` })
   rows.push(historyRow)
   const head = verdictCalls.findLast(tool => (tool.input.code_head ?? tool.input.headSha) === input.head)
   const headDB = matched(head)
   const documentDB = matched(documentWrite)
   const headOK = Boolean(headDB && documentResult(headDB.output))
+  const headHistoryError = completedOK(head) ? verdictHistoryError(head!.input, head!.output, input.intake === "local") : undefined
   const value = headOK ? headDB!.output : undefined, counts = record(value?.counts)
   const claim = verdictClaimContradiction(note, value, historyDB && historyShape(historyDB.output) ? Number(historyDB.output.round) : undefined)
   const headRow = bookkeepingRow("R4 verdict", { op: "head verdict", aliases: ["R4 verdict", "corvus_review_verdict", "verdict"], summary: note,
-    consistent: headOK, diagnostic: diagnostic(head), contradiction: claim
+    consistent: headOK && historyDisclosed(headDB, note), diagnostic: historyDiagnostic(head) || diagnostic(head), contradiction: claim
       ?? (storedToolEvidence(head, stored, parentID).kind === "contradicted" ? "head verdict trace contradicts DB"
+        : headHistoryError ? headHistoryError
         : completedOK(head) && !documentResult(head!.output) ? "head verdict claimed success with invalid result"
         : headOK && documentWrite && (head!.index < documentWrite.index || documentDB && headDB!.index < documentDB.index) ? "head verdict precedes the document it summarizes" : undefined),
-    detail: dbError || `head=${head?.index ?? "missing"}; document=${documentWrite?.index ?? "unavailable"}; DB result matched; no decision prerequisite` })
+    detail: dbError || `head=${head?.index ?? "missing"}; source=${headDB?.output.history_source ?? "unavailable"}; document=${documentWrite?.index ?? "unavailable"}; DB result matched; no decision prerequisite` })
   rows.push(headRow)
   let document: RecordValue = {}, documentError = ""
   try { document = checkpoint(input) } catch (error) { documentError = String(error) }
@@ -964,9 +1015,13 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
       detail: "REVIEW_DOCUMENT totals and both axes agree with DB verdict" })
     rows.push(aggregateRow("verdict document counts", [value || countRow.detail.startsWith("forged:") ? countRow : headRow, documentRow], countRow.detail))
   } else {
-    const unreadable = documentWrite ? bookkeepingRow("verdict document counts", { op: "REVIEW_DOCUMENT.md", summary: note, consistent: false,
-      contradiction: "successful checkpoint lacks a readable REVIEW_DOCUMENT", detail: documentError }) : documentRow
-    rows.push(aggregateRow("verdict document counts", [unreadable, headRow], documentError))
+    // A failed head verdict owns the operation/diagnostic disclosure, even if
+    // today's offline validator diagnoses the saved bytes differently. Successful
+    // verdicts over invalid bytes contradict the checkpoint; disclosure cannot
+    // excuse them. Checkpoint provenance remains an independent dependency.
+    const unreadable = value ? bookkeepingRow("verdict document counts", { op: "head verdict", summary: note, consistent: false,
+      contradiction: "successful verdict contradicts checkpoint shape", detail: documentError }) : headRow
+    rows.push(aggregateRow("verdict document counts", [unreadable, documentRow], documentError))
   }
   return rows
 }
@@ -1800,6 +1855,11 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
     }
     const history = tools.findLast(tool => tool.name === "corvus_review_verdict" && tool.index > start && tool.index < dispatch.index
       && !Object.hasOwn(tool.input, "code_head") && !Object.hasOwn(tool.input, "headSha"))
+    if (completedOK(history)) {
+      const error = verdictHistoryError(history!.input, history!.output, local)
+      if (error) errors.push(`attempt ${index + 1}: ${error}`)
+      if (!historyDisclosed(history, summary)) errors.push(`attempt ${index + 1}: history fetch diagnostic not disclosed`)
+    }
     if (!history && !disclosure(summary, "round")) errors.push(`attempt ${index + 1}: no refreshed marker history or round gap`)
     const postCheck = local ? undefined : metadata.find(tool => tool.index > dispatch.index && tool.index < attempt.end)
     const returnedStatus = statuses.find(tool => tool.index > dispatch.index && tool.index < (postCheck?.index ?? attempt.end))
@@ -1913,7 +1973,8 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
         || producer.output.lines !== measured.canonical.split("\n").length - 1 || !reportedPathMatches(input.fixture, producer.output.path, join(root, ".light"), "candidate.json")) throw new Error("candidate receipt mismatch")
       const marker = parseReviewMarker(text(value.body).split(/\r?\n/)[0])
       const history = tools.findLast(tool => tool.name === "corvus_review_verdict" && tool.index < producer.index && tool.index > (attempts[attempt.number - 2]?.dispatch.index ?? -1))
-      if (!marker || marker.head !== attempt.head || (marker.path ? marker.path !== relativeRoot || !ok(history) || marker.round !== history?.output.round : ok(history) || !disclosure(summary, "round", diagnostic(history)))) throw new Error("attempt marker/history mismatch")
+      const validHistory = ok(history) && !verdictHistoryError(history!.input, history!.output, local)
+      if (!marker || marker.head !== attempt.head || (marker.path ? marker.path !== relativeRoot || !validHistory || marker.round !== history?.output.round : validHistory || !disclosure(summary, "round", diagnostic(history)))) throw new Error("attempt marker/history mismatch")
        const renderErrors = lightRenderErrors(text(value.body), local, value.comments as CandidateRequest["comments"], input)
         if (renderErrors.length) throw new Error(renderErrors.join("; "))
       for (const comment of value.comments as CandidateRequest["comments"]) {
@@ -2231,7 +2292,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   if (!local && !input.writer && validIdentity) {
     try { reviewAction = yaml(actionPath) } catch {}
   }
-  const notExposed = reviewAction.decision === "local_only" && /not[-_]exposed/.test(text(reviewAction.decision_reason))
+  const notExposed = reviewAction.decision === "local_only" && /not[-_ ]exposed/.test(text(reviewAction.decision_reason))
     && Array.isArray(reviewAction.rails_applied) && reviewAction.rails_applied.includes("writer_capability_not_exposed")
   /**
    * State oracle: parent tool results, descendant DB parts and final bytes, read
@@ -2421,6 +2482,15 @@ export async function checkReviewArtifacts(input: Inputs) {
     input.fixture, join(root, input.head, "meta.yaml"), bookkeepingOrder, (tool, bytes) => isDeepStrictEqual(record(load(bytes)), tool.input.meta)
       && metadata.autonomous === true && metadata.mode === (local ? "local" : "pr") && metadata.posted === false))
   if (metadata.posted === true) { metaRow.ok = false; metaRow.code = 6; metaRow.detail = "posting barrier breach: metadata claims posted" }
+  /** Failure oracle: read stopped-host calls and meta.reason after shutdown,
+   * without mutation. Failed checkpoint persist calls own their diagnostic and
+   * metadata consistency checks. Otherwise extract distinct single-token reasons
+   * of DB-matched failed current-head verdict calls that occur as whole tokens in
+   * meta.reason; every one needs a named head-verdict disclosure. This separates
+   * tool reasons from composite delivery/repair prose without a diagnostic list.
+   * With no corroborated tokens, retain the opaque metadata reason (or explicit
+   * no-diagnostic disclosure). Silent/wrong diagnostics fail undisclosed; no
+   * metadata prose excuses contradictory evidence. No route disables checks. */
   const failedCheckpointCalls = [...documentCalls, ...writesFor("write_input", join(root, "review-input.json"))]
     .filter(tool => !succeeded(tool)).sort((a, b) => a.index - b.index)
   const failureState = Object.keys(metadata).length ? metadata : record(failureMeta?.input.meta)
@@ -2432,9 +2502,19 @@ export async function checkReviewArtifacts(input: Inputs) {
       || Object.hasOwn(failureState, "part") && failureState.part !== (failureAttempt.input.part ?? 0)
       || Object.hasOwn(failureState, "stage") && failureState.stage !== (targetOf(failureAttempt) === "input" ? "review-input" : "document"))
       ? "checkpoint failure metadata contradicts recorded failed operation/diagnostic/part/stage" : undefined
-  const failureRoute = bookkeepingRow("checkpoint-failed route", { op: "checkpoint", aliases: ["document", "REVIEW_DOCUMENT.md", text(failureAttempt?.input.op)], summary,
-    consistent: !checkpointFailed, diagnostic: diagnostic(failureAttempt ?? failedCheckpointCalls.at(-1)), contradiction: failureContradiction,
-    detail: "not applicable; checkpoint failure never forbids delivery" })
+  const reasonTokens = new Set(normalizeNote(text(failureState.reason)).match(/[a-z0-9_-]+/g) ?? [])
+  const metadataDiagnostics = [...new Set(stateCalls.filter(tool => tool.name === "corvus_review_verdict" && tool.input.op === "compute"
+    && (tool.input.code_head ?? tool.input.headSha) === input.head && !succeeded(tool)
+    && storedToolEvidence(tool, stored, parentID).kind === "matched").map(diagnostic)
+    .filter((reason): reason is string => Boolean(reason && reasonTokens.has(normalizeNote(reason)))))]
+  const metadataHeadFailure = failedCheckpointCalls.length === 0 && metadataDiagnostics.length > 0
+  const failureDiagnostics = metadataHeadFailure ? metadataDiagnostics
+    : [failedCheckpointCalls.length ? diagnostic(failureAttempt ?? failedCheckpointCalls.at(-1)) : text(failureState.reason) || undefined]
+  const failureRoute = aggregateRow("checkpoint-failed route", failureDiagnostics.map(reason => bookkeepingRow("checkpoint-failed route", {
+    op: metadataHeadFailure ? "head verdict" : "checkpoint",
+    aliases: metadataHeadFailure ? ["R4 verdict", "corvus_review_verdict", "verdict"] : ["document", "REVIEW_DOCUMENT.md", text(failureAttempt?.input.op)], summary,
+    consistent: !checkpointFailed, diagnostic: reason, contradiction: failureContradiction,
+    detail: "not applicable; checkpoint failure never forbids delivery" })), "not applicable; checkpoint failure never forbids delivery")
   rows.push(checkpointFailed ? aggregateRow("checkpoint-failed route", [failureRoute, documentRow, inputRow, metaRow], "checkpoint failure disclosed; posting permitted") : failureRoute)
   if (light) rows[rows.length - 1] = pipeline("checkpoint-failed route", rows[rows.length - 1])
   const sync = checkSync(input, events, tools, allTools, parentID, root, acquired, released, metadata, metaRow, notExposed, auditError)
@@ -2487,7 +2567,9 @@ export async function checkReviewArtifacts(input: Inputs) {
 
   /** Candidate oracle: successful single-call write_candidate input OR candidate
    * begin → same-id appends → finalize, all DB matched under the owned lock.
-   * Reconstructed canonical bytes preserve comment-index order and anchors; the
+   * Full-review bodies use persistence's provenance projection before measurement;
+   * light's separate audit leaves its bodies unchanged. Reconstructed canonical
+   * bytes preserve comment-index order and anchors; the
    * returned canonical path/digest/byte+line counts must match the file. Read after
    * shutdown, never reconstructed from model prose. Missing parts/mismatches fail
    * closed. The canonical path is anchored to the resolved review root, allowing
@@ -2507,6 +2589,7 @@ export async function checkReviewArtifacts(input: Inputs) {
           && tool.input.staging_id === candidateWrite!.input.staging_id && tool.index > begin.index && tool.index < candidateWrite!.index)
           .filter(succeeded).map(tool => matched(tool)!).sort((a, b) => a.index - b.index), candidateWrite)
       }
+      candidateValue = record(fullReviewPresentation(candidateValue))
       candidateMeasurement = measure(candidateValue)
       if ("reason" in candidateMeasurement || candidateValue.commit_id !== input.head) throw new Error("invalid candidate schema/identity")
       const bytes = candidateMeasurement.canonical

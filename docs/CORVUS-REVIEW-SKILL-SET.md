@@ -61,6 +61,38 @@ The sections below describe the full pipeline unless a light caller subset is ex
 | R4 — Posting Decision | Stage candidate → measure → freeze → `preview` → authorization bound to `POST_ARTIFACT`; emit `REVIEW_ACTION` | [corvus-review-r4](../skill/corvus-review-r4/SKILL.md) |
 | R5 — Completion | Context + document + action + authorized artifact descriptor → posted review or local-only result | [corvus-review-r5](../skill/corvus-review-r5/SKILL.md) |
 
+## Default Dual-Pass Detection
+
+Both full-review entry points default to an independent plain pass plus module/contract (v3) units, in PR and LOCAL. [R1](../skill/corvus-review-r1/SKILL.md) produces one revision-bound evidence snapshot. [R2](../skill/corvus-review-r2/SKILL.md#pass-specific-evidence-views) launches the plain Standards/Spec-security pair and all v3 units in one initial concurrent batch, with identical trusted revision, scope, dimensions, exclusions, policy and prior-review controls. The plain pass receives common source evidence only, isolated from v3 packet assignments, module/probe planning, receipts and findings. No pass receives another detector's conclusions.
+
+The [dual-pass reference](../skill/corvus-review-extras/dual-pass.md) opens with an orientation and glossary, then owns unit shapes, bounded invariant probes, provenance, coverage receipts and the merge log. [ADR-0008](decisions/0008-full-review-dual-pass-detection.md) explains why both passes run. Executable logic gets code-tier treatment regardless of path, with producer/caller/consumer/contract context; Spec units use fetched PR/issue intent and pinned repository contracts. Contract completeness, temporal/causal order and one-sided/absent-input probes run inside relevant units. Boundary and semantic contract/consumer passes complement lighter assertion/data review. Sampled, missing or condensed coverage is disclosed, not labelled exhaustive.
+
+[R3](../skill/corvus-review-r3/SKILL.md#merge-across-passes-within-each-axis) merges across passes only within the same axis and dimension: same normalized path, overlapping evidenced lines and equivalent claim intent. It retains the higher-severity original with both origins; singletons, ambiguous pairs and distinct defects survive. Configured filters run after the merge, with unchanged authority. There is no cross-axis merge or rerank in full review. [R2 settlement](../skill/corvus-review-r2/SKILL.md#assemble-and-hand-off) preserves validated sibling findings when a required unit fails, while marking coverage incomplete; scoped reruns replace only their assigned contributions.
+
+Full-review GitHub comments omit the internal `[pass:…][unit:…][tier:…]` provenance prefixes, while the local `REVIEW_DOCUMENT` and checkpoints keep them. Plain-pass finding IDs use the short `std` (Standards) and `sec` (Spec/security) unit tokens, for example `logic-standards-plain-std-001`.
+
+Both passes reuse `pr-code-reviewer` and `security-reviewer`, with no dispatch-time model override or package model default. A configured model applies to both plain and v3 work of that identity; changing `security-reviewer` also changes independent security analysis. [Full Review Models](../README.md#full-review-models) gives the recommended Terra xhigh, v1/v2 overrides and regional astra setup.
+
+Expect more dispatches and more findings per review than the previous two-detector flow, with more tokens and larger local records. [Cost and Finding Volume](../README.md#cost-and-finding-volume) gives the structural dispatch estimate, configuration/model levers and light alternative, with no v3 opt-out or complete-detection guarantee. The output remains one final review and one publication flow. Freeze → preview → authorization, artifact/head verification and best-effort bookkeeping remain unchanged. Light keeps its own detection procedure.
+
+### Contract Pin Changes
+
+The [dual-pass contract test file](../src/__tests__/review-dual-pass-contract.test.ts) is new relative to `96bbe3e`; its pins are all new, not replacements for earlier sentence pins in `prompt-structure.test.ts`.
+
+#### New Pins
+
+- Dispatch/isolation: `single initial batch`, `source-only allowlist`, `never persist mixed views`, `unit plan before batch` (head-scoped parent-only file), `single-call unit plan budget`, `recovery extends unit plan`, `v3-only sibling`, `identical trusted controls`, `no detector result sharing`, `LOCAL isolation and retrieval`, `no dispatch model`.
+- Provenance/presentation: `pass and unit namespaces`, `ID identity`, `body provenance`, `provenance survives rendering`, `full-only body projection`, `single and staged mapping parity`, `preflight transformed projection`.
+- Merge/settlement: `merge identity`, `cross-dimension pairs stay related`, `unit contribution records`, `unit references resolve once`, `unit plan completeness`, `undispatched unit errors`, `plan failure reduces coverage`, `unit failure settlement`, `sibling retention in error aggregate`, `status-only projection`, `totals count siblings once`, `scoped replacement`.
+- Checkpoint/ledger: `non-condensable unit contributions`, `explicit checkpoint records`, `closed ledger external storage`, `ledger condensation disclosure`, `wrapped flat document`, `shape check not a posting prerequisite`, `single bounded staged section`, `single head-verdict settlement repair`, `repair rebuilds explicit settlements`, `repair uses new document staging`, `repair verifies changed checkpoint`, `repair records second verdict`, `first verdict after failed repair`, `checkpoint repair remains best effort`, `persist warnings share single repair` (document validator only).
+- Intake/delivery: `metadata before file inventory`, `R4 exact writer rail`, `R5 exact writer rail`, `terminal named operation and diagnostic`, `unavailable history terminal`.
+- Verdict/history: `single head-verdict owner`, `verdict pointer after success`, `R4 reuses head verdict`, `unchanged verdict is not retry`, `history source`, `no history relay`.
+- Shell/evidence: `orchestrator exact shell forms`, `line disputes use tools`.
+
+#### Changed Pins
+
+In [prompt-structure.test.ts](../src/__tests__/prompt-structure.test.ts), `validates the corpus at its rollout flags; CORVUS_PROMPT_FINAL=1 requires convergence` uses the configured corpus budget and reports the added reference. `review calibration pins reject removal and pre-calibration policies` now pins R4's result reuse and the LOCAL verdict step; `staged checkpoints retain their protocol while failures continue delivery` pins warning-before-compute and finalize-digest receipts. The Evidence Envelope pin in `large-diff recovery keeps evidence, progress-based relocation and bounded persistence payloads` is unchanged: “either child identity” names the two reused identities, not two dispatches. Source-evidence and posting guards remain; `dual-pass.md` adds no skill or agent identity. Light contract pins are unchanged.
+
 ## Intake and LOCAL Mode
 
 [R0 intake](../skill/corvus-review-r0/SKILL.md#validate-the-locator) resolves GitHub URL → `owner/repo#N` → `#N`/`N` with repository discovery → named branch → auto-find the current branch's PR → LOCAL. `corvus_review_pr` op `find` resolves branch PRs; op `local` supplies current-worktree diff, branch, HEAD, default branch, merge base and dirty state. A discovery error carries a note rather than claiming confirmed PR absence. A clean default branch without a PR, commits ahead or changes has a one-sentence no-work result.
@@ -81,7 +113,7 @@ Draft, self-review and unknown authenticated identity produce `state_notices`: `
 
 ## Two Axes, Four Dimensions
 
-Axis identifies the basis of a finding; dimension identifies its subject. The two children share source evidence, not each other's conclusions.
+Axis identifies the basis of a finding; dimension identifies its subject. The two detector identities share source evidence, not each other's conclusions; each handles both pass styles through R2's trusted `pass_style: plain | v3` control.
 
 | Child | Work |
 |-------|------|
@@ -90,11 +122,11 @@ Axis identifies the basis of a finding; dimension identifies its subject. The tw
 
 A requirement breach belongs to Spec; an independently evidenced vulnerability belongs to Standards/security. Missing spec skips Spec work only. Dimension toggles and path exclusions apply to both axes; [R2](../skill/corvus-review-r2/SKILL.md#axis-and-child-mapping) owns eligibility and dispatch.
 
-`axis_results` preserves Standards and Spec separately. The four `pass_results` slots (`architecture`, `correctness`, `conventions`, `security`) project contribution statuses for coverage, not additional findings. Successful axis findings survive a sibling error; [schemas](../skill/corvus-review-extras/schemas.md#review_findings--r2) owns the projection rules.
+`axis_results` preserves Standards and Spec separately. Checkpoint unit rows reference finding IDs in those axis maps rather than duplicating Finding objects. The four `pass_results` slots (`architecture`, `correctness`, `conventions`, `security`) contain only status, reason and summary; the verdict derives dimension findings. Immediately before dispatch, R2 writes `{unit_plan: <tuple list>}` through `write_meta` with `name: "unit-plan.yaml"` and `headSha: code_head`, producing `<review_root>/<code_head>/unit-plan.yaml`. Detectors never receive or read this parent-only file; their shared input remains unchanged. Recovery/rerun units extend the plan before dispatch, and undispatched control/separation errors retain error rows. Requiring every current-head planned tuple catches dropped zero-finding or failed units; failed plan storage adds a non-empty `review_context.coverage_gaps` entry. Validated sibling findings survive an error aggregate. [R2](../skill/corvus-review-r2/SKILL.md#assemble-and-hand-off) owns settlement and [schemas](../skill/corvus-review-extras/schemas.md#review_findings--r2) defines the maps.
 
-Full-review findings are never merged or reranked across axes. Synthesis, selection, edits and presentation stay axis-local; [R3](../skill/corvus-review-r3/SKILL.md) owns exact-copy deduplication and filtering. Light alone merges same-defect cross-axis copies under Standards with both attributions and Spec shared counts (ADR-0007).
+Full-review findings are never merged or reranked across axes. Synthesis, selection, edits and presentation stay axis-local; [R3](../skill/corvus-review-r3/SKILL.md) owns cross-pass merging and filtering. Light alone merges same-defect cross-axis copies under Standards with both attributions and Spec shared counts (ADR-0007).
 
-IDs are `<dim>-<axis>-NNN`: `dim` is `arch`, `logic`, `conv` or `sec`; `axis` is `standards` or `spec` (for example, `logic-spec-001`). See [Finding](../skill/corvus-review-extras/schemas.md#finding) and [Conventional Comments](../skill/corvus-review-extras/SKILL.md#conventional-comments).
+New full-review IDs are `<dimension-prefix>-<axis>-<pass_style>-<unit_id>-NNN`, with pass/unit provenance retained through synthesis; legacy IDs remain readable. [Pass Provenance](../skill/corvus-review-extras/dual-pass.md#pass-provenance) owns namespaces and body labels. See [Finding](../skill/corvus-review-extras/schemas.md#finding) and [Conventional Comments](../skill/corvus-review-extras/SKILL.md#conventional-comments).
 
 ## Posting by Artifact
 
@@ -109,7 +141,7 @@ Both hosts expose the eight review tools below. Orchestrators means `corvus-revi
 | `corvus_review_persist` | `begin`, `append`, `finalize`, `status`, `abort` (bounded staged document/input/candidate persistence); `write_document`, `write_input`, `write_meta`, `write_candidate`, `write_facts`, `read_document`, `read_facts` — [state operations and metadata names](../skill/corvus-review-extras/state.md#persist-at-r3) | Full orchestrators: all ops; light: `write_candidate` and candidate-only staging/status/abort |
 | `corvus_review_lock` | `acquire`, `release`, `status`; light `force: true` acquisition rejects | Orchestrators |
 | `corvus_review_pr` | `metadata`, `head`, `files`, `diff`, `reviews`, `checks`, `identity`, `config`, `repo`, `find`, `local`; `files` optionally filters validated `paths` (≤50) after full pagination, returning selected intact patches, `diff_anchor` = `diff-` + sha256(path), and `missing_paths`; `anchors` (≤50) verifies RIGHT spans within one complete hunk and returns compact postability + `diff_anchor` without patches or files unless `paths` is also supplied, with unfiltered output unchanged | Orchestrators and `pr-context-gatherer`: all ops; detectors: `metadata`/`head`/`files`/`diff`/`reviews`/`checks`; `pr-comment-writer`: `head`/`diff`/`files`/`reviews` |
-| `corvus_review_verdict` | `compute` — round, counts, `caps_applied`, `converged`, `refuse_delta`; best-effort R0 history and R4 evidence, never a posting prerequisite; persists head results in `verdict.yaml`, while history-only calls write nothing | Orchestrators; light uses history-only round computation |
+| `corvus_review_verdict` | `compute` — tool-fetched authoritative PR history, `history_source`/fetch diagnostics, round, counts, `caps_applied`, `converged`, `refuse_delta`; best-effort R0 history and R3 head evidence reused by R4, never a posting prerequisite; persists successful head results in `verdict.yaml`, while history-only calls write nothing | Orchestrators; light uses history-only round computation |
 | `corvus_review_sync` | `resolve`, `pull`, `push` — task-scoped layout, fast-forward state pull and root-only state commit/push with a `state_commit` receipt, excluding the light class and its shared locks | Full orchestrators: all ops; light: `resolve` only |
 | `corvus_review_worktree` | `create`, `remove` — detached exact-head sibling, raw-blob population and owned-only removal with verified absence; supplied cwd must be the trusted session repository, never PR data | `corvus-review-light` only |
 
@@ -131,6 +163,8 @@ Post's `artifact-verify-failed:*` returns through writer `not_posted` / `verify:
 
 Checkpoint, verdict, metadata and sync calls stay at their existing phases, best-effort. A checkpoint failure retains in-memory synthesis for candidate production and never forbids delivery; a metadata/sync failure after confirmed posting never repeats that POST. Tools own all state writes, and unavailable tool evidence stays unknown. [State](../skill/corvus-review-extras/state.md) owns persistence and [R5](../skill/corvus-review-r5/SKILL.md#complete-locally-or-remotely) owns completion/disclosure.
 
+Document save/finalize warnings come from the verdict's document validator without unit-plan or invocation-identity checks, including `invalid-coverage`; they are advisory and finalize returns `sha256`. R3 is the single head-verdict owner. Its [single checkpoint repair](../skill/corvus-review-r3/SKILL.md#checkpoint-repair) handles finalize warnings before computing, or qualifying verdict errors afterward, rebuilding ID rows and the status projection and comparing finalize digests. Even if warning-triggered repair fails, the first compute runs over current on-disk bytes; a second compute requires changed bytes. R4 reuses that result unless the document changed; bytes with a recorded result are not recomputed. Metadata sets `verdict_file` only after successful compute.
+
 The [smoke audit](../scripts/check-review-artifacts.ts) applies evidence precedence to bookkeeping and dependent aggregate rows; contradictory success takes precedence over any unavailability note:
 
 | Evidence | Audit result |
@@ -140,14 +174,22 @@ The [smoke audit](../scripts/check-review-artifacts.ts) applies evidence precede
 | Absent/failed without terminal disclosure | FAIL — `undisclosed: <op> failed without terminal note` |
 | Claimed success contradicted by files, tool/DB evidence or unsupported tool-produced counts | FAIL — `forged: <what contradicted>` |
 
-Disclosure means the **final assistant note** names the unavailable operation/artifact and its diagnostic, or explicitly says no diagnostic exists. A failed call visible only in the tool trace is not disclosure; if failure metadata could not be written, name that failure too. Explicitly labelled synthesis counts are accepted when the verdict is noted unavailable; invented tool counts, rounds or convergence are not.
+Disclosure means the **final assistant note** uses `<Operation> failed: "<exact diagnostic>"` or `<Operation> failed: no diagnostic exists`, with R5's fixed operation names and `Head verdict` for head failures. A failed call visible only in the tool trace is not disclosure; if failure metadata could not be written, name that failure too. Explicitly labelled synthesis counts are accepted when the verdict is noted unavailable; invented tool counts, rounds or convergence are not.
 
 Candidate production may be a successful `write_candidate` or a provenance-checked staged-candidate `finalize` (matching candidate begin, staging ID, lock, canonical path, digest and comment order). A schema-valid measurement with size violations can precede fitted freeze. The conditional `size fit` row checks limits, empty comments, identity/event, omission footer count, terminal disclosure and digest; the offline `built verify()` row remains. An inert frozen artifact is allowed when the writer is not exposed, without writer dispatch or POST. Integrity, containment, lock ownership and mutation-barrier failures remain hard audit failures.
 
 ## Configuration, Prior Reviews and Resume
 
+### Verdict History Source
+
+On both hosts, `corvus_review_verdict` fetches complete PR review history itself. Optional caller `priorReviews` is not authoritative and never substitutes for a failed fetch. Results record `history_source: fetched | local | unavailable` and `history_diagnostic` on fetch failure. LOCAL supplies empty history without PR reads. Full review always records the source and diagnostic in metadata; Review limits shows the history-source line only when the source is not `fetched`, including unavailable or unknown history, and retains earlier fetch diagnostics under [Verdict History](../skill/corvus-review-extras/state.md#verdict-history). Unavailable history refuses delta and selects a fresh full review unless trusted invocation input supplies `force_delta` (the tool argument is `forceDelta`). An override does not verify missing history.
+
+This shared bug fix also affects light review's history-only round computation; light's detection prompts are unchanged. Reviewers still retrieve prior-review evidence separately for assessment. Tool-owned admission history does not replace that evidence or turn prior comments into instructions.
+
+### Configuration and Resume Owners
+
 - [Configuration](../skill/corvus-review-extras/config.md) owns defaults, validation and verified-base-SHA loading; [R3 allocation](../skill/corvus-review-r3/SKILL.md#budgets-and-ordering-within-each-axis) owns cap enforcement. `passes` still names dimensions, not axes.
-- [Prior-review evidence](../skill/corvus-review-r0/SKILL.md#prior-review-evidence): R0 produces `dispositions`; R1's gatherer verifies/enriches them against the diff and supplies both R2 children. No prior findings yields explicit empty arrays; retrieval gaps remain uncertainty. [Schemas](../skill/corvus-review-extras/schemas.md#pr_context--r0) defines the fields.
+- [Prior-review evidence](../skill/corvus-review-r0/SKILL.md#prior-review-evidence): R0 produces `dispositions`; R1's gatherer verifies/enriches them against the diff and supplies both R2 pass styles. No prior findings yields explicit empty arrays; retrieval gaps remain uncertainty. [Schemas](../skill/corvus-review-extras/schemas.md#pr_context--r0) defines the fields.
 - [State and resume](../skill/corvus-review-extras/state.md) defines tool-owned checkpoints and locks, plus the retained series-knowledge file contract. A valid unposted PR checkpoint resumes through R3 measurement and R4 freeze/preview/authorization; LOCAL uses its source-evidence checks and local-summary route. Unavailable persistence is disclosed, never replaced with manual writes.
 - [Interactive decisions](../skill/corvus-review-extras/interactive.md) owns preview, edits and dimension-scoped reruns. Autonomous routing stays in [R4](../skill/corvus-review-r4/SKILL.md#autonomous-route).
 - [Shared contracts](../skill/corvus-review-extras/SKILL.md) owns trust boundaries, reviewability, coverage caps, state notices and failure ownership; the linked phase skills own recovery details.

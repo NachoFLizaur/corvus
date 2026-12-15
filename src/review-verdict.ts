@@ -1,24 +1,15 @@
 import * as nodeFs from "node:fs"
-import { basename, resolve } from "node:path"
+import { resolve } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import yaml from "js-yaml"
-import { localReviewNamespace, read_document, read_facts, resolveReviewDirectory, ReviewDirectoryError, writeVerdictRecord, type PersistOptions } from "./review-persist"
-import type { PrData, PrResult } from "./review-pr"
-import { parseReviewMarker } from "./review-pr"
+import { read_document, read_facts, resolveReviewDirectory, ReviewDirectoryError, writeVerdictRecord, type PersistOptions } from "./review-persist"
+import type { PrData, PrOptions, PrResult } from "./review-pr"
+import { parseReviewMarker, reviews } from "./review-pr"
+import { documentSnapshot as snapshot, identityFromRoot, invocationIdentity, matchesIdentity, parseReviewCheckpoint,
+  reviewDocumentEvidence, isUnitPlan, VerdictError, type DocumentEvidence, type Identity, type LabelCounts, type UnitTuple, type VerdictCounts } from "./review-document-shape"
+export { reviewDocumentError } from "./review-document-shape"
+export type { LabelCounts, VerdictCounts } from "./review-document-shape"
 
-const AXES = ["standards", "spec"] as const
-const DIMENSIONS = ["architecture", "correctness", "conventions", "security"] as const
-const LABELS = ["blocker", "critical", "major", "minor", "nitpick", "praise", "thought", "note"] as const
-const ORIGINS = ["pr-code", "review-fix"] as const
-type Axis = typeof AXES[number]
-type Label = typeof LABELS[number]
-type Origin = typeof ORIGINS[number]
-export type LabelCounts = Record<Label, number>
-export type VerdictCounts = Record<Axis, LabelCounts> & {
-  total: LabelCounts
-  actionable_total: number
-  by_origin: Record<Origin, Record<Axis, LabelCounts> & { total: LabelCounts }>
-}
 export type VerdictInput = {
   reviewRoot: string
   headSha?: string
@@ -28,12 +19,16 @@ export type VerdictInput = {
   pr?: number | null
   branch?: string
   legacy_root?: string
-  priorReviews: PrResult<PrData["reviews"]>
+  priorReviews?: PrResult<PrData["reviews"]>
   config: { max_nits?: number; max_minors?: number; [key: string]: unknown }
   forceDelta?: boolean
 }
 export type VerdictOptions = PersistOptions & { fs?: PersistOptions["fs"] & { readdirSync(path: string): string[] } }
-export type HistoryVerdict = { ok: true; round: number; refuse_delta: boolean; refuse_reason?: string; missing_history: boolean }
+export type HistoryVerdict = {
+  ok: true; round: number; refuse_delta: boolean; refuse_reason?: string; missing_history: boolean
+  history_source: "fetched" | "local" | "unavailable"
+  history_diagnostic?: { reason: string; http_status?: number; api_calls: number }
+}
 export type DocumentVerdict = HistoryVerdict & {
   counts: VerdictCounts
   caps_applied: { max_nits: number; max_minors: number; totals: { minor: number; nitpick: number } }
@@ -42,177 +37,31 @@ export type DocumentVerdict = HistoryVerdict & {
 }
 export type VerdictResult = HistoryVerdict | (DocumentVerdict & { persisted: string }) | { ok: false; reason: string }
 type RecordValue = Record<string, unknown>
-type Finding = RecordValue & { id: string; axis: Axis; label: Label; origin: Origin; suppressed: boolean }
-type Evidence = { document: RecordValue; counts: VerdictCounts; full: boolean }
-type Round = { round: number; head: string; evidence?: Evidence; time?: string; id?: number }
+type Round = { round: number; head: string; evidence?: DocumentEvidence; time?: string; id?: number }
 const record = (value: unknown): value is RecordValue => value !== null && typeof value === "object" && !Array.isArray(value)
 const integer = (value: unknown, min = 0): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= min
 const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0
 const sha = (value: unknown): value is string => typeof value === "string" && value.length === 40 && /^[a-f0-9]{40}$/.test(value)
-class VerdictError extends Error {}
 const fail = (reason: string): never => { throw new VerdictError(reason) }
 const mapping = (value: unknown): RecordValue => record(value) ? value : fail("invalid-document")
-const list = (value: unknown): unknown[] => Array.isArray(value) ? value : fail("invalid-document")
-const zero = (): LabelCounts => ({ blocker: 0, critical: 0, major: 0, minor: 0, nitpick: 0, praise: 0, thought: 0, note: 0 })
-const axisCounts = () => ({ standards: zero(), spec: zero(), total: zero() })
 
-/** Plain JSON descriptors are checked before reads; accessors/cycles reject for every caller, without a bypass. */
-function snapshot(value: unknown, ancestors = new Set<object>()): unknown {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return value
-  if (typeof value === "number" && Number.isFinite(value)) return value
-  if (typeof value !== "object" || ancestors.has(value) || Object.getOwnPropertySymbols(value).length) return fail("invalid-arguments")
-  if (!Array.isArray(value) && ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return fail("invalid-arguments")
-  const keys = Object.keys(value)
-  if (Array.isArray(value) && (keys.length !== value.length || keys.some((key, i) => key !== String(i)))) return fail("invalid-arguments")
-  ancestors.add(value)
-  const entries = keys.map(key => {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)!
-    if (!("value" in descriptor)) return fail("invalid-arguments")
-    return [key, snapshot(descriptor.value, ancestors)] as const
-  })
-  ancestors.delete(value)
-  return Array.isArray(value) ? entries.map(([, item]) => item) : Object.fromEntries(entries)
-}
-
-function finding(value: unknown): Finding {
-  const item = mapping(value)
-  if (!text(item.id) || !AXES.includes(item.axis as Axis) || !ORIGINS.includes(item.origin as Origin)
-    || !LABELS.includes(item.label as Label) || !DIMENSIONS.includes(item.dimension as typeof DIMENSIONS[number])
-    || item.pass !== item.dimension || typeof item.suppressed !== "boolean"
-    || item.severity !== ({ blocker: 5, critical: 4, major: 3, minor: 2, nitpick: 1, praise: 0, thought: 0, note: 0 }[item.label as Label])
-    || !text(item.file) || !integer(item.line_start, 1) || !(item.line_end === null || integer(item.line_end, item.line_start))
-    || !text(item.title) || !text(item.body) || !(item.suggestion === null || typeof item.suggestion === "string")
-    || typeof item.confidence !== "number" || !Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1
-    || !Array.isArray(item.related_to) || !item.related_to.every(text)) return fail("invalid-finding")
-  return item as Finding
-}
-
-function countFindings(findings: Finding[]): VerdictCounts {
-  const counts: VerdictCounts = { ...axisCounts(), actionable_total: 0, by_origin: { "pr-code": axisCounts(), "review-fix": axisCounts() } }
-  const ids = new Set<string>()
-  for (const item of findings) {
-    if (ids.has(item.id)) return fail("duplicate-finding")
-    ids.add(item.id)
-    if (item.suppressed) continue
-    counts[item.axis][item.label]++
-    counts.total[item.label]++
-    counts.by_origin[item.origin][item.axis][item.label]++
-    counts.by_origin[item.origin].total[item.label]++
-    if (["blocker", "critical", "major", "minor"].includes(item.label)) counts.actionable_total++
+/** Shared read-only preflight runs before either host fetches history and again
+ * before compute reads it. Invocation identity, optional legacy identity and
+ * contained directories plus numeric caps are the oracles. Any invalid input
+ * rejects without API calls or writes; neither LOCAL nor forceDelta bypasses it.
+ */
+function preflight(args: ReturnType<typeof verdictArguments>, opts: VerdictOptions) {
+  const identity = invocationIdentity(args.reviewRoot, args)
+  const historyRoots = [{ root: args.reviewRoot, directory: historyDirectory(args.reviewRoot, opts) }]
+  if (typeof args.legacy_root === "string") {
+    const legacyIdentity = identityFromRoot(args.legacy_root)
+    const { path: _path, ...expected } = identity
+    if (!isDeepStrictEqual(legacyIdentity, expected)) return fail("invalid-review-identity")
+    historyRoots.push({ root: args.legacy_root, directory: historyDirectory(args.legacy_root, opts) })
   }
-  return counts
-}
-
-function parseCheckpoint(input: Extract<ReturnType<typeof read_document>, { ok: true }>): RecordValue {
-  const candidates: RecordValue[] = []
-  const accept = (source: string, direct = false) => {
-    const value: unknown = snapshot(yaml.load(source, { schema: yaml.JSON_SCHEMA }))
-    if (record(value) && Object.hasOwn(value, "REVIEW_DOCUMENT")) candidates.push(mapping(value.REVIEW_DOCUMENT))
-    else if (direct && record(value) && Object.hasOwn(value, "source_findings")) candidates.push(value)
-  }
-  if (input.frontmatterYaml !== null) accept(input.frontmatterYaml, true)
-  for (const section of input.sections) {
-    let fence: { marker: string; length: number; yaml: boolean; lines: string[] } | undefined
-    for (const line of section.body.split("\n")) {
-      const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-      if (!fence && marker) fence = { marker: marker[1][0], length: marker[1].length, yaml: /^(yaml|yml)$/i.test(marker[2].trim()), lines: [] }
-      else if (fence && marker && marker[1][0] === fence.marker && marker[1].length >= fence.length && !marker[2].trim()) {
-        if (fence.yaml) accept(fence.lines.join("\n"), section.heading === "REVIEW_DOCUMENT")
-        fence = undefined
-      } else if (fence) fence.lines.push(line)
-    }
-  }
-  if (candidates.length !== 1) return fail(candidates.length ? "ambiguous-document" : "invalid-document")
-  return candidates[0]
-}
-
-function evidence(document: RecordValue, head: string, identity: Identity): Evidence {
-  const controls = mapping(document.synthesis_controls)
-  if (!matchesIdentity(controls, identity) || (controls.code_head ?? controls.head_sha) !== head || !sha(controls.base_sha)) return fail("document-identity-mismatch")
-  const source = mapping(document.source_findings), axes = mapping(source.axis_results), projection = mapping(source.pass_results)
-  if (!isDeepStrictEqual(Object.keys(axes).sort(), [...AXES].sort())) return fail("invalid-coverage")
-  const sourceFindings: Finding[] = []
-  const statuses: string[] = []
-  let noErrors = true
-  for (const map of [...AXES.map(axis => mapping(axes[axis])), projection]) {
-    if (!isDeepStrictEqual(Object.keys(map).sort(), [...DIMENSIONS].sort())) return fail("invalid-coverage")
-  }
-  const result = (value: unknown) => {
-    const item = mapping(value)
-    if (!["completed", "skipped", "error"].includes(item.status as string) || !text(item.reason) || !text(item.summary)) return fail("invalid-coverage")
-    const findings = list(item.findings).map(finding)
-    if (item.status !== "completed" && findings.length) return fail("invalid-coverage")
-    return { status: item.status, findings }
-  }
-  for (const dimension of DIMENSIONS) {
-    const contributions = AXES.map(axis => {
-      const item = result(mapping(axes[axis])[dimension])
-      if (item.findings.some(f => f.axis !== axis || f.dimension !== dimension)) return fail("invalid-coverage")
-      sourceFindings.push(...item.findings)
-      return item
-    })
-    const status = contributions.some(item => item.status === "error") ? "error"
-      : contributions.some(item => item.status === "completed") ? "completed" : "skipped"
-    const projected = result(projection[dimension])
-    if (projected.status !== status || !isDeepStrictEqual(projected.findings, status === "completed" ? contributions.flatMap(item => item.findings) : [])) return fail("invalid-projection")
-    noErrors &&= contributions.every(item => item.status !== "error")
-    statuses.push(status)
-  }
-  const reviewability = statuses.every(status => status === "completed") ? "complete"
-    : statuses.some(status => status === "completed") ? "partial"
-    : statuses.some(status => status === "error") ? "failed" : "skipped"
-  if (document.reviewability !== reviewability) return fail("invalid-coverage")
-  const raw = countFindings(sourceFindings.map(item => ({ ...item, suppressed: false }))).total
-  const totals = mapping(source.totals)
-  if (LABELS.some(label => totals[label] !== raw[label])) return fail("invalid-source-counts")
-  const findings = list(document.findings).map(finding)
-  const counts = countFindings(findings)
-  const context = mapping(document.review_context)
-  mapping(document.summary)
-  for (const key of ["state_notices", "inline_comments", "overflow_log", "dedup_log", "filtered_log", "edit_history"]) list(document[key])
-  if (!["APPROVE", "REQUEST_CHANGES", "COMMENT_ONLY"].includes(document.action as string) || !text(document.action_reasoning)
-    || !["converged", "not_converged"].includes(document.verdict as string) || typeof document.overflow !== "boolean"
-    || !(document.coverage_warning === null || text(document.coverage_warning)) || typeof document.review_body !== "string"
-    || parseReviewMarker(document.review_body)?.head !== head) return fail("invalid-document")
-  const marker = parseReviewMarker(document.review_body)!
-  if (marker.path && identity.path && marker.path !== identity.path) return fail("document-identity-mismatch")
-  if (marker.round !== undefined && controls.series_round !== undefined && marker.round !== controls.series_round) return fail("document-identity-mismatch")
-  const full = reviewability === "complete" && noErrors && document.coverage_warning === null
-    && controls.coverage_complete === true && (!Object.hasOwn(context, "coverage_gaps") || (Array.isArray(context.coverage_gaps) && context.coverage_gaps.length === 0))
-  return { document, counts, full }
-}
-
-type Identity = ({ mode: "pr"; owner: string; repo: string; pr_number: number } | { mode: "local"; namespace: string }) & { path?: string }
-function matchesIdentity(value: RecordValue, identity: Identity): boolean {
-  if (identity.mode === "local") {
-    if (value.mode !== "local" || value.pr_number !== null || typeof value.repo !== "string") return false
-    const branch = value.branch === null ? value.code_head ?? value.head_sha : value.branch
-    if (typeof branch !== "string") return false
-    try { return localReviewNamespace(value.repo, branch) === identity.namespace } catch { return false }
-  }
-  return (value.repo === `${identity.owner}/${identity.repo}` || (value.owner === identity.owner && value.repo === identity.repo))
-    && value.pr_number === identity.pr_number
-}
-function identityFromRoot(root: string): Identity {
-  const namespace = basename(root)
-  const local = /^local__([A-Za-z0-9._-]{1,100})__([A-Za-z0-9._-]+)$/.exec(namespace)
-  if (local && local[0] === namespace && ![".", ".."].includes(local[1])) return { mode: "local", namespace }
-  const match = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)__([A-Za-z0-9._-]{1,100})__pr([1-9][0-9]*)$/.exec(basename(root))
-  if (!match || match[0] !== basename(root) || [".", ".."].includes(match[2]) || !integer(Number(match[3]), 1)) return fail("invalid-review-identity")
-  return { mode: "pr", owner: match[1], repo: match[2], pr_number: Number(match[3]) }
-}
-
-/** New namespace identity comes from invocation fields before history reads, never PR prose or a basename's missing owner. Root/PR mismatch fails closed; legacy basenames alone retain their parser. No config field bypasses identity checks. */
-function invocationIdentity(root: string, args: RecordValue): Identity {
-  const name = basename(root)
-  if (!/^(?:pr[1-9][0-9]*|local-.+)$/.test(name)) return identityFromRoot(root)
-  const path = root.includes(".corvus/") ? root.slice(root.indexOf(".corvus/")) : undefined
-  if (args.pr === null && typeof args.name === "string" && typeof args.branch === "string") {
-    if (name !== `local-${args.branch.replace(/[^A-Za-z0-9._-]/g, "-")}`) return fail("invalid-review-identity")
-    return { mode: "local", namespace: localReviewNamespace(args.name, args.branch), path }
-  }
-  if (!integer(args.pr, 1) || name !== `pr${args.pr}` || typeof args.owner !== "string" || typeof args.name !== "string") return fail("invalid-review-identity")
-  return { ...identityFromRoot(`${args.owner}__${args.name}__pr${args.pr}`), path }
+  const nits = args.config.max_nits ?? 3, minors = args.config.max_minors ?? 6
+  if (!integer(nits) || !integer(minors, 1)) return fail("invalid-config")
+  return { identity, historyRoots, nits, minors }
 }
 
 /** Contained head directories and regular metadata leaves are checked before reads; every escape/error rejects, with no mkdir or bypass. */
@@ -232,21 +81,64 @@ function metadata(root: string, head: string, opts: VerdictOptions, name: "meta.
   }
 }
 
-function loadEvidence(root: string, head: string, identity: Identity, opts: VerdictOptions): Evidence {
+/** Read parent-only <namespace>/<code_head>/unit-plan.yaml before the head verdict
+ * write, checking contained head directories and regular non-symlink leaves first.
+ * Invocation root takes precedence, then its identity-validated legacy namespace;
+ * the first existing file is authoritative. Absent files alone skip this optional
+ * check; malformed files fail closed, never fall through to a legacy plan.
+ * Shared review-input.json is not read. No config or input head field bypasses it. */
+function currentUnitPlan(roots: string[], head: string, opts: VerdictOptions): UnitTuple[] | undefined {
+  const fs = opts.fs ?? nodeFs
+  for (const root of roots) {
+    try {
+      const directory = resolveReviewDirectory(`${root}/${head}`, opts.reviewStateRoot, fs, false).path
+      const path = resolve(directory, "unit-plan.yaml"), stat = fs.lstatSync(path)
+      if (stat.isSymbolicLink() || !fs.statSync(path).isFile()) return fail("invalid-metadata-file")
+      const bytes = fs.readFileSync(path), source = bytes.toString("utf8")
+      if (!Buffer.from(source).equals(bytes)) return fail("invalid-unit-contributions")
+      let plan: unknown
+      try { plan = snapshot(yaml.load(source, { schema: yaml.JSON_SCHEMA })) } catch { return fail("invalid-unit-contributions") }
+      if (!record(plan) || Object.keys(plan).length !== 1 || !isUnitPlan(plan.unit_plan)) return fail("invalid-unit-contributions")
+      return plan.unit_plan
+    } catch (error) {
+      if ((record(error) && error.code === "ENOENT") || (error instanceof ReviewDirectoryError && error.reason === "not-found")) continue
+      throw error
+    }
+  }
+}
+function loadEvidence(root: string, head: string, identity: Identity, opts: VerdictOptions, plan?: UnitTuple[]): DocumentEvidence {
   const result = read_document({ reviewRoot: root, headSha: head }, opts)
   if (!result.ok) return fail(result.reason)
-  return evidence(parseCheckpoint(result), head, identity)
+  return reviewDocumentEvidence(parseReviewCheckpoint(result), head, identity, plan)
 }
 const clean = (round: Round | undefined): boolean => !!round?.evidence?.full
-  && ["blocker", "critical", "major"].every(label => round.evidence!.counts.total[label as Label] === 0)
+  && ["blocker", "critical", "major"].every(label => round.evidence!.counts.total[label as keyof LabelCounts] === 0)
+
+function verdictArguments(input: unknown): RecordValue & { reviewRoot: string; config: RecordValue } {
+  const args = mapping(snapshot(input))
+  if (Object.keys(args).some(key => !["reviewRoot", "headSha", "code_head", "owner", "name", "pr", "branch", "legacy_root", "priorReviews", "config", "forceDelta"].includes(key))
+    || typeof args.reviewRoot !== "string" || !record(args.config)
+    || (Object.hasOwn(args, "priorReviews") && !record(args.priorReviews))
+    || (Object.hasOwn(args, "headSha") && !sha(args.headSha))
+    || (Object.hasOwn(args, "code_head") && !sha(args.code_head))
+    || (Object.hasOwn(args, "legacy_root") && typeof args.legacy_root !== "string")
+    || (Object.hasOwn(args, "forceDelta") && typeof args.forceDelta !== "boolean")) return fail("invalid-arguments")
+  return args as RecordValue & { reviewRoot: string; config: RecordValue }
+}
+
+function historyDirectory(root: string, opts: VerdictOptions): string | undefined {
+  try { return resolveReviewDirectory(root, opts.reviewStateRoot, opts.fs ?? nodeFs, false).path }
+  catch (error) { if (!(error instanceof ReviewDirectoryError) || error.reason !== "not-found") throw error }
+}
 
 /**
  * Policy: skill/corvus-review-extras/SKILL.md#convergence-and-continuation.
  * Identity-matching persisted documents/metadata, series knowledge and the complete
  * PR reviews result are the history oracle, read before any verdict write;
  * history-only calls never mutate state. Counts use retained unsuppressed findings,
- * not projection copies or model totals. Missing/contradictory history closes
- * convergence and delta admission; invalid current evidence returns an error.
+ * not unit ID references, projection metadata or model totals.
+ * Missing/contradictory history closes convergence and delta admission; invalid
+ * current evidence returns an error.
  * Only the trusted invocation's forceDelta argument disables delta refusal, not
  * coverage, validation or posting rails. Config/prose cannot supply that override.
  * Local roots use the same persisted-history checks with a schema-empty complete
@@ -260,29 +152,18 @@ const clean = (round: Round | undefined): boolean => !!round?.evidence?.full
  */
 export function compute(input: VerdictInput, opts: VerdictOptions): VerdictResult {
   try {
-    const args = mapping(snapshot(input))
-    if (Object.keys(args).some(key => !["reviewRoot", "headSha", "code_head", "owner", "name", "pr", "branch", "legacy_root", "priorReviews", "config", "forceDelta"].includes(key))
-      || typeof args.reviewRoot !== "string" || !record(args.config) || !record(args.priorReviews)
-      || (Object.hasOwn(args, "headSha") && !sha(args.headSha))
-      || (Object.hasOwn(args, "code_head") && !sha(args.code_head))
-      || (Object.hasOwn(args, "legacy_root") && typeof args.legacy_root !== "string")
-      || (Object.hasOwn(args, "forceDelta") && typeof args.forceDelta !== "boolean")) return fail("invalid-arguments")
+    const args = verdictArguments(input)
     const root = args.reviewRoot, head = (args.code_head ?? args.headSha) as string | undefined, fs = opts.fs ?? nodeFs
-    const identity = invocationIdentity(root, args)
-    let directory: string | undefined
-    try { directory = resolveReviewDirectory(root, opts.reviewStateRoot, fs, false).path }
-    catch (error) { if (!(error instanceof ReviewDirectoryError) || error.reason !== "not-found") throw error }
-    const historyRoots = [{ root, directory }]
-    if (typeof args.legacy_root === "string") {
-      const legacyIdentity = identityFromRoot(args.legacy_root)
-      const { path: _path, ...expected } = identity
-      if (!isDeepStrictEqual(legacyIdentity, expected)) return fail("invalid-review-identity")
-      try { historyRoots.push({ root: args.legacy_root, directory: resolveReviewDirectory(args.legacy_root, opts.reviewStateRoot, fs, false).path }) }
-      catch (error) { if (!(error instanceof ReviewDirectoryError) || error.reason !== "not-found") throw error }
+    const { identity, historyRoots, nits, minors } = preflight(args, opts)
+    const prior = record(args.priorReviews) ? args.priorReviews : { ok: false, reason: "history-unavailable", api_calls: 0 }
+    const available = prior.ok === true && prior.complete_pagination === true && prior.complete_threads === true && Array.isArray(prior.reviews)
+    const provenance: Pick<HistoryVerdict, "history_source" | "history_diagnostic"> = {
+      history_source: identity.mode === "local" ? "local" : available ? "fetched" : "unavailable",
+      ...(!available && identity.mode === "pr" ? { history_diagnostic: {
+        reason: text(prior.reason) ? prior.reason : "incomplete-review-history",
+        ...(integer(prior.http_status) ? { http_status: prior.http_status } : {}), api_calls: integer(prior.api_calls) ? prior.api_calls : 0,
+      } } : {}),
     }
-    const nits = args.config.max_nits ?? 3, minors = args.config.max_minors ?? 6
-    if (!integer(nits) || !integer(minors, 1)) return fail("invalid-config")
-    const prior = args.priorReviews
     let missing = prior.ok !== true || prior.complete_pagination !== true || prior.complete_threads !== true || !Array.isArray(prior.reviews)
     if (identity.mode === "local") {
       missing ||= [prior.reviews, prior.threads, prior.dispositions].some(items => !Array.isArray(items) || items.length !== 0)
@@ -348,7 +229,7 @@ export function compute(input: VerdictInput, opts: VerdictOptions): VerdictResul
     if (!integer(round, 1)) return fail("invalid-history")
     const previous = rounds.find(item => item.round === round - 1)
     const currentRoot = historyRoots.find(item => item.directory && fs.readdirSync(item.directory).includes(head ?? ""))?.root ?? root
-    const current = head ? loadEvidence(currentRoot, head, identity, opts) : undefined
+    const current = head ? loadEvidence(currentRoot, head, identity, opts, currentUnitPlan(historyRoots.map(item => item.root), head, opts)) : undefined
     const currentControls = current ? mapping(current.document.synthesis_controls) : undefined
     const context = current ? mapping(current.document.review_context) : undefined
     const delta = !!context && record(context.delta) && context.delta.available === true
@@ -358,8 +239,8 @@ export function compute(input: VerdictInput, opts: VerdictOptions): VerdictResul
     if ((round > 1 && !previous?.evidence?.full) || (round >= 3 && !pair[0]?.evidence?.full)) missing = true
     const zeroPair = pair.every(clean)
     const refuse = args.forceDelta !== true && (missing || (round >= 5 && zeroPair))
-    const history: HistoryVerdict = { ok: true, round, refuse_delta: refuse, missing_history: missing,
-      ...(refuse ? { refuse_reason: missing ? "Delta review refused — missing or inconsistent round history; restore evidence or request trusted force_delta."
+    const history: HistoryVerdict = { ok: true, round, refuse_delta: refuse, missing_history: missing, ...provenance,
+      ...(refuse ? { refuse_reason: missing ? "Delta review refused — missing or inconsistent round history; run a fresh full review, restore evidence or request trusted force_delta."
         : "Delta review refused — round ≥5 has no major-or-higher findings in the last two rounds; recommend human review instead of another polish cycle." } : {}) }
     if (!current) return history
     const max_nits = delta && round >= 2 ? 0 : nits
@@ -377,13 +258,34 @@ export function compute(input: VerdictInput, opts: VerdictOptions): VerdictResul
   }
 }
 
-/** Host-only root/filesystem options are captured before calls; unlisted operations reject without I/O. */
-export function createVerdictExecutor(reviewStateRoot: string, options: Omit<VerdictOptions, "reviewStateRoot"> = {}): (input: unknown) => string {
-  return input => {
+/**
+ * Both hosts call this path after their host-identity fence. Validated invocation
+ * identity (or the legacy namespace), never caller history, selects reviews().
+ * Capture host cwd/exec options before calls; containment and identity are checked
+ * before fetching, and the complete result is read before any verdict mutation.
+ * LOCAL constructs schema-empty history without PR I/O. Failed/incomplete fetches
+ * retain only a diagnostic, never caller or partial history: compute closes delta
+ * admission/convergence, with only trusted forceDelta disabling delta refusal.
+ * No caller/config flag disables fetching or the identity/marker checks.
+ */
+export function createVerdictExecutor(reviewStateRoot: string, options: Omit<VerdictOptions, "reviewStateRoot"> = {}, prOptions: PrOptions = {}): (input: unknown) => Promise<string> {
+  const fetchOptions = { cwd: prOptions.cwd, exec: prOptions.exec, timeoutMs: prOptions.timeoutMs }
+  return async input => {
     try {
       const value = mapping(snapshot(input)), { op, ...args } = value
       if (op !== "compute") return JSON.stringify({ ok: false, reason: "invalid-op" })
-      return JSON.stringify(compute(args as VerdictInput, { ...options, reviewStateRoot }))
-    } catch { return JSON.stringify({ ok: false, reason: "invalid-arguments" }) }
+      const validated = verdictArguments(args)
+      const { identity } = preflight(validated, { ...options, reviewStateRoot })
+      const fetched: PrResult<PrData["reviews"]> = identity.mode === "local"
+        ? { ok: true, reviews: [], threads: [], dispositions: [], complete_pagination: true, complete_threads: true, api_calls: 0 }
+        : await reviews({ owner: identity.owner, name: identity.repo, pr: identity.pr_number }, fetchOptions)
+      const priorReviews = fetched.ok && fetched.complete_pagination && fetched.complete_threads ? fetched
+        : { ok: false as const, reason: fetched.ok ? "incomplete-review-history" : fetched.reason,
+          ...(!fetched.ok && fetched.http_status !== undefined ? { http_status: fetched.http_status } : {}),
+          api_calls: fetched.api_calls, complete_pagination: false as const }
+      return JSON.stringify(compute({ ...validated, priorReviews } as VerdictInput, { ...options, reviewStateRoot }))
+    } catch (error) {
+      return JSON.stringify({ ok: false, reason: error instanceof ReviewDirectoryError ? error.reason : error instanceof VerdictError ? error.message : "invalid-arguments" })
+    }
   }
 }

@@ -1,6 +1,6 @@
 ---
 color: "#ff9c2c"
-description: "Interactive PR review orchestrator. Coordinates R0-R5 review phases: intake, context gathering, parallel two-child review (architecture, correctness, security, conventions), comment synthesis, user gate, and GitHub posting. Use for thorough PR code review with user control."
+description: "Interactive PR review orchestrator. Coordinates R0-R5: intake, context gathering, concurrent plain and module/contract detection on both axes, synthesis, preview/edit authorization, and GitHub posting. Use for thorough PR or LOCAL review with user control."
 mode: primary
 temperature: 0.2
 permission:

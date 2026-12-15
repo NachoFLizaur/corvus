@@ -197,6 +197,49 @@ describe("review fitting", () => {
 })
 
 describe("review fitting omission oracle", () => {
+  test.each([
+    ["logic-standards-001", "standards", "correctness"],
+    ["logic-standards-plain-std-001", "standards", "correctness"],
+    ["logic-spec-plain-sec-001", "spec", "correctness"],
+    ["sec-standards-plain-sec-001", "standards", "security"],
+    ["logic-spec-v3-q001-001", "spec", "correctness"],
+    ["sec-standards-v3-security-001", "standards", "security"],
+    ["arch-standards-v3-m001-001", "standards", "architecture"],
+    ["conv-standards-v3-x001-001", "standards", "conventions"],
+  ])("counts distinct omitted legacy and dual-pass identities: %s", (id, axis, dimension) => {
+    const identity = `**major** (${axis}/${dimension}, ${id}): Fix the originating decision`
+    const request = candidate([MARKER, `## ${axis === "standards" ? "Standards" : "Spec"}`, "Assessment", identity, identity, "x".repeat(24001)].join("\n"))
+    const before = canonicalize(request), result = fitReview(request)
+    expect(result.request.body).not.toContain(identity)
+    expect(result.omitted).toEqual({ comments: 0, findings: 1 })
+    expectFooter(result)
+    expectFits(result.request)
+    expect(canonicalize(request)).toBe(before)
+    // Keeping one complete occurrence as the headline retains the identity.
+    const retained = fitReview(candidate(["## Standards", identity, identity, "x".repeat(24001)].join("\n")))
+    expect(retained.request.body).toContain(identity)
+    expect(retained.omitted).toEqual({ comments: 0, findings: 0 })
+    expectFooter(retained)
+  })
+
+  test.each([
+    "logic-standards-01", "other-standards-001", "logic-other-001",
+    "logic-standards-hybrid-m001-001", "logic-standards-plain-001", "logic-standards-v3--001",
+    "logic-standards-v3-m001-01", "logic-standards-v3-M001-001", "logic-standards-v3-m_001-001",
+    "logic-standards-v3-m001--001", "logic-standards-v3-m001-001-extra", "logic-standards-001-extra",
+  ])("does not count invalid finding IDs in the omission footer: %s", id => {
+    const result = fitReview(candidate(["## Standards", "Assessment", finding(id), "x".repeat(24001)].join("\n")))
+    expect(result.omitted).toEqual({ comments: 0, findings: 0 })
+    expectFooter(result)
+  })
+
+  test("dual-pass IDs still require matching rendered axis and dimension tags", () => {
+    const result = fitReview(candidate(["## Standards", "Assessment", finding("logic-spec-v3-q001-001"),
+      finding("sec-standards-v3-security-001"), "x".repeat(24001)].join("\n")))
+    expect(result.omitted).toEqual({ comments: 0, findings: 0 })
+    expectFooter(result)
+  })
+
   test("counts removed inline records, not identities inside comments", () => {
     const result = fitReview(candidate("Summary", [comment(finding()), comment(finding()), comment()]))
     expect(result.omitted).toEqual({ comments: 3, findings: 0 })

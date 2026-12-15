@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createHash } from "node:crypto"
 import { resolve } from "node:path"
 import { isReviewCallerAllowed } from "./review-callers"
+import { findingIdsInText, parseFindingId } from "./review-finding-id"
 
 export type PrExecResult = { code: number; stdout: string; stderr: string; stdout_truncated?: true }
 export type PrExec = (argv: string[], options?: { cwd?: string; env?: NodeJS.ProcessEnv }) => Promise<PrExecResult>
@@ -553,14 +554,9 @@ function review(value: unknown): PrReview {
   }
 }
 function findingIdentity(body: unknown, id: number): FindingIdentity {
-  const identities = typeof body === "string" ? [...new Set(body.match(/\b(?:arch|logic|conv|sec)-(?:standards|spec)-[0-9]{3,}\b/g))] : []
+  const identities = typeof body === "string" ? [...new Set(findingIdsInText(body))] : []
   if (identities.length !== 1) return { finding_id: `thread-${id}` }
-  const finding_id = identities[0]
-  const [prefix, axis] = finding_id.split("-")
-  const dimensions: Record<string, NonNullable<FindingIdentity["dimension"]>> = {
-    arch: "architecture", logic: "correctness", conv: "conventions", sec: "security",
-  }
-  return { finding_id, axis: axis as "standards" | "spec", dimension: dimensions[prefix] }
+  return parseFindingId(identities[0])!
 }
 function comment(value: unknown): PrComment {
   const item = record(value)

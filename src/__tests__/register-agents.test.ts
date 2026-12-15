@@ -52,6 +52,56 @@ const withCorpus = async (files: Record<string, string>, body: () => Promise<voi
 }
 
 describe("registerAgents", () => {
+  test("full-review identities have no package model default on either host", async () => {
+    const hooks = await plugin({ directory: process.cwd() } as Parameters<typeof plugin>[0])
+    const v1: Parameters<NonNullable<typeof hooks.config>>[0] = {}
+    await hooks.config!(v1)
+    const fake = createFakeContext()
+    const cleanup = asCleanup(await registerAgents(fake.ctx))
+    try {
+      for (const name of ["pr-code-reviewer", "security-reviewer"]) {
+        expect(corpus[name]).not.toHaveProperty("model")
+        expect(v1.agent?.[name]).not.toHaveProperty("model")
+        expect(fake.agents.get(name)).not.toHaveProperty("model")
+      }
+    } finally { await cleanup() }
+  })
+
+  test.each(["pr-code-reviewer", "security-reviewer"])("v1 preserves the user's model for %s across config replay", async name => {
+    const hooks = await plugin({ directory: process.cwd() } as Parameters<typeof plugin>[0])
+    const model = "user-provider/user-review-model#high"
+    const config: Parameters<NonNullable<typeof hooks.config>>[0] = { agent: { [name]: { model } } }
+    await hooks.config!(config)
+    await hooks.config!(config)
+    expect(config.agent?.[name]?.model).toBe(model)
+    expect(config.agent?.[name]?.permission?.edit).toBe("deny")
+    expect(config.agent?.[name]?.permission?.write).toBe("deny")
+  })
+
+  test.each(["pr-code-reviewer", "security-reviewer"])("v2 preserves the user's model for %s after host user-last ordering and replay", async name => {
+    const fake = createFakeContext()
+    const cleanup = asCleanup(await registerAgents(fake.ctx))
+    try {
+      // The host applies user agent configuration after package transforms; the
+      // registrar must leave this resolved model alone, including on replay.
+      const model = {
+        providerID: "user-provider" as NonNullable<ReturnType<typeof defaultInfo>["model"]>["providerID"],
+        id: "user-review-model" as NonNullable<ReturnType<typeof defaultInfo>["model"]>["id"],
+        variant: "high" as NonNullable<ReturnType<typeof defaultInfo>["model"]>["variant"],
+      }
+      const userConfig = await fake.ctx.agent.transform(draft => draft.update(name, agent => { agent.model = model }))
+      expect(fake.agents.get(name)?.model).toEqual(model)
+      fake.replay()
+      expect(fake.agents.get(name)?.model).toEqual(model)
+      // Corvus alone must preserve the model; a later user transform could mask an overwrite.
+      await userConfig.dispose()
+      fake.replay()
+      expect(fake.agents.get(name)?.model).toEqual(model)
+      const current = fake.agents.get(name)!
+      expect(evaluateRules(current.permissions, "edit", "src/example.ts")).toBe("deny")
+    } finally { await cleanup() }
+  })
+
   test("registers default-allow and scoped default-deny reference access on both hosts, including replay", async () => {
     const hooks = await plugin({ directory: process.cwd() } as Parameters<typeof plugin>[0])
     const v1: Parameters<NonNullable<typeof hooks.config>>[0] = {}
