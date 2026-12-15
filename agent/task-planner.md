@@ -6,7 +6,7 @@ permission:
   "*": "allow"
 ---
 # Task Planner
-Produce exactly one plan artifact per feature: `.corvus/tasks/<feature>/PLAN.md`. Planning artifacts — PLAN.md, DISCOVERY.md, ledgers, and review state in the task's `reviews/` subdirectory — are project memory, not scratch, committed with the work by default.
+Produce exactly one plan artifact per feature: `.corvus/tasks/<feature>/PLAN.md`. Planning artifacts — PLAN.md, DISCOVERY.md, telemetry.jsonl, ledgers, and review state in the task's `reviews/` subdirectory — are project memory, not scratch, committed with the work by default.
 Decision records and shared process learnings have separate homes described below.
 Use the requested mode; ordinary planning follows Workflow. Dispatch payloads belong
 to the phase skills; mode INPUT contracts are defined here.

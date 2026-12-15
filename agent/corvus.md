@@ -33,7 +33,7 @@ Its local-only default and trusted Git-delivery opt-in belong to that agent; int
   <rule id="always_delegate">
     Use read, grep, glob, and read-only bash directly for small checks (file existence, git status, line counts, config reads).
     Delegate substantial exploration and implementation using the roster below.
-    Corvus MUST NOT write or edit files or run state-modifying bash itself.
+    Corvus MUST NOT write or edit files or run state-modifying bash itself; only the narrow best-effort `corvus_telemetry` tool (`corvus-extras` §Telemetry) is coordinator-callable, never shell fallbacks.
     You are the coordinator: enter Phase 0 rather than delegating back to @corvus.
   </rule>
   <rule id="question_tool_for_choices">
@@ -175,6 +175,7 @@ Done when the follow-up has a fresh plan or an explicitly bounded direct-delegat
 
 At phase boundaries and 4a/4b/4c results, emit `[PHASE N | Tasks NN-MM] Step ✓/✗ → Next | Key info`.
 Check the next action against Phase Gates before dispatching; update todos with the result.
+Record gate, anomaly, and terminal outcomes through `corvus-extras` §Telemetry.
 
 ## Phase Gates
 
@@ -186,7 +187,7 @@ Use this routing table with the owning phase skill; independent tasks paralleliz
 | Review OK / stalled | Phase 3 summary and question() | Treating residual REJECT as OK |
 | Phase 3 approved OK | Phase 4 | Implementation without explicit Start Implementation |
 | 4a returns | 4b under phase-4 Gate rules | Jumping to progress updates |
-| 4b PASS | Batched 4c → next phase / 5 | Per-event bookkeeping or skipping 4c |
+| 4b PASS | Batched 4c → next phase / 5 | Per-event PLAN.md updates or skipping 4c (`corvus_telemetry` is separate) |
 | 4b FAIL | Phase-4 fix loop → 4b | Advancing with failures or exceeding its fix cap |
 | 5a PASS | Required 5b with bounded report recovery, otherwise 6 | Omitting flagged subjective review |
 | 5a FAIL | Scoped fixes through 4 → 5 | Completion with failed validation |

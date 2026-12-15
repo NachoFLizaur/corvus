@@ -42,7 +42,7 @@ decision candidates have a separate disposition rather than leaking into the lea
 
 Derive the summary from the current diff, PLAN.md's Log, and final validation evidence.
 Group changed files by role, retain task → dispatch → path history, and report checks as
-actually run or omitted by policy. If artifacts change after validation, return affected
+actually run or omitted by policy. If artifacts (other than `telemetry.jsonl` recorded via `corvus_telemetry`) change after validation, return affected
 evidence to Phase 5 before claiming completion.
 
 ```markdown
@@ -58,7 +58,7 @@ evidence to Phase 5 before claiming completion.
 | Role | Files and Actions | Outcome |
 |------|-------------------|---------|
 | <product / tests / docs / configuration> | <created, modified, removed paths> | <summary> |
-| Planning records | `.corvus/tasks/<feature>/**` — PLAN.md, DISCOVERY.md, ledgers, and `reviews/` state | Project memory; commit with the product diff |
+| Planning records | `.corvus/tasks/<feature>/**` — PLAN.md, DISCOVERY.md, telemetry.jsonl, ledgers, and `reviews/` state | Project memory; commit with the product diff |
 
 ### Dispatch History
 <Task → dispatch → resolved file ownership, from the plan's Log.>

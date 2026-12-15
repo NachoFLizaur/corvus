@@ -21,7 +21,7 @@ omitting required evidence or widening permissions.
 
 For cross-package changes, use the runner's verified cache-defeating option so the full
 suite actually executes. Label a cached replay `CACHED REPLAY`; it is not fresh gate evidence.
-<!-- Final-evidence oracle: selected Tests policy, current project instructions, final workspace bytes, and actual check output, read before the verdict. Missing required output, stale evidence, cached replay in place of a fresh run, or unmet criteria hold completion. None selects acceptance evidence; it never disables the gate. Later edits invalidate affected evidence. -->
+<!-- Final-evidence oracle: selected Tests policy, current project instructions, final workspace bytes, and actual check output, read before the verdict. Missing required output, stale evidence, cached replay in place of a fresh run, or unmet criteria hold completion. None selects acceptance evidence; it never disables the gate. Later edits (other than telemetry.jsonl recorded via corvus_telemetry) invalidate affected evidence. -->
 
 ```markdown
 **TASK**: Perform Phase 5a final objective validation for <feature>.
