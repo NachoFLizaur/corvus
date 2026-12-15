@@ -807,7 +807,8 @@ describe("review local changes", () => {
   const commands = {
     branch: ["git", "branch", "--show-current"],
     head: ["git", "rev-parse", "HEAD"],
-    log: ["git", "log", "--format=%H%x00%s", "-z", "HEAD", "--"],
+    log: ["git", "log", "-50", "--format=%H%x00%s", "-z", HEAD_SHA, "--"],
+    logRest: ["git", "log", "--skip=50", "--format=%H%x00%s", "-z", HEAD_SHA, "--"],
     originHead: ["git", "symbolic-ref", "refs/remotes/origin/HEAD"],
     main: ["git", "show-ref", "--verify", "--quiet", "refs/heads/main"],
     master: ["git", "show-ref", "--verify", "--quiet", "refs/heads/master"],
@@ -822,7 +823,7 @@ describe("review local changes", () => {
   }
   const responses: Record<keyof typeof commands, PrExecResult> = {
     branch: success("feature\n"), head: success(`${HEAD_SHA}\n`), originHead: success("refs/remotes/origin/main\n"),
-    log: success(`${HEAD_SHA}\0Product change\0`),
+    log: success(`${HEAD_SHA}\0Product change\0`), logRest: success(""),
     main: success(""), master: success(""), merge: success(`${BASE_SHA}\n`),
     mainMerge: success(`${BASE_SHA}\n`), masterMerge: success(`${BASE_SHA}\n`), ahead: success("3\n"),
     stat: success(stat), names: success(changedFiles.join("\0") + "\0"), patch: success(patch), status: success(""),
@@ -904,6 +905,36 @@ describe("review local changes", () => {
     const { result, calls } = await runLocal({ merge: absent })
     expect(result).toEqual({ ok: false, reason: "git-read-failed", api_calls: 0 })
     expect(calls).toEqual([commands.branch, commands.head, commands.log, commands.originHead, commands.merge])
+  })
+
+  const stateCommits = (count: number, from = 1, tipSha?: string) => Array.from({ length: count }, (_, index) =>
+    `${index === 0 && tipSha ? tipSha : (from + index).toString(16).padStart(40, "0")}\0corvus(review-state): local @ ${HEAD_SHA.slice(0, 7)} [skip ci]\0`).join("")
+  const CODE_SHA = "c".repeat(40)
+
+  test("skips leading review-state commits inside the bounded window with one log read pinned to head_sha", async () => {
+    const { result, calls } = await runLocal({ log: success(`${stateCommits(3, 1, HEAD_SHA)}${CODE_SHA}\0Product change\0`) })
+    expect(result).toMatchObject({ ok: true, head_sha: HEAD_SHA, code_head: CODE_SHA })
+    expect(calls).toEqual([commands.branch, commands.head, commands.log, commands.originHead, commands.merge, ...changeCommands])
+  })
+
+  test("reads past a window filled by 50 review-state commits pinned to head_sha to find the 51st commit", async () => {
+    const { result, calls } = await runLocal({ log: success(stateCommits(50, 1, HEAD_SHA)), logRest: success(`${CODE_SHA}\0Product change\0`) })
+    expect(result).toMatchObject({ ok: true, code_head: CODE_SHA })
+    expect(calls).toEqual([commands.branch, commands.head, commands.log, commands.logRest, commands.originHead, commands.merge, ...changeCommands])
+  })
+
+  test("reports no code head when history past a full state window holds only state commits or is empty", async () => {
+    for (const remainder of [stateCommits(7, 51), ""]) {
+      const { result, calls } = await runLocal({ log: success(stateCommits(50, 1, HEAD_SHA)), logRest: success(remainder) })
+      expect(result).toEqual({ ok: false, reason: "no-code-head", api_calls: 0 })
+      expect(calls).toEqual([commands.branch, commands.head, commands.log, commands.logRest])
+    }
+  })
+
+  test("reports no code head without a second log read when a short history holds only state commits", async () => {
+    const { result, calls } = await runLocal({ log: success(stateCommits(4, 1, HEAD_SHA)) })
+    expect(result).toEqual({ ok: false, reason: "no-code-head", api_calls: 0 })
+    expect(calls).toEqual([commands.branch, commands.head, commands.log])
   })
 
   test("reports no default branch after exhausting the local fallback refs without fetching", async () => {
