@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.0 — 2026-12-15
+
+First stable release since 0.10.2. It promotes the 0.11.0 beta line (`@corvus-review-light` and its shared review-state, sync, posting and tool changes, detailed in the 0.11.0-beta entries below) and adds dual-pass full review.
+
+### Added
+
+- Full-review model guidance recommends Terra xhigh for both detector identities, with v1/v2 configuration examples and a regional astra alternative for `security-reviewer`. User models remain authoritative; both passes share the identity's model, including independent security analysis.
+
+### Changed
+
+- Full review defaults to an independent plain pass plus module/contract (v3) units in one concurrent batch, for interactive/autonomous PR and LOCAL reviews. Plain inputs stay isolated from v3 planning and results. Synthesis merges only same-axis, same-dimension equivalents, retains both origins, singletons and ambiguous pairs, then applies existing filters.
+- Coverage retains validated sibling findings when a unit fails and discloses missing, sampled or condensed work. Contract pins now cover the batch, isolation, provenance, merge and multi-unit settlement. Expect more dispatches and more findings than the previous two-detector flow, with greater token use; one-review publication, artifact authorization and posting guards remain unchanged.
+- Full-review GitHub comments omit the internal `[pass:…][unit:…][tier:…]` provenance prefixes, while the local `REVIEW_DOCUMENT` and checkpoints keep them. Plain-pass finding IDs use the short `std` (Standards) and `sec` (Spec/security) unit tokens, for example `logic-standards-plain-std-001`. The new plain/v3 finding-ID shape can change existing `suppressions` id-prefix matches (prefixes like `logic-standards` still match).
+- Checkpoint unit rows reference axis finding IDs rather than duplicating Finding objects; `pass_results` is status-only. Before dispatch, R2 writes `unit_plan` through `write_meta` to the parent-only `<review_root>/<code_head>/unit-plan.yaml`, never the shared detector input. Recovery/rerun units extend the plan before dispatch; undispatched errors retain error rows. The current-head verdict catches dropped tuples, including zero-finding and failed units; failed plan storage records a non-empty `review_context.coverage_gaps` entry so coverage is not full.
+- Document `write_document`/`finalize` return advisory `warnings` from the verdict's document validator without unit-plan or invocation-identity checks, including `invalid-coverage`; warnings never block saving, and finalize returns `sha256`. R3 owns head-verdict computation and one warning/error-triggered repair using finalize digests; failed pre-compute repair still reaches the first head compute, and R4 reuses recorded unchanged-document results. Metadata names a verdict file only after successful compute, and terminal failures use literal operation/diagnostic templates, including unavailable history after a successful compute.
+- ADR-0008 (Proposed) records the dual-pass full-review decision. The README now positions `@corvus-review-light` as fast, low-cost triage that finds fewer defects than full review.
+
+### Fixed
+
+- The verdict tool on both hosts fetches complete authoritative PR history itself, records `history_source` and fetch diagnostics, and refuses delta on unavailable history with a fresh-full-review fallback. Caller history never substitutes for a failed fetch; LOCAL stays offline. For full review, Review limits shows the history line only when history was not `fetched`. This shared bug fix also affects light review's history-only round computation; light's detection prompts are unchanged.
+
 ## 0.11.0-beta.9 — 2026-11-02
 
 ### Fixed

@@ -1,6 +1,8 @@
 import { beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, readdirSync } from "node:fs"
 import { resolve } from "node:path"
+import { z } from "zod"
+import v1Plugin from "../index"
 import { root, skillDir } from "../paths"
 import v2Plugin from "../server"
 import { createFakeContext, type FakeContext } from "./fake-context"
@@ -89,6 +91,17 @@ beforeAll(async () => {
 })
 
 describe("v1 / v2 registration parity", () => {
+  test("verdict required arguments match on both hosts and caller history stays optional", async () => {
+    const hooks = await v1Plugin({ directory: root } as Parameters<typeof v1Plugin>[0])
+    const schema = z.toJSONSchema(z.object(hooks.tool!.corvus_review_verdict.args))
+    const v2Schema = v2.tools.get("corvus_review_verdict")!.input
+    expect(schema.required).toEqual(["op", "reviewRoot", "config"])
+    expect(v2Schema.required).toEqual(schema.required)
+    expect(schema.properties).toHaveProperty("priorReviews")
+    expect(v2Schema.properties).toHaveProperty("priorReviews")
+    expect(hooks.tool!.corvus_review_verdict.description).toBe(v2.tools.get("corvus_review_verdict")!.description)
+  })
+
   test("both entries contribute the same agent names", () => {
     const names = Object.keys(v1.agent).sort()
 

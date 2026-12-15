@@ -109,7 +109,7 @@ const plugin: Plugin = async (input) => {
   const persist = createPersistExecutor(reviewStateRoot)
   const lock = createLockExecutor(reviewStateRoot)
   const pr = createPrExecutor({ cwd: directory })
-  const verdict = createVerdictExecutor(reviewStateRoot)
+  const verdict = createVerdictExecutor(reviewStateRoot, {}, { cwd: directory })
   const sync = createSyncExecutor({ cwd: directory })
   const worktree = createWorktreeExecutor({ cwd: directory })
   const corvusAgents = new Set(existsSync(agentDir) ? Object.keys(loadAgents(agentDir)) : [])
@@ -182,7 +182,7 @@ const plugin: Plugin = async (input) => {
         },
       },
       corvus_review_persist: {
-        description: "Write or read review state under the host's .corvus/reviews or .corvus/tasks/<task>/reviews roots. Supply op and reviewRoot plus only that op's fields: write_document(headSha, sections, optional frontmatterYaml), write_input(input), write_meta(headSha, meta, optional name: meta.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml), write_candidate(candidate), read_document(headSha), write_facts(facts), read_facts(), begin(target: document|input|candidate), append(staging_id; document: index/heading/body; input: key/value; candidate: field/text, optional comment/anchor; part/parts), finalize(staging_id; document: expected_sections; input: ordered expected_keys; candidate: expected_comments), abort(staging_id), status(staging_id). The module validates operation-specific arguments.",
+        description: "Write or read review state under the host's .corvus/reviews or .corvus/tasks/<task>/reviews roots. Supply op and reviewRoot plus only that op's fields: write_document(headSha, sections, optional frontmatterYaml), write_input(input), write_meta(headSha, meta, optional name: meta.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml/unit-plan.yaml), write_candidate(candidate), read_document(headSha), write_facts(facts), read_facts(), begin(target: document|input|candidate), append(staging_id; document: index/heading/body; input: key/value; candidate: field/text, optional comment/anchor; part/parts), finalize(staging_id; document: expected_sections; input: ordered expected_keys; candidate: expected_comments), abort(staging_id), status(staging_id). The module validates operation-specific arguments.",
         args: {
           op: z.enum(["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"]),
           reviewRoot: z.string(),
@@ -269,7 +269,7 @@ const plugin: Plugin = async (input) => {
         },
       },
       corvus_review_verdict: {
-        description: "Compute review counts, round, convergence and delta refusal from persisted state. Supply code_head (or legacy headSha); omit both for history-only admission. New roots require invocation owner/name/pr, or name/pr:null/branch for LOCAL; legacy_root is an optional read-only resume source. priorReviews is the complete corvus_review_pr reviews result. Only trusted invocation forceDelta overrides refusal, never config.force_delta.",
+        description: "Compute review counts, round, convergence and delta refusal from persisted state. Supply code_head (or legacy headSha); omit both for history-only admission. New roots require invocation owner/name/pr, or name/pr:null/branch for LOCAL; legacy_root is an optional read-only resume source. PR history is fetched authoritatively; optional priorReviews is ignored, never a fetch-failure fallback. LOCAL uses empty history. Returns history_source (fetched/local/unavailable) and any history_diagnostic; unavailable history refuses delta with a fresh-full-review fallback. Only trusted invocation forceDelta overrides refusal, never config.force_delta.",
         args: {
           op: z.enum(["compute"]),
           reviewRoot: z.string(),
@@ -280,7 +280,7 @@ const plugin: Plugin = async (input) => {
           pr: z.number().nullable().optional(),
           branch: z.string().optional(),
           legacy_root: z.string().optional(),
-          priorReviews: z.object({}).passthrough(),
+          priorReviews: z.object({}).passthrough().optional(),
           config: z.object({}).passthrough(),
           forceDelta: z.boolean().optional(),
         },
@@ -288,7 +288,8 @@ const plugin: Plugin = async (input) => {
         execute: async (args, ctx) => {
           if (!isReviewCallerAllowed("corvus_review_verdict", ctx?.agent, args)) return JSON.stringify({ ok: false, reason: "caller-not-allowed" })
           const cwd = lightReviewDirectory(directory, args, ctx?.agent)
-          return (cwd === directory ? verdict : createVerdictExecutor(resolve(cwd, ".corvus")))(args)
+          const prCwd = lightPrDirectory(directory, args, ctx?.agent)
+          return (cwd === directory && prCwd === directory ? verdict : createVerdictExecutor(resolve(cwd, ".corvus"), {}, { cwd: prCwd }))(args)
         },
       },
       corvus_review_sync: {

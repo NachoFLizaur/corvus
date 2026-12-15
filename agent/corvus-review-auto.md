@@ -1,6 +1,6 @@
 ---
 color: "#bd711a"
-description: "Autonomous PR review orchestrator. Zero user interruptions — auto-proceeds through all R0-R5 phases, auto-posts reviews to GitHub. Includes safety rails for low-confidence reviews and error recovery. Use for hands-off automated PR review."
+description: "Autonomous PR review orchestrator. Runs R0-R5 with concurrent plain and module/contract detection on both axes, configured safety rails and error recovery. Posts eligible PR reviews without user interruptions; LOCAL stays local. Use for hands-off automated review."
 mode: primary
 temperature: 0.2
 permission:

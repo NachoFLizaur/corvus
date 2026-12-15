@@ -1,5 +1,6 @@
 import { LIMITS, measure, type CandidateRequest } from "./review-payload"
 import { parseReviewMarker } from "./review-pr"
+import { parseFindingId } from "./review-finding-id"
 
 export type ReviewOmissions = { comments: number; findings: number }
 type FitLimits = Readonly<{ body: number; comment: number; total: number }>
@@ -35,16 +36,16 @@ const prose = (line: string): boolean => line.trim().length > 0
 /**
  * Deliberately narrower than review-pr's thread-ID search: only a column-zero
  * Conventional Comments identity prefix from extras/SKILL.md, with schema label,
- * lowercase axis/dimension and a matching dimension-axis-NNN (3+ digits) ID.
+ * lowercase axis/dimension and a matching legacy or dual-pass finding ID.
  * A mention in prose, list item, quote, or mismatched tag is not a finding oracle.
  * IDs, not occurrences or titles, identify distinct findings; retaining another
  * complete prefix for the same ID means that identity has not been omitted.
  */
 function findingIdentity(line: string): string | undefined {
-  const match = /^\*\*(?:blocker|critical|major|minor|nitpick|praise|thought|note)\*\* \((standards|spec)\/(architecture|correctness|conventions|security), ((arch|logic|conv|sec)-(standards|spec)-[0-9]{3,})\):/.exec(line)
+  const match = /^\*\*(?:blocker|critical|major|minor|nitpick|praise|thought|note)\*\* \((standards|spec)\/(architecture|correctness|conventions|security), ([^\s(),]+)\):/.exec(line)
   if (!match) return undefined
-  const prefixes: Record<string, string> = { architecture: "arch", correctness: "logic", conventions: "conv", security: "sec" }
-  return match[1] === match[5] && prefixes[match[2]] === match[4] ? match[3] : undefined
+  const identity = parseFindingId(match[3])
+  return identity?.axis === match[1] && identity.dimension === match[2] ? identity.finding_id : undefined
 }
 
 function identities(lines: string[]): Set<string> {

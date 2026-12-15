@@ -7,6 +7,7 @@ import { z } from "zod"
 import plugin from "../index"
 import { PROTECTED_AGENTS } from "../protected-agents"
 import { canonicalize, freeze, measure, type CandidateRequest } from "../review-payload"
+import { compute, type VerdictInput } from "../review-verdict"
 import { registerTools } from "../v2/register-tools"
 import { createFakeContext } from "./fake-context"
 
@@ -55,7 +56,7 @@ describe("plugin entry point", () => {
       ["corvus_review_persist", ["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"], ["op", "reviewRoot"]],
       ["corvus_review_lock", ["acquire", "release", "status"], ["op", "reviewRoot"]],
       ["corvus_review_pr", ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local"], ["op"]],
-      ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "priorReviews", "config"]],
+      ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "config"]],
       ["corvus_review_sync", ["resolve", "pull", "push"], ["op"]],
       ["corvus_review_worktree", ["locate", "create", "remove"], ["op", "owner", "name", "pr"]],
     ] as const) {
@@ -291,6 +292,78 @@ async function withReviewTools(host: "v1" | "v2", run: (directory: string, call:
 }
 
 describe("review tool hooks", () => {
+  test.each(["v1", "v2"] as const)("%s verdict fetch is authoritative for full and light callers, including lossy handoffs", async host => {
+    await withReviewTools(host, async (directory, call) => {
+      const bin = join(directory, "bin"), reviewRoot = ".corvus/reviews/pr42"
+      mkdirSync(bin)
+      const raw = { id: 7, user: { login: "reviewer" }, state: "COMMENTED", commit_id: "a".repeat(40),
+        submitted_at: "2026-01-01T00:00:00Z", html_url: "https://github.com/example/project/pull/42#pullrequestreview-7",
+        body: "Independent reviewer feedback, without a Corvus marker." }
+      writeFileSync(join(bin, "gh.reviews"), "[]\n" + JSON.stringify([raw]))
+      writeFileSync(join(bin, "gh"), '#!/bin/sh\nprintf "%s|%s\\n" "$PWD" "$*" >> "$0.calls"\ncase "$*" in\n  *repos/example/project/pulls/42/reviews*) exec /bin/cat "$0.reviews" ;;\n  *repos/example/project/pulls/42/comments*) printf "[]" ;;\n  *) exit 99 ;;\nesac\n', { mode: 0o755 })
+      const beforePath = process.env.PATH
+      process.env.PATH = `${bin}:${beforePath ?? ""}`
+      try {
+        const complete = { ok: true as const, reviews: [{ ...raw, user: raw.user.login }], threads: [], dispositions: [], complete_pagination: true, complete_threads: true, api_calls: 3 }
+        const reduced = { ...complete, reviews: complete.reviews.map(({ body: _body, ...item }) => item) }
+        const args = { reviewRoot, owner: "example", name: "project", pr: 42, config: {} }
+        const expected = compute({ ...args, priorReviews: complete }, { reviewStateRoot: join(directory, ".corvus") })
+        expect(compute({ ...args, priorReviews: reduced } as VerdictInput, { reviewStateRoot: join(directory, ".corvus") }))
+          .toMatchObject({ missing_history: true, refuse_delta: true })
+        for (const agent of ["corvus-review", "corvus-review-auto", "corvus-review-light"]) {
+          const full = await call("corvus_review_verdict", { op: "compute", ...args, priorReviews: complete }, agent)
+          expect(full).toEqual(expected)
+          expect(await call("corvus_review_verdict", { op: "compute", ...args, priorReviews: reduced }, agent)).toEqual(full)
+          expect(await call("corvus_review_verdict", { op: "compute", ...args }, agent)).toEqual(full)
+        }
+        expect(expected).toEqual({ ok: true, round: 1, refuse_delta: false, missing_history: false, history_source: "fetched" })
+        const calls = readFileSync(join(bin, "gh.calls"), "utf8").trim().split("\n")
+        expect(calls).toHaveLength(18)
+        expect(calls.every(line => line.startsWith(directory + "|api --method GET --paginate repos/example/project/pulls/42/"))).toBe(true)
+        expect(existsSync(join(directory, reviewRoot))).toBe(false)
+      } finally {
+        if (beforePath === undefined) delete process.env.PATH
+        else process.env.PATH = beforePath
+      }
+    })
+  })
+
+  test.each(["v1", "v2"] as const)("%s verdict discloses fetch failure without caller-history substitution and keeps LOCAL offline", async host => {
+    await withReviewTools(host, async (directory, call) => {
+      const bin = join(directory, "bin")
+      mkdirSync(bin)
+      writeFileSync(join(bin, "gh"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$0.calls"\nprintf "HTTP 503: unavailable\\n" >&2\nexit 1\n', { mode: 0o755 })
+      const beforePath = process.env.PATH
+      process.env.PATH = `${bin}:${beforePath ?? ""}`
+      try {
+        const priorReviews = { ok: true, reviews: [], threads: [], dispositions: [], complete_pagination: true, complete_threads: true, api_calls: 2 }
+        const args = { op: "compute", reviewRoot: ".corvus/reviews/pr42", owner: "example", name: "project", pr: 42, config: { force_delta: true }, priorReviews }
+        for (const agent of ["corvus-review", "corvus-review-auto", "corvus-review-light"]) {
+          const result = await call("corvus_review_verdict", args, agent)
+          expect(result).toMatchObject({ ok: true, round: 1, missing_history: true, refuse_delta: true, history_source: "unavailable",
+            history_diagnostic: { reason: "server-error", http_status: 503, api_calls: 1 } })
+          expect(result.refuse_reason).toContain("fresh full review")
+          expect(await call("corvus_review_verdict", { ...args, forceDelta: true }, agent))
+            .toMatchObject({ ok: true, missing_history: true, refuse_delta: false, history_source: "unavailable", history_diagnostic: result.history_diagnostic })
+        }
+        const beforeCalls = readFileSync(join(bin, "gh.calls"), "utf8")
+        for (const agent of ["corvus-review", "corvus-review-auto", "corvus-review-light"]) {
+          const local = { op: "compute", reviewRoot: ".corvus/reviews/local-topic", name: "project", branch: "topic", pr: null, config: {} }
+          for (const history of [{}, { priorReviews: { ok: false, reason: "must-be-ignored" } }]) {
+            expect(await call("corvus_review_verdict", { ...local, ...history }, agent))
+              .toEqual({ ok: true, round: 1, missing_history: false, refuse_delta: false, history_source: "local" })
+          }
+        }
+        expect(readFileSync(join(bin, "gh.calls"), "utf8")).toBe(beforeCalls)
+        expect(await call("corvus_review_verdict", args, "pr-light-reviewer")).toEqual({ ok: false, reason: "caller-not-allowed" })
+        expect(readFileSync(join(bin, "gh.calls"), "utf8")).toBe(beforeCalls)
+      } finally {
+        if (beforePath === undefined) delete process.env.PATH
+        else process.env.PATH = beforePath
+      }
+    })
+  })
+
   test.each(["v1", "v2"] as const)("%s returns PR additions/deletions to light and full consumers", async host => {
     await withReviewTools(host, async (directory, call) => {
       const bin = join(directory, "bin"), head = "a".repeat(40)
@@ -680,7 +753,7 @@ describe("review tool hooks", () => {
         .toEqual({ ok: false, reason: "caller-not-allowed", api_calls: 0 })
       expect(await call("corvus_review_pr", { op: "head", owner: "o", name: "r", pr: 1 }))
         .toEqual({ ok: false, reason: "caller-not-allowed", api_calls: 0 })
-      const verdictArgs = { op: "compute", reviewRoot: ".corvus/reviews/o__r__pr1", config: {},
+      const verdictArgs = { op: "compute", reviewRoot: ".corvus/reviews/local-topic", name: "r", pr: null, branch: "topic", config: {},
         priorReviews: { ok: true, reviews: [], threads: [], dispositions: [], complete_pagination: true, complete_threads: true, api_calls: 2 } }
       for (const agent of ["corvus-review", "corvus-review-auto", "corvus-review-light", "corvus", "corvus-auto", "pr-comment-writer", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "code-explorer", "code-implementer", "code-quality", "plan-reviewer", "requirements-analyst", "researcher", "task-planner", "ux-dx-quality", "unknown", undefined]) {
         for (const op of ["resolve", "pull", "push"]) {
@@ -691,7 +764,7 @@ describe("review tool hooks", () => {
         }
         const result = await call("corvus_review_verdict", verdictArgs, agent)
         expect(result).toEqual(["corvus-review", "corvus-review-auto", "corvus-review-light"].includes(agent as string)
-          ? { ok: true, round: 1, refuse_delta: false, missing_history: false }
+          ? { ok: true, round: 1, refuse_delta: false, missing_history: false, history_source: "local" }
           : { ok: false, reason: "caller-not-allowed" })
       }
       expect(await call("corvus_review_verdict", { ...verdictArgs, agent: "corvus-review", forceDelta: true }, "pr-comment-writer"))
@@ -709,7 +782,7 @@ describe("review tool hooks", () => {
       expect(await call("corvus_review_lock", { op: "acquire", reviewRoot, runId: "local-run" }, "corvus-review")).toMatchObject({ ok: true })
       const priorReviews = { ok: true, reviews: [], threads: [], dispositions: [], complete_pagination: true, complete_threads: true, api_calls: 0 }
       expect(await call("corvus_review_verdict", { op: "compute", reviewRoot, name: "repo", pr: null, branch: "topic/B", priorReviews, config: {} }, "corvus-review"))
-        .toEqual({ ok: true, round: 1, refuse_delta: false, missing_history: false })
+        .toEqual({ ok: true, round: 1, refuse_delta: false, missing_history: false, history_source: "local" })
       expect(await call("corvus_review_persist", { op: "write_document", reviewRoot, headSha, sections }, "corvus-review"))
         .toMatchObject({ ok: true, path: join(directory, reviewRoot, headSha, "REVIEW_DOCUMENT.md") })
       expect(await call("corvus_review_persist", { op: "read_document", reviewRoot, headSha }, "corvus-review")).toMatchObject({ ok: true, sections })
