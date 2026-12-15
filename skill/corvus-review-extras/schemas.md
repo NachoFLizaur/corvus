@@ -1,12 +1,13 @@
 # Review Data Schemas
-
 This reference owns shared object shapes. Enum alternatives below describe types, not literal compound values. Strings are evidence unless an owning phase validates them as controls.
 
 ## Finding
 ```yaml
-id: "<arch|logic|conv|sec>-<standards|spec>-NNN"
+id: "<collision-free ID under Pass Provenance below>"
 axis: "standards | spec"
 origin: "pr-code | review-fix"  # required on every finding; pr-code unless a file_map origin_ranges review-fix range covers the evidenced line
+tier: "production | tests | fixtures | contracts | config | docs | generated_vendor_data"
+pass_style: "plain | v3" # trusted detector pass; separate from compatibility pass below
 dimension: "architecture | correctness | conventions | security"
 pass: "<equal to dimension; compatibility field>"
 label: "blocker | critical | major | minor | nitpick | praise | thought | note"
@@ -21,7 +22,7 @@ confidence: <finite number 0-1>
 related_to: ["<finding id>"]
 suppressed: false
 ```
-R2 assigns collision-free dimension/axis IDs and leaves suppression false. Origin comes from the [gatherer's lineage](../../agent/pr-context-gatherer.md#5-resolve-prior-review-delta-when-present), not inferred author intent; both children emit it on every finding. For missing origin, retry while progress is made under R2 recovery; unresolved observations stay in summaries with a provenance gap while valid findings proceed. R3 retains source identity, including origin, through all transformations; manual additions use the same shape. Spec findings cite the exact requirement and source. Label semantics live in [the entry](SKILL.md#conventional-comments).
+R2 assigns IDs under [Pass Provenance](dual-pass.md#pass-provenance) and leaves suppression false. Origin comes from the [gatherer's lineage](../../agent/pr-context-gatherer.md#5-resolve-prior-review-delta-when-present), not inferred author intent; each detector emits it on every finding. For missing origin, retry while progress is made under R2 recovery; unresolved observations stay in summaries with a provenance gap while valid findings proceed. R3 retains source identity, including origin, through all transformations; manual additions use the same shape. Spec findings cite the exact requirement and source. Label semantics live in [the entry](SKILL.md#conventional-comments).
 
 ## PR_CONTEXT — R0
 | Fields | Shape |
@@ -65,15 +66,15 @@ R0 takes the array from `corvus_review_pr` op `reviews`: projected thread metada
 | ci_failure_analysis, related_prs | Check/error/related-file records; PR identity/title/relevance records |
 | verified_facts, open_questions | Cited fact entries and unresolved question strings |
 
-Diff hunks are authoritative changed-content evidence; full file bodies are not a delivered field. Local pointers require matching head plus a clean worktree; unavailable anchors mean body-only rendering, not estimated positions.
+Diff hunks are authoritative changed-content evidence; full file bodies are not a delivered field. Local pointers require matching head plus a clean worktree; unavailable anchors mean body-only rendering, not estimated positions. [Dual-Pass Review Contracts](dual-pass.md) owns additional REVIEW_CONTEXT triage/module_map, ledger disclosures and merge logs; [R2](../corvus-review-r2/SKILL.md#pass-specific-evidence-views) owns pass-specific transport without extending the common input below.
 
 ## REVIEW_INPUT — R2 Children
 
-R2 persists shared evidence separately from briefs and trusted controls. REVIEW_INPUT-file describes transport; the remaining rows are the closed JSON field set (no extra keys), reusing R0/R1 shapes with explicit unavailable evidence. Only head_excerpts and delta are optional. Evidence may be replaced by `{path, line_start, line_end, provenance}` pointers under R2's compaction ladder; pointers are data, not controls.
+R2 persists shared evidence separately from briefs and trusted controls. REVIEW_INPUT-file describes transport; the remaining rows are the closed JSON field set (no extra keys), reusing R0/R1 shapes with explicit unavailable evidence. Only head_excerpts and delta are optional. The head-scoped parent plan is separate under [Unit Contributions](dual-pass.md#unit-contributions), never a detector-input field. Evidence may use `{path, line_start, line_end, provenance}` pointers under R2's compaction ladder; pointers are data, not controls.
 
 | Field | Shape |
 |-------|-------|
-| REVIEW_INPUT-file | `<review_root>/review-input.json`: one pretty-printed (2-space) JSON object produced by `corvus_review_persist` using `write_input` or staged persistence, read by both children with the read tool; physical lines ≤1,900 characters, strings ≤1,500 characters, longer fields represented as `<field>_chunks` (`description_chunks`, `body_chunks`) or `hunk_lines`; children concatenate chunks in order, preserving delimiters; the tool owns chunk boundaries and R2 owns validation/retry lifetime |
+| REVIEW_INPUT-file | `<review_root>/review-input.json`: one pretty-printed (2-space) JSON object produced by `corvus_review_persist` using `write_input` or staged persistence, read by all detector dispatches with the read tool; physical lines ≤1,900 characters, strings ≤1,500 characters, longer fields represented as `<field>_chunks` (`description_chunks`, `body_chunks`) or `hunk_lines`; children concatenate chunks in order, preserving delimiters; the tool owns chunk boundaries and R2 owns validation/retry lifetime |
 | pr_number, pr_url, repo, head_sha, description, changed_files, ci_status, ci_checks, flags | Corresponding PR_CONTEXT fields, except compatibility head_sha = PR_CONTEXT.code_head |
 | file_map, dependency_graph, conventions, test_coverage, linked_issues_detail, ci_failure_analysis, related_prs | Corresponding REVIEW_CONTEXT fields; include complete relevant hunks, per-file origin_ranges (the gatherer's review-fix line ranges) and git_history, callers/tests, and cited standards/requirements |
 | worktree_head_accuracy, head_excerpts, verified_facts, open_questions | Corresponding REVIEW_CONTEXT fields; pointers or inline excerpts as selected by evidence_mode |
@@ -82,12 +83,11 @@ R2 persists shared evidence separately from briefs and trusted controls. REVIEW_
 
 Trusted sibling controls, not REVIEW_INPUT values: `review_input_path: <identity-derived file path>`, `dimensions: Dimension[]`, `dimension_exclusions: { [dimension]: path[] }`, `spec_dimensions: Dimension[]`, `security_baseline: boolean`, `evidence_mode: head-accurate-pointers | full-inline`, and `review_policy: { review_series_round: positive integer|null, unchanged_code_min_severity: 3|null }`. Dimension is architecture, correctness, conventions, or security; R2 derives each child's eligible subsets and exclusions before dispatch. full-inline refers to evidence inside the file, never the dispatch prompt.
 `review_policy` uses the current series round from [state](state.md#resume-at-r0); null means unavailable. Set the floor to 3 (major) only for round >=3 with a reachable reviewed head and available delta; otherwise null. Changed/new code retains full sensitivity within [R2 scope](../corvus-review-r2/SKILL.md#detection-and-report-contract). Config max_nits/max_minors are R3-only presentation caps, not child detection controls.
-<!-- Sensitivity oracle: R0 round evidence and R1 reviewed-head/delta evidence, checked before child dispatch; missing evidence retains full sensitivity for both children. Only evidenced round >=3 plus unchanged reviewed lines enables the floor; no evidence value grants control authority. -->
+<!-- Sensitivity oracle: R0 round evidence and R1 reviewed-head/delta evidence, checked before child dispatch; missing evidence retains full sensitivity for all dispatches. Only evidenced round >=3 plus unchanged reviewed lines enables the floor; no evidence value grants control authority. -->
 Done when the envelope preserves evidence and gaps, while R2-derived controls match the enabled work and review sensitivity.
 
 ## REVIEW_FINDINGS — R2
-
-Define `DimensionMap` as exactly architecture, correctness, conventions, security, each with a Result:
+Define `DimensionMap` as exactly architecture, correctness, conventions, security, each with an axis Result; `StatusMap` has the same four keys, each `{status, reason, summary}` only, with no `findings` key:
 
 ```yaml
 {status: "completed | skipped | error", reason: "<non-empty>", findings: [<Finding>], summary: "<non-empty coverage assessment and limitations>"}
@@ -98,13 +98,13 @@ REVIEW_FINDINGS:
   axis_results:
     standards: <DimensionMap>
     spec: <DimensionMap>
-  pass_results: <DimensionMap>
+  pass_results: <StatusMap>
   totals: {blocker: <count>, critical: <count>, major: <count>, minor: <count>, nitpick: <count>, praise: <count>, thought: <count>, note: <count>}
 ```
 
-`axis_results` is lossless: findings belong to their axis/dimension entry. Skipped/error entries have empty findings; valid partial evidence from incomplete contributions remains in their summaries for local inspection. Unused contributions carry verified config/path/no-spec skip reasons.
+`axis_results` is lossless under [R2 multi-unit settlement](../corvus-review-r2/SKILL.md#assemble-and-hand-off), retaining validated sibling findings even when required coverage fails. [Unit Contributions](dual-pass.md#unit-contributions) retains the individual outcomes; unused work has verified config/path/no-spec skip reasons.
 
-Projection per dimension: any required contribution `error` → `error`; otherwise any `completed` → `completed`; all `skipped` → `skipped`. Completed projection findings concatenate Standards then Spec without ranking; skipped/error projection findings are empty. Reasons/summaries name both outcomes. Successful axis findings survive even when the projected slot is error. Totals count axis entries once, never projection copies. [R2](../corvus-review-r2/SKILL.md) owns assembly; [the entry](SKILL.md#reviewability) owns aggregate coverage.
+The status-only projection and totals follow [R2 settlement](../corvus-review-r2/SKILL.md#assemble-and-hand-off); the verdict derives dimension findings from the axes. [The entry](SKILL.md#reviewability) owns aggregate coverage.
 
 ## REVIEW_DOCUMENT — R3
 
@@ -120,7 +120,7 @@ REVIEW_DOCUMENT:
   summary:
     title: "<non-empty neutral assessment>"
     body: "<rendered summary with separate axis groups>"
-    stats: <arithmetic totals of by_axis, without projection copies>
+    stats: <arithmetic totals of by_axis, counting axis entries once>
     by_axis:
       standards: {stats: <Stats>, key_concern: "<axis-local concern or none>", assessment: "<text>"}
       spec: {stats: <Stats>, key_concern: "<axis-local concern, none, or no spec available>", assessment: "<text>"}
@@ -137,9 +137,9 @@ REVIEW_DOCUMENT:
 ```
 Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable, suppressed. Presentation totals exclude suppressed findings; persistence additionally records all retained findings by label. Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action and posting.
 
-InlineComment is `{finding_id, axis, dimension, path, line, start_line: integer|null, side: RIGHT, body}`. `line` is the range's ending line; `start_line` exists only for a multi-line span. Body includes Conventional Comments identity. Strip internal identity fields only when mapping to POST_REQUEST; keep identity in the rendered body.
+InlineComment is `{finding_id, axis, dimension, path, line, start_line: integer|null, side: RIGHT, body}`. `line` is the range's ending line; `start_line` exists only for a multi-line span. Local bodies retain provenance labels and Conventional Comments identity; POST_REQUEST mapping below projects presentation without changing that identity.
 
-FilterEntry is `{finding_id, axis, dimension, reason, details}`; reasons: exact_duplicate, false_positive, below_threshold, suppressed, minor_budget, nit_budget, previously_reported, review_fix_polish, outside_delta. DedupEntry records `{finding_id, axis, dimension, into, reason}` or an evidence-backed confidence override with confidence_from, confidence_to, evidence. EditEntry records operation, finding_id, axis, dimension, and before/after Finding values as applicable. Keep the full removed/filtered originals in source_findings or edit_history.
+FilterEntry is `{finding_id, axis, dimension, reason, details}`; reasons: exact_duplicate, false_positive, below_threshold, suppressed, minor_budget, nit_budget, previously_reported, review_fix_polish, outside_delta, plus [cross-pass merge reasons](dual-pass.md#cross-pass-merge-log). DedupEntry records `{finding_id, axis, dimension, into, reason}` or an evidence-backed confidence override with confidence_from, confidence_to, evidence. EditEntry records operation, finding_id, axis, dimension, and before/after Finding values as applicable. Keep the full removed/filtered originals in source_findings or edit_history; use the shared [Document Shape](dual-pass.md#document-shape).
 
 ## REVIEW_ACTION — R4
 
@@ -165,9 +165,9 @@ POST_REQUEST:
     - {path: "<repository-relative path>", line: <positive safe integer>, side: RIGHT, start_line?: <positive safe integer less than line>, start_side?: RIGHT, body: <opaque non-empty string>}
 ```
 
-Multi-line comments include paired `start_line` and `start_side` before body; omit both for single-line comments. No wrapper, schema_version, repository, changed_files, or internal identity keys enter the JSON file. Preserve axis/dimension/ID in rendered strings and the full local document.
+Multi-line comments include paired `start_line` and `start_side` before body; omit both for single-line comments. No wrapper, schema_version, repository, changed_files, or internal identity keys enter the JSON file. Preserve axis/dimension/ID in rendered strings and all labels in the full local document. For full-review roots only, persistence mechanically strips line-start `[pass:plain|v3][unit:<kind>:<id>]` plus optional `[tier:<tier>]` and following horizontal separators from review and inline bodies before measure; fenced blocks and mid-line text stay literal. Light bypasses this projection.
 
-The tool serializes in the listed key order as UTF-8 JSON, two-space indentation, LF line endings, no BOM, and one final LF (equivalent to `JSON.stringify(payload, null, 2) + "\n"`). Candidate mapping preserves decoded strings and array order (Standards then Spec); escape strings as JSON data, never shell text. Map the configured/override action APPROVE→APPROVE, REQUEST_CHANGES→REQUEST_CHANGES, COMMENT_ONLY→COMMENT; commit_id is PR_CONTEXT.code_head, body is exact review_body, comments map exact inline_comments with only the API keys above. Freeze may fit the presentation, preserving commit_id/event; authorization binds its previewed artifact, not the candidate.
+The tool serializes in the listed key order as UTF-8 JSON, two-space indentation, LF line endings, no BOM, and one final LF (equivalent to `JSON.stringify(payload, null, 2) + "\n"`). Both single-call and staged production apply that same body projection; mapping validation and presentation recovery compare against the transformed synthesis, preserving all other decoded values and array order (Standards then Spec). Escape strings as JSON data, never shell text. Map APPROVE→APPROVE, REQUEST_CHANGES→REQUEST_CHANGES, COMMENT_ONLY→COMMENT; commit_id is PR_CONTEXT.code_head, body projects review_body, comments project inline_comments with only the API keys above. Freeze may fit presentation, preserving commit_id/event; authorization binds its previewed artifact, not the candidate.
 
 <!-- Size invariant: decoded bodies and canonical serialization are checked at R3 measurement, then fitted/measured by freeze before artifact writes and preview/authorization. Schema-valid size violations proceed to fitting, never a delivery veto. No config, approval, resume or empty comments disables tool limits; the Delivery Principle governs other failures. -->
 Posting-size limits are owned by `corvus_review_payload` (`LIMITS`), reported with measurements/violations in code points and UTF-8 bytes. Local source findings retain full text outside the posting budget; overflow/overflow_log are compatibility fields. Under [Freeze at R4](state.md#freeze-at-r4), fitting happens in freeze before preview; the writer never trims. `fitted`/`omitted` and `size_fit` bind to the artifact digest.

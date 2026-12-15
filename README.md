@@ -245,6 +245,49 @@ The same overrides on OpenCode v2, with the plural keys:
 
 Agent fields can be overridden this way — `model`, `permission`/`permissions`, `temperature` (`request.body.temperature` on v2), and so on — subject to the [protected and fixed-deny boundaries](#protected-agents-under-v2). Your config is the last layer to be applied, while omitted Corvus defaults remain available. The v1 and v2 field names differ: see [Agent Overrides Under v2](#agent-overrides-under-v2).
 
+#### Full Review Models
+
+For full review, we recommend Terra xhigh for both `pr-code-reviewer` and `security-reviewer`. This is a recommendation, not a package default: your model wins on both hosts. Both the plain and v3 passes of an identity use its configured model (v3 = module/contract passes); dispatches set no model override.
+
+Merge this fragment into your OpenCode v1 config (`agent.<name>.model`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agent": {
+    "pr-code-reviewer": { "model": "amazon-bedrock/global.openai.gpt-6.1-terra#xhigh" },
+    "security-reviewer": { "model": "amazon-bedrock/global.openai.gpt-6.1-terra#xhigh" }
+  }
+}
+```
+
+On OpenCode v2, use `agents.<name>.model`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "pr-code-reviewer": { "model": "amazon-bedrock/global.openai.gpt-6.1-terra#xhigh" },
+    "security-reviewer": { "model": "amazon-bedrock/global.openai.gpt-6.1-terra#xhigh" }
+  }
+}
+```
+
+To try astra for requirement checks, change only `security-reviewer`. For example, on v2:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "security-reviewer": { "model": "amazon-bedrock/openai.gpt-6.2-astra#high" }
+  }
+}
+```
+
+Use `agent` instead of `agents` on v1. This also changes independent security analysis, not just requirement checks, in both passes. This astra model is regional, so `AWS_REGION` must be set in OpenCode's environment, for example `AWS_REGION=us-east-1`.
+
+#### Light Review Models
+
 For light reviews, point `corvus-review-light` and `pr-light-reviewer` at a fast model you trust using `agent.<name>.model` on v1 or `agents.<name>.model` on v2 in your per-user OpenCode config. Model choice is not packaged prompt frontmatter: Corvus's loader drops an agent frontmatter `model` key. For example, merge this v2 fragment with your existing settings, replacing the placeholder with an installed model ID:
 
 ```json
@@ -284,7 +327,7 @@ Corvus contains **41 prompt files**: 18 agents, 4 commands, and 19 skills.
 | `@corvus-review-light` | **Autonomous Light PR Review** — concurrent axis shards per attempt (up to three attempts), disposable PR-head worktree, compact output and local-only artifacts; stops on merge/close, never APPROVE |
 | `@security-reviewer` | R2 Spec-axis review plus independent security analysis: OWASP Top 10, CWE, taint analysis |
 | `@pr-context-gatherer` | PR-specific context gathering: diffs, dependencies, conventions |
-| `@pr-code-reviewer` | Internal R2 Standards-axis detection with edit/write denied: architecture, correctness, and conventions in one invocation |
+| `@pr-code-reviewer` | Internal R2 Standards-axis detection with edit/write denied: plain and module/contract passes for architecture, correctness, and conventions |
 | `@pr-light-reviewer` | Internal protected light detector identity, dispatched with a Standards or Spec/security brief |
 | `@pr-comment-writer` | GitHub review posting: API payloads, error recovery, line validation |
 
@@ -321,7 +364,7 @@ Skills are loaded on-demand to minimize initial context size. Each Corvus phase 
 |-------|---------|
 | `corvus-review-r0` | PR intake, triage, config loading |
 | `corvus-review-r1` | Parallel context gathering |
-| `corvus-review-r2` | Parallel Standards and Spec review with independent security coverage |
+| `corvus-review-r2` | Concurrent plain and module/contract detection on both axes, plus independent security |
 | `corvus-review-r3` | Comment synthesis and filtering |
 | `corvus-review-r4` | User gate / autonomous auto-proceed |
 | `corvus-review-r5` | GitHub posting and completion |
@@ -386,15 +429,49 @@ Architecture decisions belong in the user's repository at [`docs/decisions/`](do
 
 ## Corvus PR Review
 
-Corvus PR Review reviews pull requests and local changes. The full path runs two detection children in parallel — Standards (`@pr-code-reviewer`) and Spec plus independent security (`@security-reviewer`) — and keeps findings separate by axis through synthesis. The light path uses concurrent `@pr-light-reviewer` shards for both axes, covering all eligible changed hunks by default. PR reviews post to GitHub with interactive authorization or autonomously, depending on the agent; LOCAL reviews finish with local evidence and a chat summary, never a post.
+Corvus PR Review reviews pull requests and local changes. Full review combines an independent plain pass with module/contract (v3) units, using `@pr-code-reviewer` for Standards and `@security-reviewer` for Spec plus independent security. Findings stay separate by axis through synthesis. The light path uses concurrent `@pr-light-reviewer` shards for both axes, covering all eligible changed hunks by default. PR reviews post to GitHub with interactive authorization or autonomously, depending on the agent; LOCAL reviews finish with local evidence and a chat summary, never a post.
+
+### Full Review Detection
+
+Both `@corvus-review` and `@corvus-review-auto` use dual-pass detection by default, in PR and LOCAL mode. The plain Standards/Spec-security pair and all v3 units run in one initial concurrent batch from one R1 evidence snapshot. Both receive the same trusted revision, scope and policy controls. The plain pass is isolated: it receives common source evidence, not v3 packet assignments, module/probe planning, receipts or findings. The parent-only plan is stored separately and never sent to or read by detectors; their shared input stays byte-unchanged across dispatches and recovery.
+
+The v3 pass groups executable logic into cohesive packets with producer, caller, consumer and contract context. Spec units use fetched PR/issue intent and pinned repository contracts. Bounded probes check contract completeness, temporal/causal order and one-sided/absent inputs; boundary and semantic contract/consumer checks complement lighter assertion/data review. Coverage records disclose sampling, missing work and condensed ledgers rather than claiming exhaustive review.
+
+Checkpoint unit rows reference finding IDs in `axis_results` rather than duplicating Finding objects; the four `pass_results` records carry status, reason and summary only. Immediately before dispatch, R2 writes `{unit_plan: <tuple list>}` through `write_meta` with `name: "unit-plan.yaml"` and `headSha: code_head`, producing `<review_root>/<code_head>/unit-plan.yaml`. Recovery/rerun units extend this parent-only plan before dispatch. The current-head verdict requires every planned tuple, catching dropped units even when they found nothing or failed; undispatched control/separation errors also retain planned error rows. If plan storage fails, `review_context.coverage_gaps` records a non-empty gap, so coverage is not full. Full source findings remain in the axis maps.
+
+Synthesis merges across passes only within the same axis and dimension: the same normalized path, overlapping evidenced lines and equivalent claim intent. It keeps the higher-severity original and both origins. Singletons, ambiguous pairs and distinct defects survive; configured filters run after the merge. Findings are never merged or reranked across axes. A failed unit marks coverage incomplete without erasing validated sibling findings. The result is still one final review and one publication flow, with the existing artifact and authorization rails.
+
+Full-review GitHub comments omit the internal `[pass:…][unit:…][tier:…]` provenance prefixes, while the local `REVIEW_DOCUMENT` and checkpoints keep them. Plain-pass finding IDs use the short `std` (Standards) and `sec` (Spec/security) unit tokens, for example `logic-standards-plain-std-001`.
+
+Expect more dispatches and more findings per review than the previous two-detector flow, especially when changes cross modules, requirements or contract consumers. Actual cost and findings depend on scope and models; this is not a guarantee of complete defect detection. [ADR-0008](docs/decisions/0008-full-review-dual-pass-detection.md) records the trade-off; the [dual-pass reference](skill/corvus-review-extras/dual-pass.md) explains the units and coverage receipts. [Contract pin changes](docs/CORVUS-REVIEW-SKILL-SET.md#contract-pin-changes) name the regression checks; posting guards remain unchanged.
+
+#### Cost and Finding Volume
+
+Estimate the initial detector batch as `D = 2 + M + Q + C_diff + C_consumers + B + T + X + I + 1`:
+- `2` plain dispatches: Standards and Spec/security.
+- `M`: one module dispatch per cohesive code packet targeting 300–800 added+deleted executable lines, not total diff lines.
+- `Q`: requirement groups of 3 or fewer; one dispatch per group.
+- `C_diff` and `C_consumers`: one contract-diff and one consumer-check unit per coherent contract family; `B`: the cross-module boundary unit.
+- `T`: one unit per test/assertion/data area; `X`: the config/docs unit; `I`: the generated/vendor/data inventory unit.
+- `1` independent security unit.
+
+This is a structural estimate from [R2 routing](skill/corvus-review-r2/SKILL.md#v3-unit-routing), not a price or runtime measurement. Count only eligible work: verified no-work or disabled contributions are skipped. Packet sizes allow measured, justified exceptions; recovery can add dispatches. Gathering, synthesis and publication are outside this detector count.
+
+To control workload and cost:
+- Narrow dimensions with `passes` toggles; these affect both axes and both pass styles, not just security or one detector.
+- Exclude known out-of-scope path/dimension pairs with `path_rules.skip_passes`. Both controls use the [review configuration](#configuration); narrower scope means less coverage.
+- Choose each identity's model and variant (for example, a different reasoning level) in OpenCode; see [Full Review Models](#full-review-models). Both passes share that choice, and `security-reviewer` also handles independent security. Cost and detection quality depend on the chosen model/variant.
+- Choose `@corvus-review-light` for the shorter pipeline instead of full review when its coverage and non-approval limits fit; it is not a quality-parity or measured-savings promise.
+
+There is no v3 opt-out in full review. More local findings do not mean an unbounded GitHub post: posted volume stays bounded by the existing budgets and filters, including nit/minor allocation and mechanical size fitting. See [R3 filtering and budgets](skill/corvus-review-r3/SKILL.md) and [fitting](skill/corvus-review-extras/state.md#freeze-at-r4); local evidence retains the full findings.
 
 ### When to Use
 
 | Agent | Choose It When |
 |-------|----------------|
-| `@corvus-review` | You want the full two-axis review and to preview/edit before posting, such as sensitive PRs or first-time calibration |
-| `@corvus-review-auto` | You want the same full pipeline to publish autonomously with configured safety rails |
-| `@corvus-review-light` | You want a shorter pipeline for a moving PR, including large diffs; parallel shards cover eligible hunks, artifacts stay local and it never APPROVEs |
+| `@corvus-review` | You want deeper module/contract context plus an independent plain pass, and to preview/edit before posting; allow for the extra detector workload |
+| `@corvus-review-auto` | You want the same dual-pass depth and workload to publish autonomously with configured safety rails |
+| `@corvus-review-light` | You want a fast, low-cost triage pass on a moving PR rather than full dual-pass orchestration, including large diffs; it finds fewer defects than full review, so use `@corvus-review`/`@corvus-review-auto` when catching defects matters. Shards cover eligible hunks, artifacts stay local and it never APPROVEs |
 
 Light review is not a full security audit or a quality-parity promise. Use full review for deeper context, specialist detection and resumable delta reviews.
 
@@ -417,11 +494,17 @@ Light review is not a full security audit or a quality-parity promise. Use full 
 
 **Review state and layout:** full-review state is committed by default on the feature branch. `corvus_review_sync` resolves `.corvus/tasks/<task>/reviews/pr<N>/` when the unfiltered changed-file inventory identifies exactly one task, otherwise `.corvus/reviews/pr<N>/`; LOCAL substitutes `local-<branch-slug>` for `pr<N>`. Legacy `<owner>__<repo>__pr<N>` and `local__<repo>__<slug>` roots remain readable through `legacy_root` for one release and are never written again. `.corvus/**` is excluded from review scope. `.corvus/reviews/` must not be gitignored in target repositories or state commits cannot land; keep task-scoped review roots trackable too. `state_sync: false` skips state pull/push, not PR review posting; sync is best-effort, and failures retain local state and never block posting. Fork PR state is never pushed, and LOCAL sync requires an upstream. Light artifacts use the same resolved namespace with the local-only class below.
 
-**Friction policy:** once R3 synthesis exists, autonomous PR delivery is the default under the [Delivery Principle](skill/corvus-review-extras/SKILL.md#delivery-principle); recoverable gaps proceed with a note and available evidence. A `refuse_delta: true` verdict is retained and disclosed while the requested review proceeds once; only a trusted invocation supplies `force_delta`. Full-review frontmatter defaults to allow; review prompts retain read-only shell discipline, and coordinators may perform small read-only checks directly. Light uses its fixed default-deny capability ceiling. Interactive authorization, containment, owned-state writes, the tool-side writer caller check and the post tool's head/artifact checks remain required; recovery never grants missing authority or an alternate posting endpoint. LOCAL never posts, and CLOSED/MERGED at R5 revalidation excludes delivery.
+**Friction policy:** once R3 synthesis exists, autonomous PR delivery is the default under the [Delivery Principle](skill/corvus-review-extras/SKILL.md#delivery-principle); recoverable gaps proceed with a note and available evidence. A `refuse_delta: true` verdict is retained and disclosed while the requested review proceeds once; only a trusted invocation supplies `force_delta`. Full-review frontmatter defaults to allow, but orchestrator shell use follows the exact [shared forms](skill/corvus-review-extras/SKILL.md#operating-rules); PR transport and line/anchor disputes use review tools or the owning detector. Light uses its fixed default-deny capability ceiling. Interactive authorization, containment, owned-state writes, the tool-side writer caller check and the post tool's head/artifact checks remain required; recovery never grants missing authority or an alternate posting endpoint. LOCAL never posts, and CLOSED/MERGED at R5 revalidation excludes delivery.
 
 **Token scopes:** `repo` covers reading PRs, diffs and reviews and posting reviews; without suitable repository access, required reads or posting fail (public repositories may use narrower access). `corvus_review_pr` op `identity` owns identity lookup and its 403 fallback; unavailable identity adds an `identity_unknown` notice with `read:user` guidance, not an action cap. `checks:read` (Checks read permission for fine-grained tokens) enables CI verification; without check access, CI is reported unavailable, never assumed passing.
 
 **Notices, not caps:** draft PRs, self-review and unknown authenticated identity produce `state_notices` (`draft_pr`, `self_review`, `identity_unknown`); state notices do not select the event. Action precedence is **Delivery → Coverage caps → Trusted override → Configured action**. The shipped `default_action: COMMENT_ONLY` still selects COMMENT; `auto` derives the event from findings within coverage caps. GitHub can reject an author's own APPROVE/REQUEST_CHANGES; Corvus reports that rejection rather than silently changing the configured action.
+
+### Verdict History
+
+On both hosts, `corvus_review_verdict` fetches complete PR review history itself instead of trusting a model-relayed copy. Its result records `history_source: fetched | local | unavailable` and a `history_diagnostic` on fetch failure. Caller-supplied `priorReviews` is optional and is not substituted for a failed fetch. LOCAL uses empty history without a PR fetch. Full review always records the source and any diagnostic in metadata; Review limits shows the history-source line only when the source is not `fetched`, including unavailable or unknown history, and retains earlier fetch diagnostics. Unavailable history refuses delta and selects a fresh full review, unless trusted invocation input supplies `force_delta` (the tool argument is `forceDelta`). The override never makes unavailable history verified.
+
+This is a shared bug fix that also affects light review's history-only round computation. Light's detection prompts are unchanged; light still reviews the current change set, not a persisted delta.
 
 ### Light Review and Local Artifacts
 
@@ -513,13 +596,14 @@ R1: Context Gathering [parallel]
     └── @researcher (issues, CI, advisories)
     │
     ▼
-R2: Two-Axis Review [parallel]
-    ├── Standards: architecture + correctness + conventions (@pr-code-reviewer, read-only)
-    └── Spec across eligible dimensions + independent security (@security-reviewer, read-only)
+R2: Dual-Pass, Two-Axis Review [one concurrent batch]
+    ├── Plain: Standards + Spec/security pair (isolated source-only evidence)
+    └── V3: module, requirement, contract/consumer, boundary and supporting units
+        → @pr-code-reviewer / @security-reviewer (read-only, configured models)
         → separate axis results; four projected dimension-status slots
     │
     ▼
-R3: Axis-Local Synthesis (dedup, filter, severity, coverage caps, notices)
+R3: Axis-Local Synthesis (same-dimension cross-pass merge → configured filters)
     │
     ▼
 R4: Stage → measure → freeze (fit if oversized) → preview → authorization
@@ -531,12 +615,12 @@ R5: Descriptor-only dispatch to @pr-comment-writer for file-input posting, or lo
 
 ### Key Features
 
-- **Two independent axes** — Standards checks repository rules and the Fowler baseline; Spec checks requirements. The security specialist also detects vulnerabilities without a spec. Axis is separate from dimension; four projected `pass_results` slots retain coverage status, while findings are never merged or reranked across axes
+- **Dual-pass, two-axis detection** — independent plain and module/contract passes use the same protected identities. Standards checks repository rules and the Fowler baseline; Spec checks requirements. The security specialist also detects vulnerabilities without a spec. Axis is separate from dimension; four projected `pass_results` slots retain coverage status, while findings are never merged or reranked across axes
 - **Dedicated security agent** with OWASP Top 10 and CWE knowledge base
 - **Aggressive false-positive filtering** with confidence scores and nit budget enforcement
 - **Conventional Comments format** for consistent, actionable feedback
 - **Trusted configuration** from `.opencode/review-config.yaml` at the PR's verified immutable base SHA, with safe built-in fallback and visible provenance
-- **Delta re-reviews** — a hidden review marker records the reviewed commit; R0 collects prior-review `dispositions`, R1 verifies them against the diff, and both axes use them to skip resolved findings, check prior blockers, and focus on verified changes; unavailable delta evidence falls back to a full review. Posts pin to the reviewed head SHA (`commit_id`) behind a pre-post drift guard
+- **Delta re-reviews** — the verdict tool fetches authoritative history and records its source; a hidden marker records the reviewed commit. R0 collects prior-review `dispositions`, R1 verifies them against the diff, and both axes use them to skip resolved findings, check prior blockers, and focus on verified changes; unavailable history or delta evidence falls back to a fresh full review. Posts pin to the reviewed head SHA (`commit_id`) behind a pre-post drift guard
 - **Review-role separation** — untrusted PR content is analyzed by R2 reviewers with edit/write denied and read-only prompt obligations; `@code-quality` remains on the implementation-validation path
 - **Interactive and autonomous modes** — preview before posting, or let it run hands-free
 - **Artifact posting** — R4 freezes `post-request.json`, previews its decoded body/comments, then binds authorization to its SHA-256; R5 sends only the descriptor. The writer checks controls, head, anchors and an existing marker; `corvus_review_post` verifies the artifact internally before its GET and every POST, submitting unchanged file bytes
@@ -548,6 +632,8 @@ The plugin exposes [eight review tools](docs/CORVUS-REVIEW-SKILL-SET.md#posting-
 The writer preflights only `corvus_review_pr` and `corvus_review_post`, then follows descriptor validation → controls/head/anchor reads → marker lookup → post → result mapping. Writer PR reads are limited to `head`/`diff`/`files`/`reviews`. Post resolves workspace-relative artifact paths against the host session directory, not the process cwd; absolute paths still work, with traversal/outside-root/symlink escapes rejected. `artifact-verify-failed:*` maps to writer `not_posted` / `verify: <diagnostic>` and [R4 artifact repair](skill/corvus-review-r4/SKILL.md#artifact-repair): re-stage → measure → freeze → preview → re-authorize. There is no standalone verification call or one-shot re-freeze ritual.
 
 On the full path, checkpoint, verdict, metadata and sync calls stay in place as best-effort bookkeeping, never posting prerequisites. Checkpoint failure retains in-memory synthesis for delivery. The [bookkeeping audit](docs/CORVUS-REVIEW-SKILL-SET.md#bookkeeping-and-audit-evidence) accepts consistent evidence or disclosed unavailability, fails undisclosed failures and forged success distinctly, and accepts explicitly labelled synthesis counts when verdict counts are unavailable. Disclosure requires a final assistant note naming the operation and its diagnostic (or explicitly saying no diagnostic exists), including when failure metadata itself could not be written.
+
+Document save/finalize warnings come from the verdict's document validator without unit-plan or invocation-identity checks, including `invalid-coverage`; they remain advisory. R3 owns the head verdict and one checkpoint-repair attempt: finalize warnings trigger repair before compute, qualifying verdict errors trigger it afterward, and changed bytes are established by finalize's SHA-256. A failed warning-triggered repair still reaches the first compute over current on-disk bytes; only a second compute requires changed bytes. R4 reuses the result unless the document changed; bytes with a recorded result are not recomputed. Metadata sets `verdict_file` only after successful compute. Terminal failures use [R5's literal operation templates](skill/corvus-review-r5/SKILL.md#complete-locally-or-remotely), including `Head verdict failed: "<exact diagnostic>"` for head failures.
 
 Capability failures preserve any complete checkpoint and invocation mode. Say `post` to restart R0, revalidate head/base/config, resume compatible unchanged-head synthesis, and renew measurement, freeze, preview and authorization; interactive posting requires question. Use `@corvus-review-auto` deliberately for question-free posting. A confirmed GitHub POST rejection is reported as such; unknown transport uses [R5 read-only reconciliation](skill/corvus-review-r5/SKILL.md#reconcile-writer-transport), with one additional identical-descriptor writer dispatch only after complete listings prove absence. Missing tool storage or source evidence is disclosed, never repaired with manual writes or invented content.
 
@@ -593,7 +679,7 @@ Review rounds distinguish document counts from the `converged` verdict and human
 
 The per-phase test run is gone: deferred coverage is authored during implementation and executed at final validation; `none` neither authors nor runs tests. See [Tests policy](skill/corvus-phase-2/SKILL.md#tests).
 
-- **Review** — Finding IDs are `<dim>-<axis>-NNN` (`arch`, `logic`, `conv`, `sec`; `standards` or `spec`). Standards and Spec stay separate through synthesis; see [Convergence and calibration](#convergence-and-calibration) for finding caps and series policy. Posting uses a persisted artifact plus SHA-256, not retyped review text. Prior-review `dispositions` carry evidenced fixed/declined/open/unknown states to both axes; see the [review reference](docs/CORVUS-REVIEW-SKILL-SET.md).
+- **Review** — The 0.10 finding IDs `<dim>-<axis>-NNN` remain readable as legacy IDs (`arch`, `logic`, `conv`, `sec`; `standards` or `spec`). Current full-review IDs add pass and unit: `<dim>-<axis>-<pass_style>-<unit_id>-NNN`, for example `logic-standards-plain-std-001` or `logic-spec-v3-q001-001`; light retains its shard IDs. [Pass Provenance](skill/corvus-review-extras/dual-pass.md#pass-provenance) owns the current namespaces. Standards and Spec stay separate through synthesis; see [Convergence and calibration](#convergence-and-calibration) for finding caps and series policy. Posting uses a persisted artifact plus SHA-256, not retyped review text. Prior-review `dispositions` carry evidenced fixed/declined/open/unknown states to both axes; see the [review reference](docs/CORVUS-REVIEW-SKILL-SET.md).
 - **Prompt tests** — The byte-pin test is removed. Contributors use [`prompt-budgets.json`](prompt-budgets.json) and [`src/__tests__/prompt-structure.test.ts`](src/__tests__/prompt-structure.test.ts) for budgets and structural contracts, alongside prose review.
 
 See [CHANGELOG](CHANGELOG.md#0100-beta0--2026-09-09) for breaking changes and review-round-1 fixes.
@@ -622,7 +708,7 @@ See [CHANGELOG](CHANGELOG.md#0100-beta0--2026-09-09) for breaking changes and re
 │   ├── corvus-phase-4/reference/ # Dispatch, fix-loop, and transport procedures
 │   ├── corvus-phase-7/remediation.md # Review-fix round policy
 │   ├── corvus-review-*/    # PR review skills (8: phases, extras, light)
-│   ├── corvus-review-extras/{config,interactive,schemas,state}.md # Shared references
+│   ├── corvus-review-extras/{config,dual-pass,interactive,schemas,state}.md # Shared references
 │   └── *.../               # Utilities (corvus-extras, frontend-design, deep-research, web-search)
 ├── src/                    # Plugin source code
 ├── docs/                   # Detailed documentation

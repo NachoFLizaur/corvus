@@ -530,6 +530,60 @@ describe("review PR diff", () => {
 })
 
 describe("review PR reviews and threads", () => {
+  test.each([
+    ["logic-standards-001", "standards", "correctness"],
+    ["logic-standards-plain-std-001", "standards", "correctness"],
+    ["logic-spec-plain-sec-001", "spec", "correctness"],
+    ["sec-standards-plain-sec-001", "standards", "security"],
+    ["logic-spec-v3-q001-001", "spec", "correctness"],
+    ["sec-standards-v3-security-001", "standards", "security"],
+    ["arch-standards-v3-m001-001", "standards", "architecture"],
+    ["conv-standards-v3-x001-001", "standards", "conventions"],
+  ])("preserves legacy and dual-pass IDs in prior-thread lineage: %s", async (id, axis, dimension) => {
+    const review = { id: 123, user: { login: "reviewer" }, state: "COMMENTED", commit_id: HEAD_SHA,
+      submitted_at: "2026-01-02T12:00:00Z", html_url: REVIEW_URL, body: MARKER }
+    const root = { id: 456, pull_request_review_id: 123, html_url: THREAD_URL, path: "src/example.ts", line: 10, original_line: 8,
+      user: { login: "reviewer" }, commit_id: HEAD_SHA, original_commit_id: BASE_SHA,
+      body: `**major** (${axis}/${dimension}, ${id}): Validate the boundary.\nRepeated reference: ${id}.` }
+    const reply = { ...root, id: 457, in_reply_to_id: 456, body: "Acknowledged", html_url: `${THREAD_URL}-reply` }
+    const { exec } = recordingExec(success(JSON.stringify([review])), success(JSON.stringify([reply, root])))
+    const result = await reviews(locator, { exec }), identity = { finding_id: id, axis, dimension }
+    expect(result).toMatchObject({ ok: true, complete_pagination: true, complete_threads: true,
+      threads: [{ root: { ...identity, body: root.body }, replies: [{ finding_id: "thread-457" }] }],
+      prior_threads: [{ is_corvus_review: true, root: { ...identity, body: root.body } }],
+      dispositions: [{ ...identity, thread_url: THREAD_URL, state: "unknown", evidence: BASE_SHA }] })
+  })
+
+  test.each([
+    "logic-standards-01", "other-standards-001", "logic-other-001",
+    "logic-standards-hybrid-m001-001", "logic-standards-plain-001", "logic-standards-v3--001",
+    "logic-standards-v3-m001-01", "logic-standards-v3-M001-001", "logic-standards-v3-m_001-001",
+    "logic-standards-v3-m001--001", "logic-standards-v3-m001-001-extra", "logic-standards-001-extra",
+    "logic-standards-001_suffix", "logic-standards-001 sec-standards-v3-security-001",
+  ])("uses API thread identity for invalid or ambiguous finding-ID evidence: %s", async body => {
+    const review = { id: 123, user: { login: "reviewer" }, state: "COMMENTED", commit_id: HEAD_SHA,
+      submitted_at: "2026-01-02T12:00:00Z", html_url: REVIEW_URL, body: MARKER }
+    const root = { id: 456, pull_request_review_id: 123, html_url: THREAD_URL, path: "src/example.ts", line: 10, original_line: 8,
+      user: { login: "reviewer" }, commit_id: HEAD_SHA, original_commit_id: BASE_SHA, body }
+    const { exec } = recordingExec(success(JSON.stringify([review])), success(JSON.stringify([root])))
+    const result = await reviews(locator, { exec })
+    expect(result).toMatchObject({ ok: true, threads: [{ root: { finding_id: "thread-456", body } }],
+      prior_threads: [{ root: { finding_id: "thread-456" } }], dispositions: [{ finding_id: "thread-456" }] })
+    expect(result.threads?.[0].root).not.toHaveProperty("axis")
+    expect(result.threads?.[0].root).not.toHaveProperty("dimension")
+    expect(result.dispositions?.[0]).not.toHaveProperty("axis")
+    expect(result.dispositions?.[0]).not.toHaveProperty("dimension")
+  })
+
+  test("preserves legacy ID extraction from light-prefixed prior comments", async () => {
+    const review = { id: 123, user: { login: "reviewer" }, state: "COMMENTED", commit_id: HEAD_SHA,
+      submitted_at: "2026-01-02T12:00:00Z", html_url: REVIEW_URL, body: MARKER }
+    const root = { id: 456, pull_request_review_id: 123, html_url: THREAD_URL, path: "src/example.ts", line: 10, original_line: 8,
+      user: { login: "reviewer" }, commit_id: HEAD_SHA, original_commit_id: BASE_SHA, body: "ls1-logic-standards-001" }
+    const { exec } = recordingExec(success(JSON.stringify([review])), success(JSON.stringify([root])))
+    expect(await reviews(locator, { exec })).toMatchObject({ ok: true, threads: [{ root: { finding_id: "logic-standards-001", axis: "standards", dimension: "correctness" } }] })
+  })
+
   test("preserves REST bot logins in reviews", async () => {
     const review = {
       id: 123, user: { login: "raven-nachoflizaur[bot]" }, state: "COMMENTED", commit_id: HEAD_SHA,
