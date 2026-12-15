@@ -1,4 +1,4 @@
-import { evaluateRules } from "../evaluate-rules"
+import { compileRules, type RuleEvaluator } from "../evaluate-rules"
 import { buildFixedDenyPolicies, createLightShellWorkdirGuard, isFixedDenied } from "../fixed-denies"
 import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
@@ -41,7 +41,7 @@ import type { Registrar, Rule, SetupContext } from "./types"
  *
  * Fail direction per consumer: a PROTECTED agent fails CLOSED. Any authored `deny`
  * matching a requested resource forces `e.effect = "deny"`; otherwise an authored
- * `ask` downgrades an `allow` to `ask`. `evaluateRules` returning `undefined`
+ * `ask` downgrades an `allow` to `ask`. `evaluate` returning `undefined`
  * ("corvus has no opinion") leaves the host decision intact. The light primary's
  * fixed shell/dispatch allowlist is owned by `src/fixed-denies.ts` and shares this evaluate hook;
  * it has no context/prompt protection. Other NON-PROTECTED agents — and requests
@@ -75,9 +75,9 @@ import type { Registrar, Rule, SetupContext } from "./types"
 interface ProtectedPolicy {
   /**
    * Authored rules in frontmatter order — order IS the precedence model, since
-   * `evaluateRules` mirrors the host's last-match-wins `findLast`.
+   * `compileRules` mirrors the host's last-match-wins `findLast`.
    */
-  readonly rules: readonly Rule[]
+  readonly evaluate: RuleEvaluator
   /** The authored prompt body, pushed by the context hook when absent. */
   readonly system: string
   /**
@@ -114,7 +114,7 @@ function buildPolicy(agent: string, config: ReturnType<typeof loadAgents>[string
   if (rules.length === 0) fail(agent, "it declares no permission rules, so the boundary would tighten nothing")
 
   // `system` is trimmed and non-empty, so its first line is non-empty too.
-  return { rules, system, marker: system.split("\n", 1)[0].trim() }
+  return { evaluate: compileRules(rules), system, marker: system.split("\n", 1)[0].trim() }
 }
 
 /** Handle returned by `hook`/`transform`, whose `dispose` unregisters it. */
@@ -161,7 +161,7 @@ export const enforceProtected: Registrar = async (ctx) => {
     // request would miss `pr-comment-writer`'s authored `shell` allowlist and fall
     // through to its `*` deny.
     const action = renameAction(e.action)
-    const effects = e.resources.map((resource) => evaluateRules(policy.rules, action, resource))
+    const effects = e.resources.map((resource) => policy.evaluate(action, resource))
 
     if (effects.includes("deny")) {
       e.effect = "deny"

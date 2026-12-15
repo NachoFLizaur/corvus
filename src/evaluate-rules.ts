@@ -17,8 +17,9 @@ import type { Rule } from "./v2/types"
  *
  * Read timing relative to mutations: none of the inputs are owned by this module.
  * `rules` is a snapshot the caller passes in, and evaluation happens strictly
- * after the caller has assembled it; nothing here mutates `rules`, compiles
- * state, or caches across calls, so two calls with equal arguments always agree.
+ * after the caller has assembled it. The only cross-call state is a bounded memo
+ * from `(flags, pattern)` to its compiled `RegExp`: the regex has no `g`/`y`
+ * flag, so `.test()` is stateless and a cache hit cannot change a result.
  *
  * Fail direction per consumer: NO MATCH returns `undefined` rather than the
  * host's `{ effect: "ask" }` fallback, so "no rule spoke" stays distinguishable
@@ -27,7 +28,7 @@ import type { Rule } from "./v2/types"
  * no opinion" and leave the host's own decision untouched — it may only tighten,
  * never write `"allow"`.
  *
- * What disables this control: nothing at runtime — there is no flag, cache, or
+ * What disables this control: nothing at runtime — there is no flag or
  * environment switch, and an empty `rules` array degrades to `undefined` (the
  * caller keeps the host decision). What CAN break it is upstream drift: if the
  * host changes its matcher or its last-match-wins order, this mirror silently
@@ -57,17 +58,52 @@ const REGEX_SPECIALS = /[.+^${}()|[\]\\]/g
  * command would not match.
  */
 export function matchWildcard(input: string, pattern: string): boolean {
-  const normalized = input.replaceAll("\\", "/")
+  return pattern === "*" || compileWildcard(pattern).test(normalizeInput(input))
+}
+
+const MAX_COMPILED_PATTERNS = 1024
+const compiledPatterns = new Map<string, RegExp>()
+
+function normalizeInput(input: string): string {
+  return input.includes("\\") ? input.replaceAll("\\", "/") : input
+}
+
+function compileWildcard(pattern: string): RegExp {
+  const flags = process.platform === "win32" ? "si" : "s"
+  const key = `${flags}\0${pattern}`
+  const cached = compiledPatterns.get(key)
+  if (cached !== undefined) return cached
 
   const compiled = pattern
     .replaceAll("\\", "/")
     .replace(REGEX_SPECIALS, "\\$&")
     .replace(/\*/g, ".*")
     .replace(/\?/g, ".")
-
   const escaped = compiled.endsWith(" .*") ? compiled.slice(0, -3) + "( .*)?" : compiled
+  const regex = new RegExp("^" + escaped + "$", flags)
 
-  return new RegExp("^" + escaped + "$", process.platform === "win32" ? "si" : "s").test(normalized)
+  if (compiledPatterns.size >= MAX_COMPILED_PATTERNS) compiledPatterns.delete(compiledPatterns.keys().next().value!)
+  compiledPatterns.set(key, regex)
+  return regex
+}
+
+export type RuleEvaluator = (action: string, resource: string) => Rule["effect"] | undefined
+
+export function compileRules(rules: readonly Rule[]): RuleEvaluator {
+  const compiled = rules.map((rule) => ({
+    action: compileWildcard(rule.action),
+    resource: compileWildcard(rule.resource),
+    effect: rule.effect,
+  }))
+  return (action, resource) => {
+    const a = normalizeInput(action)
+    const r = normalizeInput(resource)
+    for (let i = compiled.length - 1; i >= 0; i--) {
+      const rule = compiled[i]
+      if (rule.action.test(a) && rule.resource.test(r)) return rule.effect
+    }
+    return undefined
+  }
 }
 
 /**
@@ -85,5 +121,11 @@ export function evaluateRules(
   action: string,
   resource: string,
 ): Rule["effect"] | undefined {
-  return rules.findLast((rule) => matchWildcard(action, rule.action) && matchWildcard(resource, rule.resource))?.effect
+  const a = normalizeInput(action)
+  const r = normalizeInput(resource)
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const rule = rules[i]
+    if (compileWildcard(rule.action).test(a) && compileWildcard(rule.resource).test(r)) return rule.effect
+  }
+  return undefined
 }
