@@ -5,9 +5,9 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.12.0 — 2026-12-15
+## 0.11.0 — 2026-12-15
 
-First stable release since 0.10.2. It promotes the 0.11.0 beta line (`@corvus-review-light` and its shared review-state, sync, posting and tool changes, detailed in the 0.11.0-beta entries below; 0.11.0 was never released as stable) and adds dual-pass full review.
+First stable release since 0.10.2. It promotes the 0.11.0 beta line (`@corvus-review-light` and its shared review-state, sync, posting and tool changes, detailed in the 0.11.0-beta entries below) and adds dual-pass full review.
 
 ### Added
 

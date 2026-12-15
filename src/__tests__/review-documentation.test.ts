@@ -258,9 +258,9 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(normalize(detection)).toContain("dual-pass.md adds no skill or agent identity")
   })
 
-  test("0.12.0 discloses the shared history fix and qualitative trade-off with ADR-0008 Proposed", () => {
+  test("0.11.0 discloses the shared history fix and qualitative trade-off with ADR-0008 Proposed", () => {
     const changelog = read("CHANGELOG.md")
-    expect(changelog).toMatch(/\n## 0\.12\.0 — \d{4}-\d{2}-\d{2}\n/)
+    expect(changelog).toMatch(/\n## 0\.11\.0 — \d{4}-\d{2}-\d{2}\n/)
     const entry = changelog.split(/\n## [^\n]+\n/)[1].split(/\n## /)[0]
     expect(entry).toContain("same-axis, same-dimension")
     expect(entry).toContain("more dispatches and more findings than the previous two-detector flow")
