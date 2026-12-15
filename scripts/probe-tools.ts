@@ -27,7 +27,7 @@ import { createFakeContext } from "../src/__tests__/fake-context"
  * even if a broken post tool reports zero. The sentinel is not a general network sandbox.
  */
 
-const TOOLS = ["corvus_review_lock", "corvus_review_payload", "corvus_review_persist", "corvus_review_post", "corvus_review_pr", "corvus_review_sync", "corvus_review_verdict", "corvus_review_worktree"] as const
+const TOOLS = ["corvus_review_lock", "corvus_review_payload", "corvus_review_persist", "corvus_review_post", "corvus_review_pr", "corvus_review_sync", "corvus_review_verdict", "corvus_review_worktree", "corvus_telemetry"] as const
 type ToolName = (typeof TOOLS)[number]
 const CONTRACTS = {
   corvus_review_lock: { ops: ["acquire", "release", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
@@ -38,6 +38,7 @@ const CONTRACTS = {
   corvus_review_sync: { ops: ["resolve", "pull", "push"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_verdict: { ops: ["compute"], required: ["op", "reviewRoot", "config"], caller: "corvus-review-auto" },
   corvus_review_worktree: { ops: ["locate", "create", "remove"], required: ["op", "owner", "name", "pr"], caller: "corvus-review-light" },
+  corvus_telemetry: { ops: ["record_gate", "record_anomaly", "record_run", "summarize"], required: ["op", "planPath"], caller: "corvus" },
 } as const
 const LIMIT_BODY = 24000
 const LIMIT_TOTAL = 48000
@@ -108,6 +109,7 @@ async function checkCallers(host: string, call: Call): Promise<void> {
     corvus_review_verdict: { op: "compute" },
     corvus_review_sync: { op: "pull", cwd: "relative" },
     corvus_review_worktree: { op: "create", pr: 0 },
+    corvus_telemetry: { op: "summarize", planPath: "" },
   }
   for (const name of TOOLS) {
     const result = await call(name, inputs[name])
@@ -191,6 +193,19 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
 
   const escaped = await call("corvus_review_payload", { op: "measure", candidatePath: `${relative}/../../../escape.json` })
   check(escaped.ok === false && escaped.reason === "path-outside-root", `${host}: traversal outside .corvus/reviews → path-outside-root`)
+
+  const planDir = join(workspace, ".corvus", "tasks", "probe-telemetry")
+  mkdirSync(planDir, { recursive: true })
+  const planPath = join(planDir, "PLAN.md")
+  writeFileSync(planPath, "# Plan: probe-telemetry\n\n**Depth**: standard\n**Tests**: deferred\n")
+  const telGate = await call("corvus_telemetry", {
+    op: "record_gate", planPath, run_id: "r1", event_id: "r1:4b:P1:1",
+    gate: "4b", phase: "P1", iteration: 1, verdict: "PASS", execution: "lightweight",
+  }, "corvus")
+  check(telGate.ok === true && telGate.duplicate === false, `${host}: corvus_telemetry records gate event next to existing PLAN.md`)
+  const telSum = await call("corvus_telemetry", { op: "summarize", planPath }, "corvus-auto")
+  check(telSum.ok === true && telSum.exists === true && Array.isArray(telSum.runs) && telSum.runs.length === 1,
+    `${host}: corvus_telemetry summarizes recorded run for corvus-auto`)
 }
 
 export async function probeTools(installRoot: string): Promise<string[]> {
@@ -220,7 +235,7 @@ export async function probeTools(installRoot: string): Promise<string[]> {
       checkToolSchema("v2", name, tool.input)
     }
     fake.replay()
-    check(fake.tools.size === 8 && sameStrings([...fake.tools.keys()], TOOLS), "v2: reload replay leaves exactly eight tools (upsert, no duplicates)")
+    check(fake.tools.size === 9 && sameStrings([...fake.tools.keys()], TOOLS), "v2: reload replay leaves exactly nine tools (upsert, no duplicates)")
     const callV2: Call = async (name, args, agent = CONTRACTS[name].caller) => {
       const tool = fake.tools.get(name)!
       const output = await tool.execute(args, { agent } as Parameters<typeof tool.execute>[1])

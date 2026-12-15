@@ -292,7 +292,7 @@ describe("tool-owned review worktree", () => {
 })
 
 describe("worktree both-host boundary", () => {
-  test.each(["v1", "v2"] as const)("%s exposes eight tools, light-only lifecycle and ask-free protected detector reads", async host => {
+  test.each(["v1", "v2"] as const)("%s exposes nine tools, light-only lifecycle and ask-free protected detector reads", async host => {
     const f = fixture()
     let cleanup: (() => Promise<void> | void) | void = undefined
     try {
@@ -301,7 +301,7 @@ describe("worktree both-host boundary", () => {
       let permissions: ReturnType<typeof toV2Permissions>
       if (host === "v1") {
         const hooks = await plugin({ directory: f.repo } as Parameters<typeof plugin>[0])
-        expect(Object.keys(hooks.tool!)).toHaveLength(8)
+        expect(Object.keys(hooks.tool!)).toHaveLength(9)
         const tool = hooks.tool!.corvus_review_worktree
         call = async (args, agent) => await tool.execute(args as Parameters<typeof tool.execute>[0], { agent } as Parameters<typeof tool.execute>[1]) as string
         const config = { agent: { "pr-light-reviewer": { permission: { external_directory: "ask" } } } }
@@ -310,7 +310,7 @@ describe("worktree both-host boundary", () => {
       } else {
         cleanup = await registerTools(fake.ctx)
         await registerAgents(fake.ctx)
-        expect(fake.tools.size).toBe(8)
+        expect(fake.tools.size).toBe(9)
         const tool = fake.tools.get("corvus_review_worktree")!
         call = async (args, agent) => (await tool.execute(args, { agent } as Parameters<typeof tool.execute>[1])).content as string
         // The real v2 host baseline asks for external directories before Corvus

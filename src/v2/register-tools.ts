@@ -8,16 +8,29 @@ import { createVerdictExecutor } from "../review-verdict"
 import { createSyncExecutor } from "../review-sync"
 import { createWorktreeExecutor, lightPrDirectory, lightReviewDirectory } from "../review-worktree"
 import { isReviewCallerAllowed } from "../review-callers"
+import {
+  createTelemetryExecutor,
+  TELEMETRY_ANOMALY_KINDS,
+  TELEMETRY_EXECUTIONS,
+  TELEMETRY_FINDING_CLASSES,
+  TELEMETRY_GATES,
+  TELEMETRY_OPS,
+  TELEMETRY_OUTCOMES,
+  TELEMETRY_REVIEW_MODES,
+  TELEMETRY_TOOL_DESCRIPTION,
+  TELEMETRY_VERDICTS,
+} from "../telemetry"
 import type { Registrar, SetupContext } from "./types"
 
 type ToolDraft = Parameters<Parameters<SetupContext["tool"]["transform"]>[0]>[0]
 
 /**
- * One transform contributes eight name-keyed tools. The host's draft.add upserts
- * by name, so replay replaces rather than duplicates them. codemode:false keeps
- * all directly callable under their own permission keys, even when execute is
- * denied. Host location is captured before registration; the shared executors
- * reject invalid context/args before I/O. Cleanup alone removes this transform.
+ * One transform contributes nine name-keyed tools (eight review tools and one
+ * workflow telemetry tool). The host's draft.add upserts by name, so replay
+ * replaces rather than duplicates them. codemode:false keeps all directly
+ * callable under their own permission keys, even when execute is denied. Host
+ * location is captured before registration; the shared executors reject invalid
+ * context/args before I/O. Cleanup alone removes this transform.
  */
 export const registerTools: Registrar = async (ctx) => {
   const directory = ctx.location.directory
@@ -30,6 +43,7 @@ export const registerTools: Registrar = async (ctx) => {
   const verdict = createVerdictExecutor(reviewStateRoot, {}, { cwd: directory })
   const sync = createSyncExecutor({ cwd: directory })
   const worktree = createWorktreeExecutor({ cwd: directory })
+  const telemetry = createTelemetryExecutor({ directory })
   const registration = await ctx.tool.transform((draft: ToolDraft) => {
     draft.add({
       name: "corvus_review_payload",
@@ -268,6 +282,54 @@ export const registerTools: Registrar = async (ctx) => {
       options: { codemode: false },
       /** Host ctx.agent is checked before I/O by the shared executor; no input bypasses light-only admission. */
       execute: async (args: unknown, ctx) => ({ content: await worktree(args, ctx?.agent) }),
+    })
+    draft.add({
+      name: "corvus_telemetry",
+      description: TELEMETRY_TOOL_DESCRIPTION,
+      input: {
+        type: "object",
+        properties: {
+          op: { type: "string", enum: [...TELEMETRY_OPS] },
+          planPath: { type: "string", minLength: 1 },
+          run_id: { type: "string", minLength: 1 },
+          event_id: { type: "string", minLength: 1 },
+          gate: { type: "string", enum: [...TELEMETRY_GATES] },
+          phase: { type: "string", minLength: 1 },
+          iteration: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          review_cycle: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+          verdict: { type: "string", enum: [...TELEMETRY_VERDICTS] },
+          stalled: { type: "boolean" },
+          execution: { type: "string", enum: [...TELEMETRY_EXECUTIONS] },
+          review_mode: { type: "string", enum: [...TELEMETRY_REVIEW_MODES] },
+          findings: {
+            type: "array",
+            maxItems: 100,
+            items: {
+              type: "object",
+              properties: {
+                key: { type: "string", minLength: 1 },
+                class: { type: "string", enum: [...TELEMETRY_FINDING_CLASSES] },
+                blocking: { type: "boolean" },
+              },
+              required: ["key", "class", "blocking"],
+              additionalProperties: false,
+            },
+          },
+          failing_tasks: { type: "array", maxItems: 100, items: { type: "string", minLength: 1 } },
+          kind: { type: "string", enum: [...TELEMETRY_ANOMALY_KINDS] },
+          agent: { type: "string", minLength: 1 },
+          recovered: { type: "boolean" },
+          outcome: { type: "string", enum: [...TELEMETRY_OUTCOMES] },
+          terminal_phase: { type: "string", minLength: 1 },
+          tasks: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+          phases: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+        },
+        required: ["op", "planPath"],
+        additionalProperties: false,
+      },
+      options: { codemode: false },
+      /** Host ctx.agent is checked before argument parsing or I/O by src/telemetry.ts; only corvus and corvus-auto are admitted. */
+      execute: async (args: unknown, ctx) => ({ content: telemetry(args, ctx?.agent) }),
     })
   })
   return async () => {
