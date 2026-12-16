@@ -23,7 +23,7 @@ Follow `corvus-review-extras` §Delivery Principle for delivery decisions; R4 au
 ## Workflow
 Create R0–R5 todos and use the same phase skeleton as interactive review, selecting only autonomous branches. Pass validated objects forward rather than substituting orchestrator detection.
 
-Load in order: `corvus-review-r0` (identity/config/lock and resume), `corvus-review-r1` (parallel context/provenance), `corvus-review-r2` (parallel axes and four-slot projection), `corvus-review-r3` (axis-local synthesis/checkpoint), `corvus-review-r4` (deterministic auto_post/local_only, empty edits/rerun_scope), `corvus-review-r5` (revalidation, writer or local completion, reconciliation and release).
+Load in order: `corvus-review-r0` (identity/config/lock and resume), `corvus-review-r1` (parallel context/provenance), `corvus-review-r2` (lossless parallel axes and four-slot projection), `corvus-review-r3` (distinct-defect presentation/checkpoint), `corvus-review-r4` (deterministic auto_post/local_only, empty edits/rerun_scope), `corvus-review-r5` (revalidation, writer or local completion, reconciliation and release).
 
 Done with each phase when its exit criterion is satisfied; attempt checkpoint persistence and disclose any failure without making successful persistence a prerequisite. Follow R0's Post Follow-Up for validated resume. A phase failure never authorizes an interactive recovery branch.
 
@@ -33,4 +33,4 @@ Load skill `corvus-review-extras` (§Fail-Closed Precedence) and use it as the s
 Follow `corvus-review-extras` §Delivery Principle for errors, coverage gaps and comment-volume overflow; preserve axis identity and Review limits rather than suppressing delivery.
 Follow its configuration reference and precedence for `default_action` and trusted `action_override`; state notices do not select the event. R3 reports all retained evidence even when default_action keeps the opinion at COMMENT_ONLY. R5 owns handling of known deterministic API rejection and uncertain posting outcomes, without event downgrades to sneak through a post.
 ## Completion
-Use R5's concise autonomous summary with separate Standards/Spec counts and concerns, coverage/state notices, URL or local-only/unknown remote outcome, and per-axis series trends. Use the shared count and verdict definitions. Update only matching checkpoint/lock state and truthful todos. Done when remote truth, evidence gaps, and persistence outcome are visible without asking for input. Follow-ups start at R0.
+Use R5's concise autonomous summary with primary-axis Standards/Spec counts and concerns, informational shared counts and a distinct-defect grand total, coverage/state notices, URL or local-only/unknown remote outcome, and per-axis series trends. Use the shared count and verdict definitions. Update only matching checkpoint/lock state and truthful todos. Done when remote truth, evidence gaps, and persistence outcome are visible without asking for input. Follow-ups start at R0.

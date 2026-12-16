@@ -384,6 +384,40 @@ function persistDualDocument(fixture: Fixture, round: number, document: ReturnTy
 }
 
 describe("dual-pass unit settlement verdicts", () => {
+  /** Oracle: complete source axes and unit references are snapshotted before changing
+   * only presented findings/summary. The production verdict must count a retained
+   * source-provenance representative once, on either primary axis, and reject a
+   * repeated presented ID. Any mismatch fails; no mode/config disables the check.
+   * This exercises document/count compatibility, not model equivalence judgment. */
+  test.each(["standards", "spec"] as const)("shared %s-primary finding counts once with lossless source references; a doubled ID rejects", primary => withFixture(fixture => {
+    const standards = dualFinding("standards", "plain", "correctness", primary === "spec" ? "minor" : "major")
+    const spec = dualFinding("spec", "v3", "conventions", "major")
+    spec.body += '\nRequirement: "Reject invalid inputs before dispatch" (docs/contract.md:7).'
+    const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [standards, spec] })
+    const sourceBefore = structuredClone(document.source_findings), unitsBefore = structuredClone(document.review_context.module_map.unit_results)
+    const original = primary === "standards" ? standards : spec, other = primary === "standards" ? spec : standards
+    const representative = { ...original, body: original.body + `\nAlso at: ${other.file}:${other.line_start}\nAlso breaks (${primary === "standards" ? "Spec" : "Standards"}): "Reject invalid inputs before dispatch" (docs/contract.md:7).` }
+    const merge = { axes: ["standards", "spec"], kind: "cross_axis", finding_ids: [standards.id, spec.id], origins: [standards, spec].map(item => ({ id: item.id, pass_style: item.pass_style, dimension: item.dimension })),
+      disposition: "merged", retained_id: representative.id, reason: "same evidenced defect and compatible fix", evidence: "src/example.ts:1", related_to: [] }
+    Object.assign(document.review_context, { cross_pass_merge_log: [merge] })
+    document.findings = [representative]
+    document.summary = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [representative] }).summary
+    for (const axis of ["standards", "spec"] as const) Object.assign(document.summary.by_axis[axis], { shared: axis === primary ? 0 : 1 })
+    document.review_body += `\n## Standards\n${primary === "standards" ? "1 major" : "0 findings (+1 shared)"}\n## Spec\n${primary === "spec" ? "1 major" : "0 findings (+1 shared)"}`
+    persistDualDocument(fixture, 1, document)
+    const result = documentVerdict(fixture, 1)
+    expect(result.counts).toMatchObject({ [primary]: { major: 1 }, [other.axis]: { major: 0, minor: 0 }, total: { major: 1, minor: 0 }, actionable_total: 1 })
+    expect(document.summary.stats.total_findings).toBe(1)
+    for (const axis of ["standards", "spec"] as const) expect(document.summary.by_axis[axis].stats.majors).toBe(result.counts[axis].major)
+    expect(document.source_findings).toEqual(sourceBefore)
+    expect(document.review_context.module_map.unit_results).toEqual(unitsBefore)
+    expect(document.source_findings.totals.major + document.source_findings.totals.minor).toBe(2)
+    expect(representative.body).not.toContain(other.id)
+    document.findings.push({ ...representative })
+    persistDualDocument(fixture, 1, document)
+    expect(verdict(fixture, { headSha: headSha(1), priorReviews: priorReviews(0) })).toMatchObject({ ok: false, reason: "duplicate-finding" })
+  }))
+
   test("short std/sec plain IDs settle across Standards, Spec and independent security without changing provenance", () => withFixture(fixture => {
     const findings = [dualFinding("standards", "plain", "correctness"), dualFinding("spec", "plain", "correctness"), dualFinding("standards", "plain", "security")]
     expect(findings.map(item => item.id)).toEqual(["logic-standards-plain-std-001", "logic-spec-plain-sec-001", "sec-standards-plain-sec-001"])

@@ -191,7 +191,7 @@ context/treeEntries/populate/worktree).
   shard reviews every eligible assigned hunk; only generated/vendor/lock/binary/snapshot/minified
   content is omitted with reasons, and risk focus/sampling require unavailable evidence. Union
   findings per axis and deduplicate same-path, overlapping-line, same-dimension/title-intent copies,
-  then light-only cross-axis copies with the same root cause/fix (exception to ADR-0001; full review unchanged),
+  then cross-axis copies with the same root cause/fix under light's own contract (full-review presentation follows ADR-0010),
   keeping first ID, highest severity/confidence and both axes, indexed once under Standards with Spec shared counts. Each inline gets one linked axis-index
   line from tool-verified `anchors` results' `diff_anchor` (`diff-` + sha256(path)) and exact RIGHT coordinates;
   relocation replaces its index with the unchanged compact body finding, because the body must

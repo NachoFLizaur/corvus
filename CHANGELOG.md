@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.1 — 2026-12-16
+
+### Fixed
+
+- Full review presents one finding per evidenced defect instead of repeating it across plain/v3 passes, dimensions, producer/consumer locations or Standards/Spec axes. Headline totals now count distinct defects, with shared defects counted only in their primary axis and `(+k shared)` on the other axis's headline.
+
+### Changed
+
+- R3 merges same-axis equivalents before filtering, then shares surviving cross-axis equivalents after each axis's filters/suppressions and before budgets. Higher severity wins; same-axis ties keep R2 order and cross-axis ties choose Standards. Extra locations and the other axis's obligation quote stay in the body; merged/shared IDs remain local aliases for feedback and suppression matching. Detection and `axis_results` remain lossless; event decision, convergence and light-review behavior are unchanged.
+- ADR-0010 (Proposed) partially supersedes ADR-0001's axis clause for full-review posted presentation only and amends ADR-0008's merge rule. The full-review label grammar, per-axis verdict-count parity and artifact authorization flow are unchanged.
+
 ## 0.11.0 — 2026-12-15
 
 First stable release since 0.10.2. It promotes the 0.11.0 beta line (`@corvus-review-light` and its shared review-state, sync, posting and tool changes, detailed in the 0.11.0-beta entries below) and adds dual-pass full review.

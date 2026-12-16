@@ -372,7 +372,7 @@ describe("adaptive light scope contracts", () => {
     pin(synthesis, /Union findings per axis\. Deduplicate exact shard copies: same path, overlapping lines, same dimension\/title intent; keep higher severity\/confidence and first ID/)
     pin(synthesis, /Then deduplicate ACROSS axes only for the same path, overlapping lines and same root cause\/fix, even if dimensions differ; keep first ID in dispatch\/report order, highest severity and confidence, and the Standards dimension/)
     pin(synthesis, /Shared findings are Standards-primary: render standards\+spec\/<dimension> once under Standards; count each once in both axes, with Spec's severity counts suffixed \(<n> shared\) when n > 0\. Inline\/unique totals count it once; log merged IDs locally/)
-    pin(synthesis, /Full-review axes stay separate \(ADR-0001\); this exception is light-only/)
+    pin(synthesis, /Full-review presentation follows ADR-0010; light's label\/count contract stays unchanged/)
     pin(normalize(detector), /Inventory\/counts describe only assigned focus_paths; other changed files belong to sibling shards, not omissions/)
     const report = /```yaml\n([^]*?)\n```/.exec(detector)?.[1] ?? ""
     pin(report, /^  shard: <k>\/<n>/m)
