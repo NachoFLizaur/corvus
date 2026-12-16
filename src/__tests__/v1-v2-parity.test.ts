@@ -102,6 +102,18 @@ describe("v1 / v2 registration parity", () => {
     expect(hooks.tool!.corvus_review_verdict.description).toBe(v2.tools.get("corvus_review_verdict")!.description)
   })
 
+  test("corvus_telemetry schema, required fields, and description match on both hosts", async () => {
+    const hooks = await v1Plugin({ directory: root } as Parameters<typeof v1Plugin>[0])
+    const v1Schema = z.toJSONSchema(z.object(hooks.tool!.corvus_telemetry.args))
+    const v2Schema = v2.tools.get("corvus_telemetry")!.input
+    expect(v1Schema.required).toEqual(["op", "planPath"])
+    expect(v2Schema.required).toEqual(v1Schema.required)
+    expect(v1Schema.additionalProperties).toBe(false)
+    expect(v2Schema.additionalProperties).toBe(false)
+    expect(Object.keys(v1Schema.properties ?? {}).sort()).toEqual(Object.keys(v2Schema.properties ?? {}).sort())
+    expect(hooks.tool!.corvus_telemetry.description).toBe(v2.tools.get("corvus_telemetry")!.description)
+  })
+
   test("both entries contribute the same agent names", () => {
     const names = Object.keys(v1.agent).sort()
 

@@ -30,7 +30,7 @@ describe("plugin entry point", () => {
     expect(result).toHaveProperty("config")
     expect(typeof result.config).toBe("function")
     expect(typeof result["chat.params"]).toBe("function")
-    expect(Object.keys(result.tool ?? {})).toEqual(["corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync", "corvus_review_worktree"])
+    expect(Object.keys(result.tool ?? {})).toEqual(["corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync", "corvus_review_worktree", "corvus_telemetry"])
     expect(Object.keys(result.tool!.corvus_review_payload.args)).toEqual(["op", "candidatePath", "artifactPath", "expectedSha256"])
     expect(z.safeParse(result.tool!.corvus_review_payload.args.op, "verify").success).toBe(false)
     expect(result.tool).not.toHaveProperty("corvus_review_verify")
@@ -59,6 +59,7 @@ describe("plugin entry point", () => {
       ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "config"]],
       ["corvus_review_sync", ["resolve", "pull", "push"], ["op"]],
       ["corvus_review_worktree", ["locate", "create", "remove"], ["op", "owner", "name", "pr"]],
+      ["corvus_telemetry", ["record_gate", "record_anomaly", "record_run", "summarize"], ["op", "planPath"]],
     ] as const) {
       const tool = result.tool![name]
       expect(z.toJSONSchema(z.object(tool.args))).toMatchObject({ properties: { op: { enum: ops } }, required })

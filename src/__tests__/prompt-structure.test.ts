@@ -1411,7 +1411,7 @@ describe("committed planning records", () => {
     },
     {
       path: "skill/corvus-phase-6/SKILL.md", section: "6b: Final Summary",
-      required: "| Planning records | `.corvus/tasks/<feature>/**` — PLAN.md, DISCOVERY.md, ledgers, and `reviews/` state | Project memory; commit with the product diff |",
+      required: "| Planning records | `.corvus/tasks/<feature>/**` — PLAN.md, DISCOVERY.md, telemetry.jsonl, ledgers, and `reviews/` state | Project memory; commit with the product diff |",
       before: "Project memory; commit with the product diff", after: "Local scratch; leave uncommitted",
     },
     {
@@ -1427,6 +1427,22 @@ describe("committed planning records", () => {
     for (const changed of [prose.replace(required, ""), prose.replace(before, after)]) {
       expect(changed).not.toBe(prose)
       expect(changed).not.toContain(required)
+    }
+  })
+
+  test("workflow telemetry lives once in corvus-extras and both orchestrators point to it with narrow write exceptions", () => {
+    const corpus = readCorpus()
+    const telemetry = requiredSection(corpus["skill/corvus-extras/SKILL.md"], "Telemetry")
+    expect(telemetry).toContain("corvus_telemetry")
+    expect(telemetry).toContain("record_gate")
+    expect(telemetry).toContain("record_anomaly")
+    expect(telemetry).toContain("record_run")
+    expect(telemetry).toContain("never use shell fallbacks or hand-write `telemetry.jsonl`")
+    for (const path of ["agent/corvus.md", "agent/corvus-auto.md"]) {
+      const checkpoints = requiredSection(corpus[path], "State Checkpoints")
+      expect(checkpoints).toContain("corvus-extras` §Telemetry")
+      const gates = requiredSection(corpus[path], "Phase Gates")
+      expect(gates).toContain("`corvus_telemetry` is separate")
     }
   })
 })

@@ -16,6 +16,18 @@ import { createVerdictExecutor } from "./review-verdict"
 import { createSyncExecutor } from "./review-sync"
 import { createWorktreeExecutor, lightPrDirectory, lightReviewDirectory } from "./review-worktree"
 import { isReviewCallerAllowed } from "./review-callers"
+import {
+  createTelemetryExecutor,
+  TELEMETRY_ANOMALY_KINDS,
+  TELEMETRY_EXECUTIONS,
+  TELEMETRY_FINDING_CLASSES,
+  TELEMETRY_GATES,
+  TELEMETRY_OPS,
+  TELEMETRY_OUTCOMES,
+  TELEMETRY_REVIEW_MODES,
+  TELEMETRY_TOOL_DESCRIPTION,
+  TELEMETRY_VERDICTS,
+} from "./telemetry"
 
 /**
  * Extended config type that includes the `skills` field.
@@ -112,6 +124,7 @@ const plugin: Plugin = async (input) => {
   const verdict = createVerdictExecutor(reviewStateRoot, {}, { cwd: directory })
   const sync = createSyncExecutor({ cwd: directory })
   const worktree = createWorktreeExecutor({ cwd: directory })
+  const telemetry = createTelemetryExecutor({ directory })
   const corvusAgents = new Set(existsSync(agentDir) ? Object.keys(loadAgents(agentDir)) : [])
   const fixedPolicies = buildFixedDenyPolicies()
   const allowedShellWorkdir = createLightShellWorkdirGuard(directory)
@@ -323,6 +336,38 @@ const plugin: Plugin = async (input) => {
         },
         /** Host ctx.agent is checked before I/O by the shared executor; no input bypasses light-only admission. */
         execute: async (args, ctx) => worktree(args, ctx?.agent),
+      },
+      corvus_telemetry: {
+        description: TELEMETRY_TOOL_DESCRIPTION,
+        args: {
+          op: z.enum(TELEMETRY_OPS),
+          planPath: z.string().min(1),
+          run_id: z.string().min(1).optional(),
+          event_id: z.string().min(1).optional(),
+          gate: z.enum(TELEMETRY_GATES).optional(),
+          phase: z.string().min(1).optional(),
+          iteration: z.number().int().min(1).optional(),
+          review_cycle: z.number().int().min(1).optional(),
+          verdict: z.enum(TELEMETRY_VERDICTS).optional(),
+          stalled: z.boolean().optional(),
+          execution: z.enum(TELEMETRY_EXECUTIONS).optional(),
+          review_mode: z.enum(TELEMETRY_REVIEW_MODES).optional(),
+          findings: z.array(z.object({
+            key: z.string().min(1),
+            class: z.enum(TELEMETRY_FINDING_CLASSES),
+            blocking: z.boolean(),
+          }).strict()).max(100).optional(),
+          failing_tasks: z.array(z.string().min(1)).max(100).optional(),
+          kind: z.enum(TELEMETRY_ANOMALY_KINDS).optional(),
+          agent: z.string().min(1).optional(),
+          recovered: z.boolean().optional(),
+          outcome: z.enum(TELEMETRY_OUTCOMES).optional(),
+          terminal_phase: z.string().min(1).optional(),
+          tasks: z.number().int().min(0).optional(),
+          phases: z.number().int().min(0).optional(),
+        },
+        /** Host ctx.agent is checked before argument parsing or I/O by src/telemetry.ts; only corvus and corvus-auto are admitted. */
+        execute: async (args, ctx) => telemetry(args, ctx?.agent),
       },
     },
     config: async (config) => {

@@ -32,7 +32,7 @@ Mirror note: `corvus.md` shares this skeleton; this agent resolves choices autom
   <rule id="always_delegate">
     Use read, grep, glob, and read-only bash directly for small checks (file existence, git status, line counts, config reads).
     Delegate substantial exploration and implementation using the roster below.
-    Delegate file writes and state-modifying operations; only Git Delivery's explicit control points permit coordinator mutations.
+    Delegate file writes and state-modifying operations; only Git Delivery's explicit control points and the narrow best-effort `corvus_telemetry` tool (`corvus-extras` §Telemetry, never shell fallbacks) permit coordinator mutations.
     You are the coordinator: enter Phase 0 rather than delegating back to @corvus-auto.
   </rule>
   <rule id="autonomy_contract">
@@ -51,7 +51,7 @@ Mirror note: `corvus.md` shares this skeleton; this agent resolves choices autom
 
 <!-- Publication changes shared state beyond the authorized feature delivery. -->
 Agents MUST NOT tag, publish, change dist-tags, or merge; hand those actions to the user.
-<!-- Mutation oracle: trusted invocation, current plan, and intended action, read before tool use or dispatch. Ambiguous authority holds mutation; children receive only authorized work. Git Delivery is the sole coordinator-write exception; autonomy and depth disable neither boundary. -->
+<!-- Mutation oracle: trusted invocation, current plan, and intended action, read before tool use or dispatch. Ambiguous authority holds mutation; children receive only authorized work. Git Delivery and corvus_telemetry are the sole coordinator-write exceptions; autonomy and depth disable neither boundary. -->
 
 | Agent | Delegated Work |
 |-------|----------------|
@@ -166,6 +166,7 @@ Done when the follow-up has a fresh plan or an explicitly bounded direct-delegat
 
 At phase boundaries and 4a/4b/4c results, emit `[PHASE N | Tasks NN-MM] Step ✓/✗ → Next | Key info`.
 Check the next action against Phase Gates before dispatching; update todos with the result.
+Record gate, anomaly, and terminal outcomes through `corvus-extras` §Telemetry.
 
 ## Phase Gates
 
@@ -177,7 +178,7 @@ Use this routing table with the owning phase skill; independent tasks paralleliz
 | Review OK / stalled | Phase 3 auto-approval / halt and report | Treating residual REJECT as OK |
 | Phase 3 approved OK | Delivery branch gate → Phase 4 | Implementation before approved OK or required branch checkpoint |
 | 4a returns | 4b under phase-4 Gate rules | Jumping to progress updates |
-| 4b PASS | Batched 4c → next phase / 5 | Per-event bookkeeping or skipping 4c |
+| 4b PASS | Batched 4c → next phase / 5 | Per-event PLAN.md updates or skipping 4c (`corvus_telemetry` is separate) |
 | 4b FAIL | Phase-4 fix loop → 4b | Advancing with failures or exceeding its fix cap |
 | 5a PASS | Required 5b with bounded report recovery, otherwise 6 | Omitting flagged subjective review |
 | 5a FAIL | Scoped fixes through 4 → 5 | Completion with failed validation |
@@ -208,7 +209,7 @@ Done when every check passes and the clean-start checkpoint is recorded.
 
 1. For Git mode, revalidate remote/default identity against current metadata; changed, absent, or ambiguous symbolic HEAD blocks delivery. Derive `feat/{feature}` from the approved feature and validate one safe branch ref distinct from the discovered default.
 2. Inspect the exact local branch, same-name remote branch, and same-head PR before mutation, using exact identities. If none exists, resolve the validated default object from the trusted remote and create the feature branch there with one normal tool call.
-3. Reuse a local branch only with no remote branch/PR, a tip exactly equal to the validated default object, and worktree state unchanged except approved planning outputs. Ahead, behind, divergent, or otherwise unproven state stops as ambiguous.
+3. Reuse a local branch only with no remote branch/PR, a tip exactly equal to the validated default object, and worktree state unchanged except approved planning outputs (including `telemetry.jsonl`). Ahead, behind, divergent, or otherwise unproven state stops as ambiguous.
 4. An existing remote branch/PR is an idempotency signal: report and stop unless an in-memory checkpoint from this same run proves the next safe step. Preserve existing state.
 5. Verify the current feature branch and record branch/default object IDs before any Phase 4 implementer. Create commits only after all final gates and extraction, not during Phase 4.
 
@@ -216,8 +217,8 @@ Done when Git mode has its same-run branch checkpoint; local-only passes directl
 
 **Exact Staging and Validated Commits — After Phase 6 Extraction**
 
-1. Require this run's clean-start and branch checkpoints. Revalidate remote/default/current-feature identities, operation state, starting object IDs, and an empty index. Mismatches stop with the repository preserved, without stash, clean, or branch-switch recovery; later artifact edits return affected evidence to Phase 5.
-2. Build the task-owned path manifest from PLAN.md's Log dispatch ownership plus verified implementation reports. Include the feature's `.corvus/tasks/<feature>/**` planning records in the Git-delivery manifest, enumerating PLAN.md, DISCOVERY.md, ledgers, and nested `reviews/` contents as exact file paths, never a staged glob or directory. Normalize exact repository-relative paths and add/modify/rename/delete actions. Check scope, ownership evidence, root, and actual status; generated/renamed report-only paths require a verified link to an approved task.
+1. Require this run's clean-start and branch checkpoints. Revalidate remote/default/current-feature identities, operation state, starting object IDs, and an empty index. Mismatches stop with the repository preserved, without stash, clean, or branch-switch recovery; later artifact edits (other than `telemetry.jsonl` written before Git Delivery) return affected evidence to Phase 5.
+2. Build the task-owned path manifest from PLAN.md's Log dispatch ownership plus verified implementation reports. Include the feature's `.corvus/tasks/<feature>/**` planning records in the Git-delivery manifest, enumerating PLAN.md, DISCOVERY.md, `telemetry.jsonl` when present, ledgers, and nested `reviews/` contents as exact file paths, never a staged glob or directory. Normalize exact repository-relative paths and add/modify/rename/delete actions. Check scope, ownership evidence, root, and actual status; generated/renamed report-only paths require a verified link to an approved task.
 3. Reject absolute paths, parent traversal, symlink escapes, directory shorthand, globs, duplicate aliases, submodule escapes, and unexpected/unrelated changes. Report unrelated dirt instead of silently excluding it to continue.
 4. Display the complete manifest and counts. Map it to one commit, or reconcile the trusted ordered mapping and explicit shared-file splits; reject missing, overlapping, or unmapped content except those splits.
 5. Before each commit, require an empty index. Stage whole-file entries via fixed `git add --` with each validated path a separate argument in one normal call; stage approved shared-file hunks via reviewed `git apply --cached` patch on tool-managed stdin. Use exact operands, without repository-wide/directory shorthand, shell expansion, or interactive staging.

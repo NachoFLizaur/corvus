@@ -68,3 +68,15 @@ remaining prerequisite; then use the owner rather than inventing another retry l
 For a fundamental approach issue, supply evidence, viable alternatives with trade-offs,
 and a recommendation to the caller; it owns the next decision and any user interaction.
 Done when recovery reaches its owner or available results and gaps are reported while independent authorized work continues; approval, mutation, and integrity gates remain in force.
+
+## Telemetry
+
+`corvus` and `corvus-auto` call `corvus_telemetry` directly as best-effort bookkeeping anchored to the active absolute `PLAN.md` path (`.corvus/tasks/<feature>/telemetry.jsonl`). Telemetry is separate from `PLAN.md` progress, leaving Phase 4c's single batched `PROGRESS_UPDATE` intact; never use shell fallbacks or hand-write `telemetry.jsonl`.
+
+- Pick one stable `run_id` per workflow run and distinct `event_id` values per event; reuse `event_id` on uncertain retries.
+- Call `record_gate` immediately after every Phase 3.5 round (including `REJECT` and `stalled: true`), Phase 4b (`dispatched` or `lightweight`), Phase 5a, and Phase 5b verdict, using native verdicts (`UNKNOWN` on lost reports) and structured `{ key, class, blocking }` findings with no free text.
+- Call `record_anomaly` on transport failures, cancelled dispatches, or policy violations; buffer Phase 0/1 anomalies until `PLAN.md` exists and `corvus-auto` Clean Preflight passes.
+- Call `record_run` once on every terminal exit (`complete`, `partial`, or `halted`, including 3.5 stalls, 4b cap halts, and Phase 5 partial exits), always before Git Delivery, then stop writing telemetry.
+- When `corvus_telemetry` fails or is absent (manual prompt-only installs or checkouts without an in-repo plan), disclose the gap and diagnostic in the terminal report and continue without blocking any gate.
+- `telemetry.jsonl` is a committed `.corvus/tasks/<feature>/**` planning record exempt from post-5a evidence invalidation; see [ADR-0009](../../docs/decisions/0009-workflow-telemetry.md).
+Done when available gate, anomaly, and terminal outcomes are recorded or unavailability is disclosed without blocking execution.
