@@ -4,6 +4,7 @@ import { resolve } from "node:path"
 
 const ROOT = resolve(import.meta.dir, "../..")
 const read = (path: string) => readFileSync(resolve(ROOT, path), "utf8")
+const releaseEntry = (version: string) => read("CHANGELOG.md").split(`\n## ${version} — `)[1]?.split(/\n## /)[0]?.split("\n").slice(1).join("\n") ?? ""
 const normalize = (text: string) => text.replace(/<!--[^]*?-->/g, "").replace(/[`*]/g, "").replace(/\s+/g, " ").trim()
 const reference = read("docs/CORVUS-REVIEW-SKILL-SET.md")
 const detection = reference.split("## Default Dual-Pass Detection\n")[1]?.split("## Intake and LOCAL Mode\n")[0] ?? ""
@@ -22,10 +23,10 @@ describe("full-review documentation matches prompt contracts", () => {
       contract: /plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch, PR and LOCAL alike.*Plain receives only that file \(or the same source-only fallback\) and common controls\. The head-scoped unit-plan\.yaml is separate parent-only state: detectors never receive or read it/,
     },
     {
-      name: "same-dimension merge, origins and singleton preservation",
-      document: /same axis and dimension: same normalized path, overlapping evidenced lines and equivalent claim intent.*higher-severity original with both origins; singletons, ambiguous pairs and distinct defects survive.*Configured filters run after the merge/,
+      name: "cross-dimension merge, origins and singleton preservation",
+      document: /merges equivalent defects across passes and dimensions within each axis: same normalized path, overlapping evidenced lines.*higher-severity original \(ties: R2 order\).*Also at: path:line, ….*Singletons, ambiguous pairs and distinct defects survive.*Configured filters\/suppressions retain their authority before.*cross-axis sharing/,
       owner: r3,
-      contract: /same normalized path, same dimension, overlapping evidenced line ranges and equivalent claim intent.*retain singletons and distinct defects, and retain ambiguous pairs linked by related_to.*Keep the higher-severity original.*Record both pass\/unit\/report origins.*apply the existing filters below with unchanged authority/,
+      contract: /same normalized path, overlapping evidenced line ranges and equivalent defect and fix.*retain singletons and distinct defects, and retain ambiguous pairs linked by related_to.*Keep the higher-severity original.*Record all pass\/unit\/report origins.*apply the existing filters below with unchanged authority/,
     },
     {
       name: "partial failure preserves validated sibling findings",
@@ -46,7 +47,7 @@ describe("full-review documentation matches prompt contracts", () => {
 
   test("public presentation notes distinguish posted prefixes, local provenance and short plain IDs", () => {
     const readmeDetection = read("README.md").split("### Full Review Detection\n")[1]?.split("### When to Use\n")[0] ?? ""
-    const unreleased = read("CHANGELOG.md").split(/\n## [^\n]+\n/)[1]?.split(/\n## /)[0] ?? ""
+    const unreleased = releaseEntry("0.11.0")
     for (const prose of [readmeDetection, detection, unreleased].map(normalize)) {
       expect(prose).toContain("Full-review GitHub comments omit the internal [pass:…][unit:…][tier:…] provenance prefixes, while the local REVIEW_DOCUMENT and checkpoints keep them")
       expect(prose).toContain("Plain-pass finding IDs use the short std (Standards) and sec (Spec/security) unit tokens, for example logic-standards-plain-std-001")
@@ -61,7 +62,7 @@ describe("full-review documentation matches prompt contracts", () => {
   })
 
   test("document-only persistence warnings trigger the single repair before computing", () => {
-    const unreleased = normalize(read("CHANGELOG.md").split(/\n## [^\n]+\n/)[1]?.split(/\n## /)[0] ?? "")
+    const unreleased = normalize(releaseEntry("0.11.0"))
     expect(unreleased).toContain("Document write_document/finalize return advisory warnings from the verdict's document validator without unit-plan or invocation-identity checks, including invalid-coverage; warnings never block saving, and finalize returns sha256")
     const owner = normalize(read(r3))
     expect(owner).toContain("Document write_document/finalize return advisory warnings from the verdict's document validator without the unit-plan and invocation-identity checks, including invalid-coverage; saving remains non-blocking and finalize returns sha256")
@@ -74,7 +75,7 @@ describe("full-review documentation matches prompt contracts", () => {
 
   test("public checkpoint redesign matches ID rows, status projection and the pre-dispatch plan", () => {
     const readme = normalize(read("README.md")), docs = normalize(reference)
-    const change = normalize(read("CHANGELOG.md").split(/\n## [^\n]+\n/)[1]?.split(/\n## /)[0] ?? "")
+    const change = normalize(releaseEntry("0.11.0"))
     for (const text of [readme, docs, change]) {
       expect(text).toMatch(/Checkpoint unit rows reference (?:axis )?finding IDs.*rather than duplicating Finding objects/)
       expect(text).toContain("unit_plan")
@@ -94,7 +95,7 @@ describe("full-review documentation matches prompt contracts", () => {
   })
 
   test("head-scoped plans preserve detector input and record errors and storage gaps", () => {
-    for (const prose of [reference, read("README.md"), read("CHANGELOG.md").split(/\n## [^\n]+\n/)[1]?.split(/\n## /)[0] ?? ""].map(normalize)) {
+    for (const prose of [reference, read("README.md"), releaseEntry("0.11.0")].map(normalize)) {
       expect(prose).toContain("<review_root>/<code_head>/unit-plan.yaml")
       expect(prose).toContain("review_context.coverage_gaps")
       expect(prose).toContain("undispatched")
@@ -189,7 +190,7 @@ describe("full-review documentation matches prompt contracts", () => {
     }
     expect(normalize(detection)).toContain("one final review and one publication flow")
     expect(normalize(detection)).toContain("Freeze → preview → authorization, artifact/head verification and best-effort bookkeeping remain unchanged")
-    expect(normalize(detection)).toContain("Light contract pins are unchanged")
+    expect(normalize(detection)).toContain("Light behavior pins are unchanged; only its full-review-separation qualification now points to ADR-0010")
   })
 
   test("the estimate and workload levers trace to their owning contracts", () => {
@@ -231,7 +232,8 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(read("skill/corvus-review-extras/interactive.md")).toContain("Both pass styles across all eligible units")
     const decision = read("docs/decisions/0008-full-review-dual-pass-detection.md").split("## Decision\n")[1]?.split("## Consequences\n")[0] ?? ""
     expect(decision).not.toMatch(/\. Because (?:merging across axes|these lower recall)/)
-    expect(decision).toContain("provenance for both passes, because merging across axes")
+    expect(normalize(decision)).toContain("source axis maps and unit references stay lossless and axis-separated, because distinct-defect counts should not discard either pass's evidence")
+    expect(decision).toContain("0010-full-review-distinct-defect-presentation.md")
     expect(decision).toContain("no repeat setting, finding cap or majority filter, because")
   })
 
@@ -253,7 +255,7 @@ describe("full-review documentation matches prompt contracts", () => {
     expect({ agents, commands, skills }).toEqual({ agents: 18, commands: 4, skills: 19 })
     const routing = read("AGENTS.md")
     expect(routing).toContain(`${agents} agents, ${commands} commands, ${skills} skills, and ${agents + commands + skills} prompt files`)
-    expect(routing).toContain("isolated plain pair plus v3 module/contract units in one concurrent batch, merged within each axis and dimension")
+    expect(routing).toContain("isolated plain pair plus v3 module/contract units in one concurrent batch, with lossless axis evidence and distinct-defect presentation")
     expect(routing).not.toContain("R2 launches two parallel children")
     expect(normalize(detection)).toContain("dual-pass.md adds no skill or agent identity")
   })
@@ -261,7 +263,7 @@ describe("full-review documentation matches prompt contracts", () => {
   test("0.11.0 discloses the shared history fix and qualitative trade-off with ADR-0008 Proposed", () => {
     const changelog = read("CHANGELOG.md")
     expect(changelog).toMatch(/\n## 0\.11\.0 — \d{4}-\d{2}-\d{2}\n/)
-    const entry = changelog.split(/\n## [^\n]+\n/)[1].split(/\n## /)[0]
+    const entry = releaseEntry("0.11.0")
     expect(entry).toContain("same-axis, same-dimension")
     expect(entry).toContain("more dispatches and more findings than the previous two-detector flow")
     expect(entry).toContain("history_source")
@@ -270,5 +272,34 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(entry).toContain("light's detection prompts are unchanged")
     for (const prose of [entry, detection]) expect(prose).not.toMatch(/\$\d|\d+(?:\.\d+)?\s*(?:%|times|minutes)/i)
     expect(read("docs/decisions/0008-full-review-dual-pass-detection.md")).toMatch(/^status: proposed$/m)
+  })
+
+  test("0.11.1 presents distinct defects with a scoped proposed ADR and unchanged detection", () => {
+    const changelog = read("CHANGELOG.md"), entry = releaseEntry("0.11.1")
+    expect(changelog.match(/^## (.+)$/m)?.[1]).toBe("0.11.1 — 2026-12-16")
+    expect(JSON.parse(read("package.json")).version).toBe("0.11.1")
+    for (const heading of ["Fixed", "Changed"]) expect(entry).toContain(`### ${heading}`)
+    for (const phrase of ["distinct defects", "(+k shared)", "Detection and `axis_results` remain lossless", "event decision, convergence and light-review behavior are unchanged", "ADR-0010 (Proposed)"]) expect(entry).toContain(phrase)
+    const adrPath = "docs/decisions/0010-full-review-distinct-defect-presentation.md", adr = read(adrPath)
+    expect(adr).toMatch(/^id: ADR-0010$/m)
+    expect(adr).toMatch(/^status: proposed$/m)
+    expect(adr).toMatch(/^date: 2026-12-16$/m)
+    expect(adr).toMatch(/^scope:\n(?:  - .+\n)+/m)
+    expect(adr).toContain('supersedes: "ADR-0001 (axis clause, posted presentation only)"')
+    expect(adr).toContain("Partially supersedes ADR-0001 (axis clause, posted presentation only)")
+    expect(adr).toContain("Repeated reports of one defect inflated the counts and the work for PR authors")
+    expect(adr).not.toMatch(/https?:|PR\s*#?\d|\.corvus\/tasks\/|\d+(?:\.\d+)?%/)
+    for (const option of ["Keep the separation", "Reuse light's standards+spec label", "Count shared defects in both axes", "Primary axis plus (+k shared)"]) expect(adr).toContain(option)
+    expect(read("docs/decisions/README.md")).toContain("For partial supersession, qualify `supersedes` with the exact clause and scope")
+    expect(read("docs/decisions/0001-single-adaptive-plan.md")).not.toMatch(/^superseded_by:/m)
+    for (const path of ["README.md", "docs/CORVUS-REVIEW-SKILL-SET.md", "AGENTS.md", r3, "skill/corvus-review-extras/dual-pass.md", "docs/decisions/0008-full-review-dual-pass-detection.md"]) expect(read(path), path).toContain("0010-full-review-distinct-defect-presentation.md")
+    for (const prose of [normalize(detection), normalize(read(r3))]) {
+      expect(prose).toContain("(+k shared)")
+      expect(prose).toMatch(/grand total counts distinct defects/i)
+    }
+    for (const name of ["cross-dimension merging", "producer consumer proof", "sharing after filters before budgets", "cross-axis primary and context", "primary-axis counts and shared headlines", "local aliases only", "aliases preserve suppression", "presentation-only ADR-0010"]) {
+      expect(detection).toContain(`\`${name}\``)
+      expect(read("src/__tests__/review-dual-pass-contract.test.ts")).toContain(`name: "${name}"`)
+    }
   })
 })

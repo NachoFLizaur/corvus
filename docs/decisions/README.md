@@ -20,6 +20,9 @@ an ADR records what the system decided and why.
 - Change an accepted decision by adding a new ADR carrying
   `supersedes: ADR-NNNN`, then setting `superseded_by:` on the old record. That
   pointer is the only permitted edit to an accepted ADR.
+- For partial supersession, qualify `supersedes` with the exact clause and scope,
+  and state "Partially supersedes ADR-NNNN (...)" in the new record. Leave the
+  accepted record unchanged: a whole-record `superseded_by` would retire unrelated decisions.
 
 ## Frontmatter
 
@@ -31,7 +34,7 @@ date: 2026-09-09             # ISO 8601; date of the current status
 scope:                       # path globs this decision constrains
   - agent/task-planner.md
   - skill/corvus-phase-*/SKILL.md
-supersedes: ADR-0000         # optional
+supersedes: ADR-0000         # optional; for partial supersession use "ADR-0000 (clause, scope only)"
 superseded_by: ADR-0002      # optional
 ---
 ```

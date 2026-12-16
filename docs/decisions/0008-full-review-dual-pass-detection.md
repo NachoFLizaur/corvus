@@ -41,7 +41,7 @@ invariant probes. The decomposition found defects the plain pass missed, and the
 still found some that the decomposition missed. Neither pass dominated the other.
 
 Constraints: the detectors are protected, read-only identities (`src/protected-agents.ts:13-20`);
-axes are never merged or reranked across each other (ADR-0001); prompt budgets and stated-once
+detection axes stay separate (ADR-0001; posted presentation narrowed by ADR-0010); prompt budgets and stated-once
 ownership apply (ADR-0002); posting integrity runs freeze → preview → authorization (ADR-0003,
 ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model default
 (`src/to-v2-agent.ts:28-29,144-146`), so model choice stays user configuration.
@@ -69,11 +69,12 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
 - The plain pass does not see v3 packets or findings. Both passes get the same revision, scope,
   dimensions, exclusions, policy and prior-review controls from one R1 evidence envelope.
   Independence makes the union worth its cost.
-- R3 merges across passes only within an axis. It starts from the light per-axis union identity
-  (same path and dimension, overlapping lines, equivalent claim intent; keep higher severity) and keeps
-  provenance for both passes, because merging across axes would break ADR-0001 and dropping
-  singletons would discard the second pass's value. Singletons, ambiguous pairs and distinct
-  defects are retained, and the existing filters stay authoritative after the merge.
+- R3 merges equivalent defects across passes and dimensions within an axis, then shares
+  surviving cross-axis equivalents after each axis's filters/suppressions and before budgets,
+  under [ADR-0010](0010-full-review-distinct-defect-presentation.md). Only presented findings
+  change; detection, source axis maps and unit references stay lossless and axis-separated,
+  because distinct-defect counts should not discard either pass's evidence. Singletons,
+  ambiguous pairs and distinct defects remain; filters retain their authority.
 - Full-review candidate production mechanically strips line-start pass/unit and optional tier
   prefixes outside fenced blocks from review and inline bodies before measurement, because posted
   provenance noise need not duplicate the lossless labelled local findings/checkpoints. Single-call
@@ -91,7 +92,7 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
 
 ## Consequences
 
-**Good**: higher-recall default with axis separation, publication flow and posting rails unchanged;
+**Good**: higher-recall default with detection-axis separation, publication flow and posting rails unchanged;
 models stay configurable per identity (for example a different requirement-check model on
 `security-reviewer`).
 
@@ -108,5 +109,5 @@ computation, independently of this detection decision.
 
 `bun run build && bun test`, including `src/__tests__/review-dual-pass-contract.test.ts` pins
 for the one-batch dual-pass launch, `pass_style`, plain-pass blindness, the axis-local merge
-rule, the absence of dispatch model overrides and the absence of evaluation-only text.
+rule and ADR-0010 presentation sharing, the absence of dispatch model overrides and the absence of evaluation-only text.
 `src/__tests__/prompt-structure.test.ts` retains the structural and budget checks.

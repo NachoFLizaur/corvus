@@ -23,7 +23,7 @@ Use R0/R4's optional choices or recorded defaults for non-authorization gaps, an
 ## Workflow
 Initialize R0–R5 todos, then follow this shared skeleton. Preserve validated objects between phases; supplement missing context only through R0/R1's attributed read-only recovery.
 
-Load in order: `corvus-review-r0` (identity/config/lock and resume), `corvus-review-r1` (parallel context/provenance), `corvus-review-r2` (parallel axes and four-slot projection), `corvus-review-r3` (axis-local synthesis/checkpoint), `corvus-review-r4` (preview/edit/authorization), `corvus-review-r5` (revalidation, writer or local completion, reconciliation and release).
+Load in order: `corvus-review-r0` (identity/config/lock and resume), `corvus-review-r1` (parallel context/provenance), `corvus-review-r2` (lossless parallel axes and four-slot projection), `corvus-review-r3` (distinct-defect presentation/checkpoint), `corvus-review-r4` (preview/edit/authorization), `corvus-review-r5` (revalidation, writer or local completion, reconciliation and release).
 
 Done with each phase when its available result and limits reach the next route. Follow R0's Post Follow-Up for validated resume and extras' Delivery Principle for checkpoint failures, preserving interactive authorization.
 
@@ -35,4 +35,4 @@ R4's interactive branch provides Post Review, Edit Comments, Save Locally, and R
 ### Failure Routes
 Follow `corvus-review-extras` §Delivery Principle for every recovery and delivery decision. Preserve explicit interactive authorization, separate axis evidence, owned-lock cleanup and truthful remote state; use the same writer, not an alternate publishing route.
 ## Completion
-Use R5's summary: separate Standards/Spec assessments, totals and concerns; dimension coverage/reasons; constrained action/notices; posted URL or explicit local-only/unknown result; series trends and checkpoint outcome. Update todos truthfully. A follow-up starts a new R0 workflow. Done when the user can distinguish review evidence, posting authorization, and actual remote result.
+Use R5's summary: primary-axis Standards/Spec assessments, totals and concerns, informational shared counts and a distinct-defect grand total; dimension coverage/reasons; constrained action/notices; posted URL or explicit local-only/unknown result; series trends and checkpoint outcome. Update todos truthfully. A follow-up starts a new R0 workflow. Done when the user can distinguish review evidence, posting authorization, and actual remote result.

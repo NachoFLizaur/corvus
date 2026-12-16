@@ -120,10 +120,10 @@ REVIEW_DOCUMENT:
   summary:
     title: "<non-empty neutral assessment>"
     body: "<rendered summary with separate axis groups>"
-    stats: <arithmetic totals of by_axis, counting axis entries once>
+    stats: <sum of primary-axis stats, counting distinct presented defects once>
     by_axis:
-      standards: {stats: <Stats>, key_concern: "<axis-local concern or none>", assessment: "<text>"}
-      spec: {stats: <Stats>, key_concern: "<axis-local concern, none, or no spec available>", assessment: "<text>"}
+      standards: {stats: <Stats>, shared: <count presented under Spec>, key_concern: "<axis-local concern or none>", assessment: "<text>"}
+      spec: {stats: <Stats>, shared: <count presented under Standards>, key_concern: "<axis-local concern, none, or no spec available>", assessment: "<text>"}
   action: "APPROVE | REQUEST_CHANGES | COMMENT_ONLY" # default_action/trusted override under shared delivery/coverage precedence; state notices do not select the event
   action_reasoning: "<non-empty controlling layer: delivery, coverage caps, trusted override or configured action>"
   findings: [<Finding, Standards group then Spec group>]
@@ -135,7 +135,7 @@ REVIEW_DOCUMENT:
   filtered_log: [<FilterEntry>]
   edit_history: [<EditEntry>]
 ```
-Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable, suppressed. Presentation totals exclude suppressed findings; persistence additionally records all retained findings by label. Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action and posting.
+Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable, suppressed. Presentation totals exclude suppressed findings; persistence additionally records retained findings by label. [R3 sharing](../corvus-review-r3/SKILL.md#share-across-axes) counts a defect only in its primary axis, with informational `shared` outside stats rendered as `(+k shared)` on the other headline when k > 0. Source axes/unit references stay lossless; aliases live only in the [merge log](dual-pass.md#cross-pass-merge-log). Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action and posting.
 
 InlineComment is `{finding_id, axis, dimension, path, line, start_line: integer|null, side: RIGHT, body}`. `line` is the range's ending line; `start_line` exists only for a multi-line span. Local bodies retain provenance labels and Conventional Comments identity; POST_REQUEST mapping below projects presentation without changing that identity.
 
