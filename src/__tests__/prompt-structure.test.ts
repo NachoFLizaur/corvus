@@ -926,7 +926,7 @@ describe("prompt structure", () => {
       const syncCases: [string, string, RegExp, string, string][] = [
         [r0, "Fetch Immutable Metadata", /op: "metadata".*op files.*include_corvus: true, names_only: true.*unfiltered layout inventory.*before lock\/resume\/verdict/,
           "include_corvus: true", "include_corvus: false"],
-        [r0, "Resolve and Pull State", /corvus_review_sync with \{op: "resolve".*changed_files: <unfiltered inventory>.*Record returned root as review_root, task, remote and optional legacy_root.*Then call corvus_review_sync with \{op: "pull".*remote\}/,
+        [r0, "Resolve and Pull State", /corvus_review_sync with \{op: "resolve".*changed_files: <unfiltered inventory>.*Record returned root as review_root, state_directory, task, remote and optional legacy_root.*Then call corvus_review_sync with \{op: "pull".*remote\}/,
           'op: "resolve"', 'op: "pull"'],
         [r0, "Resolve and Pull State", /state_sync: false skips pull with a note/,
           "skips pull", "skips resolve"],
@@ -1186,7 +1186,7 @@ describe("prompt structure", () => {
         [r2, "Evidence Envelope", /string parts.*patch strings.*checkpoint_failed.*stage: review-input.*then continue synthesis/, "stage: review-input", "stage: document"],
         [state, "Persist at R3", /arguments stay ≤6,000 characters per call; oversized candidate strings use the staged candidate target/, "≤6,000", "≤60,000"],
         [state, "Persist at R3", /op begin.*expected_sections: N.*op append.*staging_id, index, heading, body, part, parts.*op finalize.*expected_sections: N.*returned sha256, and retain warnings/, "op `finalize`", "op `write_input`"],
-        [state, "Persist at R3", /When progress stalls, call op abort.*checkpoint_failed.*continue from in-memory synthesis/, "continue from in-memory synthesis", "stop all work"],
+        [state, "Persist at R3", /When a rejection repeats and progress stalls, call op abort.*checkpoint_failed.*continue from in-memory synthesis/, "continue from in-memory synthesis", "stop all work"],
         [state, "Checkpoint Shape", /status: "synthesized \| checkpoint-failed \|.*checkpoint-failed requires a non-null reason and recoverable: true/, "`checkpoint-failed` requires a non-null reason", "`checkpoint-failed` permits a null reason"],
         [state, "Resume at R0", /checkpoint-failed meta at exact code_head, or meta present with the document absent, takes fresh analysis.*Ignore leftover \.staging\/ on resume; begin replaces it and sync never includes it/, "takes fresh analysis", "restores synthesis"],
         [r4, "Check Checkpoint First", /checkpoint_failed.*Keep the in-memory synthesis and continue Preflight.*never a posting prerequisite/, "continue Preflight", "stop Preflight"],

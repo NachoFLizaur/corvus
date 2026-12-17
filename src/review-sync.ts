@@ -4,6 +4,7 @@ import * as fs from "node:fs"
 import { dirname, isAbsolute, relative, resolve as resolvePath } from "node:path"
 import { localReviewNamespace } from "./review-persist"
 import { LIGHT_REVIEW_DIRECTORY, namespaceRelative } from "./review-storage-class"
+import { reviewStateDirectory } from "./review-state-root"
 
 export type SyncExecResult = { code: number; stdout: string; stderr: string }
 export type SyncExec = (argv: string[], options: { cwd: string }) => Promise<SyncExecResult>
@@ -14,7 +15,7 @@ export type ResolveInput = { cwd?: string; pr: SyncPr; changed_files: string[] }
 export type PullInput = { cwd?: string; branch: string; remote?: string }
 export type PushInput = PullInput & { root: string; head_sha: string; pr: SyncPr }
 export type SyncResult = { synced: boolean; state_commit?: string; reason?: string; git_calls: number }
-export type ResolveResult = { ok: true; root: string; task: string | null; remote: string; legacy_root?: string; git_calls: number }
+export type ResolveResult = { ok: true; root: string; state_directory: string; task: string | null; remote: string; legacy_root?: string; git_calls: number }
   | { ok: false; reason: string; git_calls: number }
 type Op = "resolve" | "pull" | "push"
 const KEYS = {
@@ -212,7 +213,7 @@ async function chooseRemote(pr: SyncPr, ctx: Context): Promise<string> {
   }
   return "origin"
 }
-async function resolveRoot(args: Record<string, unknown>, ctx: Context): Promise<Omit<Extract<ResolveResult, { ok: true }>, "git_calls">> {
+async function resolveRoot(args: Record<string, unknown>, ctx: Context, light: boolean): Promise<Omit<Extract<ResolveResult, { ok: true }>, "git_calls">> {
   const pr = identity(args.pr)
   if (!Array.isArray(args.changed_files) || !args.changed_files.every(name => typeof name === "string" && !/[\0\r\n\\]/.test(name) && !name.split("/").includes(".."))) return fail("invalid-changed-files")
   const tasks = new Set<string>()
@@ -222,14 +223,16 @@ async function resolveRoot(args: Record<string, unknown>, ctx: Context): Promise
   }
   const task = tasks.size === 1 ? [...tasks][0] : null
   const root = `.corvus/${task === null ? "" : `tasks/${task}/`}reviews/${suffix(pr)}`
-  rootPath(ctx.cwd, root)
+  const state_directory = light ? fs.realpathSync(ctx.cwd) : await reviewStateDirectory(ctx.cwd, args => ctx.run(args))
+  if (!state_directory) return fail("git-read-failed")
+  rootPath(state_directory, root)
   const legacy = `.corvus/reviews/${pr.number === null ? localReviewNamespace(pr.name, pr.branch) : `${pr.owner}__${pr.name}__pr${pr.number}`}`
   let legacy_root: string | undefined
   try {
-    const path = resolvePath(ctx.cwd, legacy)
+    const path = resolvePath(state_directory, legacy)
     if (fs.lstatSync(path).isDirectory() && fs.realpathSync(path) === path) legacy_root = legacy
   } catch (error) { if (!missing(error)) throw error }
-  return { ok: true, root, task, remote: await chooseRemote(pr, ctx), ...(legacy_root ? { legacy_root } : {}) }
+  return { ok: true, root, state_directory, task, remote: await chooseRemote(pr, ctx), ...(legacy_root ? { legacy_root } : {}) }
 }
 async function busy(ctx: Context): Promise<boolean> {
   for (const name of ["index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]) {
@@ -345,7 +348,7 @@ async function pushState(args: Record<string, unknown>, branch: string, remote: 
   }
 }
 
-async function perform(op: Op, input: unknown, opts: SyncOptions): Promise<SyncResult | ResolveResult> {
+async function perform(op: Op, input: unknown, opts: SyncOptions, light = false): Promise<SyncResult | ResolveResult> {
   let ctx: Context | undefined
   try {
     const args = object(input)
@@ -354,9 +357,15 @@ async function perform(op: Op, input: unknown, opts: SyncOptions): Promise<SyncR
     if (typeof cwd !== "string" || !isAbsolute(cwd) || /[\0\r\n]/.test(cwd)) return fail("invalid-cwd")
     if (opts.timeoutMs !== undefined && (!Number.isSafeInteger(opts.timeoutMs) || opts.timeoutMs <= 0 || opts.timeoutMs > 2_147_483_647)) return fail("invalid-timeout")
     ctx = context(resolvePath(cwd), opts)
-    if (op === "resolve") return { ...await resolveRoot(args, ctx), git_calls: ctx.calls }
+    if (op === "resolve") return { ...await resolveRoot(args, ctx, light), git_calls: ctx.calls }
     const remote = args.remote ?? "origin", branch = args.branch
     if (!matches(remote, /^(?!-)[A-Za-z0-9._-]+$/) || typeof branch !== "string" || branch.startsWith("-") || /[\u0000-\u0020\u007f]/.test(branch)) return fail("invalid-ref")
+    /** A .git indirection file is read before any sync mutation. State belongs to
+     * the main tree, but its branch/index are not this session's. Keep it local
+     * rather than merging/committing either checkout. Separate git-dir layouts
+     * conservatively take the same note; no caller disables this safety choice. */
+    const gitFile = resolvePath(ctx.cwd, ".git")
+    if (fs.existsSync(gitFile) && fs.lstatSync(gitFile).isFile()) return { synced: false, reason: "linked-worktree-state-local", git_calls: ctx.calls }
     if ((await ctx.run(["check-ref-format", "--branch", branch])).code !== 0) return fail("invalid-branch")
     if ((await ctx.read(["rev-parse", "--show-toplevel"])).trim() !== fs.realpathSync(ctx.cwd)) return fail("cwd-not-repository-root")
     return { ...await (op === "pull" ? pullState(branch, remote, ctx) : pushState(args, branch, remote, ctx)), git_calls: ctx.calls }
@@ -368,13 +377,13 @@ export const resolve = (input: ResolveInput, opts: SyncOptions = {}) => perform(
 export const pull = (input: PullInput, opts: SyncOptions = {}) => perform("pull", input, opts) as Promise<SyncResult>
 export const push = (input: PushInput, opts: SyncOptions = {}) => perform("push", input, opts) as Promise<SyncResult>
 
-export function createSyncExecutor(options: SyncOptions = {}): (input: unknown) => Promise<string> {
+export function createSyncExecutor(options: SyncOptions = {}): (input: unknown, caller?: string) => Promise<string> {
   const opts = { ...options }
-  return async input => {
+  return async (input, caller) => {
     try {
       const { op, ...args } = object(input)
       if (op !== "resolve" && op !== "pull" && op !== "push") return fail("invalid-op")
-      return JSON.stringify(await perform(op, args, opts))
+      return JSON.stringify(await perform(op, args, opts, caller === "corvus-review-light"))
     } catch { return JSON.stringify({ synced: false, reason: "invalid-arguments", git_calls: 0 }) }
   }
 }

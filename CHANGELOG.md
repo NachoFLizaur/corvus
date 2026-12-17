@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.11.2 — 2026-12-18
+
+### Fixed
+
+- Unit plans and checkpoint contributions accept numbered boundary (`bNNN`), config/docs (`xNNN`) and inventory (`iNNN`) units with three or more digits, preserving their kinds. Boundary records can share a coherent unit or receive separate units; plan rows use unit IDs rather than R1 record IDs.
+- Rejected unit-plan metadata returns actionable `invalid-field` diagnostics with the first offending index, field, bounded value and expected shape, including duplicate tuples, extra metadata keys and non-array plans. R2 corrects the named tuple or field and retries once before recording a coverage gap. Candidate validation also preserves field names.
+- Staging `abort` and `status` report the target, staged part count and missing parts. Checkpoint-failure records use actual tool responses and `none-attempted` when no append was attempted; long content is split normally rather than abandoned before the first append.
+- Full-review state from linked disposable worktrees resolves to the repository's main working tree on both hosts, preserving checkpoints and history after worktree removal. LOCAL evidence remains tied to the invoking worktree and light keeps its located-repo storage. Linked-worktree sync leaves state local with a diagnostic instead of merging or committing on the main checkout's unrelated branch.
+
 ## 0.11.1 — 2026-12-16
 
 ### Fixed

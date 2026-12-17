@@ -378,12 +378,47 @@ describe("parent-only unit plan metadata", () => {
         expect(result.sha256).toBe(sha256(bytes))
         expect(yaml.load(bytes.toString("utf8"), { schema: yaml.JSON_SCHEMA })).toEqual({ unit_plan: plan })
       } else {
-        expect(result).toEqual({ ok: false, reason: "invalid-field" })
+        const diagnostics: Record<string, object> = {
+          nonarray: { index: -1, field: "meta", value: plan, expected: "unit_plan must be an array of four-entry tuples" },
+          "wrong arity": { index: 0, field: "meta", value: (plan as unknown[])[0], expected: "unit_plan row must be [pass_style, unit_id, axis, dimension]" },
+          "bad pass": { index: 0, field: "unit_plan[0][0]", value: "unknown", expected: "plain | v3" },
+          "bad unit": { index: 0, field: "unit_plan[0][1]", value: "m001", expected: "std | sec" },
+          "bad axis": { index: 0, field: "unit_plan[0][2]", value: "unknown", expected: "standards | spec" },
+          "bad dimension": { index: 0, field: "unit_plan[0][3]", value: "unknown", expected: "architecture | correctness | conventions | security" },
+          duplicate: { index: 1, field: "meta", value: (plan as unknown[])[1], expected: "unit_plan tuples must be unique" },
+          "missing key": { index: -1, field: "meta", value: meta, expected: "object with only unit_plan" },
+          "extra key": { index: -1, field: "meta", value: { head_sha: HEAD_SHA }, expected: "object with only unit_plan" },
+          "nonrecord meta": { index: -1, field: "meta", value: meta, expected: "object with only unit_plan" },
+        }
+        expect(result).toEqual({ ok: false, reason: "invalid-field", ...diagnostics[scenario] })
         expect(fs.existsSync(reviewPath)).toBe(false)
       }
       expect(fs.existsSync(join(reviewPath, "review-input.json"))).toBe(false)
     }),
   )
+
+  test("accepts every numbered b/x/i unit, preserves the first diagnostic, and bounds offending values", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    const execute = createPersistExecutor(opts.reviewStateRoot)
+    const write = (meta: unknown) => JSON.parse(execute({ op: "write_meta", reviewRoot, headSha: HEAD_SHA, name: "unit-plan.yaml", meta }))
+    const plan = ["b", "x", "i"].flatMap(prefix => ["001", "002", "004", "1000"].map(n => ["v3", prefix + n, "standards", "correctness"]))
+    expect(write({ unit_plan: plan })).toMatchObject({ ok: true })
+    const before = fs.readFileSync(join(reviewPath, HEAD_SHA, "unit-plan.yaml"))
+    for (const bad of ["b01", "x2", "i002x", "h001"]) {
+      expect(write({ unit_plan: [plan[0], ["v3", bad, "wrong", "wrong"]] })).toEqual({
+        ok: false, reason: "invalid-field", index: 1, field: "unit_plan[1][1]", value: bad,
+        expected: "m/q/c/k/b/t/x/i plus 3+ digits, or security",
+      })
+    }
+    expect(write({ unit_plan: [null] })).toEqual({ ok: false, reason: "invalid-field", index: 0, field: "meta", value: null, expected: "unit_plan row must be [pass_style, unit_id, axis, dimension]" })
+    const bad = "bad".repeat(1000), preview = JSON.stringify(bad).slice(0, 255) + "…"
+    expect(write({ unit_plan: [["v3", bad, "standards", "correctness"]] })).toEqual({
+      ok: false, reason: "invalid-field", index: 0, field: "unit_plan[0][1]", value: preview, expected: "m/q/c/k/b/t/x/i plus 3+ digits, or security",
+    })
+    const extra = write({ unit_plan: plan, limitations: [bad] })
+    expect(extra).toEqual({ ok: false, reason: "invalid-field", index: -1, field: "meta", value: JSON.stringify({ limitations: [bad] }).slice(0, 255) + "…", expected: "object with only unit_plan" })
+    expect(extra.value).toHaveLength(256)
+    expect(fs.readFileSync(join(reviewPath, HEAD_SHA, "unit-plan.yaml"))).toEqual(before)
+  }))
 
   test("writing the parent-only plan leaves the shared input and default metadata byte-identical", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
     const input = written(write_input({ reviewRoot, input: { head_sha: HEAD_SHA, files: [] } }, opts))
@@ -415,6 +450,30 @@ describe("parent-only unit plan metadata", () => {
 })
 
 describe("review persist staging", () => {
+  test.each(["document", "input", "candidate"] as const)("status and abort truthfully summarize zero and partial %s staging", target => withFixture(({ opts, reviewRoot }) => {
+    const start = () => ({ reviewRoot, staging_id: stagingId(begin({ reviewRoot, target,
+      ...(target === "document" ? { headSha: HEAD_SHA, expected_sections: 2 } : target === "candidate" ? { commit_id: HEAD_SHA, event: "COMMENT" } : {}),
+    }, opts)) })
+    const empty = start(), missing = target === "document" ? [{ index: 0 }, { index: 1 }] : target === "candidate" ? [{ key: "body" }] : []
+    const summary = { ok: true, staging_id: empty.staging_id, target, appended_parts: 0, missing }
+    expect(status(empty, opts)).toEqual({ ...summary, received: [] })
+    expect(abort(empty, opts)).toEqual(summary)
+    const session = start()
+    const fields = target === "document" ? { index: 0, body: "first" } : target === "input" ? { key: "description", value: "first" } : { field: "body", text: "first" }
+    expect(append({ ...session, ...fields, part: 0, parts: 3 }, opts)).toMatchObject({ ok: true })
+    const gaps = target === "document" ? [{ index: 0, parts: [1, 2] }, { index: 1 }]
+      : [{ key: target === "input" ? "description" : "body", parts: [1, 2] }]
+    expect(status(session, opts)).toMatchObject({ target, appended_parts: 1, missing: gaps })
+    expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id, target, appended_parts: 1, missing: gaps })
+    expect(status(session, opts)).toEqual({ ok: false, reason: "unknown-staging" })
+  }))
+
+  test("a rejected first append leaves zero staged receipts, not evidence that append was never attempted", () => withFixture(({ opts, reviewRoot }) => {
+    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
+    expect(append({ ...session, index: 0, body: "x".repeat(6001) }, opts)).toEqual({ ok: false, reason: "chunk-too-large", length: 6001 })
+    expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id, target: "document", appended_parts: 0, missing: [{ index: 0 }] })
+  }))
+
   test("finalizes byte-identically to a single document write and roundtrips sections", () => withFixture(({ opts, reviewRoot }) => {
     const frontmatterYaml = 'title: "Staged review"'
     const sections = [{ heading: "", body: "# Review 👍" }, { heading: "Findings", body: "```yaml\nitems:\n  - verified\n```" }]
@@ -456,7 +515,7 @@ describe("review persist staging", () => {
   test("re-appending the same part replaces rather than duplicates it", () => withFixture(({ opts, reviewRoot }) => {
     const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
     for (const body of ["Old", "Replacement", "Replacement"]) expect(append({ ...session, index: 0, heading: "Summary", body }, opts)).toMatchObject({ ok: true })
-    expect(status(session, opts)).toMatchObject({ ok: true, received: [expect.objectContaining({ index: 0, part: 0, parts: 1 })], missing: [] })
+    expect(status(session, opts)).toMatchObject({ ok: true, target: "document", appended_parts: 1, received: [expect.objectContaining({ index: 0, part: 0, parts: 1 })], missing: [] })
     expect(finalize(session, opts)).toMatchObject({ ok: true, parts: 1 })
     expect(read_document({ reviewRoot, headSha: HEAD_SHA }, opts)).toMatchObject({ ok: true, sections: [{ heading: "Summary", body: "Replacement" }] })
   }))
@@ -466,7 +525,7 @@ describe("review persist staging", () => {
     expect(append({ ...session, index: 0, heading: "Summary", body: "Unfinished" }, opts)).toMatchObject({ ok: true })
     const directory = join(reviewPath, HEAD_SHA, ".staging", "document")
     expect(fs.existsSync(directory)).toBe(true)
-    expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id })
+    expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id, target: "document", appended_parts: 1, missing: [] })
     expect(fs.existsSync(directory)).toBe(false)
     expect(status(session, opts)).toEqual({ ok: false, reason: "unknown-staging" })
     expect(fs.existsSync(join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md"))).toBe(false)
@@ -785,7 +844,7 @@ describe("review persist candidate staging", () => {
       { comment: 0, field: "path", text: "/outside.ts", part: 1, parts: 2 },
       { comment: 0, field: "body", text: "Finding", part: 0, parts: 1 },
     ]) expect(appendCandidate(session, fields, opts)).toMatchObject({ ok: true })
-    expect(finalize({ ...session, expected_comments: 1 }, opts)).toEqual({ ok: false, reason: "invalid-field" })
+    expect(finalize({ ...session, expected_comments: 1 }, opts)).toEqual({ ok: false, reason: "invalid-field", field: "comments[0].path" })
     expect(fs.readFileSync(direct.path, "utf8")).toBe(direct.text)
   }))
 
@@ -807,7 +866,7 @@ describe("review persist candidate staging", () => {
     const session = beginCandidate(candidate, fixture)
     expect(appendCandidate(session, { field: "body", text: "Unfinished", part: 0, parts: 2 }, opts)).toMatchObject({ ok: true })
     expect(fs.existsSync(join(reviewPath, ".staging", "candidate"))).toBe(true)
-    expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id })
+    expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id, target: "candidate", appended_parts: 1, missing: [{ key: "body", parts: [1] }] })
     expect(fs.existsSync(join(reviewPath, ".staging", "candidate"))).toBe(false)
     expect(status(session, opts)).toEqual({ ok: false, reason: "unknown-staging" })
     expect(fs.existsSync(join(reviewPath, "candidate.json"))).toBe(false)
@@ -920,7 +979,7 @@ describe("review persist structured data", () => {
       [unknownFieldCandidate, "unknown-field"],
     ] as const) {
       const result = write_candidate({ reviewRoot, candidate: invalid }, opts)
-      expect(result).toEqual({ ok: false, reason })
+      expect(result).toEqual({ ok: false, reason, ...(reason === "invalid-field" ? { field: "commit_id" } : {}) })
       expect(JSON.stringify(result)).not.toContain(BODY)
     }
     expect(fs.existsSync(reviewPath)).toBe(false)

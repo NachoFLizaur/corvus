@@ -94,7 +94,7 @@ const pins: Pin[] = [
   { name: "unit plan completeness", path: shared, heading: "Unit Contributions", pattern: /Immediately before each batch, R2 writes unit_plan, an array of \[pass_style, unit_id, axis, dimension\] tuples, to <review_root>\/<code_head>\/unit-plan\.yaml via write_meta.*Include dispatched contributions and undispatched errors; recovery\/rerun units extend the complete list before dispatch\. This file is parent-only: detectors never receive or read it, and shared detector input remains byte-unchanged\. For the current head, the verdict requires a row for every planned tuple: a missing tuple yields missing-unit-contributions; an unplanned row or bad reference yields invalid-unit-contributions/ },
   { name: "single-call unit plan budget", path: shared, heading: "Unit Contributions", pattern: /Write the complete plan in a single write_meta call whose entire serialized arguments, including JSON escaping, are ≤6,000 characters\. If it does not fit, treat it as a failed plan write under the coverage-gap rule below and disclose the size limitation, preserving the full tuple list/ },
   { name: "recovery extends unit plan", path: r2, heading: "Progress-Based Recovery", pattern: /Before dispatching recovery or rerun units, rewrite unit-plan\.yaml with the extended complete tuple list through Prepare the Dispatch, preserving untouched tuples/ },
-  { name: "plan failure reduces coverage", path: shared, heading: "Unit Contributions", pattern: /If writing the plan fails, R2 or R3 adds a non-empty review_context\.coverage_gaps entry naming the failed plan write and its diagnostic before checkpointing; coverage is not full\. Preserve this gap even when the verdict falls back to a document without plan evidence/ },
+  { name: "plan failure reduces coverage", path: shared, heading: "Unit Contributions", pattern: /On a rejected plan write, correct the named tuple or field.*retry once with the complete plan\. Only if that corrected retry also fails, R2 or R3 adds a non-empty review_context\.coverage_gaps entry.*coverage is not full.*Preserve this gap even when the verdict falls back to a document without plan evidence/ },
   { name: "JSON unit key encoding", path: shared, heading: "Unit Contributions", pattern: /JSON\.stringify\(\[pass_style, unit_id, axis, dimension\]\)/ },
   { name: "unit failure settlement", path: r2, heading: "Assemble and Hand Off", pattern: /Reduce each axis\/dimension: any required unit error → error; else any completed → completed; else skipped/ },
   { name: "sibling retention in error aggregate", path: r2, heading: "Assemble and Hand Off", pattern: /Axis findings retain independently validated successful-unit arrays from detector reports in stable plain-then-v3 unit order, even when the aggregate status is error/ },
@@ -230,7 +230,8 @@ describe("full review dual-pass contract", () => {
     const routed = table(section(read(r2), "V3 Unit Routing"))
     expect(routed.map(row => row[0])).toEqual(["module", "requirement", "contract_diff", "contract_consumers", "boundary", "test_area", "config_docs", "inventory", "security"])
     const provenance = normalize(section(read(shared), "Pass Provenance"))
-    for (const pair of ["module/mNNN", "requirement/qNNN", "contract_diff/cNNN", "contract_consumers/kNNN", "boundary/b001", "test_area/tNNN", "config_docs/x001", "inventory/i001", "security/security"]) expect(provenance).toContain(pair)
+    for (const pair of ["module/mNNN", "requirement/qNNN", "contract_diff/cNNN", "contract_consumers/kNNN", "boundary/bNNN", "test_area/tNNN", "config_docs/xNNN", "inventory/iNNN", "security/security"]) expect(provenance).toContain(pair)
+    expect(provenance).toContain("NNN means three or more decimal digits in every numbered namespace")
     for (const [kind, target] of routed) expect(target).toBe(["requirement", "security"].includes(kind) ? "security-reviewer" : "pr-code-reviewer")
     for (const axis of axes) for (const dimension of dimensions) for (const pass of ["plain", "v3"] as const) {
       const finding = dualFinding(axis, pass, dimension)
@@ -263,7 +264,7 @@ describe("full review dual-pass contract", () => {
     expect(prefixes).toEqual(["arch", "logic", "conv", "sec"])
     const plainUnits = /unit IDs `([^`]+)` \(Standards\) and `([^`]+)` \(Spec\/security\)/.exec(provenance)?.slice(1) ?? []
     expect(plainUnits).toEqual(["std", "sec"])
-    const v3Units = [...provenance.matchAll(/\b[a-z_]+\/([a-z]NNN|b001|x001|i001|security)\b/g)].map(match => match[1].replace("NNN", "001"))
+    const v3Units = [...provenance.matchAll(/\b[a-z_]+\/([a-z]NNN|security)\b/g)].map(match => match[1].replace("NNN", "001"))
     expect(v3Units).toEqual(["m001", "q001", "c001", "k001", "b001", "t001", "x001", "i001", "security"])
     const units = [...plainUnits.map(unit => ({ pass: "plain", unit })), ...v3Units.map(unit => ({ pass: "v3", unit }))]
     for (const [index, prefix] of prefixes.entries()) for (const axis of axes) for (const sequence of ["001", "1000"]) {
@@ -295,6 +296,19 @@ function commonInputFields(): string[] {
  * Source quotations/prior findings remain evidence; only planning structure is excluded.
  * No fallback/mode disables isolation and these probes do not write review state. */
 describe("plain-facing transport isolation", () => {
+  test("plan retry and truthful checkpoint aborts are explicit without a premature size failure", () => {
+    const plan = normalize(section(read(shared), "Unit Contributions")), recovery = normalize(section(read(r2), "Progress-Based Recovery"))
+    expect(plan).toMatch(/correct the named tuple or field.*index, field, value and expected.*retry once.*Only if that corrected retry also fails.*coverage_gaps/)
+    expect(plan).toContain("Unit-plan rows use unit IDs, not R1 record IDs")
+    expect(recovery).toContain("correct the named tuple or field and retry once before recording a coverage gap with the retry diagnostic")
+    expect(normalize(section(read(r2), "V3 Unit Routing"))).toContain("One unit per coherent cross-module provider/expectation/consumer boundary group or record, as needed")
+    const persistence = normalize(section(read(state), "Persist at R3"))
+    expect(persistence).toContain("Content longer than 6,000 characters is normal and is split into ordered parts. Abort only after a rejection that repeats, never before the first append")
+    expect(persistence).toMatch(/Abort\/status return target, appended_parts.*missing.*checkpoint_failed\.failed_op.*actual tool responses and the call trace.*none-attempted.*operation that failed and its exact diagnostic/)
+    expect(persistence).toContain("Zero accepted parts alone does not erase a rejected append attempt")
+    expect(normalize(section(read(r3), "Render and Persist"))).toMatch(/abort\/status's target, appended_parts and missing.*checkpoint_failed\.failed_op.*none-attempted.*operation that failed with its diagnostic/)
+  })
+
   test.each(["pr", "local"] as const)("%s uses only common source fields and source-only briefs", mode => {
     const fields = commonInputFields()
     expect(new Set(fields).size).toBe(fields.length)
