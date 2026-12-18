@@ -58,10 +58,10 @@ const pins: Pin[] = [
   { name: "default PR and LOCAL", path: `${extras}SKILL.md`, heading: "Default Full Review", pattern: /Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module\/contract units.*one distinct-defect synthesis and one publication flow/ },
   { name: "single initial batch", path: r2, heading: "Prepare the Dispatch", pattern: /launch the plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch, PR and LOCAL alike.*never wait for one pass's findings to plan the other/ },
   { name: "no dispatch model", path: r2, heading: "Axis and Child Mapping", pattern: /Dispatches set no model; both passes inherit the user's configured model for their identity/ },
-  { name: "source-only allowlist", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Create a common source-only REVIEW_INPUT from the schema's closed reference-only fields.*Strip decomposition annotations from nested records as well as top-level fields/ },
+  { name: "source-only allowlist", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Create common source-only REVIEW_INPUT from the closed reference fields.*Strip decomposition annotations at every level/ },
   { name: "never persist mixed views", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Persist only this common source view as review-input\.json, never overwrite it with a v3 view\. Plain receives only that file \(or the same source-only fallback\) and common controls\. The head-scoped unit-plan\.yaml is separate parent-only state: detectors never receive or read it/ },
   { name: "unit plan before batch", path: r2, heading: "Prepare the Dispatch", pattern: /Immediately before dispatch, write the parent-only \[unit_plan\]\([^)]*\) through corvus_review_persist with \{op: "write_meta", reviewRoot: review_root, name: "unit-plan\.yaml", headSha: code_head, meta: \{unit_plan: <complete tuple list>\}\}, including undispatched errors, then launch the plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch/ },
-  { name: "v3-only sibling", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Derive v3 views from that identical common evidence plus a separate serialized unit_evidence sibling/ },
+  { name: "v3-only sibling", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Derive v3 views from common evidence plus unit_evidence containing only \{hunk_id, slice\?\} assignments.*Keep validated unit\/triage, producer\/context pointers and probes beside unit_evidence/ },
   { name: "identical trusted controls", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Both passes receive identical trusted revision\/base, overall scope, dimensions, exclusions, evidence_mode, review_policy and prior-review controls/ },
   { name: "no detector result sharing", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Neither view receives another detector's receipts\/findings/ },
   { name: "LOCAL isolation and retrieval", path: r2, heading: "Pass-Specific Evidence Views", pattern: /In LOCAL, fallback evidence uses R1's local provenance\/merge_base and read-only local retrieval, with no PR reads or fabricated PR description; apply view isolation identically/ },
@@ -144,14 +144,19 @@ const pins: Pin[] = [
   { name: "unavailable history terminal", path: r5, heading: "Complete Locally or Remotely", pattern: /Even when compute succeeds with history_source: unavailable, emit History verdict failed: "<history_diagnostic\.reason>"/ },
   { name: "history source", path: state, heading: "Verdict History", pattern: /history_source: fetched \| local \| unavailable.*history_diagnostic: \{reason, http_status\?, api_calls\}.*Always record them unchanged in write_meta metadata.*Render the history-source line in Review limits only when the source is not fetched \(local, unavailable or unknown\)/ },
   { name: "no history relay", path: state, heading: "Verdict History", pattern: /omit priorReviews from verdict calls: the tool fetches complete PR history itself and supplies empty LOCAL history/ },
-  { name: "reference-only closed input", path: schema, heading: "REVIEW_INPUT — R2 Children", pattern: /reference-only input of small facts.*checker rejects patch, hunk_lines or any hunks key, and inputs over 64 KB; hunk bodies and bulky R1 context stay out/ },
-  { name: "explicit v3 retrieval references", path: r2, heading: "Pass-Specific Evidence Views", pattern: /unit_evidence sibling containing \{hunk_id, path, base_range, head_range, slice\?\} references.*Group ranges per path to respect brief ceilings/ },
+  { name: "reference-only closed input", path: schema, heading: "REVIEW_INPUT — R2 Children", pattern: /reference-only input of small facts.*checker rejects patch, hunk_lines, keys with a hunks word.*inputs over 64 KB; hunk_index is allowed, hunk bodies\/bulky context stay out/ },
+  { name: "explicit v3 retrieval references", path: r2, heading: "Pass-Specific Evidence Views", pattern: /unit_evidence containing only \{hunk_id, slice\?\} assignments\. Resolve every ID through shared hunk_index before dispatch; ranges live there, not copied into briefs/ },
   ...[standards, specialist].map(path => ({ name: `${path} self-fetches pinned patches`, path, heading: "Trust and Capability Boundary", pattern: /Fetch patches yourself with corvus_review_pr op files, paginate: true, paths \(≤50 per call\) and expected_head: <brief code_head>.*whole eligible diff for plain.*On head-moved, stop and report an error.*local fallback.*read-only git diff.*LOCAL uses read-only git against merge_base/ })),
   { name: "small control size", path: r3, heading: "Render and Persist", pattern: /small wrapped controls \(about 2–6 KB\).*candidate is the round's presented record/ },
   { name: "resume presentation only", path: state, heading: "Resume at R0", pattern: /read <review_root>\/<code_head>\/candidate\.json alongside controls.*Restore body\/comments from this head candidate, not root candidate\.json.*edit history, merge aliases, suppressed\/filtered originals and source objects are unavailable/ },
   { name: "candidate before controls before verdict", path: r3, heading: "Render and Persist", pattern: /Stage candidate FIRST.*Then ALWAYS stage the small controls.*begin target document → append → finalize → warning repair → one head verdict compute/ },
   { name: "head candidate snapshot", path: state, heading: "Stage Candidate", pattern: /Both producers write root candidate\.json and a byte-identical <review_root>\/<commit_id>\/candidate\.json snapshot tool-side; re-staging overwrites that head copy\. Light is unaffected/ },
   { name: "required facts write", path: state, heading: "Series Knowledge", pattern: /At R3, after synthesis and before candidate staging.*required even on read_facts not-found with no new facts.*Failed, unsafe or omitted writes must be disclosed/ },
+  { name: "hunk index writer and plain neutrality", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Build hunk_index once from the gatherer's hunk records, keyed by hunk_id with path\/base_range\/head_range\/side\/has_patch.*validate unique IDs and ranges before persistence\. Plain also reads hunk_index: neutral diff structure, not v3 planning/ },
+  ...[standards, specialist].map(path => ({ name: `${path} resolves assigned hunk IDs`, path, heading: "Trust and Capability Boundary", pattern: /including hunk_index in both plain and v3.*resolve every assigned unit_evidence hunk_id through hunk_index to path\/base_range\/head_range before fetching those paths with files\/paths\/expected_head.*An unresolved ID is a brief error.*corrected recovery dispatch/ })),
+  { name: "required control round binding", path: schema, heading: "REVIEW_DOCUMENT — R3", pattern: /required identity, code_head, head_sha, base_sha, series_round, coverage_complete.*series_round must equal the candidate marker's round; coverage_complete is an explicit boolean.*missing fields receive advisory warnings/ },
+  { name: "R3 validates control fields", path: r3, heading: "Render and Persist", pattern: /Require synthesis_controls identity, code_head\/head_sha, base_sha, series_round and coverage_complete; series_round must equal the candidate marker's round/ },
+  { name: "candidate part text ceiling", path: state, heading: "Stage Candidate", pattern: /Keep each part's text at or below 5,000 characters, leaving room for JSON escaping and the call envelope; verify the complete serialized call stays ≤6,000 and split further/ },
 ]
 
 /** Oracle: authored owner sections, read before in-memory omission/duplication probes.
@@ -337,17 +342,22 @@ describe("plain-facing transport isolation", () => {
   test.each(["pr", "local"] as const)("%s uses only common source fields and source-only briefs", mode => {
     const fields = commonInputFields()
     expect(new Set(fields).size).toBe(fields.length)
-    expect(fields).toEqual(["pr_number", "pr_url", "repo", "head_sha", "base_sha", "description", "changed_files", "ci_status", "ci_checks", "flags", "file_map", "conventions", "test_coverage", "linked_issues_detail", "verified_facts", "open_questions", "prior_review", "delta", "custom_rules", "dependency_advisories", "elevated_security_paths"])
+    expect(fields).toEqual(["pr_number", "pr_url", "repo", "head_sha", "base_sha", "description", "changed_files", "ci_status", "ci_checks", "flags", "file_map", "conventions", "test_coverage", "linked_issues_detail", "hunk_index", "verified_facts", "open_questions", "prior_review", "delta", "custom_rules", "dependency_advisories", "elevated_security_paths"])
     expect(fields.join(" ")).not.toMatch(v3Only)
     const common: Record<string, unknown> = Object.fromEntries(fields.map(key => [key, null]))
     Object.assign(common, { pr_number: mode === "pr" ? 42 : null, pr_url: mode === "pr" ? "https://github.com/example/project/pull/42" : null,
       repo: "project", head_sha: "a".repeat(40), description: mode === "pr" ? "Preserve source semantics" : null,
       base_sha: "b".repeat(40), changed_files: [{ path: "src/example.ts", status: "modified", additions: 1, deletions: 1, has_patch: true }],
       file_map: { "src/example.ts": { origin_ranges: [], postable_line_ranges: [] } },
+      hunk_index: { h0001: { path: "src/example.ts", base_range: [1, 1], head_range: [1, 1], side: "RIGHT", has_patch: true } },
       prior_review: { summary: "none", finding_ids: [], dispositions: [] }, delta: { available: false } })
     const decoded = JSON.parse(JSON.stringify(common, null, 2))
     expect(decoded).toEqual(common)
     expect(JSON.stringify(decoded)).not.toMatch(v3Only)
+    expect(decoded.hunk_index.h0001.path).toBe(decoded.changed_files[0].path)
+    const forbiddenKey = /^(?:patch|hunk_lines)$|(?:^|_)hunks(?:_|$)/
+    for (const key of ["patch", "hunk_lines", "hunks", "diff_hunks", "hunks_count"]) expect(key).toMatch(forbiddenKey)
+    for (const key of ["hunk_index", "has_patch"]) expect(key).not.toMatch(forbiddenKey)
     const parentPlan = { unit_plan: [["plain", "std", "standards", "correctness"], ["v3", "m001", "standards", "correctness"]] }
     // The entire advertised file is source-only; scheduling state is a separate head-scoped record.
     expect(JSON.stringify(parentPlan)).toMatch(v3Only)
@@ -364,8 +374,10 @@ describe("plain-facing transport isolation", () => {
       contaminated.file_map["src/example.ts"][seed] = [{ finding: "must not reach plain" }]
       expect(JSON.stringify(contaminated)).toMatch(v3Only)
     }
-    const v3 = { ...common, unit_evidence: { unit_id: "m001", probe_tasks: [] } }
+    const v3 = { ...common, unit_evidence: [{ hunk_id: "h0001" }] }
     expect(JSON.stringify(v3)).toMatch(v3Only)
+    expect(Object.keys(v3.unit_evidence[0])).toEqual(["hunk_id"])
+    expect(decoded.hunk_index[v3.unit_evidence[0].hunk_id]).toBeDefined()
     expect(common).not.toHaveProperty("unit_evidence")
   })
 

@@ -68,13 +68,14 @@ R0 takes the array from `corvus_review_pr` op `reviews`: projected thread metada
 Detectors retrieve revision-pinned patches from hunk references; local pointers require matching head plus a clean worktree. Unavailable anchors mean body-only rendering. [Dual-Pass Review Contracts](dual-pass.md) owns in-session triage/module_map and coverage receipts; [R2](../corvus-review-r2/SKILL.md#pass-specific-evidence-views) owns isolated transport.
 
 ## REVIEW_INPUT — R2 Children
-R2 persists a reference-only input of small facts, separately from briefs/controls. The table is the closed JSON field set; delta is optional and unavailable evidence explicit. The head-scoped parent plan is separate under [Unit Contributions](dual-pass.md#unit-contributions), never a detector-input field. The checker rejects `patch`, `hunk_lines` or any `*hunks*` key, and inputs over 64 KB; hunk bodies and bulky R1 context stay out.
+R2 persists a reference-only input of small facts, separately from briefs/controls. The table is the closed JSON field set; delta is optional and unavailable evidence explicit. The head-scoped plan is separate under [Unit Contributions](dual-pass.md#unit-contributions), never a detector-input field. The checker rejects patch, hunk_lines, keys with a hunks word (`/(?:^|_)hunks(?:_|$)/`), and inputs over 64 KB; hunk_index is allowed, hunk bodies/bulky context stay out.
 
 | Field | Shape |
 |-------|-------|
 | REVIEW_INPUT-file | `<review_root>/review-input.json`: pretty-printed 2-space JSON via `write_input` or a few staged appends; physical lines ≤1,900 characters, strings ≤1,500, longer strings as `<field>_chunks`; children concatenate in order; the tool owns chunk boundaries |
 | pr_number, pr_url, repo, head_sha, base_sha, description, changed_files, ci_status, ci_checks, flags | PR locator, revision/base and verbatim description; head_sha = code_head; changed_files rows are `{path, status, additions, deletions, has_patch}` |
 | file_map, conventions, test_coverage, linked_issues_detail | file_map contains only per-file origin_ranges/postable_line_ranges; cited conventions, coverage facts and exact issue requirement quotes reuse R1 shapes |
+| hunk_index | `{ "<hunk_id>": {path, base_range: [start,end] or null, head_range: [start,end] or null, side, has_patch} }`; inclusive ranges, null for no lines on that side. R2 builds once from gatherer records; neutral diff structure shared with plain, not v3 assignments; no hunk text |
 | verified_facts, open_questions | Cited facts and unresolved questions, not bulky context |
 | prior_review, delta | Small prior-review summary with IDs/dispositions, not full original findings; optional changed-since-review files/ranges and gaps |
 | custom_rules; dependency_advisories, elevated_security_paths | Schema-valid config custom_rules ([] when conventions disabled), consumed only by Standards; REVIEW_CONTEXT advisories and verified config elevate_security path matches, consumed only by the security specialist |
@@ -108,14 +109,14 @@ The projection and in-session totals follow [R2 settlement](../corvus-review-r2/
 The small control document is about 2–6 KB, usually one append; the head candidate is the round's presented record. Candidate staging precedes this document and the head verdict. Other keys are ignored, not additional persistence obligations.
 ```yaml
 REVIEW_DOCUMENT:
-  synthesis_controls: <R0 identity including code_head and observed head_sha, base/config/provenance snapshot>
+  synthesis_controls: <required identity, code_head, head_sha, base_sha, series_round, coverage_complete; config/provenance snapshot>
   review_context: {delta: <availability/prior head/ranges>, coverage_gaps: [<string>]}
   unit_results: <canonical tuple keys -> {status: completed|error|skipped, reason: non-empty string}>
   coverage_warning: <string or null>
   action: "APPROVE | REQUEST_CHANGES | COMMENT_ONLY"
   verdict: "converged | not_converged"
 ```
-The verdict reads `<review_root>/<code_head>/candidate.json`, a byte-identical tool-owned snapshot written whenever a full-review candidate is produced. Missing snapshot yields missing-candidate; unparseable/mismatched snapshot yields invalid-candidate. It parses `**<label>** (<axis>/<dimension>, <id>)` in body/comments; every ID belongs to a completed planned unit, repeated IDs yield duplicate-finding. [Unit Contributions](dual-pass.md#unit-contributions) owns plan reconciliation; counts, reviewability and full are tool-derived, not copied model totals.
+Required synthesis_controls identity is mode/owner/repo/pr_number (plus branch for LOCAL); code_head is review identity, head_sha the observed tip, base_sha the verified base. series_round must equal the candidate marker's round; coverage_complete is an explicit boolean, false for incomplete work. Check these before finalize; missing fields receive advisory warnings. The verdict reads `<review_root>/<code_head>/candidate.json`: missing yields missing-candidate; unparseable/mismatched yields invalid-candidate. It parses `**<label>** (<axis>/<dimension>, <id>)` in body/comments; every ID belongs to a completed planned unit, repeated IDs yield duplicate-finding. [Unit Contributions](dual-pass.md#unit-contributions) owns plan reconciliation; counts, reviewability and full are tool-derived.
 Findings, summary, pass_results, axis_status, merge_log, logs, edit_history, inline comments and review_body stay in-session; only presented text/anchors enter the candidate. Merged-away/filtered findings are not unit-checked. Resume restores candidate presentation plus controls, not edit history or filtered originals. State notices remain rendered informational blockquotes: draft_pr for drafts, self_review for own PRs, identity_unknown for unavailable login/self-review evidence; state notices do not select the event.
 In-session Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable and suppressed. [Sharing](../corvus-review-r3/SKILL.md#share-across-axes) counts once under the primary axis; informational shared counts render as `(+k shared)` outside stats. Inline records retain identity/path/line/start_line?/RIGHT and derive labelled bodies from Findings; line ends the span. Filter/dedup logs keep IDs/reasons; EditEntry is `{operation, finding_id, axis, dimension, before?, after?}` with applicable full Finding values, in-session only. Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of posting.
 

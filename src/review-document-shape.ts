@@ -134,14 +134,38 @@ export function isUnitPlan(value: unknown): value is UnitTuple[] {
 }
 const reducedStatus = (items: { status: unknown }[]) => items.some(item => item.status === "error") ? "error" : items.some(item => item.status === "completed") ? "completed" : "skipped"
 
+/** Required control values are read before identity/marker comparison. Missing or
+ * malformed fields reject as document errors, not candidate faults; neither a
+ * missing snapshot nor coverage_complete:false disables this shape check. */
+function requiredControls(document: RecordValue): RecordValue {
+  const controls = mapping(document.synthesis_controls)
+  const head = controls.code_head ?? controls.head_sha
+  if (!sha(head) || !sha(controls.base_sha)
+    || !integer(controls.series_round, 1) || typeof controls.coverage_complete !== "boolean") return fail("invalid-document")
+  try {
+    if (controls.pr_number === null) {
+      if (controls.mode !== "local" || typeof controls.repo !== "string") return fail("invalid-document")
+      const branch = controls.branch === null ? head : controls.branch
+      if (typeof branch !== "string") return fail("invalid-document")
+      localReviewNamespace(controls.repo, branch)
+    } else {
+      if (!integer(controls.pr_number, 1) || typeof controls.repo !== "string") return fail("invalid-document")
+      if (controls.owner === undefined && controls.repo.split("/").length !== 2) return fail("invalid-document")
+      const [owner, repo] = controls.owner === undefined ? controls.repo.split("/") : [controls.owner, controls.repo]
+      if (typeof owner !== "string" || typeof repo !== "string") return fail("invalid-document")
+      identityFromRoot(`${owner}__${repo}__pr${controls.pr_number}`)
+    }
+  } catch { return fail("invalid-document") }
+  return controls
+}
+
 /** Document-only oracle, also used before persistence. Identity, controls and unit
  * status rows are inspected before any verdict write. Unknown presentation fields
  * are ignored. Merge keys reject within unit_results; an optional plan reconciles
  * tuple sets but never reconstructs rows. Save warnings are advisory, not gates. */
 function controlDocument(document: RecordValue, head: string, identity: Identity, plan?: UnitTuple[]) {
-  const controls = mapping(document.synthesis_controls), context = mapping(document.review_context)
-  if (!matchesIdentity(controls, identity) || (controls.code_head ?? controls.head_sha) !== head || !sha(controls.base_sha)) return fail("document-identity-mismatch")
-  if (Object.hasOwn(controls, "series_round") && !integer(controls.series_round, 1)) return fail("invalid-document")
+  const controls = requiredControls(document), context = mapping(document.review_context)
+  if (!matchesIdentity(controls, identity) || (controls.code_head ?? controls.head_sha) !== head) return fail("document-identity-mismatch")
   if (!Array.isArray(context.coverage_gaps) || !context.coverage_gaps.every(text)
     || !(document.coverage_warning === null || text(document.coverage_warning))
     || !["APPROVE", "REQUEST_CHANGES", "COMMENT_ONLY"].includes(document.action as string)
@@ -197,12 +221,17 @@ export function candidateFindingCounts(candidate: unknown): VerdictCounts {
  * counts/convergence. Candidate commit and marker head/round bind presentation to
  * controls; each pass ID needs a completed owning tuple. Missing/invalid evidence
  * closes history admission. No action/config flag bypasses these checks. */
+function candidateControls(controls: RecordValue, head: string, identity: Identity, candidate: unknown): void {
+  const request = record(candidate) ? candidate : fail("invalid-candidate")
+  const marker = typeof request.body === "string" ? parseReviewMarker(request.body) : undefined
+  if (request.commit_id !== head || !marker || marker.head !== head || marker.round !== controls.series_round
+    || marker.path && identity.path && marker.path !== identity.path) return fail("invalid-candidate")
+}
+
 export function reviewDocumentEvidence(document: RecordValue, head: string, identity: Identity, candidate: unknown, plan?: UnitTuple[]): DocumentEvidence {
   const { controls, units, reviewability, full } = controlDocument(document, head, identity, plan)
   const counts = candidateFindingCounts(candidate), request = candidate as CandidateRequest
-  const marker = parseReviewMarker(request.body)
-  if (request.commit_id !== head || !marker || marker.head !== head || marker.round !== controls.series_round
-    || marker.path && identity.path && marker.path !== identity.path) return fail("invalid-candidate")
+  candidateControls(controls, head, identity, candidate)
   for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of body.split(/\r?\n/)) {
     const item = parseFindingIdentityPrefix(line)
     if (!item) continue
@@ -246,14 +275,18 @@ export function parseReviewCheckpoint(input: Checkpoint): RecordValue {
  * head/path are the oracle; namespace identity is inferred from the document only
  * where persist lacks invocation owner/repo fields. This is advisory, not identity
  * admission. Unparseable/missing checkpoint shapes also yield advisory diagnostics.
- * No history/input file is read; verdict alone supplies the trusted unit plan. */
-export function reviewCheckpointShapeWarnings(checkpoint: Checkpoint, input: Pick<DocumentCheckInput, "reviewRoot" | "code_head">): ReviewDocumentShapeWarning[] {
+ * No history/input file is read; verdict alone supplies the trusted unit plan.
+ * An optional already-read head candidate checks marker binding only, after valid
+ * controls. Absence skips that advisory comparison, never required-field checks. */
+export function reviewCheckpointShapeWarnings(checkpoint: Checkpoint, input: Pick<DocumentCheckInput, "reviewRoot" | "code_head">, candidate?: unknown): ReviewDocumentShapeWarning[] {
   try {
-    const document = parseReviewCheckpoint(checkpoint), controls = mapping(document.synthesis_controls)
+    const document = parseReviewCheckpoint(checkpoint), controls = requiredControls(document)
     const repo = typeof controls.repo === "string" ? controls.repo.split("/") : []
     const args = { ...input, ...(controls.pr_number === null ? { pr: null, name: controls.repo, branch: controls.branch ?? controls.code_head ?? controls.head_sha }
       : { pr: controls.pr_number, owner: controls.owner ?? repo[0], name: controls.owner ? controls.repo : repo[1] }) }
     const error = reviewDocumentError(document, args as DocumentCheckInput)
-    return error ? [error] : []
-  } catch (error) { return [error instanceof VerdictError ? error.message : "invalid-document"] }
+    if (error) return [error === "document-identity-mismatch" || error === "invalid-review-identity" ? "invalid-document" : error]
+    if (candidate !== undefined) candidateControls(controls, input.code_head, invocationIdentity(input.reviewRoot, args), candidate)
+    return []
+  } catch (error) { return [error instanceof VerdictError && error.message !== "invalid-review-identity" ? error.message : "invalid-document"] }
 }

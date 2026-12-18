@@ -81,9 +81,15 @@ Reference-only input still needs pinned retrieval because the live PR can move.
   reviewability and full are tool-derived. Merged-away and filtered findings are no
   longer unit-checked because they are deliberately outside the presented record.
 - Persist only small reference facts in review-input.json, because hunk text is
-  independently retrievable. The checker rejects patch/hunk_lines/*hunks* keys and
-  inputs over 64 KB. Gatherers return IDs/path/base/head ranges, side and has_patch;
-  v3 unit_evidence carries explicit resolvable ranges, grouped per path within brief ceilings.
+  independently retrievable. The checker rejects patch, hunk_lines and keys with
+  a hunks word (`/(?:^|_)hunks(?:_|$)/`), and inputs over 64 KB.
+- R2 builds one shared hunk_index from gatherer records, keyed by hunk ID with path,
+  inclusive base_range/head_range or null, side and has_patch, because narrative IDs
+  without that mapping left assigned scope unresolved in preview-2/REPORT.md §5.
+  Plain reads this neutral diff structure without v3 assignments. V3 unit_evidence
+  carries only IDs/optional slices; detectors resolve every ID through the input index
+  before pinned patch retrieval. Missing IDs are brief errors repaired by the parent,
+  because guessing their scope would misstate coverage. Ranges are not repeated in briefs.
 - Detectors self-fetch selected patches with files/paths (≤50 per call, whole-diff
   batching for plain) and expected_head equal to brief code_head, because findings
   must describe the assigned revision. head-moved stops analysis with an error.

@@ -24,7 +24,7 @@ In-session `REVIEW_CONTEXT.module_map` contains `chunks`, `requirements`, `bound
 
 | Record | Fields |
 |--------|--------|
-| Hunk | Stable `h0001`-up hunk_id, normalized path, base_range, head_range, side, has_patch, optional slice, provenance/gap; order by path/old-start/new-start/source order, including deletion/binary/metadata rows; no hunk text |
+| Hunk | Stable `h0001`-up hunk_id, normalized path, inclusive base_range/head_range `[start,end]` or null for no lines on that side, side, has_patch, provenance/gap; ordered by path/old-start/new-start/source order, including deletion/binary/metadata rows; R2 projects these into shared hunk_index, no text |
 | Chunk | `id`, responsibility, paths/hunk IDs/slices, related units, producer/caller/dependency/consumer/contract pointers, measurements and exceptions |
 | Measurements | Added/deleted physical lines, added+deleted executable lines with counting basis, targeted context lines, total evidence lines, UTF-8 bytes; shared context counted per packet; exception `{bound, actual, reason, retained_scope}` |
 | Unit | `unit_id`, `kind`, tiers, paths/hunk IDs/slices, q/b/semantic-delta IDs, source/context pointers, producer_context IDs, probe_task IDs, coverage_mode, measurements, exclusions and gaps |
@@ -36,6 +36,7 @@ In-session `REVIEW_CONTEXT.module_map` contains `chunks`, `requirements`, `bound
 | Brief Measurement | pass_style, unit/report/attempt, exact dispatched prompt or immutable reference, words, characters, q count and compliance/gaps |
 
 Normative repository sources include schemas, OpenAPI/AsyncAPI prose, operation catalogues, API contracts and consumer expectations at the resolved version. A source may impose a Spec obligation on any tier without changing that tier's Standards method. R1 retains common source quotations/pointers separately from decomposition assignments so R2 can construct isolated views.
+R2's `unit_evidence` contains only `{hunk_id, slice?}` assignments; paths and base/head ranges resolve through review-input.json hunk_index, never repeated in each brief. An unresolved ID is a brief error, repaired by the parent in recovery. Plain reads the same neutral index without v3 assignments.
 
 ## Named Invariant Probes
 

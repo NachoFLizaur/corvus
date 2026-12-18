@@ -18,6 +18,33 @@ describe("control checkpoint and candidate evidence", () => {
     expect(evidence(round)).toMatchObject({ full: true, reviewability: "complete", counts: { standards: { minor: 1 }, total: { minor: 1 } } })
     expect(parseReviewCheckpoint({ sections: [], frontmatterYaml: yaml.dump(round.document) })).toEqual(round.document)
   })
+  test.each(["identity", "head", "base_sha", "series_round", "coverage_complete"])("missing required %s is a document fault before candidate comparison", field => {
+    const round = fixture(), controls = round.document.synthesis_controls
+    if (field === "identity") Reflect.deleteProperty(controls, "pr_number")
+    else if (field === "head") { Reflect.deleteProperty(controls, "code_head"); Reflect.deleteProperty(controls, "head_sha") }
+    else Reflect.deleteProperty(controls, field)
+    expect(reviewDocumentError(round.document, input)).toBe("invalid-document")
+    expect(() => evidence(round)).toThrow("invalid-document")
+  })
+  test.each([0, -1, 1.5, "1", null, false])("invalid required round %j is a document fault", series_round => {
+    const round = fixture()
+    Object.assign(round.document.synthesis_controls, { series_round })
+    expect(reviewDocumentError(round.document, input)).toBe("invalid-document")
+    expect(() => evidence(round)).toThrow("invalid-document")
+  })
+  test.each([true, false])("boolean coverage_complete:%s and legacy head_sha remain valid controls", coverage_complete => {
+    const round = fixture()
+    Reflect.deleteProperty(round.document.synthesis_controls, "code_head")
+    round.document.synthesis_controls.coverage_complete = coverage_complete
+    expect(reviewDocumentError(round.document, input)).toBeUndefined()
+    expect(evidence(round).full).toBe(coverage_complete)
+  })
+  test("a valid control round differing from the candidate stays a candidate fault", () => {
+    const round = fixture()
+    round.document.synthesis_controls.series_round = 2
+    expect(reviewDocumentError(round.document, input)).toBeUndefined()
+    expect(() => evidence(round)).toThrow("invalid-candidate")
+  })
   test.each(["missing", "null", "array", "scalar"])("%s units return missing-unit-contributions", variant => {
     const { document } = fixture()
     Reflect.deleteProperty(document, "unit_results")

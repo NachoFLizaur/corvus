@@ -41,6 +41,18 @@ const writeControl = (f: Fixture, n: number, document: object) => write_document
   body: `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document })}\`\`\`` }] }, f.opts)
 
 describe("candidate-derived round verdict", () => {
+  test.each(["missing", "invalid", "mismatched", "matching"])("control round diagnostic: %s", variant => fixture(f => {
+    const round = save(f, 1)
+    if (variant === "missing") Reflect.deleteProperty(round.document.synthesis_controls, "series_round")
+    if (variant === "invalid") round.document.synthesis_controls.series_round = 0
+    if (variant === "mismatched") round.document.synthesis_controls.series_round = 2
+    const saved = writeControl(f, 1, round.document)
+    expect(saved).toMatchObject({ ok: true })
+    expect(saved.ok ? saved.warnings : undefined).toEqual(variant === "matching" ? undefined
+      : [variant === "mismatched" ? "invalid-candidate" : "invalid-document"])
+    expect(compute(args(f, { code_head: head(1) }), f.opts)).toMatchObject(variant === "matching" ? { ok: true }
+      : { ok: false, reason: variant === "mismatched" ? "invalid-candidate" : "invalid-document" })
+  }))
   test("counts body and inline labels, not ignored document summaries or indexes", () => fixture(f => {
     const standard = dualFinding("standards", "plain", "correctness", "minor"), spec = dualFinding("spec", "v3", "security", "major")
     const round = save(f, 1, [standard, spec])

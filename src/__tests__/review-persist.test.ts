@@ -293,6 +293,47 @@ function saveShapeSection({ opts, reviewRoot }: Pick<Fixture, "opts" | "reviewRo
 }
 
 describe("review persist document shape warnings", () => {
+  for (const staged of [false, true]) for (const malformed of [false, true]) test.each([
+    "synthesis_controls", "owner", "repo", "pr_number", "head", "base_sha", "series_round", "coverage_complete",
+  ])(`${staged ? "finalize" : "write_document"} saves with invalid-document for ${malformed ? "invalid" : "missing"} %s`, field => withFixture(({ opts, reviewRoot }) => {
+    const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot }), controls = document.synthesis_controls
+    if (field === "synthesis_controls") {
+      if (malformed) Object.assign(document, { synthesis_controls: [] })
+      else Reflect.deleteProperty(document, field)
+    } else if (field === "head") {
+      Reflect.deleteProperty(controls, "code_head"); Reflect.deleteProperty(controls, "head_sha")
+      if (malformed) Object.assign(controls, { code_head: "invalid" })
+    } else {
+      if (!malformed) Reflect.deleteProperty(controls, field)
+      else Object.assign(controls, { [field]: field === "series_round" ? 0 : field === "coverage_complete" ? "false" : field === "pr_number" ? "42" : "invalid/value" })
+    }
+    const section = { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document })}\`\`\`` }
+    const result = saveShapeSection({ opts, reviewRoot }, section, staged)
+    expect(result).toMatchObject({ ok: true, warnings: ["invalid-document"] })
+    const saved = read_document({ reviewRoot, headSha: HEAD_SHA }, opts)
+    if (!saved.ok) throw new Error(JSON.stringify(saved))
+    expect(yaml.load(saved.sections[0].body.slice(8, -3))).toEqual({ REVIEW_DOCUMENT: document })
+  }))
+
+  for (const staged of [false, true]) test.each(["absent", "matching", "marker head", "marker round", "invalid JSON", "symlink"])(
+    `${staged ? "finalize" : "write_document"} optionally checks an existing head snapshot: %s`, variant => withFixture(({ opts, reviewRoot, reviewPath, outsidePath }) => {
+      const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot }), candidate = candidateFor(document, reviewRoot)
+      if (variant === "marker head") candidate.body = candidate.body.replace(HEAD_SHA, "b".repeat(40))
+      if (variant === "marker round") candidate.body = candidate.body.replace("round=1", "round=2")
+      if (variant !== "absent") expect(write_candidate({ reviewRoot, candidate }, opts)).toMatchObject({ ok: true })
+      const snapshot = join(reviewPath, HEAD_SHA, "candidate.json")
+      if (variant === "invalid JSON") fs.writeFileSync(snapshot, "{")
+      if (variant === "symlink") {
+        fs.writeFileSync(outsidePath, "untouched")
+        fs.unlinkSync(snapshot); fs.symlinkSync(outsidePath, snapshot)
+      }
+      const section = { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document })}\`\`\`` }
+      const result = saveShapeSection({ opts, reviewRoot }, section, staged)
+      expect(result).toMatchObject({ ok: true })
+      expect(result.ok ? result.warnings : undefined).toEqual(["absent", "matching"].includes(variant) ? undefined : ["invalid-candidate"])
+      if (variant === "symlink") expect(fs.readFileSync(outsidePath, "utf8")).toBe("untouched")
+    }),
+  )
   test.each([false, true])("a missing checkpoint wrapper is still saved with invalid-document (staged=%s)", staged => withFixture(({ opts, reviewRoot }) => {
     const result = saveShapeSection({ opts, reviewRoot }, { heading: "Summary", body: "Saved prose, not a resumable checkpoint." }, staged)
     expect(result).toMatchObject({ ok: true, warnings: ["invalid-document"] })
@@ -376,7 +417,7 @@ describe("review persist document shape warnings", () => {
       if (expected === "invalid-unit-contributions") Object.assign(Object.values(document.unit_results)[0], { status: "unknown" })
       const source = yaml.dump({ REVIEW_DOCUMENT: document })
       const result = saveShapeSection({ opts, reviewRoot }, { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${source}\`\`\`` }, staged)
-      expect(result).toMatchObject({ ok: true, warnings: [expected] })
+      expect(result).toMatchObject({ ok: true, warnings: [expected === "document-identity-mismatch" ? "invalid-document" : expected] })
       if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
       expect(result.sha256).toBe(sha256(fs.readFileSync(result.path)))
       const saved = read_document({ reviewRoot, headSha: HEAD_SHA }, opts)
