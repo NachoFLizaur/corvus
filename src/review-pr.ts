@@ -737,14 +737,26 @@ async function defaultBranch(context: Context): Promise<{ name: string; ref: str
   return fail("no-default-branch")
 }
 
+const CODE_HEAD_WINDOW = 50
+
+function firstCodeCommit(stdout: string): { sha?: string; seen: number } {
+  const log = stdout.split("\0")
+  let seen = 0
+  for (let index = 0; index + 1 < log.length; index += 2) {
+    seen++
+    if (!log[index + 1].startsWith("corvus(review-state):")) return { sha: sha(log[index]), seen }
+  }
+  return { seen }
+}
+
 async function localChanges(target: Target, context: Context): Promise<OperationResult<"local">> {
   const branch = (await gitRead(context, ["branch", "--show-current"])).stdout.replace(/\r?\n$/, "") || null
   const head_sha = sha((await gitRead(context, ["rev-parse", "HEAD"])).stdout.trim())
-  const log = (await gitRead(context, ["log", "--format=%H%x00%s", "-z", "HEAD", "--"])).stdout.split("\0")
-  let code_head: string | undefined
-  for (let index = 0; index + 1 < log.length; index += 2) {
-    if (!log[index + 1].startsWith("corvus(review-state):")) { code_head = sha(log[index]); break }
-  }
+  const logArgs = ["--format=%H%x00%s", "-z", head_sha, "--"]
+  const recent = firstCodeCommit((await gitRead(context, ["log", `-${CODE_HEAD_WINDOW}`, ...logArgs])).stdout)
+  const code_head = recent.sha ?? (recent.seen === CODE_HEAD_WINDOW
+    ? firstCodeCommit((await gitRead(context, ["log", `--skip=${CODE_HEAD_WINDOW}`, ...logArgs])).stdout).sha
+    : undefined)
   if (!code_head) return fail("no-code-head")
   const base = await defaultBranch(context)
   const merge = await gitRead(context, ["merge-base", target.base ?? base.ref, "HEAD"])

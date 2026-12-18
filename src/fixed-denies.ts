@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import { realpathSync } from "node:fs"
 import { resolve } from "node:path"
-import { evaluateRules } from "./evaluate-rules"
+import { compileRules, type RuleEvaluator } from "./evaluate-rules"
 import { loadAgents } from "./load-agents"
 import { agentDir } from "./paths"
 import { renameAction, toV2Permissions } from "./to-v2-permissions"
@@ -69,25 +69,47 @@ export function buildFixedDenyPolicies(corpus: Corpus = loadAgents(agentDir)): R
     const rules = toV2Permissions(permission)
     if (!rules.some((rule) => rule.action === "shell"))
       throw new Error(`corvus: refusing to load without the fixed-deny boundary for "${agent}" — no bash denies`)
-    return [agent, { permission: Object.freeze(permission), rules: Object.freeze(rules.map((rule) => Object.freeze(rule))) }]
+    const policy: FixedDenyPolicy = {
+      permission: Object.freeze(permission),
+      rules: Object.freeze(rules.map((rule) => Object.freeze(rule))),
+    }
+    indexes.set(policy, buildIndex(policy.rules))
+    return [agent, policy]
   }))
+}
+
+interface IndexedFixedPolicy {
+  readonly closed: ReadonlyMap<string, RuleEvaluator>
+  readonly evaluate: RuleEvaluator
+}
+
+const CLOSED_ACTIONS = ["shell", "subagent"] as const
+const indexes = new WeakMap<FixedDenyPolicy, IndexedFixedPolicy>()
+
+function buildIndex(rules: readonly Rule[]): IndexedFixedPolicy {
+  const closed = new Map(CLOSED_ACTIONS.map((action): [string, RuleEvaluator] => {
+    const own = rules.filter(rule => rule.action === action)
+    return [action, compileRules([
+      ...own.filter(rule => rule.effect === "allow"),
+      ...own.filter(rule => rule.effect === "deny" && rule.resource !== "*"),
+    ])]
+  }))
+  return { closed, evaluate: compileRules(rules) }
 }
 
 /** Every action needs an authored allow; closed maps also reject explicit denies. */
 export function isFixedDenied(policy: FixedDenyPolicy, action: string, resources: readonly string[]): boolean {
   const normalized = renameAction(action)
-  if (["shell", "subagent"].includes(normalized)) {
+  const index = indexes.get(policy) ?? buildIndex(policy.rules)
+  const closed = index.closed.get(normalized)
+  if (closed !== undefined) {
     if (resources.length === 0) return true
-    const rules = policy.rules.filter(rule => rule.action === normalized)
-    // The wildcard is the fallback, not an unconditional deny of the exceptions.
-    const explicitDenies = rules.filter(rule => rule.effect === "deny" && rule.resource !== "*")
     return resources.some(resource => normalized === "shell" && !isLightReadOnlyShell(resource)
-      || evaluateRules(rules.filter(rule => rule.effect === "allow"), normalized, resource) !== "allow"
-      || evaluateRules(explicitDenies, normalized, resource) === "deny")
+      || closed(normalized, resource) !== "allow")
   }
   // Action-wide denies also hold for requests with no resources.
   return (resources.length === 0 ? ["*"] : resources)
-    .some((resource) => evaluateRules(policy.rules, normalized, resource) !== "allow")
+    .some((resource) => index.evaluate(normalized, resource) !== "allow")
 }
 
 /** Session/top-level discovery and live tool receipts are the workdir oracle,

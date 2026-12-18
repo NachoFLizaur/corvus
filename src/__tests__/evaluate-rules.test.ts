@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { evaluateRules, matchWildcard } from "../evaluate-rules"
+import { compileRules, evaluateRules, matchWildcard } from "../evaluate-rules"
 import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
 import { toV2Permissions } from "../to-v2-permissions"
@@ -128,5 +128,62 @@ describe("evaluateRules", () => {
     expect(evaluateRules(explorer, "shell", "ls")).toBe("allow")
     expect(evaluateRules(explorer, "shell", "ls src")).toBe("allow")
     expect(evaluateRules(explorer, "shell", "lsof")).toBe("allow")
+  })
+})
+
+describe("compiled matching", () => {
+  test("`*` and dotAll wildcards span line terminators; specials and backslashes stay literal", () => {
+    check([
+      ["a\nb\r\u2028\u2029", "*", true],
+      ["", "*", true],
+      ["git log\n--oneline", "git log*", true],
+      ["cat a\nb", "cat *", true],
+      ["cat", "cat *", true],
+      ["a+b(c)", "a+b(c)", true],
+      ["aab(c)", "a+b(c)", false],
+      ["$x^{y}|[z]", "$x^{y}|[z]", true],
+      ["C:\\src\\a.ts", "C:/src/*.ts", true],
+      ["C:/src/a.ts", "C:\\src\\*.ts", true],
+    ])
+    for (let i = 0; i < 3; i++) expect(matchWildcard("ls src", "ls *")).toBe(true)
+  })
+
+  test("evaluateRules reads an in-place mutated ruleset on the next call", () => {
+    const rules: Rule[] = [{ action: "shell", resource: "*", effect: "deny" }]
+    expect(evaluateRules(rules, "shell", "ls")).toBe("deny")
+    rules.push({ action: "shell", resource: "ls *", effect: "allow" })
+    expect(evaluateRules(rules, "shell", "ls")).toBe("allow")
+    rules.pop()
+    expect(evaluateRules(rules, "shell", "ls")).toBe("deny")
+  })
+
+  test("compileRules evaluator agrees with evaluateRules across the packaged corpus", () => {
+    const inputs = [
+      "", "*", "ls", "ls src", "lsof", "rm -rf /", "git log --oneline", "git push origin main",
+      "gh api --method GET repos/o/r/pulls/1 -H Accept:application/vnd.github+json",
+      "cat .env", "src\\index.ts", "a\nb", "pr-code-reviewer", "security-reviewer", "webfetch",
+    ]
+    let compared = 0
+    for (const config of Object.values(corpus)) {
+      const rules = toV2Permissions(config.permission)
+      const evaluate = compileRules(rules)
+      const actions = new Set(["read", "edit", "shell", "subagent", "webfetch", "question", ...rules.map((rule) => rule.action)])
+      const resources = new Set([...inputs, ...rules.map((rule) => rule.resource)])
+      for (const action of actions)
+        for (const resource of resources) {
+          expect({ action, resource, effect: evaluate(action, resource) })
+            .toEqual({ action, resource, effect: evaluateRules(rules, action, resource) })
+          compared++
+        }
+    }
+    expect(compared).toBeGreaterThan(1000)
+  })
+
+  test("compileRules snapshots its input and keeps compiled patterns private", () => {
+    const rules: Rule[] = [{ action: "edit", resource: "*", effect: "deny" }]
+    const evaluate = compileRules(rules)
+    rules.push({ action: "edit", resource: "*", effect: "allow" })
+    expect(evaluate("edit", "src/index.ts")).toBe("deny")
+    expect(evaluateRules(rules, "edit", "src/index.ts")).toBe("allow")
   })
 })
