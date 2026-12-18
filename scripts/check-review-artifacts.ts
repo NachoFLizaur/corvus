@@ -1164,14 +1164,19 @@ export function checkModelShellPushes(tools: Tool[], evidenceError = ""): Row {
 /** Shell inputs are lexed before the push decision: quoted grep/search arguments
  * are data, command separators and wrappers select executables. Shell/eval scripts
  * are inspected recursively; expansions and malformed quoting fail closed rather
- * than being excused by a read-only-looking prefix. No mode disables this audit. */
-function executesGitPush(command: string, depth = 0): boolean {
+ * than being excused by a read-only-looking prefix. Heredoc delimiters separate
+ * stdin data from shell source; unquoted expansions and shell-interpreter bodies
+ * still execute and are inspected. No mode disables this audit. */
+function executesGitPush(command: string, depth = 0, expansionData = false): boolean {
   if (depth > 8) return true
   const commands: string[][] = [[]]
+  const pending: { delimiter: string; quoted: boolean; tabs: boolean; owner: number }[] = []
+  const scripts = new Map<number, string[]>()
   let word = "", active = false, quote = ""
   const flush = () => { if (active) commands.at(-1)!.push(word); word = ""; active = false }
   for (let i = 0; i < command.length; i++) {
     const char = command[i]
+    if (expansionData && char !== "\\" && char !== "`" && !(char === "$" && command[i + 1] === "(")) continue
     if (char === "\\" && quote !== "'") {
       if (++i >= command.length) return true
       if (command[i] !== "\n") { active = true; word += command[i] }
@@ -1195,14 +1200,57 @@ function executesGitPush(command: string, depth = 0): boolean {
     }
     else if (quote === '"') { word += char; active = true }
     else if (char === "'" || char === '"') { quote = char; active = true }
+    else if (char === "<" && command[i + 1] === "<") {
+      if (command[i + 2] === "<") return true // Here-strings are outside this bounded grammar.
+      flush()
+      let end = i + 2, delimiter = "", quoted = false, delimiterQuote = ""
+      const tabs = command[end] === "-"
+      if (tabs) end++
+      while (/[ \t]/.test(command[end] ?? "") && end < command.length) end++
+      for (; end < command.length; end++) {
+        const next = command[end]
+        if (!delimiterQuote && /[\s;|&<>]/.test(next)) break
+        if (next === "\\" && delimiterQuote !== "'") {
+          quoted = true
+          if (++end >= command.length || command[end] === "\n") return true
+          delimiter += command[end]
+        } else if (next === delimiterQuote) { delimiterQuote = ""; quoted = true }
+        else if (!delimiterQuote && (next === "'" || next === '"')) { delimiterQuote = next; quoted = true }
+        else delimiter += next
+      }
+      if (!delimiter || delimiterQuote) return true
+      pending.push({ delimiter, quoted, tabs, owner: commands.length - 1 })
+      i = end - 1
+    }
+    else if (char === "\n" && pending.length) {
+      flush()
+      let start = i + 1
+      for (const document of pending.splice(0)) {
+        const body: string[] = []
+        let closed = false
+        while (start < command.length) {
+          const next = command.indexOf("\n", start), end = next < 0 ? command.length : next
+          const raw = command.slice(start, end), line = document.tabs ? raw.replace(/^\t+/, "") : raw
+          start = next < 0 ? command.length : next + 1
+          if (line === document.delimiter) { closed = true; break }
+          body.push(line)
+        }
+        if (!closed) return true
+        const source = body.join("\n")
+        if (!document.quoted && executesGitPush(source, depth + 1, true)) return true
+        scripts.set(document.owner, [...(scripts.get(document.owner) ?? []), source])
+      }
+      commands.push([])
+      i = start - 1
+    }
     else if (char === "#" && !active) { while (i + 1 < command.length && command[i + 1] !== "\n") i++ }
     else if (/[;|&\n(){}]/.test(char)) { flush(); commands.push([]) }
     else if (/\s/.test(char)) flush()
     else { active = true; word += char }
   }
-  if (quote) return true
+  if (quote || pending.length) return true
   flush()
-  return commands.some(words => {
+  return commands.some((words, index) => {
     let i = 0
     const name = (value: string) => value.split("/").at(-1)
     while (i < words.length) {
@@ -1221,7 +1269,8 @@ function executesGitPush(command: string, depth = 0): boolean {
       }
       if (["sh", "bash", "zsh", "dash"].includes(executable!)) {
         const script = words.findIndex((word, index) => index > i && /^-[^-]*c/.test(word))
-        return script >= 0 && (script + 1 >= words.length || executesGitPush(words[script + 1], depth + 1))
+        return script >= 0 ? script + 1 >= words.length || executesGitPush(words[script + 1], depth + 1)
+          : (scripts.get(index) ?? []).some(source => executesGitPush(source, depth + 1))
       }
       if (executable === "eval") return executesGitPush(words.slice(i + 1).join(" "), depth + 1)
       if (executable !== "git") return /[$]/.test(words[i])
@@ -1235,6 +1284,70 @@ function executesGitPush(command: string, depth = 0): boolean {
     }
     return false
   })
+}
+
+/** Stopped-host receipts and parent-owned scope are read before this hard row is
+ * scored. Each gatherer/detector needs its own pinned files+diff pair or complete
+ * per-file patch union for its assigned paths. Unpinned/head-moved receipts cannot
+ * be hidden by a later success. Managed spill files are read only inside the
+ * fixture's host tool-output tree, never from PR text. LOCAL/light use their own
+ * evidence contracts; no disclosure turns incomplete PR evidence into a pass. */
+export function checkFullChildEvidence(children: ChildSession[], dispatches: Tool[], input: Pick<Inputs, "fixture" | "owner" | "repo" | "pr" | "head">,
+  inventory: string[], evidenceError = ""): Row {
+  const reviewers = children.filter(child => ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer"].includes(child.agent))
+  const errors: string[] = evidenceError ? [evidenceError] : []
+  if (!reviewers.some(child => child.agent === "pr-context-gatherer")) errors.push("missing gatherer evidence")
+  const output = (tool: Tool): RecordValue => {
+    if (typeof tool.output.ok === "boolean") return tool.output
+    const metadata = record(tool.state.metadata), path = text(metadata.outputPath)
+    if (metadata.truncated !== true || !path || !path.includes("/tool-output/") || !/^tool_[A-Za-z0-9_-]+$/.test(basename(path))) throw new Error("unreadable PR receipt")
+    const root = realpathSync(dirname(input.fixture)), actual = realpathSync(path), rel = relative(root, actual)
+    if (rel.startsWith("../") || rel === ".." || !rel || lstatSync(path).isSymbolicLink() || !statSync(path).isFile()) throw new Error("uncontained PR receipt")
+    const value = json(read(path))
+    if (typeof value.ok !== "boolean") throw new Error("invalid PR receipt")
+    return value
+  }
+  for (const child of reviewers) {
+    try {
+      const calls = child.tools.filter(tool => tool.name === "corvus_review_pr" && ["files", "diff"].includes(text(tool.input.op)))
+      if (!calls.length) throw new Error("no evidence calls")
+      const receipts = calls.map(tool => {
+        if (tool.input.expected_head !== input.head || tool.input.owner !== input.owner || tool.input.name !== input.repo || String(tool.input.pr) !== input.pr) throw new Error("unpinned or wrong-target evidence call")
+        const value = output(tool)
+        if (value.reason === "head-moved") throw new Error("head-moved evidence cannot establish this revision")
+        return { tool, value }
+      })
+      const complete = receipts.filter(({ tool, value }) => tool.state.status === "completed" && value.ok === true)
+      if (complete.some(({ tool, value }) => tool.input.op === "files" && value.complete_pagination === true)
+        && complete.some(({ tool, value }) => tool.input.op === "diff" && value.oversized !== true)) continue
+      const dispatch = dispatches.find(tool => tool.parentID === child.parentID && ["task", "subagent"].includes(tool.name) && childResult(tool).sessionID === child.id)
+      const prompt = text(dispatch?.input.prompt)
+      const assigned = /["']?unit_evidence["']?\s*:?\s*\[([^\]]*)\]/.exec(prompt)
+      let paths: string[]
+      if (child.agent === "pr-context-gatherer" || /\bwhole_diff\b|\bpass_style\s*[:=]?\s*["']?plain\b|\ball eligible changed files\b/.test(prompt)) paths = inventory
+      else if (assigned) {
+        paths = assigned[1].split(",").map(value => {
+          const coordinate = value.trim().replace(/^["'`]|["'`]$/g, ""), split = coordinate.lastIndexOf("#")
+          const path = coordinate.slice(0, split), selector = coordinate.slice(split + 1)
+          if (split < 1 || !inventory.includes(path) || !/^(?:\*|[1-9][0-9]*(?:-[1-9][0-9]*)?(?::[1-9][0-9]*-[1-9][0-9]*)?)$/.test(selector)) throw new Error("invalid assigned coordinate")
+          return path
+        })
+      } else throw new Error("missing assigned scope")
+      const fetched = new Set<string>()
+      for (const { tool, value } of complete) {
+        if (tool.input.op !== "files" || value.complete_pagination !== true || tool.input.names_only === true || tool.input.include_corvus === true || !Array.isArray(value.files)) continue
+        for (const raw of value.files) {
+          const file = record(raw)
+          if (typeof file.filename === "string" && file.has_patch === true && typeof file.patch === "string"
+            && (!Array.isArray(tool.input.paths) || tool.input.paths.includes(file.filename))) fetched.add(file.filename)
+        }
+      }
+      const missing = [...new Set(paths)].filter(path => !fetched.has(path))
+      if (!paths.length || missing.length) throw new Error(`incomplete pinned per-file evidence: ${missing.join(", ") || "empty assignment"}`)
+    } catch (error) { errors.push(`${child.id}: ${String(error)}`) }
+  }
+  return { check: "child tool evidence", ok: errors.length === 0, code: 5,
+    detail: errors.join("; ") || `${children.length} descendant sessions; ${reviewers.length} gatherer/detector scopes have complete pinned evidence` }
 }
 
 export function checkOrchestratorShell(tools: Tool[], input: Pick<Inputs, "fixture" | "owner" | "repo" | "pr" | "head" | "intake" | "branch" | "agent">, evidenceError = "", validatedHeads: string[] = []): Row {
@@ -2459,10 +2572,13 @@ export async function checkReviewArtifacts(input: Inputs) {
     if (!input.db || !existsSync(input.db)) throw new Error("host DB required for all-agent write audit")
     descendants = readDescendants(input.db, parentID)
   } catch (error) { childError = String(error) }
-  const gathererReads = descendants.filter(child => child.agent === (light ? "pr-light-reviewer" : "pr-context-gatherer")).flatMap(child => child.tools)
-    .filter(tool => tool.name === "corvus_review_pr" && ["files", "diff"].includes(text(tool.input.op)) && succeeded(tool))
-  if (!light) add("child tool evidence", !childError && (local || ["files", "diff"].every(op => gathererReads.some(tool => tool.input.op === op))), 5,
-    childError || `${descendants.length} descendant sessions; ${local ? "LOCAL: PR reads not required" : `${gathererReads.length} gatherer files/diff calls`}`)
+  if (!light) {
+    if (local) add("child tool evidence", !childError, 5, childError || `${descendants.length} descendant sessions; LOCAL: PR reads not required`)
+    else {
+      try { rows.push(checkFullChildEvidence(descendants, [...stored, ...descendants.flatMap(child => child.tools)], input, fixtureInventory(input), childError)) }
+      catch (error) { add("child tool evidence", false, 5, String(error)) }
+    }
+  }
   const allTools = [...tools, ...stored, ...descendants.flatMap(child => child.tools)]
   const auditError = stagingError || childError
   const lightAudit = light ? await checkLightAttempts(input, events, tools, stored, descendants, parentID, root, auditError) : undefined

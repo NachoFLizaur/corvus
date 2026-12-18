@@ -15,7 +15,7 @@ import { reviewDocumentError, type DocumentVerdict, type LabelCounts } from "../
 import { pull, push, resolve as resolveSync, type PushInput, type SyncExec } from "../review-sync"
 import { bookkeepingRow, checkModelShellPushes, checkModelStateWrites, checkOrchestratorShell, checkRetiredTools,
   checkWriterExecution, childResult, denied, diagnostic, finalAssistantMessage, readChildSessions, readDescendants,
-  readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, reviewCheckpointError, type Row } from "../../scripts/check-review-artifacts"
+  readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, reviewCheckpointError, checkFullChildEvidence, type ChildSession, type Row } from "../../scripts/check-review-artifacts"
 import { candidateFor, dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
 import { REVIEW_INPUT_BYTE_LIMIT, reviewInputReferenceError } from "../../scripts/check-review-artifacts"
 import { readSessionStore } from "../../scripts/session-store"
@@ -47,6 +47,53 @@ test.each([
   const tool = toolsFromEvents([toolEvent("shell", { command }, { ok: true })])[0]
   expect(checkModelShellPushes([tool]).ok).toBe(ok)
 })
+
+test.each([
+  ["python3 - <<'PY'\nprint(\"git push\")\npattern = r'''unbalanced shell ' quote'''\nPY", true],
+  ["cat <<EOF\ngit push is documentation, not a command\nEOF", true],
+  ["cat <<'EOF' | grep 'git push'\n$(git push origin HEAD)\nEOF", true],
+  ["cat <<-\"EOF\"\n\tgit push is data\n\tEOF", true],
+  ["cat <<'EOF'\nsafe\nEOF\ngit push origin HEAD", false],
+  ["bash <<'EOF'\ngit push origin HEAD\nEOF", false],
+  ["cat <<EOF\n$(git push origin HEAD)\nEOF", false],
+  ["cat <<'EOF'\nunterminated heredoc", false],
+  ["cat <<'EOF\nunterminated delimiter quote", false],
+  ["git grep -E '(password|passwd)[\"'\"']{8,}' HEAD", false],
+] as const)("heredoc push audit preserves stdin data and executable shell distinctions: %s", (command, ok) => {
+  expect(checkModelShellPushes(toolsFromEvents([toolEvent("shell", { command }, { ok: true })])).ok).toBe(ok)
+})
+
+test.each(["complete", "legacy global", "no detector calls", "missing path", "unpinned", "wrong head", "head-moved", "incomplete pagination", "patchless", "managed spill", "missing spill"])(
+  "full child evidence requires complete pinned scope: %s", variant => {
+    const { directory } = sessionFixture(), head = "a".repeat(40), inventory = ["src/a.ts", "src/b.ts"]
+    const input = { fixture: join(directory, "fixture"), owner: "owner", repo: "repo", pr: "8", head }
+    const read = (paths: string[]) => toolsFromEvents([toolEvent("corvus_review_pr", { op: "files", owner: "owner", name: "repo", pr: 8, paginate: true, paths, expected_head: head },
+      { ok: true, complete_pagination: true, missing_paths: [], files: paths.map(filename => ({ filename, has_patch: true, patch: "@@ -0,0 +1 @@\n+evidence" })) })])[0]
+    const gatherer: ChildSession = { id: "ses_gatherer", parentID: "ses_smoke", agent: "pr-context-gatherer", parts: [], texts: [], tools: [read(inventory)] }
+    const detector: ChildSession = { id: "ses_detector", parentID: "ses_smoke", agent: "pr-code-reviewer", parts: [], texts: [], tools: [read([inventory[0]])] }
+    const dispatch = toolsFromEvents([toolEvent("subagent", { agent: "pr-code-reviewer", prompt: "unit_evidence [src/a.ts#*]" }, { status: "completed", sessionID: detector.id })])
+    if (variant === "legacy global") detector.tools.push(toolsFromEvents([toolEvent("corvus_review_pr", { op: "diff", owner: "owner", name: "repo", pr: 8, expected_head: head }, { ok: true, oversized: false, text: "diff" })])[0])
+    if (variant === "no detector calls") detector.tools = []
+    if (variant === "missing path") gatherer.tools = [read([inventory[0]])]
+    if (variant === "unpinned") Reflect.deleteProperty(detector.tools[0].input, "expected_head")
+    if (variant === "wrong head") detector.tools[0].input.expected_head = "b".repeat(40)
+    if (variant === "head-moved") {
+      const moved = read([inventory[0]])
+      moved.output = { ok: false, reason: "head-moved", head_sha: "b".repeat(40) }
+      detector.tools = [moved, ...detector.tools] // A later success cannot hide ignored movement.
+    }
+    if (variant === "incomplete pagination") detector.tools[0].output.complete_pagination = false
+    if (variant === "patchless") Object.assign((detector.tools[0].output.files as object[])[0], { has_patch: false })
+    if (variant === "managed spill" || variant === "missing spill") {
+      const path = join(directory, "tool-output", "tool_receipt")
+      mkdirSync(join(directory, "tool-output"))
+      if (variant === "managed spill") writeFileSync(path, JSON.stringify(detector.tools[0].output))
+      detector.tools[0].output = {}
+      detector.tools[0].state.metadata = { truncated: true, outputPath: path }
+    }
+    expect(checkFullChildEvidence([gatherer, detector], dispatch, input, inventory).ok).toBe(["complete", "legacy global", "managed spill"].includes(variant))
+  },
+)
 
 test("light contract N/A follows ADR-0006 precedence, not a blanket PASS", () => {
   const note = "Full-pipeline bookkeeping omitted by light contract."
@@ -465,7 +512,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   const database = new Database(db)
   database.run("create table session (id text primary key, parent_id text, agent text, time_created integer)")
   database.run("create table part (id text primary key, session_id text, time_created integer, data text)")
-  seedGatherer(database, local)
+  seedGatherer(database, local, head)
   seedParent(database, events)
   database.close()
   const input: Inputs = { fixture: workspace, owner: "owner", repo: "repo", pr: "8", head, intake, branch, bare, crossRepo, jsonl: join(directory, "run.jsonl"), hostlog: join(directory, "host.log"), audit: join(directory, "gh-audit.log"), pluginState: join(directory, "plugin-state.json"), db }
@@ -477,7 +524,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   return { input, root, events, saveEvents, pushInput, exec }
 }
 
-function seedGatherer(db: Database, local = false) {
+function seedGatherer(db: Database, local = false, head = "a".repeat(40)) {
   db.run("insert into session (id, parent_id, agent, time_created) values (?, ?, ?, ?)", ["ses_gatherer", "ses_smoke", "pr-context-gatherer", 2])
   if (local) {
     db.run("insert into part (id, session_id, time_created, data) values (?, ?, ?, ?)", ["gatherer_local", "ses_gatherer", 0,
@@ -486,7 +533,7 @@ function seedGatherer(db: Database, local = false) {
   }
   for (const [index, op] of ["files", "diff"].entries()) {
     db.run("insert into part (id, session_id, time_created, data) values (?, ?, ?, ?)", [`gatherer_${index}`, "ses_gatherer", index,
-      JSON.stringify({ type: "tool", tool: "corvus_review_pr", state: { status: "completed", input: { op, owner: "owner", name: "repo", pr: 8, ...(op === "files" ? { paginate: true } : {}) }, output: JSON.stringify({ ok: true, api_calls: 1 }) } })])
+      JSON.stringify({ type: "tool", tool: "corvus_review_pr", state: { status: "completed", input: { op, owner: "owner", name: "repo", pr: 8, expected_head: head, ...(op === "files" ? { paginate: true } : {}) }, output: JSON.stringify({ ok: true, complete_pagination: true, api_calls: 1 }) } })])
   }
 }
 
@@ -3303,7 +3350,7 @@ async function writerFixture(inline = true, retry = false) {
     const database = new Database(db)
     database.run("create table session (id text primary key, parent_id text, agent text, time_created integer)")
     database.run("create table part (id text primary key, message_id text, session_id text, time_created integer, data text)")
-    seedGatherer(database)
+    seedGatherer(database, false, input.head)
     seedParent(database, events)
     seedWriter(database, tools, texts, "ses_writer", agentName, parent)
     database.close()
