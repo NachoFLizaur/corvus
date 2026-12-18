@@ -24,7 +24,7 @@ In-session `REVIEW_CONTEXT.module_map` contains `chunks`, `requirements`, `bound
 
 | Record | Fields |
 |--------|--------|
-| Hunk | Stable `h0001`-up hunk_id, normalized path, inclusive base_range/head_range `[start,end]` or null for no lines on that side, side, has_patch, provenance/gap; ordered by path/old-start/new-start/source order, including deletion/binary/metadata rows; R2 projects these into shared hunk_index, no text |
+| Hunk | Self-describing hunk_id under Hunk Coordinates below, normalized path, inclusive base_range/head_range `[start,end]` or null for no lines on that side, side, has_patch and provenance/gap; gatherer handoff only, no persisted inventory or text |
 | Chunk | `id`, responsibility, paths/hunk IDs/slices, related units, producer/caller/dependency/consumer/contract pointers, measurements and exceptions |
 | Measurements | Added/deleted physical lines, added+deleted executable lines with counting basis, targeted context lines, total evidence lines, UTF-8 bytes; shared context counted per packet; exception `{bound, actual, reason, retained_scope}` |
 | Unit | `unit_id`, `kind`, tiers, paths/hunk IDs/slices, q/b/semantic-delta IDs, source/context pointers, producer_context IDs, probe_task IDs, coverage_mode, measurements, exclusions and gaps |
@@ -36,7 +36,14 @@ In-session `REVIEW_CONTEXT.module_map` contains `chunks`, `requirements`, `bound
 | Brief Measurement | pass_style, unit/report/attempt, exact dispatched prompt or immutable reference, words, characters, q count and compliance/gaps |
 
 Normative repository sources include schemas, OpenAPI/AsyncAPI prose, operation catalogues, API contracts and consumer expectations at the resolved version. A source may impose a Spec obligation on any tier without changing that tier's Standards method. R1 retains common source quotations/pointers separately from decomposition assignments so R2 can construct isolated views.
-R2's `unit_evidence` contains only `{hunk_id, slice?}` assignments; paths and base/head ranges resolve through review-input.json hunk_index, never repeated in each brief. An unresolved ID is a brief error, repaired by the parent in recovery. Plain reads the same neutral index without v3 assignments.
+R2's unit_evidence is a compact list of Hunk Coordinates, preferring whole-file and ordinal ranges over enumerating every hunk. Coordinates encode optional slices directly; no separate lookup list is persisted. They are neutral diff coordinates, not conclusions; plain still reviews its whole eligible diff without v3 assignments.
+
+## Hunk Coordinates
+Use `<path>#<n>` for the 1-based order of `@@` hunk headers in that file's patch. The authoritative PR source is corvus_review_pr files with paths and expected_head (API patch or that call's local fallback); LOCAL uses `git diff <merge_base> <code_head> -- <path>` with default context. Ordinals are specific to that patch source: raw PR diff or independently generated Git context may segment differently, so never mix their numbering.
+- `<path>#<a>-<b>` selects inclusive ordinal range a through b, with 1 ≤ a ≤ b.
+- `<path>#*` selects every changed hunk in that file; binary/metadata-only changes retain their explicit non-text receipt.
+- `<path>#<n>:<startLine>-<endLine>` selects an inclusive head-line slice within the n-th hunk; require positive ordered lines inside that hunk, not deleted-only lines.
+Split at the final `#`. A path containing a literal `#` must use the final `#*` form only, for example `src/a#b.ts#*`; no escape encoding is needed. Invalid syntax, missing paths, out-of-range ordinals or invalid slices are brief errors reported to R2 for corrected recovery, not guessed scope. Missing patches remain evidence gaps, never resolved ordinals.
 
 ## Named Invariant Probes
 

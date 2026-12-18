@@ -194,7 +194,7 @@ describe("full-review documentation matches prompt contracts", () => {
       "single head-verdict owner", "verdict pointer after success", "R4 reuses head verdict", "unchanged verdict is not retry", "orchestrator exact shell forms", "line disputes use tools",
       "undispatched unit errors", "recovery extends unit plan", "plan failure reduces coverage", "first verdict after failed repair", "unavailable history terminal",
       "reference-only closed input", "explicit v3 retrieval references", "small control size", "resume presentation only", "candidate before controls before verdict", "head candidate snapshot", "required facts write",
-      "hunk index writer and plain neutrality", "required control round binding", "R3 validates control fields", "candidate part text ceiling",
+      "self-describing hunk grammar", "coordinate neutrality and no lookup list", "changed-file coverage done-when", "required control round binding", "R3 validates control fields", "candidate part text ceiling",
     ]) {
       expect(pins).toContain(`name: "${name}"`)
       expect(detection).toContain(`\`${name}\``)
@@ -305,12 +305,13 @@ describe("full-review documentation matches prompt contracts", () => {
     for (const path of ["README.md", "AGENTS.md", "docs/CORVUS-REVIEW-SKILL-SET.md"]) expect(read(path)).toContain("0011-compact-full-review-checkpoint.md")
   })
 
-  test("hunk index replaces repeated brief ranges without contaminating plain isolation", () => {
+  test("self-describing hunk IDs remove persisted inventories without contaminating plain isolation", () => {
     const input = normalize(read("skill/corvus-review-extras/schemas.md"))
-    expect(input).toContain('hunk_index | { "<hunk_id>": {path, base_range: [start,end] or null, head_range: [start,end] or null, side, has_patch} }')
+    expect(input).toContain("No hunk inventory/lookup list, bodies or bulky context is persisted")
     for (const path of ["README.md", "docs/CORVUS-REVIEW-SKILL-SET.md", "docs/decisions/0011-compact-full-review-checkpoint.md"]) {
       const text = read(path)
-      expect(text).toContain("hunk_index")
+      expect(text).not.toContain("hunk_index")
+      expect(text).toContain("Hunk Coordinates")
       expect(text).not.toMatch(/unit_evidence carries explicit resolvable ranges|v3 briefs group explicit path\/base\/head ranges/)
     }
     const state = read("skill/corvus-review-extras/state.md"), stage = normalize(state.split("### Stage Candidate\n")[1]?.split("## Posting Validation Failures\n")[0] ?? "")

@@ -68,14 +68,13 @@ R0 takes the array from `corvus_review_pr` op `reviews`: projected thread metada
 Detectors retrieve revision-pinned patches from hunk references; local pointers require matching head plus a clean worktree. Unavailable anchors mean body-only rendering. [Dual-Pass Review Contracts](dual-pass.md) owns in-session triage/module_map and coverage receipts; [R2](../corvus-review-r2/SKILL.md#pass-specific-evidence-views) owns isolated transport.
 
 ## REVIEW_INPUT — R2 Children
-R2 persists a reference-only input of small facts, separately from briefs/controls. The table is the closed JSON field set; delta is optional and unavailable evidence explicit. The head-scoped plan is separate under [Unit Contributions](dual-pass.md#unit-contributions), never a detector-input field. The checker rejects patch, hunk_lines, keys with a hunks word (`/(?:^|_)hunks(?:_|$)/`), and inputs over 64 KB; hunk_index is allowed, hunk bodies/bulky context stay out.
+R2 persists a reference-only input of small facts, separately from briefs/controls. The table is the closed JSON field set; delta is optional and unavailable evidence explicit. The head-scoped plan is separate under [Unit Contributions](dual-pass.md#unit-contributions), never a detector-input field. The checker rejects patch, hunk_lines, keys with a hunks word (`/(?:^|_)hunks(?:_|$)/`), and inputs over 64 KB. No hunk inventory/lookup list, bodies or bulky context is persisted; assignments use [Hunk Coordinates](dual-pass.md#hunk-coordinates).
 
 | Field | Shape |
 |-------|-------|
 | REVIEW_INPUT-file | `<review_root>/review-input.json`: pretty-printed 2-space JSON via `write_input` or a few staged appends; physical lines ≤1,900 characters, strings ≤1,500, longer strings as `<field>_chunks`; children concatenate in order; the tool owns chunk boundaries |
 | pr_number, pr_url, repo, head_sha, base_sha, description, changed_files, ci_status, ci_checks, flags | PR locator, revision/base and verbatim description; head_sha = code_head; changed_files rows are `{path, status, additions, deletions, has_patch}` |
 | file_map, conventions, test_coverage, linked_issues_detail | file_map contains only per-file origin_ranges/postable_line_ranges; cited conventions, coverage facts and exact issue requirement quotes reuse R1 shapes |
-| hunk_index | `{ "<hunk_id>": {path, base_range: [start,end] or null, head_range: [start,end] or null, side, has_patch} }`; inclusive ranges, null for no lines on that side. R2 builds once from gatherer records; neutral diff structure shared with plain, not v3 assignments; no hunk text |
 | verified_facts, open_questions | Cited facts and unresolved questions, not bulky context |
 | prior_review, delta | Small prior-review summary with IDs/dispositions, not full original findings; optional changed-since-review files/ranges and gaps |
 | custom_rules; dependency_advisories, elevated_security_paths | Schema-valid config custom_rules ([] when conventions disabled), consumed only by Standards; REVIEW_CONTEXT advisories and verified config elevate_security path matches, consumed only by the security specialist |

@@ -83,13 +83,17 @@ Reference-only input still needs pinned retrieval because the live PR can move.
 - Persist only small reference facts in review-input.json, because hunk text is
   independently retrievable. The checker rejects patch, hunk_lines and keys with
   a hunks word (`/(?:^|_)hunks(?:_|$)/`), and inputs over 64 KB.
-- R2 builds one shared hunk_index from gatherer records, keyed by hunk ID with path,
-  inclusive base_range/head_range or null, side and has_patch, because narrative IDs
-  without that mapping left assigned scope unresolved in preview-2/REPORT.md §5.
-  Plain reads this neutral diff structure without v3 assignments. V3 unit_evidence
-  carries only IDs/optional slices; detectors resolve every ID through the input index
-  before pinned patch retrieval. Missing IDs are brief errors repaired by the parent,
-  because guessing their scope would misstate coverage. Ranges are not repeated in briefs.
+- Use self-describing [Hunk Coordinates](../../skill/corvus-review-extras/dual-pass.md#hunk-coordinates),
+  because another model-written lookup list reproduced the partial-retyping failure
+  in preview-3/REPORT.md §§1–2, 6 despite valid assigned-ID resolution. IDs encode path
+  and 1-based @@ ordinal from selected files/expected_head patches (API/local fallback),
+  or LOCAL's default-context merge_base/code_head diff; ranges, #* and head-line slices
+  keep unit_evidence compact. Literal-# paths use only the final #* form. Gatherer
+  ranges stay in-session; no hunk list is persisted. Detectors select directly and
+  reject out-of-range IDs as brief errors because guessing scope misstates coverage.
+  Plain isolation stays intact. R2 reconciles changed_files against unit evidence or
+  reasoned tier/skip rows because path coverage can be checked without retyping hunks;
+  this does not establish completed analysis or erase honest error outcomes.
 - Detectors self-fetch selected patches with files/paths (≤50 per call, whole-diff
   batching for plain) and expected_head equal to brief code_head, because findings
   must describe the assigned revision. head-moved stops analysis with an error.
