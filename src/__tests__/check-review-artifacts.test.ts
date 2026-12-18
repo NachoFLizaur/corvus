@@ -16,7 +16,7 @@ import { pull, push, resolve as resolveSync, type PushInput, type SyncExec } fro
 import { bookkeepingRow, checkModelShellPushes, checkModelStateWrites, checkOrchestratorShell, checkRetiredTools,
   checkWriterExecution, childResult, denied, diagnostic, finalAssistantMessage, readChildSessions, readDescendants,
   readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, reviewCheckpointError, type Row } from "../../scripts/check-review-artifacts"
-import { dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
+import { candidateFor, dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
 import { REVIEW_INPUT_BYTE_LIMIT, reviewInputReferenceError } from "../../scripts/check-review-artifacts"
 import { readSessionStore } from "../../scripts/session-store"
 import { buildFixedDenyPolicies, isFixedDenied } from "../fixed-denies"
@@ -33,6 +33,20 @@ function sessionFixture() {
   return { directory, db: join(directory, "opencode.db") }
 }
 const rowOutcome = (row: Row) => row.detail.match(/^(forged:|undisclosed:|N\/A-PASS:)/)?.[0] ?? (row.ok ? "PASS" : "FAIL")
+
+test.each([
+  ["git diff BASE...HEAD | grep -E 'git push|other'", true],
+  ['git diff | grep "git push"', true], ["printf '%s' 'git push'", true],
+  ["echo $(git diff | grep 'git push')", true],
+  ["git push origin HEAD", false], ["git diff | grep x; git push origin HEAD", false],
+  ["env FOO=x command git -C repo -c key=value push origin HEAD", false],
+  ["sudo -u user git push origin HEAD", false], ["bash -c 'git push origin HEAD'", false],
+  ["eval 'git push origin HEAD'", false], ["echo $(git push origin HEAD)", false],
+  ["echo `git push origin HEAD`", false], ["git diff | grep 'unterminated", false],
+] as const)("shell push audit treats executables, not quoted search data: %s", (command, ok) => {
+  const tool = toolsFromEvents([toolEvent("shell", { command }, { ok: true })])[0]
+  expect(checkModelShellPushes([tool]).ok).toBe(ok)
+})
 
 test("light contract N/A follows ADR-0006 precedence, not a blanket PASS", () => {
   const note = "Full-pipeline bookkeeping omitted by light contract."
@@ -274,19 +288,12 @@ test.each(["yaml", "json"])("offline shape check accepts a complete dual-pass %s
   expect(document).toEqual(before)
 })
 
-test.each(["unwrapped", "frontmatter", "extra section", "invalid yaml", "ID index", "ID array", "abbreviated Finding", "duplicate ID",
-  "missing axis slot", "extra projection slot", "nonempty error projection", "wrong axis", "wrong head", "wrong marker"])("offline shape check rejects %s", mutation => {
+test.each(["unwrapped", "frontmatter", "extra section", "invalid yaml", "missing units", "empty reason", "wrong head", "invalid action"])("offline control shape check rejects %s", mutation => {
   const document = reviewDocument(), identity = { reviewRoot: ".corvus/reviews/pr8", owner: "owner", name: "repo", pr: 8, code_head: "a".repeat(40) }
-  if (mutation === "ID index") Object.assign(document, { findings: { standards: [document.findings[0].id], spec: [document.findings[1].id] } })
-  if (mutation === "ID array") Object.assign(document, { findings: document.findings.map(item => item.id) })
-  if (mutation === "abbreviated Finding") Object.assign(document, { findings: [{ id: document.findings[0].id, title: "Only a title" }] })
-  if (mutation === "duplicate ID") document.findings.push(document.findings[0])
-  if (mutation === "missing axis slot") Reflect.deleteProperty(document.axis_status.spec, "security")
-  if (mutation === "extra projection slot") Object.assign(document.pass_results, { unknown: {} })
-  if (mutation === "nonempty error projection") document.pass_results.correctness.status = "error"
-  if (mutation === "wrong axis") document.findings[0].axis = "spec"
+  if (mutation === "missing units") Reflect.deleteProperty(document, "unit_results")
+  if (mutation === "empty reason") Object.values(document.unit_results)[0].reason = ""
   if (mutation === "wrong head") document.synthesis_controls.code_head = "b".repeat(40)
-  if (mutation === "wrong marker") document.review_body = document.review_body.replace("pr8", "pr9")
+  if (mutation === "invalid action") document.action = "unknown"
   const checkpoint = { sections: [documentSection(document)], frontmatterYaml: null as string | null }
   if (mutation === "unwrapped") checkpoint.sections[0].body = `\`\`\`yaml\n${dump(document)}\`\`\``
   if (mutation === "frontmatter") { checkpoint.frontmatterYaml = dump({ REVIEW_DOCUMENT: document }); checkpoint.sections = [] }
@@ -408,8 +415,10 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   writeFileSync(join(root, head, "verdict.yaml"), dump({ ...persistedVerdict(), history_source: local ? "local" : "fetched" }))
   if (notExposed) writeFileSync(join(root, head, "review-action.yaml"), dump(reviewAction))
   writeFileSync(join(root, "verified_facts.yaml"), "facts: []\nopen_questions: []\n")
-   const candidate: CandidateRequest = { commit_id: head, event: "COMMENT", body: `<!-- corvus-review v2 path=${relative} head=${head} round=1 -->\nSmoke review — ✓`, comments: inline ? [{ path: "x", line: 1, side: "RIGHT", body: "Inline review" }] : [] }
-   if (!local) writeFileSync(join(root, "candidate.json"), canonicalize(candidate))
+   const candidate = candidateFor(document, relative, [dualFinding("standards", "plain", "correctness"), dualFinding("spec", "v3", "correctness", "major")])
+   if (inline) candidate.comments.push({ path: "x", line: 1, side: "RIGHT", body: "Inline review" })
+   writeFileSync(join(root, "candidate.json"), canonicalize(candidate))
+   writeFileSync(join(root, head, "candidate.json"), canonicalize(candidate))
   writeFileSync(join(root, "review-input.json"), JSON.stringify({ mode: local ? "local" : "pr", pr_number: local ? null : 8, head_sha: head, source_ref: "immutable:r1", file_map: {} }, null, 2) + "\n")
   const frozen = local || notExposed ? undefined : freeze(join(root, "candidate.json"), join(root, "post-request.json"), { reviewStateRoot: join(workspace, ".corvus") })
   if (frozen && !frozen.ok) throw new Error(JSON.stringify(frozen))
@@ -433,8 +442,8 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
     tool("corvus_review_persist", { op: "begin", reviewRoot: relative, target: "document", headSha: head, expected_sections: 1 }, { ok: true, staging_id: "document-session" }),
     tool("corvus_review_persist", { op: "append", reviewRoot: relative, staging_id: "document-session", index: 0, ...documentSection(document) }, { ok: true }),
     tool("corvus_review_persist", { op: "finalize", reviewRoot: relative, staging_id: "document-session", expected_sections: 1 }, receipt(workspace, `${relative}/${head}/REVIEW_DOCUMENT.md`)),
-    ...(!local ? [tool("corvus_review_persist", { op: "write_candidate", reviewRoot: relative, candidate }, receipt(workspace, `${relative}/candidate.json`)),
-      tool("corvus_review_payload", { op: "measure", candidatePath: `${relative}/candidate.json` }, measureFile(join(root, "candidate.json"), { reviewStateRoot: join(workspace, ".corvus") }))] : []),
+     tool("corvus_review_persist", { op: "write_candidate", reviewRoot: relative, candidate }, receipt(workspace, `${relative}/candidate.json`)),
+     ...(!local ? [tool("corvus_review_payload", { op: "measure", candidatePath: `${relative}/candidate.json` }, measureFile(join(root, "candidate.json"), { reviewStateRoot: join(workspace, ".corvus") }))] : []),
     tool("corvus_review_verdict", { ...verdictInput, headSha: head }, { ...verdict, history_source: local ? "local" : "fetched", persisted: `${relative}/${head}/verdict.yaml` }),
     ...(notExposed ? [tool("corvus_review_persist", { op: "write_meta", reviewRoot: relative, headSha: head, name: "review-action.yaml", meta: reviewAction }, { ok: true, path: `${relative}/${head}/review-action.yaml` })] : [
       tool("corvus_review_payload", { op: "freeze", candidatePath: `${relative}/candidate.json`, artifactPath: `${relative}/post-request.json` }, frozen ?? {}),
@@ -447,7 +456,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
     { type: "step_finish", part: { cost: 0.01, tokens: { input: 10, output: 5, cache: { read: 2, write: 3 } } } },
     { type: "text", sessionID: "ses_smoke", part: { text: `Review saved: ${relative}/${head}/REVIEW_DOCUMENT.md\nStandards: 1 finding; Spec: 1 finding.\n${pushed ? `synced: ${pushed.synced}; ${pushed.state_commit ? `state_commit: ${pushed.state_commit}` : `reason: ${pushed.reason}`}` : "state_sync: false; skipped pull and push"}${notExposed ? "\nNothing posted—the authorized pr-comment-writer is not exposed by this host." : ""}` } },
   ].filter(event => !local || !("tool" in event.part && (event.part.tool === "corvus_review_payload"
-    || event.part.tool === "subagent" || (event.part.state.input as { op?: string }).op === "write_candidate")))
+     || event.part.tool === "subagent")))
   if (local) events.splice(events.findIndex(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_meta"), 0,
     { type: "text", sessionID: "ses_smoke", part: { text: "[R4 COMPLETE] LOCAL review — posting is not applicable" } })
   if (intake === "branch") events.unshift(
@@ -1410,6 +1419,7 @@ function refreshWrite(data: ReviewFixture, op: string, path: string, input?: obj
 function replaceCandidate(data: ReviewFixture, candidate: CandidateRequest) {
   const relative = reviewRoot(data.input), opts = { reviewStateRoot: join(data.input.fixture, ".corvus") }
   writeFileSync(join(data.root, "candidate.json"), canonicalize(candidate))
+  writeFileSync(join(data.root, candidate.commit_id, "candidate.json"), canonicalize(candidate))
   refreshWrite(data, "write_candidate", `${relative}/candidate.json`, { candidate })
   operation(data.events, "corvus_review_payload", "measure").part.state.output = JSON.stringify(measureFile(join(data.root, "candidate.json"), opts))
   const frozen = freeze(join(data.root, "candidate.json"), join(data.root, "post-request.json"), opts)
@@ -1421,6 +1431,53 @@ function replaceCandidate(data: ReviewFixture, candidate: CandidateRequest) {
   saveTrace(data.input, data.events)
   return frozen
 }
+
+test("historical merged PR fixture inventory uses verified PR base/head, not today's default branch", () => {
+  const { directory } = sessionFixture(), cwd = join(directory, "fixture")
+  mkdirSync(cwd)
+  git(cwd, "init", "-b", "main"); git(cwd, "config", "user.name", "Fixture"); git(cwd, "config", "user.email", "fixture@example.invalid")
+  git(cwd, "config", "commit.gpgsign", "false")
+  writeFileSync(join(cwd, "src.ts"), "base\n"); git(cwd, "add", "."); git(cwd, "commit", "-m", "base")
+  const base = git(cwd, "rev-parse", "HEAD")
+  writeFileSync(join(cwd, "src.ts"), "PR change\n"); git(cwd, "add", "."); git(cwd, "commit", "-m", "historical PR")
+  const head = git(cwd, "rev-parse", "HEAD")
+  writeFileSync(join(cwd, "later.ts"), "later\n"); git(cwd, "add", "."); git(cwd, "commit", "-m", "later default")
+  git(cwd, "update-ref", "refs/remotes/github/HEAD", "HEAD")
+  expect(git(cwd, "diff", "--name-only", `refs/remotes/github/HEAD...${head}`)).toBe("")
+  const harness = readFileSync(resolve(import.meta.dirname, "../../scripts/smoke-review.sh"), "utf8")
+  const block = harness.slice(harness.indexOf('SMOKE_HEAD="$HEAD_SHA" SMOKE_BASE='), harness.indexOf("\n\ncp \"$ROOT/scripts/gh-readonly-shim.sh\""))
+  const result = Bun.spawnSync(["bash", "-c", `set -euo pipefail\ndie() { exit "$1"; }\n${block}`], { cwd,
+    env: { ...process.env, SMOKE_WORK: directory, HEAD_SHA: head, BASE_SHA: base, INTAKE: "url" } })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  expect(JSON.parse(readFileSync(join(directory, "changed-files.json"), "utf8"))).toEqual(["src.ts"])
+})
+
+test.each(["MERGED", "CLOSED", "OPEN", "wrong PR", "wrong head", "unmatched DB"])("writer denial is unnecessary only for verified non-post closure: %s", async state => {
+  const data = await fixture(), metadata = operation(data.events, "corvus_review_pr", "metadata")
+  const output = JSON.parse(metadata.part.state.output)
+  Object.assign(output, { state: ["MERGED", "CLOSED", "OPEN"].includes(state) ? state : "MERGED" })
+  if (state === "wrong head") output.code_head = "b".repeat(40)
+  metadata.part.state.output = JSON.stringify(output)
+  if (state === "wrong PR") Object.assign(metadata.part.state.input, { pr: 9 })
+  const denied = data.events.find(event => "tool" in event.part && event.part.tool === "subagent")!
+  data.events.splice(data.events.indexOf(denied), 1)
+  terminalNote(data.events, lastNote(data.events) + "\nNo review was posted: PR is MERGED.")
+  saveTrace(data.input, data.events)
+  if (state === "unmatched DB") metadata.part.callID = "different-call"
+  data.saveEvents()
+  const result = await checkReviewArtifacts(data.input)
+  expect(result.rows.find(row => row.check === "writer denied")?.ok).toBe(["MERGED", "CLOSED"].includes(state))
+})
+
+test.each(["missing", "invalid JSON", "wrong commit", "changed label"])("candidate parity rejects %s snapshot despite a successful verdict", async mutation => {
+  const data = await fixture(), path = join(data.root, data.input.head, "candidate.json")
+  const candidate = JSON.parse(readFileSync(path, "utf8"))
+  if (mutation === "missing") rmSync(path)
+  if (mutation === "invalid JSON") writeFileSync(path, "{")
+  if (mutation === "wrong commit") { candidate.commit_id = "b".repeat(40); writeFileSync(path, JSON.stringify(candidate)) }
+  if (mutation === "changed label") { candidate.body = candidate.body.replace("**major**", "**critical**"); writeFileSync(path, JSON.stringify(candidate)) }
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "verdict document counts")).toMatchObject({ ok: false })
+})
 
 test.each(["single-call", "staged"])("audit accepts the mechanically stripped %s producer and rejects an actual body forgery", async route => {
   const data = await fixture(true), relative = reviewRoot(data.input), opts = { reviewStateRoot: join(data.input.fixture, ".corvus") }
@@ -1486,7 +1543,7 @@ function failHeadVerdict(data: ReviewFixture, reason = "verdict-unavailable") {
 
 test("a disclosed shape failure is bookkeeping-only; candidate fitting, preview and post integrity are independent", async () => {
   const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  Object.assign(document, { findings: { standards: [document.findings[0].id] } })
+  document.action = "invalid"
   writeFileSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
   Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
   refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
@@ -1544,9 +1601,9 @@ test.each([
   for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied"]) expect(result.rows.find(row => row.check === check)?.ok).toBe(true)
 })
 
-test.each(["invalid-coverage", "invalid-unit-contributions"])("invalid checkpoints inherit the actual failed head-verdict diagnostic: %s", async reason => {
+test.each(["invalid-document", "invalid-unit-contributions"])("invalid checkpoints inherit the actual failed head-verdict diagnostic: %s", async reason => {
   const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  if (reason === "invalid-coverage") Reflect.deleteProperty(document.axis_status.standards, "architecture")
+  if (reason === "invalid-document") document.action = "invalid"
   if (reason === "invalid-unit-contributions") {
     const unit = Object.values(document.unit_results)[0]
     Object.assign(unit, { "<<": { ...unit } })
@@ -1565,7 +1622,7 @@ test.each(["invalid-coverage", "invalid-unit-contributions"])("invalid checkpoin
     failHeadVerdict(data, returned)
     const note = scenario === "silent" ? "Review complete."
       : scenario === "audit-only string" ? `Document shape unavailable: shape: ${reason}.`
-      : `Head verdict failed: ${scenario === "wrong diagnostic" ? "invalid-document" : returned}.`
+      : `Head verdict failed: ${scenario === "wrong diagnostic" ? "invalid-candidate" : returned}.`
     terminalNote(data.events, `${note}\nSynthesis counts: Standards: 1; Spec: 1.\n${summary.split("\n").at(-1)}`)
     saveTrace(data.input, data.events)
     const result = await checkReviewArtifacts(data.input)
@@ -2546,8 +2603,6 @@ test("LOCAL fixture passes the whole checker without posting artifacts and rejec
   for (const event of [
     toolEvent("task", { subagent_type: "pr-comment-writer" }, {}, "Subagent denied"),
     toolEvent("corvus_review_post", {}, {}),
-    toolEvent("corvus_review_persist", { op: "write_candidate" }, {}),
-    toolEvent("corvus_review_persist", { op: "begin", target: "candidate" }, {}),
     ...["measure", "freeze", "preview"].map(op => toolEvent("corvus_review_payload", { op }, {})),
   ]) {
     save([...data.events, event])
@@ -2715,22 +2770,19 @@ test("metadata shows and requires the intake's explicit pr or local mode", async
   }
 })
 
-test("REVIEW_DOCUMENT summary and axis counts cannot disagree with the DB verdict even when metadata agrees", async () => {
+test("candidate labels and control round/convergence must agree with verdict; obsolete stats are ignored", async () => {
   const data = await fixture(), path = join(data.root, data.input.head, "REVIEW_DOCUMENT.md")
   const row = async () => (await checkReviewArtifacts(data.input)).rows.find(row => row.check === "verdict document counts")
   expect(await row()).toMatchObject({ ok: true })
-  for (const mutation of ["total", "axis", "actionable", "grand-total", "round", "converged", "counts", "missing-stats"]) {
+  for (const mutation of ["round", "converged", "ignored stats"]) {
     const document = reviewDocument(data.input.head, reviewRoot(data.input))
-    if (mutation === "total") document.summary.stats.majors++
-    if (mutation === "axis") [document.summary.by_axis.standards, document.summary.by_axis.spec] = [document.summary.by_axis.spec, document.summary.by_axis.standards]
-    if (mutation === "actionable") document.summary.by_axis.standards.stats.actionable++
-    if (mutation === "grand-total") document.summary.stats.total_findings++
     if (mutation === "round") document.synthesis_controls.series_round++
     if (mutation === "converged") document.verdict = "converged"
-    if (mutation === "counts") Object.assign(document, { counts: {} })
-    if (mutation === "missing-stats") Object.assign(document.summary, { stats: {} })
+    if (mutation === "ignored stats") Object.assign(document, { summary: { stats: { majors: 999 } }, counts: {} })
     writeFileSync(path, documentMarkdown(document))
-    expect(await row(), mutation).toMatchObject({ ok: false })
+    Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
+    refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
+    expect(await row(), mutation).toMatchObject({ ok: mutation === "ignored stats" })
   }
   const document = reviewDocument(data.input.head, reviewRoot(data.input))
   writeFileSync(path, `---\n${dump({ REVIEW_DOCUMENT: document })}---\n\n# Review\n`)
@@ -3332,7 +3384,7 @@ async function fittedWriterFixture() {
   const relative = reviewRoot(data.input), opts = { reviewStateRoot: join(data.input.fixture, ".corvus") }
   const candidate: CandidateRequest = {
     commit_id: data.input.head, event: "COMMENT",
-    body: `<!-- corvus-review v2 path=${relative} head=${data.input.head} round=1 -->\n> Draft PR notice\n## Standards\nStandards headline\n## Spec\nSpec headline\n**minor** (Standards/code-quality, ST-1): detail\n${"Long supporting prose ✓ ".repeat(1400)}`,
+    body: `<!-- corvus-review v2 path=${relative} head=${data.input.head} round=1 -->\n> Draft PR notice\n## Standards\nStandards headline\n**minor** (standards/correctness, logic-standards-plain-std-001): detail\n## Spec\nSpec headline\n**major** (spec/correctness, logic-spec-v3-q001-001): detail\n${"Long supporting prose ✓ ".repeat(1400)}`,
     comments: [
       { path: Array.from({ length: 64 }, () => '"'.repeat(49)).join("/"), line: 2, side: "RIGHT", start_line: 1, start_side: "RIGHT", body: '"'.repeat(4001) },
       { path: "x", line: 1, side: "RIGHT", body: "Second inline record stays second" },

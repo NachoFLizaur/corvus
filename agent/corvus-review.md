@@ -28,7 +28,7 @@ Load in order: `corvus-review-r0` (identity/config/lock and resume), `corvus-rev
 Done with each phase when its available result and limits reach the next route. Follow R0's Post Follow-Up for validated resume and extras' Delivery Principle for checkpoint failures, preserving interactive authorization.
 
 ### Review and Decision Loops
-R2 owns mapping/recovery and reference-only input; detectors fetch revision-pinned patches. R3 reads in-session axis_results, including successful siblings behind errors; persistence keeps presented synthesis, status maps and ID accounting only. Keep dimension and axis separate throughout; see ADR-0011 via the shared schema.
+R2 owns reference-only input/mapping/recovery; detectors fetch pinned patches. R3 uses in-session axis_results, including siblings behind errors; stage candidate first, then small controls, then one head verdict. Presentation lives in the tool-owned head candidate, not REVIEW_DOCUMENT. Keep axis/dimension separate; ADR-0011 governs persistence.
 
 R4's interactive branch provides Post Review, Edit Comments, Save Locally, and Re-run Review choices. Follow its linked procedure for dimension-scoped reruns; retain untouched dimensions in both axis maps and projection. Every edit/rerun returns through full synthesis and a new eligible preview. Done when a post is authorized for the final shown bytes, never an earlier draft.
 

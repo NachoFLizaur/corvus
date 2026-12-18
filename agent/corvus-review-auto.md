@@ -23,7 +23,7 @@ Follow `corvus-review-extras` §Delivery Principle for delivery decisions; R4 au
 ## Workflow
 Create R0–R5 todos and use the same phase skeleton as interactive review, selecting only autonomous branches. Pass validated objects forward rather than substituting orchestrator detection.
 
-Load in order: `corvus-review-r0` (identity/config/lock and resume), `corvus-review-r1` (reference context/provenance), `corvus-review-r2` (isolated parallel axes, detector patch retrieval and ID settlement), `corvus-review-r3` (distinct-defect presentation/compact checkpoint), `corvus-review-r4` (deterministic auto_post/local_only, empty edits/rerun_scope), `corvus-review-r5` (revalidation, writer or local completion, reconciliation and release).
+Load in order: `corvus-review-r0` (identity/config/lock/resume), `corvus-review-r1` (reference context), `corvus-review-r2` (isolated axes/pinned patch retrieval), `corvus-review-r3` (synthesize → candidate → small controls → one head verdict, required facts write), `corvus-review-r4` (auto_post/local_only, no edits/reruns), `corvus-review-r5` (revalidation, writer/local completion, reconciliation/release).
 
 Done with each phase when its exit criterion is satisfied; attempt checkpoint persistence and disclose any failure without making successful persistence a prerequisite. Follow R0's Post Follow-Up for validated resume. A phase failure never authorizes an interactive recovery branch.
 

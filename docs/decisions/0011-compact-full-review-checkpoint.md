@@ -22,7 +22,7 @@ scope:
   - AGENTS.md
 ---
 
-# ADR-0011: Full Review Persists a Compact Checkpoint and a Reference-Only Review Input
+# ADR-0011: Full Review Uses Candidate-Derived Findings, Small Controls and Reference-Only Input
 
 Amends the persistence clauses of proposed ADR-0008 and ADR-0010; their independent
 detection topology and distinct-defect presentation rules remain unchanged.
@@ -38,9 +38,16 @@ observations, not a controlled performance benchmark or measured savings claim.
 The retained staging protocol has a 6,000-character serialized-call ceiling
 ([state.md, Persist at R3](../../skill/corvus-review-extras/state.md#persist-at-r3)).
 
-The checkpoint serves resume, counts, coverage and unit-ID accountability, not a
-permanent archive of every detector original. Reference-only input also requires
-revision-pinned retrieval because the live PR head can move during detection.
+The first compact design still required a second presentation write. In the 56-file
+preview at implementation head 0f4b5d7, the reference input saved at 11,440 bytes but
+the two document drafts were 2,085 and 2,803 bytes, omitted required fields and both
+returned invalid-document; no head verdict was retained (task preview-1/REPORT.md
+§§1–3, 8, supplied as implementation evidence). No append was size-rejected or aborted.
+This is the fifth model refusal to retype large content reported by the caller, not
+a demonstrated runtime byte limit. The candidate is the one write models reliably
+complete according to these runs; this is an operational observation, not a guarantee
+that candidate content is complete or a controlled quality/performance comparison.
+Reference-only input still needs pinned retrieval because the live PR can move.
 
 ## Considered Options
 
@@ -50,21 +57,29 @@ revision-pinned retrieval because the live PR head can move during detection.
   same abandonment; smaller calls do not remove the total generation workload.
 - **Tool-side copy from files** — deferred because it needs a separate trusted source
   artifact/ownership design, while detector reports currently arrive in-session.
-- **Compact checkpoint plus reference-only input** — chosen because presented synthesis
-  and ID/status accounting retain useful resume and verdict evidence with less retyping.
+- **Compact full-object checkpoint plus references** — initially chosen, then rejected
+  after the preview because models still omit the second large serialization.
+- **Candidate-derived findings plus a small control document and references** — chosen
+  because tool-side head snapshots reuse the presentation write models already complete.
 
 ## Decision
 
-- Persist only the compact [REVIEW_DOCUMENT schema](../../skill/corvus-review-extras/schemas.md#review_document--r3),
-  because durable presentation, coverage statuses and ID dispositions are the consumers'
-  required state. Keep full presented Finding objects, including suppressed entries;
-  never drop presented fields. Top-level unit_results and merge_log replace raw originals,
-  source_findings/axis_results/totals and condensed-ledger fields. Raw axis findings,
-  reports and coverage receipts remain in-session for R3, because synthesis still needs them.
-- Check each row ID against presented findings, merge aliases, filtered/deduped IDs or
-  edit removals, and each presented pass finding against exactly one completed owner
-  (or an explicit edit source), because missing-ID accountability survives without raw
-  object equality. Keep plan reconciliation and status reductions for coverage.
+- Whenever write_candidate or staged candidate finalize produces a full-review candidate,
+  the tool writes a byte-identical `<review_root>/<commit_id>/candidate.json` copy,
+  because later rounds must read the right head rather than mutable root-level evidence.
+  Re-staging overwrites that head copy. Light, freeze, preview and post stay unchanged.
+- Persist only the small [REVIEW_DOCUMENT controls](../../skill/corvus-review-extras/schemas.md#review_document--r3),
+  because another findings serialization repeats the demonstrated failure. It contains
+  synthesis_controls, review_context delta/coverage_gaps, unit_results status/reason,
+  coverage_warning, action and verdict; other keys are ignored. Findings, summaries,
+  aggregate statuses, merge/filter logs, edit history, inlines and rendered text stay
+  in-session, with visible text/anchors durably captured in the candidate.
+- Derive findings from `**<label>** (<axis>/<dimension>, <id>)` lines in head-candidate
+  body/comments, because those are the round's actual presented identities. Reject
+  missing/invalid candidates, duplicate IDs and identities without a completed planned
+  unit. Every planned tuple still needs a row; unplanned rows reject. Counts,
+  reviewability and full are tool-derived. Merged-away and filtered findings are no
+  longer unit-checked because they are deliberately outside the presented record.
 - Persist only small reference facts in review-input.json, because hunk text is
   independently retrievable. The checker rejects patch/hunk_lines/*hunks* keys and
   inputs over 64 KB. Gatherers return IDs/path/base/head ranges, side and has_patch;
@@ -75,30 +90,37 @@ revision-pinned retrieval because the live PR head can move during detection.
   Selected files retrieval tries local fallback for missing patches; read-only git
   diff base/code_head is the next available route, otherwise disclose the gap.
   LOCAL uses read-only git against merge_base. Plain isolation is unchanged.
-- Stage compact documents normally, because size alone is not a failed operation.
-  A large-PR estimate is about 100–130K characters: roughly 30K unit rows (66 × ~450),
-  36K findings (30 × ~1.2K), 15–20K rendered body, 2K anchors, 10–15K ID logs and
-  6K controls/statuses, with variation from tuple expansion and serialization.
-  That is roughly 20 ordered appends, not a cap or measured latency guarantee.
-- Resume restores presented synthesis only, because dropped originals are deliberately
-  unavailable. Compatibility compares base, config and code_head after identity/schema
-  validation; it cannot re-filter or revive dropped originals. Earlier 0.11 checkpoints
-  do not validate, so the first round after upgrade falls back to a fresh full review.
+- R3 stages candidate first, then small controls, then computes one head verdict,
+  because the verdict needs both durable inputs. Controls are about 2–6 KB, usually
+  one append: a sizing target for small controls/tuple rows, not a hard cap or measured
+  result for every PR. Normal bounded staging handles larger inventories. The candidate
+  is the round's presented record. R3 owns one repair, re-staging candidate and/or
+  controls; only changed bytes in either permit recomputation after an existing result.
+- LOCAL also stages a candidate with commit_id code_head, because local rounds need the
+  same evidence; it never freezes, previews-for-post or posts. Resume restores presentation
+  from the head candidate plus controls, because originals and edit history are no
+  longer durable. Compatibility compares base/config/code_head after identity/schema
+  validation. Earlier 0.11 evidence still requires a fresh full review after upgrade.
 
 ## Consequences
 
-**Good**: less model retyping, useful durable synthesis and ID-based accountability;
-existing staged writes, digest receipts and freeze → preview → authorization are reused.
+**Good**: one presentation write rather than duplicated findings; durable head-specific
+round evidence, small controls and completed-unit provenance. Existing candidate staging,
+digest receipts and freeze → preview → authorization are reused.
 
-**Bad**: no proof that rows include every detector-returned original, no field-level
-comparison to dropped originals, no raw-label totals, and no revival after resume.
-The first upgraded round loses delta/convergence admission from invalid old checkpoints.
+**Bad**: omitted, filtered or merged-away findings no longer have mechanical unit-ID
+accounting. Candidate-derived counts cannot prove no detector findings were lost, nor
+restore structured Finding objects, edit history, merge aliases or filtered originals.
+Malformed/omitted identity lines cannot establish those findings. The first upgraded
+round loses delta/convergence admission from invalid old evidence. These losses are
+accepted because preserving a useful round beats another abandoned second serialization.
 
 **Neutral**: best-effort bookkeeping, action/coverage policy, protected detectors,
 plain/v3 independence, presentation merging and light review remain unchanged.
 
 ## Verification
 
-Focused prompt/documentation pins cover reference-only input, expected_head retrieval,
-compact fields, ID ownership, normal size/staging and upgrade fallback. Runtime tests
-cover shape/accounting, selected patch fallback and head movement. Budget caps stay fixed.
+Focused pins cover reference-only input, pinned retrieval, small controls, head snapshots,
+candidate-first order, candidate-derived IDs, pair-byte reuse, LOCAL and resume limits.
+Runtime tests cover snapshot parity, candidate diagnostics, provenance/counts and plan
+reconciliation. No new paid-run success is claimed. Budget caps stay fixed.

@@ -640,7 +640,12 @@ function execute(op: Operation, input: unknown, opts: PersistOptions, metaNames:
     }
     if (Buffer.from(text, "utf8").toString("utf8") !== text) fail("encoding-error")
     const warnings = op === "write_document" ? reviewCheckpointShapeWarnings(parseDocument(text), { reviewRoot: args.reviewRoot, code_head: args.headSha as string }) : []
+    const snapshotPath = op === "write_candidate" ? candidateSnapshotPath(args.reviewRoot, text, opts) : undefined
     const result = persist(targetPath(args.reviewRoot, file, opts, true), text, fs)
+    if (result.ok && snapshotPath) {
+      const saved = persist(snapshotPath, text, fs)
+      if (!saved.ok) return saved
+    }
     return result.ok && warnings.length ? { ...result, warnings } : result
   } catch (error) {
     return error instanceof PersistFailure ? error.result : { ok: false, reason: "invalid-arguments" }
@@ -712,6 +717,17 @@ function assembleCandidate(candidate: unknown, reviewRoot: string, opts: Persist
   if ("reason" in measured) fail(measured.reason, measured.reason === "invalid-field" ? { field: measured.field } : {})
   rejectLightApproval((candidate as CandidateRequest).event, reviewRoot, opts)
   return measured.canonical
+}
+
+/** Validated pre-fit canonical bytes provide the commit/path oracle before either
+ * candidate target is written. Full PR and LOCAL roots snapshot by commit; routed
+ * light classes skip it entirely. The shared contained writer verifies both files;
+ * a failed snapshot withholds success (the two renames are not atomic together).
+ * Reproduction replaces the head snapshot; freeze/post never touch this copy. */
+function candidateSnapshotPath(reviewRoot: string, text: string, opts: PersistOptions): string | undefined {
+  if (lightReviewRoot(reviewRoot, opts)) return undefined
+  const candidate = JSON.parse(text) as CandidateRequest
+  return targetPath(reviewRoot, `${candidate.commit_id}/candidate.json`, opts, true)
 }
 
 /** Host-root coordinates and the validated event are read before candidate or
@@ -1127,12 +1143,20 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
     if (Buffer.from(text, "utf8").toString("utf8") !== text) fail("encoding-error")
     const warnings = document ? reviewCheckpointShapeWarnings(parseDocument(text), { reviewRoot: args.reviewRoot, code_head: manifest.headSha! }) : []
     const path = targetPath(args.reviewRoot, candidate ? "candidate.json" : document ? `${manifest.headSha}/REVIEW_DOCUMENT.md` : "review-input.json", opts, true)
+    const snapshotPath = candidate ? candidateSnapshotPath(args.reviewRoot, text, opts) : undefined
     const completed = resolve(dirname(directory), `.completed-${randomUUID()}`)
     fs.renameSync(directory, completed)
     const result = installVerified(path, text, fs, completed)
     if (!result.ok) {
       try { fs.renameSync(completed, directory) } catch { fail("cleanup-error") }
       return result
+    }
+    if (snapshotPath) {
+      const saved = persist(snapshotPath, text, fs)
+      if (!saved.ok) {
+        try { fs.renameSync(completed, directory) } catch { fail("cleanup-error") }
+        return saved
+      }
     }
     let cleanup_pending = false
     try { fs.rmSync(completed, { recursive: true, force: true }) } catch { cleanup_pending = true }

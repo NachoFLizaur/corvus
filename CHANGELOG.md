@@ -9,17 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Full review persists only a compact checkpoint: full presented findings (including suppressed ones), anchors, status maps, top-level unit results, merge aliases, ID/reason logs and edit history. Raw detector findings, totals, coverage ledgers and reports remain in-session for R3, not on disk. Resume restores presented synthesis but cannot revive dropped originals. ADR-0011 (Proposed) records this accepted trade-off.
+- Full review uses a small control document (about 2–6 KB, usually one append) and the candidate as the round's presented record. Full-review candidate production also writes a byte-identical `<review_root>/<commit_id>/candidate.json` snapshot, overwritten on re-staging. Controls contain synthesis controls, delta/coverage gaps, unit status/reason rows, coverage_warning, action and verdict; other keys are ignored. Findings, summary, aggregate statuses, merge/filter logs and edit history stay in-session. ADR-0011 (Proposed) records the accepted trade-off.
 - `review-input.json` is reference-only and limited to 64 KB: small PR/head/base facts, verbatim description, requirement quotes, file metadata and origin/anchor ranges, not patches, hunk bodies or bulky R1 context. Gatherers return hunk references; detectors fetch patches themselves with `files`/`paths` and `expected_head`, stop on `head-moved`, and disclose unavailable API/local evidence. Plain-pass isolation is unchanged.
 
 ### Fixed
 
-- Large PRs no longer require the orchestrator to retype megabytes of input and raw findings, a workload that caused models to abandon persistence and lose review rounds. About 100–130K characters, roughly 20 ordered appends, is normal for the compact checkpoint and is never a reason to abort staging. Presented fields are never dropped to fit.
-- Verdict validation accounts for unit finding IDs through presented findings, merge aliases, filtered/deduped logs or edit removals, while retaining unique completed-row ownership and status reductions. It no longer claims raw-field equality or raw-count validation. Selected patch retrieval is pinned to the reviewed code head and can use local fallback for omitted GitHub patches.
+- R3 stages candidate first, then controls, then computes one head verdict. This removes the second large presentation write that models repeatedly omitted even after reference-only input succeeded; no new live-run success is claimed. The unchanged-bytes rule covers candidate and controls together; changed interactive candidates enable one R3 recompute. LOCAL also stages a candidate for round evidence but never freezes, previews-for-post or posts.
+- The verdict derives findings/counts from candidate identity lines and checks completed planned-unit provenance and duplicate IDs. Missing/invalid candidates yield missing-candidate/invalid-candidate; missing/unplanned unit rows still fail. Merged-away or filtered findings are no longer unit-checked, and omitted originals cannot be recovered. Resume restores candidate presentation plus controls, not edit history or filtered originals. Required R3 write_facts now explicitly covers schema-empty writes after read_facts not-found; unsafe, failed or omitted writes require disclosure.
 
 ### Upgrade Note
 
-- Earlier 0.11 checkpoints do not validate against the compact-only format. The first round after upgrade is a fresh full review, not a delta or restored 0.11 synthesis; prior checkpoint gaps also prevent convergence until sufficient valid round evidence exists.
+- Earlier 0.11 checkpoints lack candidate-backed round evidence. The first round after upgrade is a fresh full review, not a delta or restored 0.11 synthesis; missing valid prior evidence also prevents convergence until sufficient candidate/control rounds exist.
 
 ## 0.11.2 — 2026-12-18
 

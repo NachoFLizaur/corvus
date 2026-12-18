@@ -105,41 +105,19 @@ REVIEW_FINDINGS:
 The projection and in-session totals follow [R2 settlement](../corvus-review-r2/SKILL.md#assemble-and-hand-off); [the entry](SKILL.md#reviewability) owns aggregate coverage.
 
 ## REVIEW_DOCUMENT — R3
+The small control document is about 2–6 KB, usually one append; the head candidate is the round's presented record. Candidate staging precedes this document and the head verdict. Other keys are ignored, not additional persistence obligations.
 ```yaml
 REVIEW_DOCUMENT:
-  synthesis_controls: <R0 identity including code_head and observed head_sha, config and provenance snapshot; compare as data on resume>
+  synthesis_controls: <R0 identity including code_head and observed head_sha, base/config/provenance snapshot>
   review_context: {delta: <availability/prior head/ranges>, coverage_gaps: [<string>]}
-  pass_results: <StatusMap; four dimensions, no findings>
-  axis_status: {standards: <StatusMap>, spec: <StatusMap>}
-  unit_results: <canonical tuple keys -> {status, reason, summary, report_id, attempt, supersedes?, finding_ids}>
-  merge_log: [<{kind: same_axis|cross_axis, axes, finding_ids, retained_id, disposition, reason}>]
-  reviewability: "complete | partial | skipped | failed"
+  unit_results: <canonical tuple keys -> {status: completed|error|skipped, reason: non-empty string}>
+  coverage_warning: <string or null>
+  action: "APPROVE | REQUEST_CHANGES | COMMENT_ONLY"
   verdict: "converged | not_converged"
-  coverage_warning: <derived string or null>
-  state_notices: [<informational notices: draft_pr when is_draft true; self_review when self_review true; identity_unknown when login/self_review unknown>]
-  summary:
-    title: "<non-empty neutral assessment>"
-    body: "<rendered summary with separate axis groups>"
-    stats: <sum of primary-axis stats, counting distinct presented defects once>
-    by_axis:
-      standards: {stats: <Stats>, shared: <count presented under Spec>, key_concern: "<axis-local concern or none>", assessment: "<text>"}
-      spec: {stats: <Stats>, shared: <count presented under Standards>, key_concern: "<axis-local concern, none, or no spec available>", assessment: "<text>"}
-  action: "APPROVE | REQUEST_CHANGES | COMMENT_ONLY" # default_action/trusted override under shared delivery/coverage precedence; state notices do not select the event
-  action_reasoning: "<non-empty controlling layer: delivery, coverage caps, trusted override or configured action>"
-  findings: [<full presented Finding, including suppressed; Standards then Spec>]
-  inline_comments: [<InlineComment>]
-  review_body: "<full rendered Markdown, marker first>"
-  overflow: <boolean; compatibility field, false for new synthesis; freeze fits mechanically>
-  overflow_log: [<{finding_id, axis, reason}>] # compatibility field; [] for new synthesis, IDs/reasons only
-  dedup_log: [<DedupEntry>]
-  filtered_log: [<FilterEntry>]
-  edit_history: [<EditEntry>]
 ```
-Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable, suppressed. Counts exclude suppressed findings; [R3 sharing](../corvus-review-r3/SKILL.md#share-across-axes) counts once under the primary axis, with `shared` outside stats rendered as `(+k shared)`. [Unit Contributions](dual-pass.md#unit-contributions) owns ID accounting. Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action/posting.
-
-InlineComment is anchors only: `{finding_id, axis, dimension, path, line, start_line?, side: RIGHT}`. `line` ends the span; start_line exists only for multi-line. Derive its labelled body/suggestion from the full Finding when constructing POST_REQUEST; apply the projection below.
-
-FilterEntry is `{finding_id, axis, dimension, reason}`; reasons include false_positive, below_threshold, suppressed, minor_budget, nit_budget, previously_reported, review_fix_polish and outside_delta. DedupEntry is `{finding_id, axis, dimension, into?, reason}`; log confidence overrides with IDs and a cited reason. EditEntry is `{operation, finding_id, axis, dimension, before?, after?}` with full applicable Finding values. Filtered/deduped originals persist as IDs/reasons only. [Document Shape](dual-pass.md#document-shape) excludes source_findings, raw axis_results/totals and condensed-ledger fields.
+The verdict reads `<review_root>/<code_head>/candidate.json`, a byte-identical tool-owned snapshot written whenever a full-review candidate is produced. Missing snapshot yields missing-candidate; unparseable/mismatched snapshot yields invalid-candidate. It parses `**<label>** (<axis>/<dimension>, <id>)` in body/comments; every ID belongs to a completed planned unit, repeated IDs yield duplicate-finding. [Unit Contributions](dual-pass.md#unit-contributions) owns plan reconciliation; counts, reviewability and full are tool-derived, not copied model totals.
+Findings, summary, pass_results, axis_status, merge_log, logs, edit_history, inline comments and review_body stay in-session; only presented text/anchors enter the candidate. Merged-away/filtered findings are not unit-checked. Resume restores candidate presentation plus controls, not edit history or filtered originals. State notices remain rendered informational blockquotes: draft_pr for drafts, self_review for own PRs, identity_unknown for unavailable login/self-review evidence; state notices do not select the event.
+In-session Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable and suppressed. [Sharing](../corvus-review-r3/SKILL.md#share-across-axes) counts once under the primary axis; informational shared counts render as `(+k shared)` outside stats. Inline records retain identity/path/line/start_line?/RIGHT and derive labelled bodies from Findings; line ends the span. Filter/dedup logs keep IDs/reasons; EditEntry is `{operation, finding_id, axis, dimension, before?, after?}` with applicable full Finding values, in-session only. Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of posting.
 
 ## REVIEW_ACTION — R4
 ```yaml
@@ -153,7 +131,7 @@ REVIEW_ACTION:
 
 ## POST_REQUEST and POST_RESULT — R5/Writer
 
-POST_REQUEST is the API-ready JSON shape, not a dispatch envelope: `corvus_review_persist` produces candidate.json at R3 and each presentation revision via `write_candidate` or staged target `candidate` under [Persist at R3](state.md#persist-at-r3). R4 freezes post-request.json before the `preview` op and authorization under [Freeze at R4](state.md#freeze-at-r4). Closed fields and key order:
+POST_REQUEST is the API-ready JSON shape, not a dispatch envelope: `corvus_review_persist` produces candidate.json at R3 and each presentation revision via `write_candidate` or staged target `candidate` under [Persist at R3](state.md#persist-at-r3). For full PR and LOCAL, the tool also writes byte-identical `<review_root>/<commit_id>/candidate.json`, overwriting it on re-staging; light is unaffected. R4 freezes post-request.json before preview/authorization; LOCAL never freezes, previews-for-post or posts. Closed fields and key order:
 
 ```yaml
 POST_REQUEST:
@@ -169,7 +147,7 @@ Multi-line comments include paired `start_line` and `start_side` before body; om
 The tool serializes in the listed key order as UTF-8 JSON, two-space indentation, LF line endings, no BOM, and one final LF (equivalent to `JSON.stringify(payload, null, 2) + "\n"`). Both single-call and staged production apply that same body projection; mapping validation and presentation recovery compare against the transformed synthesis, preserving all other decoded values and array order (Standards then Spec). Escape strings as JSON data, never shell text. Map APPROVE→APPROVE, REQUEST_CHANGES→REQUEST_CHANGES, COMMENT_ONLY→COMMENT; commit_id is PR_CONTEXT.code_head, body projects review_body, comments project inline_comments with only the API keys above. Freeze may fit presentation, preserving commit_id/event; authorization binds its previewed artifact, not the candidate.
 
 <!-- Size invariant: decoded bodies and canonical serialization are checked at R3 measurement, then fitted/measured by freeze before artifact writes and preview/authorization. Schema-valid size violations proceed to fitting, never a delivery veto. No config, approval, resume or empty comments disables tool limits; the Delivery Principle governs other failures. -->
-Posting-size limits are owned by `corvus_review_payload` (`LIMITS`), reported with measurements/violations in code points and UTF-8 bytes. Local source findings retain full text outside the posting budget; overflow/overflow_log are compatibility fields. Under [Freeze at R4](state.md#freeze-at-r4), fitting happens in freeze before preview; the writer never trims. `fitted`/`omitted` and `size_fit` bind to the artifact digest.
+Posting-size limits are owned by `corvus_review_payload` (`LIMITS`), reported with measurements/violations in code points and UTF-8 bytes. Full candidate text remains the pre-fit round evidence; source findings stay in-session. Under [Freeze at R4](state.md#freeze-at-r4), fitting precedes preview; the writer never trims. `fitted`/`omitted` and `size_fit` bind to the artifact digest.
 
 R5 sends only the closed POST_ARTIFACT descriptor below. The writer carries these field sets inline because it has no skill access:
 | Object | Fields / mapping |

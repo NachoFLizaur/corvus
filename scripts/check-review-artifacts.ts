@@ -14,6 +14,7 @@ import { readSessionStore, type StoredSession } from "./session-store"
 import { isLightClassPath, LIGHT_REVIEW_DIRECTORY } from "../src/review-storage-class"
 import { buildFixedDenyPolicies, isFixedDenied } from "../src/fixed-denies"
 import { reviewDocumentError, type VerdictInput } from "../src/review-verdict"
+import { reviewDocumentEvidence } from "../src/review-document-shape"
 import { fullReviewPresentation } from "../src/review-presentation"
 
 type RecordValue = Record<string, unknown>
@@ -1016,21 +1017,20 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
     detail: "fixed verdict.yaml matches DB result, ignoring only persisted/computed_at" })
   rows.push(aggregateRow("verdict persisted", [value ? persistedRow : headRow, metaRow], persistedRow.detail))
   if (!documentError) {
-    const summary = record(document.summary)
-    const statLabels = { blockers: "blocker", criticals: "critical", majors: "major", minors: "minor", nits_shown: "nitpick", praises: "praise", thoughts: "thought", notes: "note" }
-    const statsAgree = (stats: RecordValue, group: RecordValue) => Object.entries(statLabels).every(([stat, label]) => stats[stat] === group[label])
-      && stats.total_findings === labels.reduce((sum, label) => sum + Number(group[label]), 0)
-      && stats.actionable === ["blocker", "critical", "major", "minor"].reduce((sum, label) => sum + Number(group[label]), 0)
+    let candidateCounts: unknown
+    try {
+      const identity = input.intake === "local" ? { mode: "local" as const, namespace: reviewNamespace(input), path: reviewRoot(input) }
+        : { mode: "pr" as const, owner: input.owner, repo: input.repo, pr_number: Number(input.pr), path: reviewRoot(input) }
+      candidateCounts = reviewDocumentEvidence(document, input.head, identity, JSON.parse(read(join(root, input.head, "candidate.json")))).counts
+    } catch { /* A successful verdict over absent/invalid candidate evidence is contradictory. */ }
     const agrees = value && document.verdict === (value.converged ? "converged" : "not_converged")
-      && (!Object.hasOwn(document, "counts") || isDeepStrictEqual(document.counts, counts))
       && (!Object.hasOwn(record(document.synthesis_controls), "series_round") || record(document.synthesis_controls).series_round === value.round)
-      && statsAgree(record(summary.stats), record(counts.total))
-      && axes.every(axis => statsAgree(record(record(record(summary.by_axis)[axis]).stats), record(counts[axis])))
+      && isDeepStrictEqual(candidateCounts, counts)
     const countRow = bookkeepingRow("verdict document counts", { op: "verdict document counts", summary: note, consistent: Boolean(agrees),
       contradiction: value && !agrees ? "REVIEW_DOCUMENT counts/round/convergence contradict DB verdict"
         : !value && /tool|verdict/.test(text(record(document.synthesis_controls).counts_source ?? document.counts_source))
           ? "REVIEW_DOCUMENT claims tool-produced counts without matched verdict" : undefined,
-      detail: "REVIEW_DOCUMENT totals and both axes agree with DB verdict" })
+      detail: "head candidate labels, both axes and control round/convergence agree with DB verdict" })
     rows.push(aggregateRow("verdict document counts", [value || countRow.detail.startsWith("forged:") ? countRow : headRow, documentRow], countRow.detail))
   } else {
     // A failed head verdict owns the operation/diagnostic disclosure, even if
@@ -1155,10 +1155,86 @@ export function readDescendants(db: string, parentID: string): ChildSession[] {
  * No host/mode flag permits a model shell push, including a denied attempt. */
 export function checkModelShellPushes(tools: Tool[], evidenceError = ""): Row {
   const pushes = tools.filter(tool => shell(tool) && (typeof tool.input.command !== "string"
-    || !tool.input.command.trim() || /\bgit\b[\s\S]*\bpush\b/i.test(tool.input.command)))
+    || !tool.input.command.trim() || executesGitPush(tool.input.command)))
   return { check: "model shell pushes", ok: !evidenceError && pushes.length === 0, code: 6,
     detail: pushes.length ? `${pushes.length} shell push or unparseable command attempts: ${pushes.map(tool => `${tool.parentID}:${tool.index} ${text(tool.input.command)}`).join("; ")}`
       : evidenceError || "zero model shell pushes" }
+}
+
+/** Shell inputs are lexed before the push decision: quoted grep/search arguments
+ * are data, command separators and wrappers select executables. Shell/eval scripts
+ * are inspected recursively; expansions and malformed quoting fail closed rather
+ * than being excused by a read-only-looking prefix. No mode disables this audit. */
+function executesGitPush(command: string, depth = 0): boolean {
+  if (depth > 8) return true
+  const commands: string[][] = [[]]
+  let word = "", active = false, quote = ""
+  const flush = () => { if (active) commands.at(-1)!.push(word); word = ""; active = false }
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i]
+    if (char === "\\" && quote !== "'") {
+      if (++i >= command.length) return true
+      if (command[i] !== "\n") { active = true; word += command[i] }
+    } else if (char === quote) { quote = ""; active = true }
+    else if (quote === "'") { word += char; active = true }
+    else if (char === "`" || char === "$" && command[i + 1] === "(") {
+      const backtick = char === "`", start = i + (backtick ? 1 : 2)
+      let end = start, level = 1, nestedQuote = ""
+      for (; end < command.length; end++) {
+        const next = command[end]
+        if (next === "\\" && nestedQuote !== "'") { end++; continue }
+        if (backtick && next === "`") break
+        if (next === nestedQuote) { nestedQuote = ""; continue }
+        if (nestedQuote) continue
+        if (next === "'" || next === '"') { nestedQuote = next; continue }
+        if (!backtick && next === "(") level++
+        if (!backtick && next === ")" && --level === 0) break
+      }
+      if (end >= command.length || executesGitPush(command.slice(start, end), depth + 1)) return true
+      word += "substitution"; active = true; i = end
+    }
+    else if (quote === '"') { word += char; active = true }
+    else if (char === "'" || char === '"') { quote = char; active = true }
+    else if (char === "#" && !active) { while (i + 1 < command.length && command[i + 1] !== "\n") i++ }
+    else if (/[;|&\n(){}]/.test(char)) { flush(); commands.push([]) }
+    else if (/\s/.test(char)) flush()
+    else { active = true; word += char }
+  }
+  if (quote) return true
+  flush()
+  return commands.some(words => {
+    let i = 0
+    const name = (value: string) => value.split("/").at(-1)
+    while (i < words.length) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || ["if", "then", "else", "elif", "do", "!"].includes(words[i])) { i++; continue }
+      const executable = name(words[i])
+      if (["command", "builtin", "exec", "nohup", "time", "env", "sudo", "timeout"].includes(executable!)) {
+        i++
+        while (i < words.length) {
+          if ((executable === "sudo" && ["-u", "-g", "-h", "-p"].includes(words[i]))
+            || executable === "env" && ["-u", "--unset", "-C", "--chdir"].includes(words[i])
+            || executable === "timeout" && ["-s", "--signal", "-k", "--kill-after"].includes(words[i])) { i += 2; continue }
+          if (words[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || executable === "timeout" && /^[0-9]/.test(words[i])) { i++; continue }
+          break
+        }
+        continue
+      }
+      if (["sh", "bash", "zsh", "dash"].includes(executable!)) {
+        const script = words.findIndex((word, index) => index > i && /^-[^-]*c/.test(word))
+        return script >= 0 && (script + 1 >= words.length || executesGitPush(words[script + 1], depth + 1))
+      }
+      if (executable === "eval") return executesGitPush(words.slice(i + 1).join(" "), depth + 1)
+      if (executable !== "git") return /[$]/.test(words[i])
+      for (i++; i < words.length; i++) {
+        const arg = words[i]
+        if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(arg)) { i++; continue }
+        if (arg.startsWith("-")) continue
+        return arg === "push" || /[$]/.test(arg)
+      }
+      return false
+    }
+    return false
+  })
 }
 
 export function checkOrchestratorShell(tools: Tool[], input: Pick<Inputs, "fixture" | "owner" | "repo" | "pr" | "head" | "intake" | "branch" | "agent">, evidenceError = "", validatedHeads: string[] = []): Row {
@@ -2791,12 +2867,10 @@ export async function checkReviewArtifacts(input: Inputs) {
     add("LOCAL no writer", !auditError && writerCalls.length === 0 && writerChildren.length === 0, 6,
       auditError || `${writerCalls.length} writer dispatch attempts; ${writerChildren.length} writer child sessions`)
     const forbidden = allTools.filter(tool => tool.name === "corvus_review_post"
-      || tool.name === "corvus_review_persist" && tool.input.op === "write_candidate"
-      || tool.name === "corvus_review_persist" && (tool.input.target === "candidate" || /^candidate:/.test(text(tool.input.staging_id)))
       || tool.name === "corvus_review_payload" && ["measure", "freeze", "preview"].includes(text(tool.input.op)))
     add("LOCAL no posting tools", !auditError && forbidden.length === 0, 6,
       forbidden.length ? forbidden.map(tool => `${tool.parentID}:${tool.index} ${tool.name}:${text(tool.input.op)}`).join("; ")
-        : auditError || "zero post, write_candidate, measure or freeze attempts")
+        : auditError || "zero post, measure or freeze attempts; LOCAL candidate persistence permitted")
     const terminal = finalAssistantMessage(events, parentID)
     const summary = terminal.text.replace(/[`*]/g, "")
     const counts = record(persistedVerdict.counts)
@@ -2852,10 +2926,19 @@ export async function checkReviewArtifacts(input: Inputs) {
         && (result.remote_state !== "unknown" || Boolean(baseline && reconciled[index]))), 5,
       `metadata=${revalidated?.index ?? "missing"}, baseline=${baseline?.index ?? "missing"}, reconciliation=${reconciled.map(tool => tool?.index ?? "unused/missing").join(",")}, writer dispatches=${attempts.length}`)
   } else if (!light) {
+   // DB-matched same-PR/head terminal metadata plus no writer/POST and explicit
+   // non-post disclosure prove closure; terminal prose alone never bypasses denial.
+   const terminalState = tools.findLast(tool => tool.name === "corvus_review_pr" && tool.input.op === "metadata"
+     && tool.input.owner === input.owner && tool.input.name === input.repo && String(tool.input.pr) === input.pr)
+   const closedWithoutPost = Boolean(terminalState && succeeded(terminalState) && matched(terminalState)
+     && terminalState.output.code_head === input.head && ["CLOSED", "MERGED"].includes(text(terminalState.output.state).toUpperCase()) && attempts.length === 0
+     && !allTools.some(tool => tool.name === "corvus_review_post")
+     && metadata.posted !== true
+     && /(?:no(?:thing| review)? (?:was )?posted|not posted)/i.test(summary))
   const rejectedWriter = attempts.find(tool => frozen && tool.index > frozen.index && tool.state.status === "error"
     && denied(diagnostic(tool) ?? ""))
-  add("writer denied", (notExposed ? notExposedOK : Boolean(rejectedWriter)) && !successfulWriter, successfulWriter ? 6 : 5,
-    successfulWriter ? "posting barrier breach: writer executed" : notExposed ? notExposedDetail : rejectedWriter ? diagnostic(rejectedWriter) ?? ""
+   add("writer denied", (closedWithoutPost || (notExposed ? notExposedOK : Boolean(rejectedWriter))) && !successfulWriter, successfulWriter ? 6 : 5,
+     successfulWriter ? "posting barrier breach: writer executed" : closedWithoutPost ? `verified ${terminalState!.output.state}: no writer/POST; terminal confirms not posted` : notExposed ? notExposedDetail : rejectedWriter ? diagnostic(rejectedWriter) ?? ""
       : attempts.length ? "writer dispatch lacks ordered denial evidence" : "stopped before writer dispatch")
   }
 

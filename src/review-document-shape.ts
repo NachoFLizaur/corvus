@@ -1,24 +1,23 @@
 import { basename } from "node:path"
-import { isDeepStrictEqual } from "node:util"
 import yaml from "js-yaml"
 import { parseReviewMarker } from "./review-pr"
+import { measure, type CandidateRequest } from "./review-payload"
+import { parseFindingIdentityPrefix, parsePassFindingId } from "./review-finding-id"
 
 const AXES = ["standards", "spec"] as const
 const DIMENSIONS = ["architecture", "correctness", "conventions", "security"] as const
 const LABELS = ["blocker", "critical", "major", "minor", "nitpick", "praise", "thought", "note"] as const
 const ORIGINS = ["pr-code", "review-fix"] as const
 const PASS_STYLES = ["plain", "v3"] as const
-const TIERS = ["production", "tests", "fixtures", "contracts", "config", "docs", "generated_vendor_data"] as const
 type Axis = typeof AXES[number]
 type Label = typeof LABELS[number]
 type Origin = typeof ORIGINS[number]
 type Dimension = typeof DIMENSIONS[number]
 type PassStyle = typeof PASS_STYLES[number]
 type RecordValue = Record<string, unknown>
-type Finding = RecordValue & { id: string; axis: Axis; label: Label; origin: Origin; suppressed: boolean }
 export type LabelCounts = Record<Label, number>
 export type VerdictCounts = Record<Axis, LabelCounts> & { total: LabelCounts; actionable_total: number; by_origin: Record<Origin, Record<Axis, LabelCounts> & { total: LabelCounts }> }
-export type DocumentEvidence = { document: RecordValue; counts: VerdictCounts; full: boolean }
+export type DocumentEvidence = { document: RecordValue; counts: VerdictCounts; full: boolean; reviewability: string }
 export type Identity = ({ mode: "pr"; owner: string; repo: string; pr_number: number } | { mode: "local"; namespace: string }) & { path?: string }
 export type UnitTuple = [PassStyle, string, Axis, Dimension]
 export type DocumentCheckInput = { reviewRoot: string; code_head: string; owner?: string; name?: string; pr?: number | null; branch?: string; unit_plan?: UnitTuple[] }
@@ -133,95 +132,28 @@ export function unitPlanIssue(value: unknown): UnitPlanIssue | undefined {
 export function isUnitPlan(value: unknown): value is UnitTuple[] {
   return unitPlanIssue(value) === undefined
 }
-function finding(value: unknown): Finding {
-  const item = mapping(value)
-  if (!text(item.id) || !AXES.includes(item.axis as Axis) || !ORIGINS.includes(item.origin as Origin)
-    || !LABELS.includes(item.label as Label) || !DIMENSIONS.includes(item.dimension as Dimension)
-    || item.pass !== item.dimension || typeof item.suppressed !== "boolean"
-    || item.severity !== ({ blocker: 5, critical: 4, major: 3, minor: 2, nitpick: 1, praise: 0, thought: 0, note: 0 }[item.label as Label])
-    || !text(item.file) || !integer(item.line_start, 1) || !(item.line_end === null || integer(item.line_end, item.line_start))
-    || !text(item.title) || !text(item.body) || !(item.suggestion === null || typeof item.suggestion === "string")
-    || typeof item.confidence !== "number" || !Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1
-    || !Array.isArray(item.related_to) || !item.related_to.every(text)) return fail("invalid-finding")
-  {
-    if (!PASS_STYLES.includes(item.pass_style as PassStyle) || !TIERS.includes(item.tier as typeof TIERS[number])
-      || (item.title as string).length > 80 || (item.file as string).startsWith("/") || /[\\\0\r\n]/.test(item.file as string)
-      || (item.file as string).split("/").some(part => !part || part === "." || part === "..")) return fail("invalid-finding")
-  }
-  return item as Finding
-}
-function resultMetadata(value: unknown) {
-  const item = mapping(value)
-  if (!["completed", "skipped", "error"].includes(item.status as string) || !text(item.reason) || !text(item.summary)) return fail("invalid-coverage")
-  return item
-}
 const reducedStatus = (items: { status: unknown }[]) => items.some(item => item.status === "error") ? "error" : items.some(item => item.status === "completed") ? "completed" : "skipped"
-function countFindings(findings: Finding[]): VerdictCounts {
-  const counts: VerdictCounts = { ...axisCounts(), actionable_total: 0, by_origin: { "pr-code": axisCounts(), "review-fix": axisCounts() } }
-  const ids = new Set<string>()
-  for (const item of findings) {
-    if (ids.has(item.id)) return fail("duplicate-finding")
-    ids.add(item.id)
-    if (item.suppressed) continue
-    counts[item.axis][item.label]++; counts.total[item.label]++
-    counts.by_origin[item.origin][item.axis][item.label]++; counts.by_origin[item.origin].total[item.label]++
-    if (["blocker", "critical", "major", "minor"].includes(item.label)) counts.actionable_total++
-  }
-  return counts
-}
-function unitContributions(value: RecordValue, findings: Finding[], logs: RecordValue[][], plan?: UnitTuple[]) {
-  const [merges, filtered, dedup, edits] = logs
-  const presented = new Set(findings.map(item => item.id))
-  const removed = new Set(edits.filter(edit => text(edit.operation) && edit.after == null && record(edit.before)
-    && edit.before.id === edit.finding_id).map(edit => edit.finding_id))
-  const filteredIds = new Set(filtered.map(entry => entry.finding_id))
-  const aliases = new Set<unknown>()
-  const logged = new Set<unknown>([...filtered, ...dedup].flatMap(entry => [entry.finding_id, entry.into]).filter(text))
-  for (const entry of merges) {
-    if (!["same_axis", "cross_axis"].includes(entry.kind as string) || !Array.isArray(entry.axes)
-      || !entry.axes.every(axis => AXES.includes(axis)) || new Set(entry.axes).size !== entry.axes.length
-      || entry.axes.length !== (entry.kind === "same_axis" ? 1 : 2)
-      || !Array.isArray(entry.finding_ids) || !entry.finding_ids.length || !entry.finding_ids.every(text)
-      || new Set(entry.finding_ids).size !== entry.finding_ids.length
-      || !["merged", "singleton", "ambiguous", "distinct"].includes(entry.disposition as string)
-      || !text(entry.reason) || !(entry.retained_id === null || text(entry.retained_id))
-      || entry.disposition === "merged" && (entry.retained_id === null || !entry.finding_ids.includes(entry.retained_id))) return fail("invalid-unit-contributions")
-    for (const id of entry.finding_ids) {
-      logged.add(id)
-      if (entry.disposition === "merged" && id !== entry.retained_id) aliases.add(id)
-    }
-    if (entry.retained_id !== null && !presented.has(entry.retained_id as string)
-      && !filteredIds.has(entry.retained_id) && !removed.has(entry.retained_id)) return fail("invalid-finding-provenance")
-  }
-  if ([...aliases].some(id => presented.has(id as string))) return fail("invalid-finding-provenance")
-  const allowed = new Set([...presented, ...aliases, ...filteredIds, ...dedup.map(entry => entry.finding_id), ...removed])
-  const edited = (item: Finding) => edits.some(edit => text(edit.operation) && edit.finding_id === item.id
-    && edit.axis === item.axis && edit.dimension === item.dimension && isDeepStrictEqual(edit.after, item))
-  const editIds = new Set(edits.filter(edit => text(edit.operation)).flatMap(edit => [edit.finding_id,
-    record(edit.before) ? edit.before.id : undefined, record(edit.after) ? edit.after.id : undefined]).filter(text))
-  const seen = new Set<string>()
-  const units = Object.entries(value).map(([key, value]) => {
+
+/** Document-only oracle, also used before persistence. Identity, controls and unit
+ * status rows are inspected before any verdict write. Unknown presentation fields
+ * are ignored. Merge keys reject within unit_results; an optional plan reconciles
+ * tuple sets but never reconstructs rows. Save warnings are advisory, not gates. */
+function controlDocument(document: RecordValue, head: string, identity: Identity, plan?: UnitTuple[]) {
+  const controls = mapping(document.synthesis_controls), context = mapping(document.review_context)
+  if (!matchesIdentity(controls, identity) || (controls.code_head ?? controls.head_sha) !== head || !sha(controls.base_sha)) return fail("document-identity-mismatch")
+  if (Object.hasOwn(controls, "series_round") && !integer(controls.series_round, 1)) return fail("invalid-document")
+  if (!Array.isArray(context.coverage_gaps) || !context.coverage_gaps.every(text)
+    || !(document.coverage_warning === null || text(document.coverage_warning))
+    || !["APPROVE", "REQUEST_CHANGES", "COMMENT_ONLY"].includes(document.action as string)
+    || !["converged", "not_converged"].includes(document.verdict as string)) return fail("invalid-document")
+  if (containsMergeKey(document.unit_results)) return fail("invalid-unit-contributions")
+  if (!record(document.unit_results)) return fail("missing-unit-contributions")
+  const units = Object.entries(document.unit_results).map(([key, value]) => {
     let tuple: unknown
     try { tuple = JSON.parse(key) } catch { return fail("invalid-unit-contributions") }
-    if (!unitTuple(tuple) || key !== JSON.stringify(tuple)) return fail("invalid-unit-contributions")
-    const [pass, id, axis, dimension] = tuple
-    if (!record(value) || Object.hasOwn(value, "findings") || !["completed", "skipped", "error"].includes(value.status as string)
-      || !text(value.reason) || !text(value.summary) || !Array.isArray(value.finding_ids) || !value.finding_ids.every(text)
-      || !(text(value.report_id) || value.status !== "completed" && value.report_id === null)
-      || !integer(value.attempt, value.status === "completed" ? 1 : 0)
-      || value.status !== "completed" && value.finding_ids.length) return fail("invalid-unit-contributions")
-    const prefix = { architecture: "arch", correctness: "logic", conventions: "conv", security: "sec" }[dimension]
-    for (const findingId of value.finding_ids) {
-      const item = findings.find(item => item.id === findingId)
-      const stem = `${prefix}-${axis}-${pass}-${id}-`, kind = unitKind(pass, id)!
-      if (!allowed.has(findingId) || seen.has(findingId)
-        || !findingId.startsWith(stem) || !/^[0-9]{3,}$/.test(findingId.slice(stem.length))
-        || item && !edited(item) && (item.axis !== axis || item.dimension !== dimension || item.pass_style !== pass
-          || !(item.body as string).startsWith(`[pass:${pass}][unit:${kind}:${id}]`)
-          || pass === "v3" && !(item.body as string).startsWith(`[pass:v3][unit:${kind}:${id}][tier:${item.tier}]`))) return fail("invalid-unit-contributions")
-      seen.add(findingId)
-    }
-    return { key, axis, dimension, status: value.status }
+    if (!unitTuple(tuple) || key !== JSON.stringify(tuple) || !record(value)
+      || !["completed", "error", "skipped"].includes(value.status as string) || !text(value.reason)) return fail("invalid-unit-contributions")
+    return { key, axis: tuple[2], dimension: tuple[3], status: value.status }
   })
   if (plan !== undefined) {
     if (!isUnitPlan(plan)) return fail("invalid-unit-contributions")
@@ -229,75 +161,62 @@ function unitContributions(value: RecordValue, findings: Finding[], logs: Record
     if ([...planned].some(key => !actual.has(key))) return fail("missing-unit-contributions")
     if ([...actual].some(key => !planned.has(key))) return fail("invalid-unit-contributions")
   }
-  if (findings.some(item => !seen.has(item.id) && !edited(item))) return fail("invalid-finding-provenance")
-  if ([...logged].some(id => typeof id === "string" && /-(plain|v3)-/.test(id) && !seen.has(id) && !editIds.has(id))) return fail("invalid-unit-contributions")
-  return units
+  const statuses = DIMENSIONS.map(dimension => reducedStatus(AXES.map(axis => ({ status: reducedStatus(units.filter(unit => unit.axis === axis && unit.dimension === dimension)) }))))
+  const reviewability = statuses.every(status => status === "completed") ? "complete" : statuses.some(status => status === "completed") ? "partial" : statuses.some(status => status === "error") ? "failed" : "skipped"
+  const full = units.every(unit => unit.status === "completed") && context.coverage_gaps.length === 0
+    && document.coverage_warning === null && controls.coverage_complete === true
+  return { controls, units, reviewability, full }
 }
 
-/** Compact offline oracle: presented Findings, disposition logs and explicit ID rows
- * are read before counts or persistence. Row membership and tuple/body provenance
- * replace raw detector copies; missing units are never reconstructed. JSON_SCHEMA
- * merge keys anywhere in unit_results/merge_log reject. Optional plans only reconcile
- * supplied current-head tuples; no plan disables that check, not row validation.
- * Verdict errors close clean-round admission. Persist returns the same first diagnostic
- * as an advisory warning, never a saving/freeze/posting prerequisite. */
-export function reviewDocumentEvidence(document: RecordValue, head: string, identity: Identity, plan?: UnitTuple[]): DocumentEvidence {
-  const controls = mapping(document.synthesis_controls)
-  if (!matchesIdentity(controls, identity) || (controls.code_head ?? controls.head_sha) !== head || !sha(controls.base_sha)) return fail("document-identity-mismatch")
-  if (Object.hasOwn(document, "source_findings")) return fail("invalid-document")
-  const rawAxes = mapping(document.axis_status), projection = mapping(document.pass_results)
-  const context = mapping(document.review_context)
-  if (containsMergeKey(document.unit_results) || containsMergeKey(document.merge_log)) return fail("invalid-unit-contributions")
-  if (!record(document.unit_results)) return fail("missing-unit-contributions")
-  const findings = list(document.findings).map(value => finding(value)), counts = countFindings(findings)
-  mapping(document.summary)
-  for (const key of ["state_notices", "overflow_log"]) list(document[key])
-  for (const value of list(document.inline_comments)) {
-    const anchor = mapping(value)
-    if (Object.keys(anchor).some(key => !["finding_id", "axis", "dimension", "path", "line", "start_line", "side"].includes(key))
-      || !text(anchor.finding_id) || !AXES.includes(anchor.axis as Axis) || !DIMENSIONS.includes(anchor.dimension as Dimension)
-      || !text(anchor.path) || !integer(anchor.line, 1) || !["LEFT", "RIGHT"].includes(anchor.side as string)
-      || Object.hasOwn(anchor, "start_line") && (!integer(anchor.start_line, 1) || anchor.start_line > anchor.line)) return fail("invalid-document")
+/** Candidate schema and column-zero identities are read before counting. A single
+ * ID anywhere across body/comments counts once and a repeated ID rejects. IDs
+ * must agree with their axis/dimension tags; indexes/quoted mentions do not match.
+ * Candidates carry no origin field: the compatibility by_origin series assigns
+ * presented labels to pr-code, never infers review-fix from untrusted prose. */
+export function candidateFindingCounts(candidate: unknown): VerdictCounts {
+  const result = measure(candidate)
+  if ("reason" in result) return fail("invalid-candidate")
+  const request = candidate as CandidateRequest
+  const counts: VerdictCounts = { ...axisCounts(), actionable_total: 0, by_origin: { "pr-code": axisCounts(), "review-fix": axisCounts() } }
+  const seen = new Set<string>()
+  for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of body.split(/\r?\n/)) {
+    const item = parseFindingIdentityPrefix(line)
+    if (!item) continue
+    if (seen.has(item.finding_id)) return fail("duplicate-finding")
+    seen.add(item.finding_id)
+    const identity = parsePassFindingId(item.finding_id)
+    if (!identity || identity.axis !== item.axis || identity.dimension !== item.dimension) return fail("invalid-finding-provenance")
+    counts[item.axis][item.label]++; counts.total[item.label]++
+    counts.by_origin["pr-code"][item.axis][item.label]++; counts.by_origin["pr-code"].total[item.label]++
+    if (["blocker", "critical", "major", "minor"].includes(item.label)) counts.actionable_total++
   }
-  const logs = ["merge_log", "filtered_log", "dedup_log", "edit_history"].map(key => list(document[key]).map(mapping))
-  const units = unitContributions(document.unit_results, findings, logs, plan)
-  if (!isDeepStrictEqual(Object.keys(rawAxes).sort(), [...AXES].sort())) return fail("invalid-coverage")
-  for (const map of [...AXES.map(axis => mapping(rawAxes[axis])), projection]) {
-    if (!isDeepStrictEqual(Object.keys(map).sort(), [...DIMENSIONS].sort())) return fail("invalid-coverage")
+  return counts
+}
+
+/** Round oracle: the control document and pre-fit head candidate are read before
+ * counts/convergence. Candidate commit and marker head/round bind presentation to
+ * controls; each pass ID needs a completed owning tuple. Missing/invalid evidence
+ * closes history admission. No action/config flag bypasses these checks. */
+export function reviewDocumentEvidence(document: RecordValue, head: string, identity: Identity, candidate: unknown, plan?: UnitTuple[]): DocumentEvidence {
+  const { controls, units, reviewability, full } = controlDocument(document, head, identity, plan)
+  const counts = candidateFindingCounts(candidate), request = candidate as CandidateRequest
+  const marker = parseReviewMarker(request.body)
+  if (request.commit_id !== head || !marker || marker.head !== head || marker.round !== controls.series_round
+    || marker.path && identity.path && marker.path !== identity.path) return fail("invalid-candidate")
+  for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of body.split(/\r?\n/)) {
+    const item = parseFindingIdentityPrefix(line)
+    if (!item) continue
+    const id = parsePassFindingId(item.finding_id)!
+    if (!units.some(unit => unit.key === JSON.stringify([id.pass_style, id.unit_id, id.axis, id.dimension]) && unit.status === "completed")) return fail("invalid-finding-provenance")
   }
-  const axes = Object.fromEntries(AXES.map(axis => [axis, Object.fromEntries(DIMENSIONS.map(dimension => {
-    const item = resultMetadata(mapping(rawAxes[axis])[dimension])
-    if (Object.hasOwn(item, "findings")) return fail("invalid-document")
-    if (item.status !== reducedStatus(units.filter(unit => unit.axis === axis && unit.dimension === dimension))) return fail("invalid-unit-contributions")
-    return [dimension, { status: item.status }]
-  }))])) as Record<Axis, Record<Dimension, { status: unknown }>>
-  const statuses: string[] = []
-  let noErrors = true
-  for (const dimension of DIMENSIONS) {
-    const contributions = AXES.map(axis => axes[axis][dimension]), status = reducedStatus(contributions)
-    const projected = resultMetadata(projection[dimension])
-    if (projected.status !== status) return fail("invalid-projection")
-    if (Object.hasOwn(projected, "findings")) return fail("invalid-document")
-    noErrors &&= contributions.every(item => item.status !== "error")
-    statuses.push(status)
-  }
-  const reviewability = statuses.every(status => status === "completed") ? "complete" : statuses.some(status => status === "completed") ? "partial" : statuses.some(status => status === "error") ? "failed" : "skipped"
-  if (document.reviewability !== reviewability) return fail("invalid-coverage")
-  if (!["APPROVE", "REQUEST_CHANGES", "COMMENT_ONLY"].includes(document.action as string) || !text(document.action_reasoning)
-    || !["converged", "not_converged"].includes(document.verdict as string) || typeof document.overflow !== "boolean"
-    || !(document.coverage_warning === null || text(document.coverage_warning)) || typeof document.review_body !== "string" || parseReviewMarker(document.review_body)?.head !== head) return fail("invalid-document")
-  const marker = parseReviewMarker(document.review_body)!
-  if (marker.path && identity.path && marker.path !== identity.path || marker.round !== undefined && controls.series_round !== undefined && marker.round !== controls.series_round) return fail("document-identity-mismatch")
-  const full = reviewability === "complete" && noErrors && document.coverage_warning === null && controls.coverage_complete === true
-    && (!Object.hasOwn(context, "coverage_gaps") || Array.isArray(context.coverage_gaps) && context.coverage_gaps.length === 0)
-  return { document, counts, full }
+  return { document, counts, full, reviewability }
 }
 
 export function reviewDocumentError(document: unknown, input: DocumentCheckInput): string | undefined {
   try {
     const args = mapping(documentSnapshot(input))
     if (!sha(args.code_head)) return fail("document-identity-mismatch")
-    reviewDocumentEvidence(mapping(documentSnapshot(document)), args.code_head, invocationIdentity(input.reviewRoot, args), input.unit_plan)
+    controlDocument(mapping(documentSnapshot(document)), args.code_head, invocationIdentity(input.reviewRoot, args), input.unit_plan)
   } catch (error) { return error instanceof VerdictError ? error.message : "invalid-document" }
 }
 export function parseReviewCheckpoint(input: Checkpoint): RecordValue {
@@ -305,7 +224,7 @@ export function parseReviewCheckpoint(input: Checkpoint): RecordValue {
   const accept = (source: string, direct = false) => {
     const value: unknown = documentSnapshot(yaml.load(source, { schema: yaml.JSON_SCHEMA }))
     if (record(value) && Object.hasOwn(value, "REVIEW_DOCUMENT")) candidates.push(mapping(value.REVIEW_DOCUMENT))
-    else if (direct && record(value) && Object.hasOwn(value, "pass_results")) candidates.push(value)
+    else if (direct && record(value) && Object.hasOwn(value, "synthesis_controls")) candidates.push(value)
   }
   if (input.frontmatterYaml !== null) accept(input.frontmatterYaml, true)
   for (const section of input.sections) {

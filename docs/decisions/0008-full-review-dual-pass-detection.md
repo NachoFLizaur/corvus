@@ -74,7 +74,7 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
   under [ADR-0010](0010-full-review-distinct-defect-presentation.md). Only presented findings
   change; detection and in-session source axis maps stay lossless and axis-separated,
   because synthesis needs both passes' evidence. Persistence follows [ADR-0011](0011-compact-full-review-checkpoint.md):
-  presented objects and ID dispositions, not raw originals. Singletons,
+  candidate-derived presentation and small controls, not raw originals or merge logs. Singletons,
   ambiguous pairs and distinct defects remain; filters retain their authority.
 - Full-review candidate production mechanically strips line-start pass/unit and optional tier
   prefixes outside fenced blocks from review and inline bodies before measurement, because posted
@@ -83,8 +83,8 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
   evidence and light bytes stay unchanged. Freeze → preview → authorization remains ADR-0004's flow.
 - There is no repeat setting, finding cap or majority filter, because these lower recall
   without a measured precision need.
-- Checkpoint unit rows reference IDs accounted for by presentation or ID/reason logs under
-  ADR-0011, not persisted source axis maps; the four-slot projection is status-only. R2 writes `unit_plan` via
+- Control-document unit rows carry only status/reason under ADR-0011; the candidate supplies
+  presented identities, and the four-slot projection stays in-session. R2 writes `unit_plan` via
   `write_meta` to `<review_root>/<code_head>/unit-plan.yaml` immediately before dispatch;
   detectors never receive or read this parent-only file. Recovery/rerun units extend the plan,
   and undispatched errors retain error rows, because a pre-result inventory catches

@@ -32,7 +32,7 @@ producer/consumer locations and axes. The former same-dimension merge and posted
 separation kept those reports apart (ADR-0008, Decision; ADR-0001:136–140).
 
 The pre-0.12 runtime distinguished lossless source axes from presentation; [ADR-0011](0011-compact-full-review-checkpoint.md)
-now keeps originals in-session and persists presented findings plus ID dispositions.
+now keeps originals/logs in-session and derives findings from the head candidate with small controls.
 Presented findings retain ID and axis/dimension/pass/tier/origin provenance.
 Posted identity grammar and per-axis count parity remain compatibility constraints:
 `src/review-fit.ts:44–49` recognizes only standards/spec identity prefixes,
@@ -80,7 +80,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
   `(+k shared)` on the other axis's headline, because stats must still match verdict
   per-axis counts. Keep informational shared counts outside stats and derive them from
   visible representatives after budgets, because local-only overflow is not posted work.
-- Use top-level compact `merge_log` under ADR-0011: replace `axis` with `axes` and add
+- Keep `merge_log` in-session only under ADR-0011: replace `axis` with `axes` and add
   `kind: same_axis | cross_axis`, because one audit now covers merging and sharing.
   Record every merged/shared ID alias there only; resolve earlier-feedback and suppression
   matches through aliases/originals, because ID changes must not revive suppressed concerns.
@@ -92,7 +92,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
 ## Consequences
 
 **Good**: one defect yields one presented finding and one counted correction; additional
-locations and requirement context remain visible, with compact ID provenance persisted.
+locations and requirement context remain visible in the candidate; merge aliases are in-session only.
 
 **Bad**: evidence-based equivalence remains a synthesis judgment; ambiguous pairs can
 still repeat work, and primary-axis trends can move when the higher-severity axis changes.
@@ -106,5 +106,5 @@ ADR-0011 changes persistence and accepts fresh-full fallback for earlier checkpo
 Contract pins cover same-axis identity, cross-dimension and producer/consumer equivalence,
 non-transitivity, representative preservation, filter/share/budget ordering, primary-axis
 counts, unchanged label grammar and local aliases. Runtime verdict regression coverage
-keeps both source copies in-session with one presented primary, persists their ID disposition and rejects a repeated presented ID
+keeps both source copies/logs in-session with one presented primary, and rejects a repeated candidate identity
 as `duplicate-finding`; it does not claim to prove model deduplication behavior.

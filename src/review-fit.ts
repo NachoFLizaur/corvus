@@ -1,6 +1,6 @@
 import { LIMITS, measure, type CandidateRequest } from "./review-payload"
 import { parseReviewMarker } from "./review-pr"
-import { parseFindingId } from "./review-finding-id"
+import { parseFindingId, parseFindingIdentityPrefix } from "./review-finding-id"
 
 export type ReviewOmissions = { comments: number; findings: number }
 type FitLimits = Readonly<{ body: number; comment: number; total: number }>
@@ -42,10 +42,10 @@ const prose = (line: string): boolean => line.trim().length > 0
  * complete prefix for the same ID means that identity has not been omitted.
  */
 function findingIdentity(line: string): string | undefined {
-  const match = /^\*\*(?:blocker|critical|major|minor|nitpick|praise|thought|note)\*\* \((standards|spec)\/(architecture|correctness|conventions|security), ([^\s(),]+)\):/.exec(line)
+  const match = parseFindingIdentityPrefix(line)
   if (!match) return undefined
-  const identity = parseFindingId(match[3])
-  return identity?.axis === match[1] && identity.dimension === match[2] ? identity.finding_id : undefined
+  const identity = parseFindingId(match.finding_id)
+  return identity?.axis === match.axis && identity.dimension === match.dimension ? identity.finding_id : undefined
 }
 
 function identities(lines: string[]): Set<string> {

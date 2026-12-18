@@ -480,7 +480,7 @@ describe("prompt structure", () => {
     layers.forEach((layer, i) => expect(numbered(precedence)[i]).toContain(`${i + 1}. **${layer}**:`))
     expect(numbered(precedence + "\n5. **State caps**: downgrade identity.")).not.toHaveLength(layers.length)
     const document = requiredSection(corpus[`${extras}schemas.md`], "REVIEW_DOCUMENT — R3")
-    const notices = document.match(/^\s+state_notices:.*$/m)?.[0]
+    const notices = document.match(/State notices remain rendered informational blockquotes:.*$/m)?.[0]
     expect(notices).toBeDefined()
     for (const token of ["draft_pr", "self_review", "identity_unknown"]) {
       expect(notices).toContain(token)
@@ -873,8 +873,8 @@ describe("prompt structure", () => {
           "re-emit `auto_post` bound to the new digest", "retain the previous auto_post"],
         [r5, "Anchor Relocation", /invalidate the old descriptor.*stage → measure → freeze → preview → renew authorization.*→ revalidate → dispatch.*Retry while progress is made/,
           "Retry while progress is made", "Abandon delivery after a fixed count"],
-        [r5, "Anchor Relocation", /Use R3 for the best-effort revised complete checkpoint and candidate staging\/measurement.*R4 Preflight/,
-          "candidate staging/measurement", "reuse the old candidate"],
+        [r5, "Anchor Relocation", /Use R3 for candidate-first staging, small controls, one head recompute for changed bytes and measurement.*R4 Preflight/,
+          "candidate-first staging", "reuse the old candidate"],
         ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /oversized\/truncated diff evidence.*additions\+deletions >20,000.*prefer body placement.*revision-pinned file patches remain unavailable.*reference-only review-input\.json never contains patches.*R4 needs no new payload-tool preflight/,
           "prefer body placement", "guess inline positions"],
         [r2, "Evidence Envelope", /persist under the owned lock with write_input.*serialized arguments fit.*Require ok:true.*before advertising it/,
@@ -1107,7 +1107,7 @@ describe("prompt structure", () => {
       const cases: [string, string, RegExp, string, string][] = [
         [`${extras}config.md`, "Defaults and Validation", /max_nits: 3\b/, "max_nits: 3", "max_nits: 4"],
         [`${extras}schemas.md`, "PR_CONTEXT — R0", /\bmode: pr \\\| local/, "mode:", "removed_mode:"],
-        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /LOCAL mode: after finalize\/verdict\/write_meta, skip candidate\/measure\/freeze; hand off to \[R4 Local Summary\]/, "skip candidate/measure/freeze", "construct a candidate"],
+        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /LOCAL mode stages a candidate with commit_id code_head under the LOCAL root before controls\/verdict\/write_meta.*skip measure, freeze, preview-for-post and post/, "skip measure, freeze, preview-for-post and post", "freeze and post"],
         [`${extras}config.md`, "Defaults and Validation", /max_minors: 6\b/, "max_minors: 6", "max_minors: 10"],
         [`${extras}config.md`, "Defaults and Validation", /hard totals across both axes/, "hard totals across both axes", "independent allowances"],
         [`${extras}config.md`, "Defaults and Validation", /post_converged_summary \| false \| Boolean/, "post_converged_summary", "removed_summary"],
@@ -1144,7 +1144,7 @@ describe("prompt structure", () => {
         [`${extras}state.md`, "Complete at R5", /including local-only, the verdict tool persists verdict\.yaml.*without clearing convergence/, "including local-only", "only when posted"],
         ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /Then call corvus_review_verdict.*op: "compute".*without headSha or code_head \(history-only\).*Before R1\/R2, record refuse_delta \/refuse_reason unchanged.*review once with a note/, "Before R1/R2", "After R1/R2"],
         ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /record refuse_delta \/refuse_reason unchanged.*review once with a note/, "review once with a note", "stop without reviewing"],
-        [r4, "Preflight", /Reuse R3's head-verdict result or diagnostic.*recompute only if the document changed.*never invent tool counts/, "never invent tool counts", "invent tool counts"],
+        [r4, "Preflight", /Reuse R3's head-verdict result or diagnostic.*BOTH head candidate and control-document bytes; recompute only if either changed.*never invent tool counts/, "never invent tool counts", "invent tool counts"],
         [`${extras}state.md`, "Complete at R5", /write_meta retains the Persist at R3 field set — never copy counts/, "never copy counts", "copy counts"],
         ...([[r5, "Complete Locally or Remotely"], [`${extras}state.md`, "Persist at R3"]] as const)
           .map(([path, section]): [string, string, RegExp, string, string] => [path, section,
@@ -1176,13 +1176,13 @@ describe("prompt structure", () => {
       // Oracle: owning procedure clauses, read before seeded in-memory mutations.
       // Missing staging, bounds or continuation fails these pins; no rollout flag disables them.
       const cases: [string, string, RegExp, string, string][] = [
-        [r3, "Render and Persist", /ALWAYS stage the compact checkpoint, PR and LOCAL alike.*begin target document → append in ordered bounded parts → finalize → warning repair → verdict compute → write_meta/, "ALWAYS stage", "Optionally stage"],
+        [r3, "Render and Persist", /Stage candidate FIRST.*PR and LOCAL alike.*Then ALWAYS stage the small controls.*begin target document → append → finalize → warning repair → one head verdict compute → write_meta/, "ALWAYS stage", "Optionally stage"],
         [r3, "Render and Persist", /Never call write_document for the checkpoint/, "Never call write_document", "Call write_document"],
-        [r3, "Render and Persist", /never drop presented fields/, "never drop presented fields", "drop presented fields"],
+        [r3, "Render and Persist", /Keep findings, summaries, logs, aggregate statuses and inline text in-session, not REVIEW_DOCUMENT/, "in-session, not REVIEW_DOCUMENT", "in REVIEW_DOCUMENT"],
         [state, "Persist at R3", /R3 revisions use this same protocol/, "R3 revisions use this same protocol", "R3 revisions use single-call writes"],
         [r2, "Evidence Envelope", /write_input through corvus_review_persist when complete serialized arguments fit.*otherwise use a few begin target input → append per top-level key.*finalize with ordered expected_keys/, "a few", "unbounded"],
         [r2, "Evidence Envelope", /checkpoint_failed with stage review-input.*retrieve evidence themselves/, "stage review-input", "stage document"],
-        [r3, "Render and Persist", /100–130K characters, roughly 20 appends: normal, staged in ordered parts, never aborted for size/, "never aborted for size", "aborted for size"],
+        [r3, "Render and Persist", /small wrapped controls \(about 2–6 KB\).*candidate is the round's presented record/, "candidate is the round's presented record", "document is the presented record"],
         [state, "Persist at R3", /arguments stay ≤6,000 characters per call; oversized candidate strings use the staged target/, "≤6,000", "≤60,000"],
         [state, "Persist at R3", /op begin.*expected_sections: N.*op append.*staging_id, index, heading, body, part, parts.*op finalize.*expected_sections: N.*returned sha256, and retain warnings/, "op `finalize`", "op `write_input`"],
         [state, "Persist at R3", /When a rejection repeats and progress stalls, call op abort.*checkpoint_failed.*continue from in-memory synthesis/, "continue from in-memory synthesis", "stop all work"],
@@ -1224,8 +1224,9 @@ describe("prompt structure", () => {
       const rendering = requiredSection(corpus[r3], "Size Overflow")
       expect(safetyText(schema)).toMatch(/limits are owned by corvus_review_payload \( LIMITS \), reported with measurements\/violations/)
       expect(schema).toMatch(/code points and UTF-8 bytes/)
-      expect(schema).toMatch(/overflow:.*compatibility field, false for new synthesis/)
-      expect(schema).toMatch(/overflow_log:.*compatibility field; \[\] for new synthesis/)
+      const controls = schema.split("## REVIEW_DOCUMENT — R3\n")[1]?.split("## REVIEW_ACTION — R4\n")[0] ?? ""
+      expect(controls).toContain("Other keys are ignored")
+      expect(controls).not.toMatch(/^  (?:findings|summary|pass_results|axis_status|merge_log|overflow|overflow_log|review_body):/m)
       expect(rendering.trimEnd()).toMatch(/freeze fits mechanically\.$/)
       expect(rendering).not.toMatch(/^\s*\d+\./m)
       expect(rendering + "\n1. Re-measure for size.").toMatch(/^\s*\d+\./m)
@@ -1233,20 +1234,20 @@ describe("prompt structure", () => {
       // Current owner sections are the oracle before mutation. Missing preview, fitting,
       // digest binding or renewal fails in every mode; no rollout flag disables these pins.
       const guards: [string, string, RegExp, string, string][] = [
-        [r3, "Render and Persist", /ALWAYS stage the compact checkpoint.*BEFORE measurement.*### Measure Candidate.*op: "measure", candidatePath:/,
-          "BEFORE measurement", "after measurement"],
+        [r3, "Render and Persist", /Stage candidate FIRST.*Then ALWAYS stage the small controls.*one head verdict compute.*### Measure Candidate.*Only then, for PR, call corvus_review_payload.*op: "measure", candidatePath:/,
+          "Stage candidate FIRST", "Stage candidate after compute"],
         [r3, "Measure Candidate", /body or ANY comment string \( path or body \).*staged target candidate/,
           "ANY comment string", "only comment bodies"],
-        [r3, "Measure Candidate", /zero-based parts with a fixed parts count.*scalar anchors travel exactly once, on its path part 0/,
+        [r3, "Measure Candidate", /zero-based parts with a fixed count.*scalar anchors travel exactly once, on its path part 0/,
           "scalar anchors travel exactly once", "scalar anchors are optional"],
-        [r3, "Measure Candidate", /op: "measure".*once for that revision/,
-          "once for that revision", "repeatedly until size fits"],
+        [r3, "Measure Candidate", /op: "measure".*once per presentation revision/,
+          "once per presentation revision", "repeatedly until size fits"],
         [r4, "Preflight", /stage candidate → measure .*→ freeze → preview op → authorization → R5/,
           "→ freeze → `preview` op → authorization", "→ authorization → freeze → `preview` op"],
         [r4, "Preflight", /corvus_review_payload op freeze.*before either mode's authorization/,
           "before either mode's authorization", "after authorization"],
         [r4, "Preflight", /fitted:true\s*, record size_fit.*omitted\.comments.*omitted\.findings/,
-          "record `size_fit`", "omit size_fit"],
+          "record size_fit", "omit size_fit"],
         [r4, "Exit", /authorization bound to its previewed digest; freeze\/preview already occurred in Preflight/,
           "bound to its previewed digest", "bound to the candidate digest"],
         [state, "Freeze at R4", /op: "freeze", candidatePath:.*artifactPath:.*BEFORE preview\/authorization/,
@@ -1284,17 +1285,17 @@ describe("prompt structure", () => {
       const failures = safetyText(requiredSection(state, "Posting Validation Failures"))
       expect(failures).toMatch(/not-exposed means.*host-advertised callable-tool inventory.*denied requires an explicit permission denial result.*violation means an explicit tool rejection reason/)
       expect(failures).toContain("not-exposed, cause unknown")
-      expect(failures).toMatch(/Retain the complete checkpoint and Invocation Mode.*Repair candidates under the Delivery Principle/)
+      expect(failures).toMatch(/Retain the head candidate, control document and Invocation Mode.*Repair candidates under the Delivery Principle/)
       const question = requiredSection(state, "Missing Question")
       expect(question).toContain("question tool not advertised by this host")
       expect(question).toContain("run `post` in an environment with the question tool, or use corvus-review-auto deliberately")
-      const route = /fresh R0 → validate code_head\/base\/config.*compact schema.*restore recoverable unposted presented synthesis only for the SAME code_head with compatible base\/config.*skip R1\/R2.*R3 Measure Candidate.*R4 fresh preview\/authorization.*→ R5/
+      const route = /fresh R0 → validate code_head\/base\/config and control schema.*restore recoverable unposted presentation from the SAME head candidate plus controls.*skip R1\/R2.*R3 Measure Candidate.*R4 fresh preview\/authorization.*→ R5/
       expect(safetyText(recovery)).toMatch(route)
       const stale = recovery.replace("R3 Measure Candidate", "reuse old measurement")
       expect(stale).not.toBe(recovery)
       expect(safetyText(stale)).not.toMatch(route)
       expect(safetyText(recovery)).toMatch(/Interactive recovery requires question; prior authorization never carries over/)
-      expect(safetyText(recovery)).toMatch(/Changed code_head\/base\/config uses.*fresh route, not stale re-filtering/)
+      expect(safetyText(recovery)).toMatch(/Missing candidate or changed base\/config\/code_head uses.*fresh route/)
     })
 
     test("command and delivery pins reject each seeded violation with rollout flags off", () => {
