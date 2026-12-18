@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.12.0 — 2026-12-18
+
+### Changed
+
+- Full review persists only a compact checkpoint: full presented findings (including suppressed ones), anchors, status maps, top-level unit results, merge aliases, ID/reason logs and edit history. Raw detector findings, totals, coverage ledgers and reports remain in-session for R3, not on disk. Resume restores presented synthesis but cannot revive dropped originals. ADR-0011 (Proposed) records this accepted trade-off.
+- `review-input.json` is reference-only and limited to 64 KB: small PR/head/base facts, verbatim description, requirement quotes, file metadata and origin/anchor ranges, not patches, hunk bodies or bulky R1 context. Gatherers return hunk references; detectors fetch patches themselves with `files`/`paths` and `expected_head`, stop on `head-moved`, and disclose unavailable API/local evidence. Plain-pass isolation is unchanged.
+
+### Fixed
+
+- Large PRs no longer require the orchestrator to retype megabytes of input and raw findings, a workload that caused models to abandon persistence and lose review rounds. About 100–130K characters, roughly 20 ordered appends, is normal for the compact checkpoint and is never a reason to abort staging. Presented fields are never dropped to fit.
+- Verdict validation accounts for unit finding IDs through presented findings, merge aliases, filtered/deduped logs or edit removals, while retaining unique completed-row ownership and status reductions. It no longer claims raw-field equality or raw-count validation. Selected patch retrieval is pinned to the reviewed code head and can use local fallback for omitted GitHub patches.
+
+### Upgrade Note
+
+- Earlier 0.11 checkpoints do not validate against the compact-only format. The first round after upgrade is a fresh full review, not a delta or restored 0.11 synthesis; prior checkpoint gaps also prevent convergence until sufficient valid round evidence exists.
+
 ## 0.11.2 — 2026-12-18
 
 ### Fixed

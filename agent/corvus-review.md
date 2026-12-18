@@ -23,12 +23,12 @@ Use R0/R4's optional choices or recorded defaults for non-authorization gaps, an
 ## Workflow
 Initialize R0–R5 todos, then follow this shared skeleton. Preserve validated objects between phases; supplement missing context only through R0/R1's attributed read-only recovery.
 
-Load in order: `corvus-review-r0` (identity/config/lock and resume), `corvus-review-r1` (parallel context/provenance), `corvus-review-r2` (lossless parallel axes and four-slot projection), `corvus-review-r3` (distinct-defect presentation/checkpoint), `corvus-review-r4` (preview/edit/authorization), `corvus-review-r5` (revalidation, writer or local completion, reconciliation and release).
+Load in order: `corvus-review-r0` (identity/config/lock and resume), `corvus-review-r1` (reference context/provenance), `corvus-review-r2` (isolated parallel axes and ID settlement), `corvus-review-r3` (distinct-defect presentation/compact checkpoint), `corvus-review-r4` (preview/edit/authorization), `corvus-review-r5` (revalidation, writer or local completion, reconciliation and release).
 
 Done with each phase when its available result and limits reach the next route. Follow R0's Post Follow-Up for validated resume and extras' Delivery Principle for checkpoint failures, preserving interactive authorization.
 
 ### Review and Decision Loops
-R2 owns the exact mapping and progress-based recovery. R3 reads findings from axis_results, not solely completed pass_results: successful axis evidence survives a failed sibling contribution. Keep dimension configuration and axis identity separate through synthesis, filtering, presentation, and persistence.
+R2 owns mapping/recovery and reference-only input; detectors fetch revision-pinned patches. R3 reads in-session axis_results, including successful siblings behind errors; persistence keeps presented synthesis, status maps and ID accounting only. Keep dimension and axis separate throughout; see ADR-0011 via the shared schema.
 
 R4's interactive branch provides Post Review, Edit Comments, Save Locally, and Re-run Review choices. Follow its linked procedure for dimension-scoped reruns; retain untouched dimensions in both axis maps and projection. Every edit/rerun returns through full synthesis and a new eligible preview. Done when a post is authorized for the final shown bytes, never an earlier draft.
 

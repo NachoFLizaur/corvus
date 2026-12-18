@@ -19,7 +19,8 @@ export type PrAnchorResult = PrAnchor & {
   reason?: "path-not-in-pr" | "no-patch" | "outside-hunk" | "spans-hunks" | "incomplete-pagination"
   diff_anchor: string
 }
-export type PrFilesInput = PrLocator & { paginate: true; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[] }
+export type PrDiffInput = PrLocator & { expected_head?: string }
+export type PrFilesInput = PrDiffInput & { paginate: true; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[] }
 export type PrConfigInput = { owner: string; name: string; ref: string }
 export type PrMetadata = {
   number: number
@@ -102,13 +103,14 @@ export function isPrCallerAllowed(caller: unknown, op: unknown): boolean {
   return isReviewCallerAllowed("corvus_review_pr", caller, { op })
 }
 export type PrFailure = {
-  reason: string; http_status?: number; unavailable?: true; login?: null
+  reason: string; http_status?: number; unavailable?: true; login?: null; head_sha?: string
   files?: PrFile[] | string[]; excluded_corvus?: number; missing_paths?: string[]; anchors?: PrAnchorResult[]; reviews?: PrReview[]; threads?: PrThread[]; dispositions?: PrDisposition[]; prior_threads?: PrFeedbackThread[]
   complete_pagination?: false; complete_threads?: boolean
 }
 export type PrResult<T> = ({ ok: true } & T | { ok: false } & PrFailure) & { api_calls: number }
 export type PrInput =
-  | ({ op: "metadata" | "head" | "diff" | "reviews" | "checks" } & PrLocator)
+  | ({ op: "metadata" | "head" | "reviews" | "checks" } & PrLocator)
+  | ({ op: "diff" } & PrDiffInput)
   | ({ op: "files" } & PrFilesInput)
   | ({ op: "config" } & PrConfigInput)
   | { op: "identity" }
@@ -131,7 +133,7 @@ const ACCEPT_JSON = ["-H", "Accept: application/vnd.github+json"]
 const METADATA_FIELDS = "number,url,title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,labels,reviewRequests,isDraft,mergeable,state,mergedAt,additions,deletions,changedFiles,files,closingIssuesReferences,latestReviews,reviewDecision,isCrossRepository"
 const KEYS: Record<PrOperation, readonly string[]> = {
   metadata: ["owner", "name", "pr"], head: ["owner", "name", "pr"],
-  files: ["owner", "name", "pr", "paginate", "include_corvus", "names_only", "paths", "anchors"], diff: ["owner", "name", "pr"],
+  files: ["owner", "name", "pr", "paginate", "include_corvus", "names_only", "paths", "anchors", "expected_head"], diff: ["owner", "name", "pr", "expected_head"],
   reviews: ["owner", "name", "pr"], checks: ["owner", "name", "pr"],
   identity: [], config: ["owner", "name", "ref"], repo: ["cwd"],
   find: ["cwd", "branch"], local: ["cwd", "base"],
@@ -207,7 +209,7 @@ function fileAnchors(value: unknown): PrAnchor[] {
   return anchors
 }
 
-type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[] }
+type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; expected_head?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[] }
 function target(op: PrOperation, input: unknown): Target {
   const args = argumentsObject(input)
   if (Object.keys(args).some(key => !KEYS[op].includes(key))) return fail("invalid-arguments")
@@ -231,6 +233,7 @@ function target(op: PrOperation, input: unknown): Target {
   const pr = typeof args.pr === "number" ? String(args.pr) : args.pr
   if (!matches(pr, /^[1-9][0-9]*$/) || !Number.isSafeInteger(Number(pr))) return fail("invalid-input:pr")
   if (op === "files" && args.paginate !== true) return fail("invalid-input:paginate")
+  if (args.expected_head !== undefined && !matches(args.expected_head, SHA)) return fail("invalid-input:expected_head")
   for (const key of ["include_corvus", "names_only"] as const) {
     if (args[key] !== undefined && typeof args[key] !== "boolean") return fail(`invalid-input:${key}`)
   }
@@ -239,6 +242,7 @@ function target(op: PrOperation, input: unknown): Target {
   const anchors = args.anchors === undefined ? undefined : fileAnchors(args.anchors)
   if (anchors !== undefined && (args.names_only === true || args.include_corvus === true)) return fail("invalid-input:anchors")
   return { repo, endpoint: `repos/${repo}/pulls/${pr}`, pr,
+    ...(typeof args.expected_head === "string" ? { expected_head: args.expected_head.toLowerCase() } : {}),
     include_corvus: args.include_corvus === true, names_only: args.names_only === true || args.include_corvus === true,
     ...(paths === undefined ? {} : { paths }), ...(anchors === undefined ? {} : { anchors }) }
 }
@@ -495,13 +499,13 @@ function verifyAnchors(anchors: PrAnchor[], items: PrFile[], complete: boolean, 
  * missing objects, movement, malformed/truncated output or Git failure leaves
  * no-patch, never a guessed anchor. Only complete listings with requested patchless
  * non-renamed files enable this route; renamed/previous_filename records retain
- * no-patch because a new-path-only diff loses rename pairing. Paths-only/unfiltered
- * reads never invoke it. Git controls
+ * no-patch because a new-path-only diff loses rename pairing. Only explicit paths
+ * or anchors request fallback; unfiltered reads never invoke it. Git controls
  * are scrubbed before exec, replacement/lazy-fetch disabled and literal pathspecs
  * plus no external diff/textconv keep PR paths/config out of execution. No bypass. */
 async function localAnchorPatches(target: Target, context: Context, items: PrFile[], complete: boolean): Promise<Map<string, string>> {
   const patches = new Map<string, string>()
-  const requested = new Set(target.anchors?.map(anchor => anchor.path))
+  const requested = new Set([...(target.paths ?? []), ...(target.anchors?.map(anchor => anchor.path) ?? [])])
   const missing = items.filter(item => requested.has(item.filename) && needsLocalPatch(item)
     && item.status !== "renamed" && !renamedFiles.has(item))
   if (!complete || !missing.length) return patches
@@ -858,8 +862,10 @@ const handlers: Handlers = {
       .filter(item => requested.has(item.filename))
       .map(item => ({ ...item, diff_anchor: diffAnchor(item.filename) }))
     const found = new Set(result.items.map(item => typeof item === "string" ? item : item.filename))
-    const localPatches = target.anchors === undefined ? undefined : await localAnchorPatches(target, context, items as PrFile[], result.complete)
-    const data = { ...(target.anchors !== undefined && target.paths === undefined ? {} : { files: selected as PrFile[] | string[] }),
+    const localPatches = target.anchors === undefined && target.paths === undefined ? undefined : await localAnchorPatches(target, context, items as PrFile[], result.complete)
+    const patched = target.paths === undefined ? selected : (selected as PrFile[]).map(item => localPatches?.has(item.filename)
+      ? { ...item, has_patch: true, patch: localPatches.get(item.filename)! } : item)
+    const data = { ...(target.anchors !== undefined && target.paths === undefined ? {} : { files: patched as PrFile[] | string[] }),
       excluded_corvus: result.items.length - items.length,
       ...(target.paths === undefined ? {} : { missing_paths: target.paths.filter(path => !found.has(path)) }),
       ...(target.anchors === undefined ? {} : { anchors: verifyAnchors(target.anchors, items as PrFile[], result.complete, localPatches) }) }
@@ -917,6 +923,18 @@ const handlers: Handlers = {
   },
 }
 
+/** Optional raw-head oracle: live REST heads bracket files/diff retrieval, before
+ * any evidence is returned. Movement fails closed with only the observed SHA,
+ * never patches/partial pages. Omission disables pinning; code-head/state-commit
+ * equivalence does not bypass an explicit raw-head pin. */
+async function checkExpectedHead(target: Target, context: Context): Promise<void> {
+  if (target.expected_head === undefined) return
+  const result = await context.run(["gh", "api", "--method", "GET", target.endpoint, ...ACCEPT_JSON])
+  requireSuccess(result)
+  const head_sha = sha(record(record(json(result.stdout)).head).sha)
+  if (head_sha !== target.expected_head) throw new ReadFailure({ reason: "head-moved", head_sha })
+}
+
 /**
  * Validation precedes every read; only fixed handlers can construct argv. Errors
  * return fixed reason codes and stderr HTTP status, never raw diagnostics/bodies.
@@ -942,7 +960,10 @@ async function perform<O extends PrOperation>(op: O, input: unknown, options: Pr
       if (!isRecord(result) || !Number.isInteger(result.code) || typeof result.stdout !== "string" || typeof result.stderr !== "string") return fail("invalid-exec-result")
       return result
     }
-    return { ...await handlers[op](destination, context), api_calls: context.calls }
+    await checkExpectedHead(destination, context)
+    const result = await handlers[op](destination, context)
+    await checkExpectedHead(destination, context)
+    return { ...result, api_calls: context.calls }
   } catch (error) {
     return {
       ok: false, ...(error instanceof ReadFailure ? error.result : { reason: "invalid-response" }),
@@ -956,7 +977,7 @@ async function perform<O extends PrOperation>(op: O, input: unknown, options: Pr
 export const metadata = (input: PrLocator, opts: PrOptions = {}) => perform("metadata", input, opts)
 export const head = (input: PrLocator, opts: PrOptions = {}) => perform("head", input, opts)
 export const files = (input: PrFilesInput, opts: PrOptions = {}) => perform("files", input, opts)
-export const diff = (input: PrLocator, opts: PrOptions = {}) => perform("diff", input, opts)
+export const diff = (input: PrDiffInput, opts: PrOptions = {}) => perform("diff", input, opts)
 export const reviews = (input: PrLocator, opts: PrOptions = {}) => perform("reviews", input, opts)
 export const checks = (input: PrLocator, opts: PrOptions = {}) => perform("checks", input, opts)
 export const identity = (opts: PrOptions = {}) => perform("identity", {}, opts)

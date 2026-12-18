@@ -32,8 +32,26 @@ export type Inputs = {
 }
 const record = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value)
   ? value as RecordValue : {}
-/** Host read tools truncate lines above 2,000 characters; the schema chunks values at 1,500, leaving JSON framing headroom. */
+/** Host reads truncate above 2,000 characters; compact reference-only inputs retain line-safety headroom. */
 export const REVIEW_INPUT_LINE_LIMIT = 1900
+export const REVIEW_INPUT_BYTE_LIMIT = 64 * 1024
+/** Persisted input bytes are inspected after shutdown, before audit acceptance.
+ * Nested patch/hunk keys or oversized/invalid JSON fail closed; absence follows
+ * the owning persistence-disclosure row. Light has no review input by contract. */
+export function reviewInputReferenceError(source: string): string | undefined {
+  if (Buffer.byteLength(source) > REVIEW_INPUT_BYTE_LIMIT) return `review-input exceeds ${REVIEW_INPUT_BYTE_LIMIT} bytes`
+  let value: unknown
+  try { value = JSON.parse(source) } catch { return "invalid review-input JSON" }
+  const pending = [value]
+  while (pending.length) {
+    const item = pending.pop()
+    if (item === null || typeof item !== "object") continue
+    for (const [key, child] of Object.entries(item)) {
+      if (key === "patch" || key === "hunk_lines" || /(?:^|_)hunks(?:_|$)/i.test(key)) return `review-input contains forbidden key: ${key}`
+      pending.push(child)
+    }
+  }
+}
 const text = (value: unknown): string => typeof value === "string" ? value : ""
 const json = (value: string): RecordValue => record(JSON.parse(value))
 const read = (path: string): string => readFileSync(path, "utf8")
@@ -670,8 +688,8 @@ function checkpoint(input: Inputs): RecordValue {
 type Checkpoint = { sections: { heading: string; body: string }[]; frontmatterYaml: string | null }
 type DocumentIdentity = Pick<VerdictInput, "reviewRoot" | "owner" | "name" | "pr" | "branch"> & { code_head: string }
 /** Offline-only oracle: decoded final checkpoint bytes, expected invocation identity
- * and R2 unit receipts are read after host shutdown. A single wrapper, flat full
- * findings, exact maps, identities and any condensed-ledger disclosure must agree.
+ * and compact R2 unit receipts are read after host shutdown. A single wrapper,
+ * presented Findings, status maps, ID/disposition logs and identities must agree.
  * Invalid decoded fields retain the runtime diagnostic without an audit prefix.
  * Only contradictory successful verdict claims fail forged.
  * Disclosure follows ADR-0006 in checkVerdict. Light omits this checkpoint by
@@ -2564,6 +2582,13 @@ export async function checkReviewArtifacts(input: Inputs) {
   }
   rows.push(!inputWrite ? { ...inputRow, check: "review-input lines" } : { check: "review-input lines", ok: inputOK, code: 5, detail: inputDetail })
   if (light) rows[rows.length - 1] = pipeline("review-input lines", rows[rows.length - 1])
+  let referenceRow = { ...inputRow, check: "review-input reference-only" }
+  if (validIdentity && existsSync(reviewInput) && statSync(reviewInput).isFile()) {
+    const error = reviewInputReferenceError(read(reviewInput))
+    referenceRow = { check: "review-input reference-only", ok: !error, code: 5,
+      detail: error ?? `reference-only JSON ≤ ${REVIEW_INPUT_BYTE_LIMIT} bytes` }
+  }
+  rows.push(light ? pipeline("review-input reference-only", referenceRow) : referenceRow)
 
   /** Candidate oracle: successful single-call write_candidate input OR candidate
    * begin → same-id appends → finalize, all DB matched under the owned lock.

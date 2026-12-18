@@ -17,6 +17,7 @@ import { bookkeepingRow, checkModelShellPushes, checkModelStateWrites, checkOrch
   checkWriterExecution, childResult, denied, diagnostic, finalAssistantMessage, readChildSessions, readDescendants,
   readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, reviewCheckpointError, type Row } from "../../scripts/check-review-artifacts"
 import { dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
+import { REVIEW_INPUT_BYTE_LIMIT, reviewInputReferenceError } from "../../scripts/check-review-artifacts"
 import { readSessionStore } from "../../scripts/session-store"
 import { buildFixedDenyPolicies, isFixedDenied } from "../fixed-denies"
 import { LIGHT_READS, LIGHT_MUTATIONS } from "./fixtures/review-light"
@@ -274,21 +275,18 @@ test.each(["yaml", "json"])("offline shape check accepts a complete dual-pass %s
 })
 
 test.each(["unwrapped", "frontmatter", "extra section", "invalid yaml", "ID index", "ID array", "abbreviated Finding", "duplicate ID",
-  "missing axis slot", "extra projection slot", "nonempty error projection", "wrong axis", "wrong head", "wrong marker", "condensed without reason",
-  "condensed without rendered limit"])("offline shape check rejects %s", mutation => {
+  "missing axis slot", "extra projection slot", "nonempty error projection", "wrong axis", "wrong head", "wrong marker"])("offline shape check rejects %s", mutation => {
   const document = reviewDocument(), identity = { reviewRoot: ".corvus/reviews/pr8", owner: "owner", name: "repo", pr: 8, code_head: "a".repeat(40) }
   if (mutation === "ID index") Object.assign(document, { findings: { standards: [document.findings[0].id], spec: [document.findings[1].id] } })
   if (mutation === "ID array") Object.assign(document, { findings: document.findings.map(item => item.id) })
   if (mutation === "abbreviated Finding") Object.assign(document, { findings: [{ id: document.findings[0].id, title: "Only a title" }] })
   if (mutation === "duplicate ID") document.findings.push(document.findings[0])
-  if (mutation === "missing axis slot") Reflect.deleteProperty(document.source_findings.axis_results.spec, "security")
-  if (mutation === "extra projection slot") Object.assign(document.source_findings.pass_results, { unknown: {} })
-  if (mutation === "nonempty error projection") document.source_findings.pass_results.correctness.status = "error"
+  if (mutation === "missing axis slot") Reflect.deleteProperty(document.axis_status.spec, "security")
+  if (mutation === "extra projection slot") Object.assign(document.pass_results, { unknown: {} })
+  if (mutation === "nonempty error projection") document.pass_results.correctness.status = "error"
   if (mutation === "wrong axis") document.findings[0].axis = "spec"
   if (mutation === "wrong head") document.synthesis_controls.code_head = "b".repeat(40)
   if (mutation === "wrong marker") document.review_body = document.review_body.replace("pr8", "pr9")
-  if (mutation.startsWith("condensed")) document.review_context.ledger_condensed = true
-  if (mutation === "condensed without rendered limit") document.review_context.ledger_limitation = "External report r9 is stored by immutable reference."
   const checkpoint = { sections: [documentSection(document)], frontmatterYaml: null as string | null }
   if (mutation === "unwrapped") checkpoint.sections[0].body = `\`\`\`yaml\n${dump(document)}\`\`\``
   if (mutation === "frontmatter") { checkpoint.frontmatterYaml = dump({ REVIEW_DOCUMENT: document }); checkpoint.sections = [] }
@@ -299,11 +297,9 @@ test.each(["unwrapped", "frontmatter", "extra section", "invalid yaml", "ID inde
   expect(error, mutation).not.toContain("shape:")
 })
 
-test("condensed-ledger disclosure names the external material in the persisted Review limits", () => {
+test("compact context tolerates advisory reference metadata", () => {
   const document = reviewDocument()
-  document.review_context.ledger_condensed = true
-  document.review_context.ledger_limitation = "Rows h001-h004 and raw report r9 retained at immutable source refs."
-  document.review_body += `\n${document.review_context.ledger_limitation}`
+  Object.assign(document.review_context, { context_ref: "immutable report r9" })
   expect(reviewCheckpointError({ sections: [documentSection(document)], frontmatterYaml: null }, { reviewRoot: ".corvus/reviews/pr8",
     owner: "owner", name: "repo", pr: 8, code_head: "a".repeat(40) })).toBeUndefined()
 })
@@ -323,10 +319,10 @@ function seedParent(db: Database, events: object[]) {
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 
-// checkReviewArtifacts inventory: 38 common + 2 non-fork + 5 PR + 1 denied = 46;
-// writer execution replaces denied with 6 rows = 51; LOCAL replaces PR/writer with 3 = 43.
+// checkReviewArtifacts inventory: 39 common + 2 non-fork + 5 PR + 1 denied = 47;
+// writer execution replaces denied with 6 rows = 52; LOCAL replaces PR/writer with 3 = 44.
 // Branch adds find resolved; forks replace the 2 non-fork rows with 1; any fitted PR adds size fit once.
-const reviewRowCount = (input: Inputs, fitted = false) => 38 + (input.crossRepo ? 1 : 2)
+const reviewRowCount = (input: Inputs, fitted = false) => 39 + (input.crossRepo ? 1 : 2)
   + (input.intake === "local" ? 3 : 5 + (input.writer ? 6 : 1))
   + Number(input.intake === "branch") + Number(input.intake !== "local" && fitted)
 
@@ -414,7 +410,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   writeFileSync(join(root, "verified_facts.yaml"), "facts: []\nopen_questions: []\n")
    const candidate: CandidateRequest = { commit_id: head, event: "COMMENT", body: `<!-- corvus-review v2 path=${relative} head=${head} round=1 -->\nSmoke review — ✓`, comments: inline ? [{ path: "x", line: 1, side: "RIGHT", body: "Inline review" }] : [] }
    if (!local) writeFileSync(join(root, "candidate.json"), canonicalize(candidate))
-  writeFileSync(join(root, "review-input.json"), JSON.stringify({ mode: local ? "local" : "pr", pr_number: local ? null : 8, head_sha: head, description_chunks: ["## Summary\n", "x".repeat(1500)], file_map: {} }, null, 2) + "\n")
+  writeFileSync(join(root, "review-input.json"), JSON.stringify({ mode: local ? "local" : "pr", pr_number: local ? null : 8, head_sha: head, source_ref: "immutable:r1", file_map: {} }, null, 2) + "\n")
   const frozen = local || notExposed ? undefined : freeze(join(root, "candidate.json"), join(root, "post-request.json"), { reviewStateRoot: join(workspace, ".corvus") })
   if (frozen && !frozen.ok) throw new Error(JSON.stringify(frozen))
   const pushInput: PushInput = { cwd: workspace, root: relative, head_sha: head, pr, branch, remote: "origin" }
@@ -895,7 +891,7 @@ test.each(lightRestartCases)("AC4/AC6–AC10 replay: %s", async (_name, count, o
   const { data, result } = await replayCase(count, options)
   expect(result.rows.filter(row => !row.ok)).toEqual([])
   expect(result.exitCode).toBe(0)
-   expect(result.rows).toHaveLength(68) // + worktree route/render structure + two snapshot rows; auto unchanged.
+   expect(result.rows).toHaveLength(69) // + reference-only input row (N/A for light), worktree/render and snapshots.
   expect(lastNote(data.events)).toContain(options.intake
     ? "Actual coverage: not assessed; reviewed 0 of null files (null changed lines); omitted null; unavailable null"
     : `Actual coverage: all_diff_files; reviewed ${options.shards ? 2 : 1} of ${options.shards ? 2 : 1} files (${options.shards ? 2 : 1} changed lines); omitted 0; unavailable 0`)
@@ -1522,27 +1518,6 @@ test("a disclosed shape failure is bookkeeping-only; candidate fitting, preview 
   expect(calls).toEqual([])
 })
 
-test("legacy checkpoints without pass_style findings need no unit contributions or audit-only disclosure", async () => {
-  const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  Reflect.deleteProperty(document.review_context, "module_map")
-  for (const item of document.findings) {
-    item.id = `logic-${item.axis}-001`
-    Reflect.deleteProperty(item, "pass_style")
-    Reflect.deleteProperty(item, "tier")
-  }
-  const identity = { reviewRoot: reviewRoot(data.input), owner: data.input.owner, name: data.input.repo, pr: Number(data.input.pr), code_head: data.input.head }
-  expect(reviewDocumentError(document, identity)).toBeUndefined()
-  expect(reviewCheckpointError({ sections: [documentSection(document)], frontmatterYaml: null }, identity)).toBeUndefined()
-  writeFileSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
-  Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
-  refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(0)
-  expect(rowOutcome(result.rows.find(row => row.check === "verdict document counts")!)).toBe("PASS")
-  for (const check of ["R4 verdict", "candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied"]) expect(result.rows.find(row => row.check === check)?.ok).toBe(true)
-})
-
 test.each([
   ["runtime diagnostic", "Head verdict failed: missing-unit-contributions.", true],
   ["audit-only string", "Document shape unavailable: shape: missing-unit-contributions.", false],
@@ -1550,7 +1525,7 @@ test.each([
   ["no diagnostic claimed", "Head verdict failed; no diagnostic exists.", false],
 ] as const)("missing unit contributions require the head verdict's actual diagnostic: %s", async (_scenario, note, accepted) => {
   const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  Reflect.deleteProperty(document.review_context.module_map, "unit_results")
+  Reflect.deleteProperty(document, "unit_results")
   const identity = { reviewRoot: reviewRoot(data.input), owner: data.input.owner, name: data.input.repo, pr: Number(data.input.pr), code_head: data.input.head }
   expect(reviewDocumentError(document, identity)).toBe("missing-unit-contributions")
   expect(reviewCheckpointError({ sections: [documentSection(document)], frontmatterYaml: null }, identity)).toBe("Error: missing-unit-contributions")
@@ -1569,15 +1544,14 @@ test.each([
   for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied"]) expect(result.rows.find(row => row.check === check)?.ok).toBe(true)
 })
 
-test.each(["invalid-coverage", "invalid-unit-contributions", "invalid-ledger-disclosure"])("invalid checkpoints inherit the actual failed head-verdict diagnostic: %s", async reason => {
+test.each(["invalid-coverage", "invalid-unit-contributions"])("invalid checkpoints inherit the actual failed head-verdict diagnostic: %s", async reason => {
   const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  if (reason === "invalid-coverage") Reflect.deleteProperty(document.source_findings.axis_results.standards, "architecture")
+  if (reason === "invalid-coverage") Reflect.deleteProperty(document.axis_status.standards, "architecture")
   if (reason === "invalid-unit-contributions") {
-    const unit = Object.values(document.review_context.module_map.unit_results)[0]
+    const unit = Object.values(document.unit_results)[0]
     Object.assign(unit, { "<<": { ...unit } })
     Reflect.deleteProperty(unit, "status")
   }
-  if (reason === "invalid-ledger-disclosure") document.review_context.ledger_condensed = true
   const identity = { reviewRoot: reviewRoot(data.input), owner: data.input.owner, name: data.input.repo, pr: Number(data.input.pr), code_head: data.input.head }
   expect(reviewDocumentError(document, identity)).toBe(reason)
   expect(reviewCheckpointError({ sections: [documentSection(document)], frontmatterYaml: null }, identity)).toBe(`Error: ${reason}`)
@@ -1610,7 +1584,7 @@ test.each(["invalid-coverage", "invalid-unit-contributions", "invalid-ledger-dis
 
 test("a successful verdict with missing dual-pass units contradicts the checkpoint even with an audit-only disclosure", async () => {
   const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  Reflect.deleteProperty(document.review_context.module_map, "unit_results")
+  Reflect.deleteProperty(document, "unit_results")
   writeFileSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
   Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
   refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
@@ -1977,7 +1951,7 @@ test.each(["replacement", "DB order", "DB order mismatch", "mismatch", "rejected
   let oldPart!: ReturnType<typeof toolEvent>, replacement!: ReturnType<typeof toolEvent>
   for (const [key, value] of Object.entries(inputValue)) {
     const part = { reviewRoot: data.root, staging_id: started.staging_id, key, part: 0, parts: 1, value }
-    const replaced = key === (scenario === "path replacement" ? "file_map" : "description_chunks")
+    const replaced = key === (scenario === "path replacement" ? "file_map" : "source_ref")
     if (replaced) {
       const { value: ignored, ...identity } = part
       const prior = scenario === "path replacement" ? { ...identity, path: ["obsolete"], chunk: "earlier evidence" }
@@ -2054,17 +2028,17 @@ test.each(["invalid-coverage", "invalid-unit-contributions"])("composite checkpo
   const tail = lastNote(data.events).split("\n").at(-1)
   failHeadVerdict(data, reason)
   const head = operation(data.events, "corvus_review_verdict", "compute")
-  const previous = toolEvent("corvus_review_verdict", head.part.state.input, { ok: false, reason: "invalid-ledger-disclosure" })
+  const previous = toolEvent("corvus_review_verdict", head.part.state.input, { ok: false, reason: "duplicate-finding" })
   data.events.splice(data.events.indexOf(head), 0, previous)
   const prefix = "PR state CLOSED at R5; writer pr-comment-writer not exposed. Document bytes saved but head verdict"
   const meta = { ...verdictMeta(data.input.head), status: "checkpoint-failed", recoverable: true,
-    reason: `${prefix} ${reason} twice and invalid-ledger-disclosure; resumable schema repair incomplete.` }
+    reason: `${prefix} ${reason} twice and duplicate-finding; resumable schema repair incomplete.` }
   writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
   refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
   for (const [note, accepted] of [
-    [`The head-verdict operation returned \`${reason}\` and \`invalid-ledger-disclosure\`; counts are synthesis-derived. Resumable-checkpoint validation failed.`, true],
+    [`The head-verdict operation returned \`${reason}\` and \`duplicate-finding\`; counts are synthesis-derived. Resumable-checkpoint validation failed.`, true],
     [`Head verdict failed: ${reason}. Checkpoint failed.`, false],
-    ["Head verdict failed: invalid-document and invalid-ledger-disclosure. Checkpoint failed.", false],
+    ["Head verdict failed: invalid-document and duplicate-finding. Checkpoint failed.", false],
     ["Head verdict failed: CLOSED and fork. Checkpoint failed.", false],
     ["Checkpoint failed; no diagnostic exists.", false],
     ["Review complete.", false],
@@ -2353,9 +2327,9 @@ test("review-input.json lines over the read-tool limit fail the gate; chunked lo
   const description = "## Summary\n\n" + "Corvus is a V1 plugin. ".repeat(130)
   const chunks: string[] = []
   for (let start = 0; start < description.length; start += 1500) chunks.push(description.slice(start, start + 1500))
-  writeFileSync(path, JSON.stringify({ pr_number: 8, description_chunks: chunks }, null, 2) + "\n")
+  writeFileSync(path, JSON.stringify({ pr_number: 8, description_parts: chunks }, null, 2) + "\n")
   expect(description.length).toBeGreaterThan(2000)
-  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: { pr_number: 8, description_chunks: chunks } })
+  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: { pr_number: 8, description_parts: chunks } })
   const chunked = await checkReviewArtifacts(data.input)
   expect(chunked.exitCode).toBe(0)
   expect(chunked.rows.find(row => row.check === "review-input lines")).toMatchObject({ ok: true })
@@ -2370,12 +2344,48 @@ test("review-input.json lines over the read-tool limit fail the gate; chunked lo
   expect(await row()).toMatchObject({ ok: true })
   writeFileSync(path, `{\n  "pr_number": 8,\n  "description": "${"y".repeat(REVIEW_INPUT_LINE_LIMIT - '  "description": ""'.length + 1)}"\n}\n`)
   expect(await row()).toMatchObject({ ok: false })
-  writeFileSync(path, JSON.stringify({ pr_number: 8, description_chunks: chunks }) + "\n")
+  writeFileSync(path, JSON.stringify({ pr_number: 8, description_parts: chunks }) + "\n")
   expect(await row()).toMatchObject({ ok: false })
   // Negative: a missing file is missing evidence, not a pass.
   rmSync(path)
   expect(await row()).toMatchObject({ ok: false, detail: "missing review-input.json" })
   expect((await checkReviewArtifacts(data.input)).exitCode).toBe(5)
+})
+
+test.each(["patch", "hunk_lines", "hunks", "diff_hunks", "raw_hunks_chunks"])("reference-only input rejects nested %s keys", async key => {
+  const data = await fixture(), path = join(data.root, "review-input.json")
+  const value = { file_map: { "src/example.ts": { evidence: [{ [key]: [] }] } } }
+  writeFileSync(path, JSON.stringify(value, null, 2) + "\n")
+  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: value })
+  const result = await checkReviewArtifacts(data.input)
+  expect(result.rows.find(row => row.check === "review-input reference-only")).toMatchObject({ ok: false, detail: `review-input contains forbidden key: ${key}` })
+  expect(result.exitCode).toBe(5)
+})
+
+test("reference-only input admits references and enforces the UTF-8 64 KiB boundary", async () => {
+  const data = await fixture(), path = join(data.root, "review-input.json")
+  const reference = { head_sha: data.input.head, file_map: { "src/example.ts": { source_ref: "immutable:report-r1" } } }
+  writeFileSync(path, JSON.stringify(reference, null, 2) + "\n")
+  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: reference })
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "review-input reference-only")).toMatchObject({ ok: true })
+  const chunked = { ...reference, description_chunks: ["first ", "second"], hunk_ids: ["h001"] }
+  writeFileSync(path, JSON.stringify(chunked, null, 2) + "\n")
+  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: chunked })
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "review-input reference-only")).toMatchObject({ ok: true })
+  writeFileSync(path, JSON.stringify(reference, null, 2) + "\n")
+  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: reference })
+  const framing = JSON.stringify({ ref: "" }), boundary = JSON.stringify({ ref: "é".repeat((REVIEW_INPUT_BYTE_LIMIT - Buffer.byteLength(framing)) / 2) })
+  expect(Buffer.byteLength(boundary)).toBe(REVIEW_INPUT_BYTE_LIMIT)
+  expect(reviewInputReferenceError(boundary)).toBeUndefined()
+  expect(reviewInputReferenceError(boundary + " ")).toContain("exceeds 65536 bytes")
+  expect(reviewInputReferenceError("{")).toBe("invalid review-input JSON")
+  // Line-safe, oversized JSON still fails the new row independently of line limits.
+  const oversized = { refs: Array.from({ length: 70 }, () => "x".repeat(1000)) }
+  writeFileSync(path, JSON.stringify(oversized, null, 2) + "\n")
+  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: oversized })
+  const rows = (await checkReviewArtifacts(data.input)).rows
+  expect(rows.find(row => row.check === "review-input lines")).toMatchObject({ ok: true })
+  expect(rows.find(row => row.check === "review-input reference-only")).toMatchObject({ ok: false, detail: "review-input exceeds 65536 bytes" })
 })
 
 test("tool-owned state rejects missing operations, bad ownership and model writes regardless of size or success", async () => {

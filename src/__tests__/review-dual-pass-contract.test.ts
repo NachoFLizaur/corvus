@@ -58,7 +58,7 @@ const pins: Pin[] = [
   { name: "default PR and LOCAL", path: `${extras}SKILL.md`, heading: "Default Full Review", pattern: /Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module\/contract units.*one distinct-defect synthesis and one publication flow/ },
   { name: "single initial batch", path: r2, heading: "Prepare the Dispatch", pattern: /launch the plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch, PR and LOCAL alike.*never wait for one pass's findings to plan the other/ },
   { name: "no dispatch model", path: r2, heading: "Axis and Child Mapping", pattern: /Dispatches set no model; both passes inherit the user's configured model for their identity/ },
-  { name: "source-only allowlist", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Create a common source-only REVIEW_INPUT from the schema's closed source fields.*Strip decomposition annotations from nested records as well as top-level fields/ },
+  { name: "source-only allowlist", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Create a common source-only REVIEW_INPUT from the schema's closed reference-only fields.*Strip decomposition annotations from nested records as well as top-level fields/ },
   { name: "never persist mixed views", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Persist only this common source view as review-input\.json, never overwrite it with a v3 view\. Plain receives only that file \(or the same source-only fallback\) and common controls\. The head-scoped unit-plan\.yaml is separate parent-only state: detectors never receive or read it/ },
   { name: "unit plan before batch", path: r2, heading: "Prepare the Dispatch", pattern: /Immediately before dispatch, write the parent-only \[unit_plan\]\([^)]*\) through corvus_review_persist with \{op: "write_meta", reviewRoot: review_root, name: "unit-plan\.yaml", headSha: code_head, meta: \{unit_plan: <complete tuple list>\}\}, including undispatched errors, then launch the plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch/ },
   { name: "v3-only sibling", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Derive v3 views from that identical common evidence plus a separate serialized unit_evidence sibling/ },
@@ -66,7 +66,7 @@ const pins: Pin[] = [
   { name: "no detector result sharing", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Neither view receives another detector's receipts\/findings/ },
   { name: "LOCAL isolation and retrieval", path: r2, heading: "Pass-Specific Evidence Views", pattern: /In LOCAL, fallback evidence uses R1's local provenance\/merge_base and read-only local retrieval, with no PR reads or fabricated PR description; apply view isolation identically/ },
   { name: "R1 separate snapshot", path: r1, heading: "Assemble and Recover", pattern: /Preserve one R1 snapshot with common source evidence separate from decomposition planning/ },
-  { name: "LOCAL source provenance", path: r1, heading: "Context-Gatherer Brief", pattern: /LOCAL replaces the PR-only retrieval instructions.*no PR ops or GitHub fallback.*dirty evidence stays full-inline with worktree provenance/ },
+  { name: "LOCAL source provenance", path: r1, heading: "Context-Gatherer Brief", pattern: /LOCAL replaces the PR-only retrieval instructions.*no PR ops or GitHub fallback.*dirty evidence uses revision-fetch with worktree provenance/ },
   { name: "executable tiers", path: gatherer, heading: "File Triage", pattern: /Any executable implementation logic is production code-tier regardless of path.*Mixed implementation\/assertion\/data files default full/ },
   { name: "packet measurements", path: gatherer, heading: "Module Map", pattern: /Target 300–800 added\+deleted executable lines per code packet.*1,800 physical evidence lines and 100,000 UTF-8 bytes.*measured justified isolated-small\/indivisible-large exceptions/ },
   { name: "producer chain", path: gatherer, heading: "Module Map", pattern: /Read actual changed and unchanged input-value producer definitions.*producer → transformation → consuming decision → downstream consumer/ },
@@ -88,8 +88,8 @@ const pins: Pin[] = [
   { name: "closed required Finding fields", path: r2, heading: "Detection and Report Contract", pattern: /Append this closed finding shape to each brief.*Every field is required, including origin/ },
   { name: "Standards trusted pass style", path: standards, heading: "Trust and Capability Boundary", pattern: /trusted pass_style: plain \| v3/ },
   { name: "Spec trusted pass style", path: specialist, heading: "Trust and Capability Boundary", pattern: /Validate trusted pass_style: plain \| v3/ },
-  { name: "unit contribution records", path: shared, heading: "Unit Contributions", pattern: /module_map\.unit_results stores one row per planned tuple.*pass_style, unit_id, axis, dimension.*status, reason, summary, report_id, attempt, supersedes, finding_ids.*no findings key/ },
-  { name: "unit references resolve once", path: shared, heading: "Unit Contributions", pattern: /non-completed rows have finding_ids: \[\].*The verdict resolves IDs against source_findings\.axis_results: every pass_style axis Finding is referenced by exactly one completed row whose tuple matches its ID stem and body label/ },
+  { name: "unit contribution records", path: shared, heading: "Unit Contributions", pattern: /Top-level unit_results stores one row per planned tuple.*pass_style, unit_id, axis, dimension.*status, reason, summary, report_id, attempt, supersedes\?, finding_ids.*no findings key/ },
+  { name: "unit references resolve once", path: shared, heading: "Unit Contributions", pattern: /every row finding_id to be presented, merged-away via merge_log, filtered, deduped or edit-removed.*Every presented pass finding belongs to exactly one completed row matching its ID stem, pass_style, axis\/dimension and body label/ },
   { name: "undispatched unit errors", path: shared, heading: "Unit Contributions", pattern: /Undispatched control-gap or failed-separation tuples remain planned, with status: error, attempt: 0, report_id: null, supersedes: null, finding_ids: \[\] and explicit reasons\/summaries/ },
   { name: "unit plan completeness", path: shared, heading: "Unit Contributions", pattern: /Immediately before each batch, R2 writes unit_plan, an array of \[pass_style, unit_id, axis, dimension\] tuples, to <review_root>\/<code_head>\/unit-plan\.yaml via write_meta.*Include dispatched contributions and undispatched errors; recovery\/rerun units extend the complete list before dispatch\. This file is parent-only: detectors never receive or read it, and shared detector input remains byte-unchanged\. For the current head, the verdict requires a row for every planned tuple: a missing tuple yields missing-unit-contributions; an unplanned row or bad reference yields invalid-unit-contributions/ },
   { name: "single-call unit plan budget", path: shared, heading: "Unit Contributions", pattern: /Write the complete plan in a single write_meta call whose entire serialized arguments, including JSON escaping, are ≤6,000 characters\. If it does not fit, treat it as a failed plan write under the coverage-gap rule below and disclose the size limitation, preserving the full tuple list/ },
@@ -98,7 +98,7 @@ const pins: Pin[] = [
   { name: "JSON unit key encoding", path: shared, heading: "Unit Contributions", pattern: /JSON\.stringify\(\[pass_style, unit_id, axis, dimension\]\)/ },
   { name: "unit failure settlement", path: r2, heading: "Assemble and Hand Off", pattern: /Reduce each axis\/dimension: any required unit error → error; else any completed → completed; else skipped/ },
   { name: "sibling retention in error aggregate", path: r2, heading: "Assemble and Hand Off", pattern: /Axis findings retain independently validated successful-unit arrays from detector reports in stable plain-then-v3 unit order, even when the aggregate status is error/ },
-  { name: "status-only projection", path: r2, heading: "Assemble and Hand Off", pattern: /Emit each pass_results slot as status-only \{status, reason, summary\} with no findings key; the verdict derives dimension findings from axis_results/ },
+  { name: "status-only projection", path: r2, heading: "Assemble and Hand Off", pattern: /Emit each pass_results slot as status-only \{status, reason, summary\} with no findings key.*persist axis_status and top-level unit_results, not raw axis_results\/totals/ },
   { name: "totals count siblings once", path: r2, heading: "Assemble and Hand Off", pattern: /Totals count all validated axis findings once, including successful siblings inside error aggregates/ },
   { name: "scoped replacement", path: r2, heading: "Assemble and Hand Off", pattern: /Replace only each rerun unit's authorized tuple\/dimension, not the whole aggregate; retain untouched contributions\/IDs byte-for-byte and keep superseded reports/ },
   { name: "narrowed recovery", path: r2, heading: "Progress-Based Recovery", pattern: /recover only the affected unit with an explicit narrowed-scope overlay.*Retain already validated receipts\/findings outside that overlay/ },
@@ -108,23 +108,23 @@ const pins: Pin[] = [
   { name: "producer consumer proof", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Producer\/consumer copies on different paths merge only when one explicitly names the other's location, or both cite the same trigger and the same fix; require the same defect\/fix equivalence in either case/ },
   { name: "non-transitive merge", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Compare each candidate directly to its retained representative, not a transitive cluster/ },
   { name: "singletons and ambiguous pairs", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Similar titles, nearby lines or a shared root cause alone are insufficient; retain singletons and distinct defects, and retain ambiguous pairs linked by related_to/ },
-  { name: "higher severity and both origins", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Keep the higher-severity original as the full representative; ties keep the first in stable R2 source order.*Preserve all its fields unchanged except append to its body an Also at: path:line, … line listing merged locations as plain text, with no finding IDs.*Keep every original in source_findings.*Record all pass\/unit\/report origins/ },
+  { name: "higher severity and ID aliases", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Keep the higher-severity original as the full representative; ties keep the first in stable R2 source order.*Preserve all its fields unchanged except append to its body an Also at: path:line, … line listing merged locations as plain text, with no finding IDs.*Keep originals in-session only.*Persist removed-ID aliases and reasons/ },
   { name: "filters after merge", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Recompute totals once per representative, then apply the existing filters below with unchanged authority/ },
   { name: "sharing after filters before budgets", path: r3, heading: "Share Across Axes", pattern: /After each axis's own filters and suppressions, before budgets, share a Standards\/Spec pair only under the same non-transitive defect\/location\/fix rule above, including cross-dimension and evidenced producer\/consumer pairs/ },
   { name: "cross-axis primary and context", path: r3, heading: "Share Across Axes", pattern: /Choose the higher-severity original as primary; ties choose Standards.*Also breaks \(Spec\): <requirement quote>.*Also breaks \(Standards\): <cited obligation quote>.*Render once under the primary axis using unchanged <label> \(<axis>\/<dimension>, <id>\) grammar, never light's standards\+spec label/ },
   { name: "primary-axis counts and shared headlines", path: r3, heading: "Share Across Axes", pattern: /Count each shared defect once in its primary axis's stats and actionable totals; the other axis's headline adds \(\+k shared\).*summary\.by_axis\.<axis>\.shared, outside stats.*after budgets.*grand total counts distinct defects and per-axis stats equal verdict per-axis counts/ },
-  { name: "local aliases only", path: shared, heading: "Cross-Pass Merge Log", pattern: /Record every merged\/shared ID as an alias here only, never in posted bodies; resolve aliases to the final retained ID for earlier-feedback and suppression matching, preserving original objects\/links/ },
+  { name: "local aliases only", path: shared, heading: "Cross-Pass Merge Log", pattern: /Record every merged\/shared ID as an alias here only, never in posted bodies; resolve aliases to the final retained ID for earlier-feedback\/suppression matching\. Originals remain in-session only/ },
   { name: "aliases preserve suppression", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Resolve earlier-feedback and suppression matches through merge-log aliases and original members' locations\/title\/body: an applicable suppression of any member suppresses its representative/ },
-  { name: "presentation-only ADR-0010", path: r3, heading: "Validate and Partition", pattern: /Keep detection and source_findings\.axis_results lossless and axis-separated\. Merge\/share only presented findings under \[ADR-0010\]\(\.\.\/\.\.\/docs\/decisions\/0010-full-review-distinct-defect-presentation\.md\); preserve source IDs and provenance for unit-reference checks/ },
-  { name: "non-condensable unit contributions", path: shared, heading: "Coverage Ledger", pattern: /Keep every module_map\.unit_results row complete in the document; rows reference finding IDs, while full original Finding objects remain in source_findings\.axis_results/ },
+  { name: "presentation-only ADR-0010", path: r3, heading: "Validate and Partition", pattern: /Keep detection and in-session axis_results lossless and axis-separated.*Merge\/share only presented findings under \[ADR-0010\].*persist presented objects and ID accounting under \[ADR-0011\]/ },
+  { name: "complete compact unit contributions", path: shared, heading: "Coverage Ledger", pattern: /Keep every top-level unit_results row complete; full presented Finding objects include suppressed entries/ },
   { name: "explicit checkpoint records", path: shared, heading: "Coverage Ledger", pattern: /Write unit rows and Finding objects explicitly, with no YAML anchors, aliases or << merge keys in the checkpoint; the runtime JSON_SCHEMA decoder does not expand merge keys/ },
-  { name: "closed ledger external storage", path: shared, heading: "Coverage Ledger", pattern: /only coverage-ledger rows, raw reports and probe receipts may live outside the document\. Retain resolvable immutable source\/report references/ },
-  { name: "ledger condensation disclosure", path: shared, heading: "Coverage Ledger", pattern: /ledger_condensed: true plus a non-empty ledger_limitation.*Copy ledger_limitation verbatim into Review limits.*not clean coverage or permission to abbreviate Finding objects/ },
-  { name: "wrapped flat document", path: shared, heading: "Document Shape", pattern: /one section headed REVIEW_DOCUMENT with one fenced yaml body containing the complete REVIEW_DOCUMENT wrapper.*findings is a flat array of complete Finding objects.*Each source axis map has exactly four Result records with finding arrays; pass_results has exactly four status-only \{status, reason, summary\} records, with no findings key/ },
+  { name: "session-only raw ledger", path: shared, heading: "Coverage Ledger", pattern: /Coverage-ledger rows, raw reports, probe receipts and measurements stay in-session only, not in REVIEW_DOCUMENT/ },
+  { name: "actual gaps not condensed ledger", path: shared, heading: "Coverage Ledger", pattern: /Persist actual coverage gaps, not a condensed-ledger flag or storage disclaimer/ },
+  { name: "wrapped flat document", path: shared, heading: "Document Shape", pattern: /one section headed REVIEW_DOCUMENT with one fenced yaml body containing the complete REVIEW_DOCUMENT wrapper.*findings is a flat array of complete presented Finding objects, including suppressed entries.*axis_status has two axes × four status\/reason\/summary records; pass_results has four status-only records, with no findings key/ },
   { name: "shape check not a posting prerequisite", path: shared, heading: "Document Shape", pattern: /Shape validation is best-effort bookkeeping under the Delivery Principle, not an additional freeze or posting prerequisite/ },
   { name: "single bounded staged section", path: r3, heading: "Render and Persist", pattern: /Use one section\/expected_sections 1 under the shared wrapper contract; append index 0 in bounded ordered parts/ },
-  { name: "single head-verdict settlement repair", path: r3, heading: "Checkpoint Repair", pattern: /If finalize returns any warnings entry, run the single repair attempt before computing the head verdict\. Otherwise, repair when the verdict returns invalid-coverage, missing-unit-contributions, invalid-unit-contributions, invalid-ledger-disclosure or invalid-document\. Both triggers share exactly one attempt per run, PR and LOCAL alike/ },
-  { name: "repair rebuilds explicit settlements", path: r3, heading: "Checkpoint Repair", pattern: /Rebuild ID-reference unit rows and the status-only pass_results projection from the in-memory unit settlements.*Check rows against the persisted unit_plan without deleting planned tuples to hide missing results; reconcile axis finding references, restore the verbatim ledger disclosure, and preserve unrelated synthesis\. Use explicit records without anchors, aliases or merges/ },
+  { name: "single head-verdict settlement repair", path: r3, heading: "Checkpoint Repair", pattern: /If finalize returns any warnings entry, run the single repair attempt before computing the head verdict\. Otherwise, repair when the verdict returns invalid-coverage, missing-unit-contributions, invalid-unit-contributions or invalid-document\. Both triggers share exactly one attempt per run, PR and LOCAL alike/ },
+  { name: "repair rebuilds explicit settlements", path: r3, heading: "Checkpoint Repair", pattern: /Rebuild top-level ID-reference unit_results, axis_status and status-only pass_results from in-memory settlements.*Check rows against persisted unit_plan without deleting planned tuples; reconcile presented\/merged\/filtered\/deduped\/edit-removed IDs and preserve unrelated synthesis\. Use explicit records without YAML anchors, aliases or merges/ },
   { name: "repair uses new document staging", path: r3, heading: "Render and Persist", pattern: /Call a new corvus_review_persist begin with target document, headSha code_head and expected_sections 1; retain its new staging_id\. append the whole rebuilt wrapped document in bounded ordered parts, then finalize\. A finalized staging_id is consumed: querying its status or reusing it does not re-stage the document/ },
   { name: "repair verifies changed checkpoint", path: r3, heading: "Checkpoint Repair", pattern: /Confirm changed checkpoint bytes using the new finalize sha256: it must differ from the previous finalize digest\. Do not depend on read_document output for this comparison\. Missing receipt or unchanged bytes mean failed repair; continue without a second compute over bytes already computed/ },
   { name: "repair records second verdict", path: r3, heading: "Checkpoint Repair", pattern: /Otherwise compute once more only after confirmed changed bytes\. Record its outcome\/diagnostic and history provenance with write_meta, never copied counts/ },
@@ -144,6 +144,11 @@ const pins: Pin[] = [
   { name: "unavailable history terminal", path: r5, heading: "Complete Locally or Remotely", pattern: /Even when compute succeeds with history_source: unavailable, emit History verdict failed: "<history_diagnostic\.reason>"/ },
   { name: "history source", path: state, heading: "Verdict History", pattern: /history_source: fetched \| local \| unavailable.*history_diagnostic: \{reason, http_status\?, api_calls\}.*Always record them unchanged in write_meta metadata.*Render the history-source line in Review limits only when the source is not fetched \(local, unavailable or unknown\)/ },
   { name: "no history relay", path: state, heading: "Verdict History", pattern: /omit priorReviews from verdict calls: the tool fetches complete PR history itself and supplies empty LOCAL history/ },
+  { name: "reference-only closed input", path: schema, heading: "REVIEW_INPUT — R2 Children", pattern: /reference-only input of small facts.*checker rejects patch, hunk_lines or any hunks key, and inputs over 64 KB; hunk bodies and bulky R1 context stay out/ },
+  { name: "explicit v3 retrieval references", path: r2, heading: "Pass-Specific Evidence Views", pattern: /unit_evidence sibling containing \{hunk_id, path, base_range, head_range, slice\?\} references.*Group ranges per path to respect brief ceilings/ },
+  ...[standards, specialist].map(path => ({ name: `${path} self-fetches pinned patches`, path, heading: "Trust and Capability Boundary", pattern: /Fetch patches yourself with corvus_review_pr op files, paginate: true, paths \(≤50 per call\) and expected_head: <brief code_head>.*whole eligible diff for plain.*On head-moved, stop and report an error.*local fallback.*read-only git diff.*LOCAL uses read-only git against merge_base/ })),
+  { name: "normal compact size", path: r3, heading: "Render and Persist", pattern: /about 100–130K characters, roughly 20 appends: normal, staged in ordered parts, never aborted for size/ },
+  { name: "resume cannot revive originals", path: state, heading: "Resume at R0", pattern: /compatibility means base SHA, config and code_head only.*restores presented synthesis.*cannot re-filter or revive dropped originals/ },
 ]
 
 /** Oracle: authored owner sections, read before in-memory omission/duplication probes.
@@ -176,7 +181,7 @@ describe("full review dual-pass contract", () => {
       }
     }
     const fields = /contains (.+?)\. Empty inventories/.exec(section(read(shared), "Decomposition Map"))?.[1].match(/`([a-z_]+)`/g)?.map(value => value.slice(1, -1))
-    expect(fields).toEqual(["chunks", "requirements", "boundaries", "units", "producer_contexts", "spec_sources", "probe_tasks", "gaps", "coverage_ledger", "unit_results", "raw_reports", "brief_measurements"])
+    expect(fields).toEqual(["chunks", "requirements", "boundaries", "units", "producer_contexts", "spec_sources", "probe_tasks", "gaps", "coverage_ledger", "raw_reports", "brief_measurements"])
     const records = table(section(read(shared), "Decomposition Map")).map(row => row[0])
     expect(records).toEqual(["Hunk", "Chunk", "Measurements", "Unit", "Requirement", "Boundary", "Producer Context", "Spec Source", "Probe Task", "Brief Measurement"])
     const probes = [...section(read(shared), "Named Invariant Probes").matchAll(/^- \*\*(.+?):\*\*/gm)].map(match => match[1])
@@ -205,6 +210,22 @@ describe("full review dual-pass contract", () => {
     expect(normalize(section(read(r3), "Validate and Partition"))).toMatch(/causal tier\/pass_style against source content and unit reports without overwriting originals/)
   })
 
+  test("compact checkpoint has only presented objects, status maps, ID logs and anchor-only inlines", () => {
+    const doc = section(read(schema), "REVIEW_DOCUMENT — R3"), shape = block(doc, "yaml")
+    expect([...shape.matchAll(/^  ([a-z_]+):/gm)].map(match => match[1])).toEqual([
+      "synthesis_controls", "review_context", "pass_results", "axis_status", "unit_results", "merge_log", "reviewability", "verdict",
+      "coverage_warning", "state_notices", "summary", "action", "action_reasoning", "findings", "inline_comments", "review_body",
+      "overflow", "overflow_log", "dedup_log", "filtered_log", "edit_history",
+    ])
+    expect(shape).not.toMatch(/source_findings|axis_results|ledger_condensed|ledger_limitation|original_body/)
+    expect(normalize(doc)).toContain("InlineComment is anchors only: {finding_id, axis, dimension, path, line, start_line?, side: RIGHT}")
+    expect(normalize(doc)).toContain("full presented Finding, including suppressed")
+    const ownership = normalize(section(read(shared), "Unit Contributions"))
+    for (const rule of ["IDs have the owning tuple's stem and are unique across rows", "Aliases cannot also be presented", "exact edit_history.after record", "raw-report completeness and original-field equality are no longer mechanically provable after resume"]) expect(ownership).toContain(rule)
+    expect(section(read(r3), "Checkpoint Repair")).not.toMatch(/invalid-source-counts|invalid-ledger-disclosure/)
+    expect(section(read(r2), "Evidence Envelope")).not.toMatch(/changed_files ≤ 5|patch ≤ 2,000/)
+  })
+
   test("R1 returned fields, Result slots, ledger and merge records agree at their consumers", () => {
     const contextFields = table(section(read(schema), "REVIEW_CONTEXT — R1")).flatMap(([cell]) => cell.split(/[,;]/).map(field => field.trim()))
     const returned = [...block(section(read(r1), "Context-Gatherer Brief"), "text").matchAll(/^([a-z_]+):/gm)].map(match => match[1])
@@ -217,8 +238,8 @@ describe("full review dual-pass contract", () => {
     expect(results).toMatch(/status: "completed \| skipped \| error".*reason:.*findings: \[<Finding>\].*summary:/)
     const objectFields = (heading: string) => /\{([^}]+)\}/.exec(section(read(shared), heading))?.[1].split(",").map(field => field.trim())
     expect(objectFields("Coverage Ledger")).toEqual(["pass_style", "tier", "path", "hunk_ids", "slice_ranges", "q_ids", "boundary_ids", "semantic_delta_ids", "unit_id", "kind", "axis", "dimension", "report_id", "attempt", "executed", "self_assessed_complete", "parent_checked", "coverage_mode", "evidence", "exclusions", "gaps"])
-    expect(objectFields("Unit Contributions")).toEqual(["status", "reason", "summary", "report_id", "attempt", "supersedes", "finding_ids"])
-    expect(objectFields("Cross-Pass Merge Log")).toEqual(["axes", "kind", "finding_ids", "origins", "disposition", "retained_id", "reason", "evidence", "related_to"])
+    expect(objectFields("Unit Contributions")).toEqual(["status", "reason", "summary", "report_id", "attempt", "supersedes?", "finding_ids"])
+    expect(objectFields("Cross-Pass Merge Log")).toEqual(["kind", "axes", "finding_ids", "retained_id", "disposition", "reason"])
     expect(normalize(section(read(shared), "Cross-Pass Merge Log"))).toContain("kind is same_axis | cross_axis")
     expect(normalize(section(read(r3), "Validate and Partition"))).toMatch(/each with architecture\/correctness\/conventions\/security Result records, and the exact four-key pass_results projection/)
     const names = Object.values(corpus()).map(normalize).join("\n")
@@ -303,7 +324,8 @@ describe("plain-facing transport isolation", () => {
     expect(recovery).toContain("correct the named tuple or field and retry once before recording a coverage gap with the retry diagnostic")
     expect(normalize(section(read(r2), "V3 Unit Routing"))).toContain("One unit per coherent cross-module provider/expectation/consumer boundary group or record, as needed")
     const persistence = normalize(section(read(state), "Persist at R3"))
-    expect(persistence).toContain("Content longer than 6,000 characters is normal and is split into ordered parts. Abort only after a rejection that repeats, never before the first append")
+    expect(persistence).toContain("Content longer than 6,000 characters is normal and is split into ordered parts")
+    expect(persistence).toContain("Abort only after a rejection that repeats, never before the first append")
     expect(persistence).toMatch(/Abort\/status return target, appended_parts.*missing.*checkpoint_failed\.failed_op.*actual tool responses and the call trace.*none-attempted.*operation that failed and its exact diagnostic/)
     expect(persistence).toContain("Zero accepted parts alone does not erase a rejected append attempt")
     expect(normalize(section(read(r3), "Render and Persist"))).toMatch(/abort\/status's target, appended_parts and missing.*checkpoint_failed\.failed_op.*none-attempted.*operation that failed with its diagnostic/)
@@ -312,13 +334,14 @@ describe("plain-facing transport isolation", () => {
   test.each(["pr", "local"] as const)("%s uses only common source fields and source-only briefs", mode => {
     const fields = commonInputFields()
     expect(new Set(fields).size).toBe(fields.length)
-    expect(fields).toEqual(["pr_number", "pr_url", "repo", "head_sha", "description", "changed_files", "ci_status", "ci_checks", "flags", "file_map", "dependency_graph", "conventions", "test_coverage", "linked_issues_detail", "ci_failure_analysis", "related_prs", "worktree_head_accuracy", "head_excerpts", "verified_facts", "open_questions", "prior_review", "delta", "custom_rules", "dependency_advisories", "elevated_security_paths"])
+    expect(fields).toEqual(["pr_number", "pr_url", "repo", "head_sha", "base_sha", "description", "changed_files", "ci_status", "ci_checks", "flags", "file_map", "conventions", "test_coverage", "linked_issues_detail", "verified_facts", "open_questions", "prior_review", "delta", "custom_rules", "dependency_advisories", "elevated_security_paths"])
     expect(fields.join(" ")).not.toMatch(v3Only)
     const common: Record<string, unknown> = Object.fromEntries(fields.map(key => [key, null]))
     Object.assign(common, { pr_number: mode === "pr" ? 42 : null, pr_url: mode === "pr" ? "https://github.com/example/project/pull/42" : null,
       repo: "project", head_sha: "a".repeat(40), description: mode === "pr" ? "Preserve source semantics" : null,
-      changed_files: ["src/example.ts"], file_map: { "src/example.ts": { diff_hunks: ["@@ -1 +1 @@\n-before\n+after"], origin_ranges: [], callers: [], test_files: [] } },
-      prior_review: { findings: [], dispositions: [] }, delta: { available: false } })
+      base_sha: "b".repeat(40), changed_files: [{ path: "src/example.ts", status: "modified", additions: 1, deletions: 1, has_patch: true }],
+      file_map: { "src/example.ts": { origin_ranges: [], postable_line_ranges: [] } },
+      prior_review: { summary: "none", finding_ids: [], dispositions: [] }, delta: { available: false } })
     const decoded = JSON.parse(JSON.stringify(common, null, 2))
     expect(decoded).toEqual(common)
     expect(JSON.stringify(decoded)).not.toMatch(v3Only)

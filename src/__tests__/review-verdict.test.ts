@@ -49,11 +49,12 @@ function priorReviews(count: number): PrResult<PrData["reviews"]> {
 }
 
 function finding(id: number, axis: Axis, label: Label, options: { suppressed?: boolean; origin?: "pr-code" | "review-fix" } = {}) {
+  const base = dualFinding(axis, "plain", "correctness")
   return {
-    id: `logic-${axis}-${String(id).padStart(3, "0")}`, axis, label, severity: SEVERITY[label],
+    ...base, id: base.id.replace(/001$/, String(id).padStart(3, "0")), axis, label, severity: SEVERITY[label],
     origin: options.origin ?? "pr-code", dimension: "correctness", pass: "correctness",
     suppressed: options.suppressed ?? false, file: "src/example.ts", line_start: id, line_end: null,
-    title: "Validate the input", body: BODY, suggestion: null, confidence: 0.9, related_to: [],
+    title: "Validate the input", body: base.body + BODY, suggestion: null, confidence: 0.9, related_to: [],
   }
 }
 type Finding = ReturnType<typeof finding>
@@ -64,32 +65,14 @@ type CheckpointOptions = {
 
 function persistDocument(fixture: Fixture, round: number, options: CheckpointOptions = {}): void {
   const findings = options.findings ?? []
-  const source = findings.map(item => ({ ...item, suppressed: false }))
-  const result = (items: Finding[]) => ({ status: "completed", reason: "Reviewed fixture scope", summary: BODY, findings: items })
-  const dimensions = (items: Finding[]) => ({
-    architecture: result([]), correctness: result(items), conventions: result([]), security: result([]),
+  const document = dualPassDocument({ head: headSha(round), root: fixture.reviewRoot, round,
+    findings: findings as ReturnType<typeof dualFinding>[] })
+  Object.assign(document.synthesis_controls, {
+    ...(options.local ? { mode: "local", ...options.local, pr_number: null } : IDENTITY),
+    head_sha: options.rawHead ?? headSha(round), code_head: headSha(round),
   })
-  const standards = source.filter(item => item.axis === "standards")
-  const spec = source.filter(item => item.axis === "spec")
-  const totals = labelCounts()
-  for (const item of source) totals[item.label]++
-  const document = {
-    synthesis_controls: {
-      ...(options.local ? { mode: "local", ...options.local, pr_number: null } : IDENTITY),
-      head_sha: options.rawHead ?? headSha(round), ...(options.rawHead ? { code_head: headSha(round) } : {}), base_sha: "b".repeat(40), series_round: round,
-      ...(options.omitCoverageComplete ? {} : { coverage_complete: true }),
-    },
-    source_findings: {
-      axis_results: { standards: dimensions(standards), spec: dimensions(spec) },
-      pass_results: dimensions([...standards, ...spec]), totals,
-    },
-    review_context: { coverage_gaps: [], prior_review: { findings: [], dispositions: [] } },
-    reviewability: "complete", verdict: "not_converged", coverage_warning: null, state_notices: [],
-    summary: { title: "Fixture review", body: BODY },
-    action: "COMMENT_ONLY", action_reasoning: "Keep the fixture review local",
-    findings, inline_comments: [], review_body: `${options.bodyMarker ?? marker(round)}\n${BODY}`,
-    overflow: false, overflow_log: [], dedup_log: [], filtered_log: [], edit_history: [],
-  }
+  if (options.omitCoverageComplete) Reflect.deleteProperty(document.synthesis_controls, "coverage_complete")
+  document.review_body = `${options.bodyMarker ?? marker(round)}\n${BODY}`
   expect(write_document({
     reviewRoot: fixture.reviewRoot, headSha: headSha(round),
     sections: [{ heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document }, { noRefs: true })}\`\`\`` }],
@@ -384,22 +367,20 @@ function persistDualDocument(fixture: Fixture, round: number, document: ReturnTy
 }
 
 describe("dual-pass unit settlement verdicts", () => {
-  /** Oracle: complete source axes and unit references are snapshotted before changing
-   * only presented findings/summary. The production verdict must count a retained
-   * source-provenance representative once, on either primary axis, and reject a
+  /** Oracle: compact unit references are snapshotted before changing presented
+   * findings/summary. The verdict must count a retained representative once and reject a
    * repeated presented ID. Any mismatch fails; no mode/config disables the check.
    * This exercises document/count compatibility, not model equivalence judgment. */
-  test.each(["standards", "spec"] as const)("shared %s-primary finding counts once with lossless source references; a doubled ID rejects", primary => withFixture(fixture => {
+  test.each(["standards", "spec"] as const)("shared %s-primary finding counts once with compact alias references; a doubled ID rejects", primary => withFixture(fixture => {
     const standards = dualFinding("standards", "plain", "correctness", primary === "spec" ? "minor" : "major")
     const spec = dualFinding("spec", "v3", "conventions", "major")
     spec.body += '\nRequirement: "Reject invalid inputs before dispatch" (docs/contract.md:7).'
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [standards, spec] })
-    const sourceBefore = structuredClone(document.source_findings), unitsBefore = structuredClone(document.review_context.module_map.unit_results)
+    const unitsBefore = structuredClone(document.unit_results)
     const original = primary === "standards" ? standards : spec, other = primary === "standards" ? spec : standards
     const representative = { ...original, body: original.body + `\nAlso at: ${other.file}:${other.line_start}\nAlso breaks (${primary === "standards" ? "Spec" : "Standards"}): "Reject invalid inputs before dispatch" (docs/contract.md:7).` }
-    const merge = { axes: ["standards", "spec"], kind: "cross_axis", finding_ids: [standards.id, spec.id], origins: [standards, spec].map(item => ({ id: item.id, pass_style: item.pass_style, dimension: item.dimension })),
-      disposition: "merged", retained_id: representative.id, reason: "same evidenced defect and compatible fix", evidence: "src/example.ts:1", related_to: [] }
-    Object.assign(document.review_context, { cross_pass_merge_log: [merge] })
+    document.merge_log.push({ axes: ["standards", "spec"], kind: "cross_axis", finding_ids: [standards.id, spec.id],
+      disposition: "merged", retained_id: representative.id, reason: "same evidenced defect and compatible fix" })
     document.findings = [representative]
     document.summary = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [representative] }).summary
     for (const axis of ["standards", "spec"] as const) Object.assign(document.summary.by_axis[axis], { shared: axis === primary ? 0 : 1 })
@@ -409,9 +390,7 @@ describe("dual-pass unit settlement verdicts", () => {
     expect(result.counts).toMatchObject({ [primary]: { major: 1 }, [other.axis]: { major: 0, minor: 0 }, total: { major: 1, minor: 0 }, actionable_total: 1 })
     expect(document.summary.stats.total_findings).toBe(1)
     for (const axis of ["standards", "spec"] as const) expect(document.summary.by_axis[axis].stats.majors).toBe(result.counts[axis].major)
-    expect(document.source_findings).toEqual(sourceBefore)
-    expect(document.review_context.module_map.unit_results).toEqual(unitsBefore)
-    expect(document.source_findings.totals.major + document.source_findings.totals.minor).toBe(2)
+    expect(document.unit_results).toEqual(unitsBefore)
     expect(representative.body).not.toContain(other.id)
     document.findings.push({ ...representative })
     persistDualDocument(fixture, 1, document)
@@ -440,11 +419,10 @@ describe("dual-pass unit settlement verdicts", () => {
     const options = { head: headSha(2), root: fixture.reviewRoot, round: 2, findings }
     const document = dualPassDocument({ ...options, failed: { pass_style: scenario.failed, axis: "standards", dimension: scenario.dimension } })
     persistDualDocument(fixture, 2, document)
-    expect(document.source_findings.axis_results.standards[scenario.dimension]).toMatchObject({ status: "error", findings: [findings[0]] })
-    expect(document.source_findings.axis_results.spec.correctness).toMatchObject({ status: "completed", findings: [findings[1]] })
-    expect(document.source_findings.pass_results[scenario.dimension]).toMatchObject({ status: "error" })
-    expect(document.source_findings.pass_results[scenario.dimension].findings).toBeUndefined()
-    expect(document.source_findings.totals.minor).toBe(2)
+    expect(document.axis_status.standards[scenario.dimension]).toMatchObject({ status: "error" })
+    expect(document.axis_status.spec.correctness).toMatchObject({ status: "completed" })
+    expect(document.pass_results[scenario.dimension]).toMatchObject({ status: "error" })
+    expect(document.findings).toEqual(findings)
     expect(documentVerdict(fixture, 2)).toMatchObject({ ok: true, missing_history: false, refuse_delta: false, converged: false,
       convergence_reason: "incomplete-coverage", counts: { standards: { minor: 1 }, spec: { minor: 1 }, total: { minor: 2 }, actionable_total: 2 } })
     const saved = read_document({ reviewRoot: fixture.reviewRoot, headSha: headSha(2) }, fixture.opts)
@@ -462,22 +440,20 @@ describe("dual-pass unit settlement verdicts", () => {
     const valid = dualFinding("standards", "plain", "correctness"), key = tupleKey("v3", "m001", "standards", "correctness")
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [valid],
       failed: { pass_style: "v3", axis: "standards", dimension: "correctness" } })
-    const source = document.source_findings, unit = document.review_context.module_map.unit_results[key]
+    const unit = document.unit_results[key]
     if (mutation === "failed observation") unit.finding_ids.push(dualFinding("standards", "v3", "correctness").id)
     if (mutation === "unattributed finding") {
       const observation = dualFinding("standards", "v3", "correctness")
-      source.axis_results.standards.correctness.findings.push(observation)
       document.findings.push(observation)
-      source.totals.minor++
     }
-    if (mutation === "changed original") source.axis_results.standards.correctness.findings = [{ ...valid, body: "abbreviated" }]
-    if (mutation === "nonempty error projection") source.pass_results.correctness.findings = [{ ...valid, title: "wrong projection" }]
-    if (mutation === "clean aggregate") source.axis_results.standards.correctness.status = "completed"
-    if (mutation === "skipped finding") source.axis_results.standards.correctness.status = "skipped"
-    if (mutation === "missing slot") Reflect.deleteProperty(source.axis_results.spec, "security")
+    if (mutation === "changed original") valid.body = "abbreviated"
+    if (mutation === "nonempty error projection") Object.assign(document.pass_results.correctness, { findings: [valid] })
+    if (mutation === "clean aggregate") document.axis_status.standards.correctness.status = "completed"
+    if (mutation === "skipped finding") document.axis_status.standards.correctness.status = "skipped"
+    if (mutation === "missing slot") Reflect.deleteProperty(document.axis_status.spec, "security")
     if (mutation === "invalid unit key") {
-      delete document.review_context.module_map.unit_results[key]
-      document.review_context.module_map.unit_results["v3:m001:standards:correctness"] = unit
+      delete document.unit_results[key]
+      document.unit_results["v3:m001:standards:correctness"] = unit
     }
     if (mutation === "invalid tier") valid.tier = "unknown"
     if (mutation === "invalid pass style") valid.pass_style = "unknown" as PassStyle
@@ -486,13 +462,11 @@ describe("dual-pass unit settlement verdicts", () => {
     expect(fs.existsSync(join(fixture.workspace, fixture.reviewRoot, headSha(1), "verdict.yaml"))).toBe(false)
   }))
 
-  test.each(["source axes", "projection", "retained findings"] as const)("reports missing-unit-contributions for pass_style in %s without reconstructing units", location => withFixture(fixture => {
+  test.each([false, true])("reports missing-unit-contributions without reconstructing units (findings=%s)", hasFindings => withFixture(fixture => {
     const item = dualFinding("standards", "plain", "correctness")
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-    Reflect.deleteProperty(document.review_context, "module_map")
-    if (location === "source axes") document.source_findings.axis_results.standards.correctness.findings = [item]
-    if (location === "projection") document.source_findings.pass_results.correctness.findings = [item]
-    if (location === "retained findings") document.findings = [item]
+    Reflect.deleteProperty(document, "unit_results")
+    if (hasFindings) document.findings = [item]
     persistDualDocument(fixture, 1, document)
     const path = join(fixture.workspace, fixture.reviewRoot, headSha(1), "REVIEW_DOCUMENT.md"), before = fs.readFileSync(path)
     expect(verdict(fixture, { code_head: headSha(1), priorReviews: priorReviews(0) }))
@@ -503,7 +477,7 @@ describe("dual-pass unit settlement verdicts", () => {
 
   test("a round without unit results cannot be clean current evidence or clean history even after its findings are filtered out", () => withFixture(fixture => {
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [dualFinding("standards", "plain", "correctness")] })
-    Reflect.deleteProperty(document.review_context.module_map, "unit_results")
+    Reflect.deleteProperty(document, "unit_results")
     document.findings = []
     persistDualDocument(fixture, 1, document)
     expect(write_meta({ reviewRoot: fixture.reviewRoot, headSha: headSha(1), meta: {
@@ -518,11 +492,11 @@ describe("dual-pass unit settlement verdicts", () => {
       convergence_reason: "missing-history", counts: { actionable_total: 0 } })
   }))
 
-  test.each(["missing", "null", "array", "string"] as const)("a findings-free module_map with %s unit_results returns missing-unit-contributions instead of a clean verdict", mutation => withFixture(fixture => {
+  test.each(["missing", "null", "array", "string"] as const)("a findings-free document with %s unit_results returns missing-unit-contributions instead of a clean verdict", mutation => withFixture(fixture => {
     persistRound(fixture, 1)
     const document = dualPassDocument({ head: headSha(2), root: fixture.reviewRoot, round: 2 })
-    Reflect.deleteProperty(document.review_context.module_map, "unit_results")
-    if (mutation !== "missing") Object.assign(document.review_context.module_map, { unit_results: mutation === "null" ? null : mutation === "array" ? [] : "external" })
+    Reflect.deleteProperty(document, "unit_results")
+    if (mutation !== "missing") Object.assign(document, { unit_results: mutation === "null" ? null : mutation === "array" ? [] : "external" })
     expect(document.findings).toEqual([])
     persistDualDocument(fixture, 2, document)
     expect(verdict(fixture, { code_head: headSha(2), priorReviews: priorReviews(1) }))
@@ -536,28 +510,28 @@ describe("dual-pass unit settlement verdicts", () => {
       convergence_reason: "missing-history", counts: { actionable_total: 0 } })
   }))
 
-  test("legacy findings-free documents without module_map or pass_style retain clean-round compatibility", () => withFixture(fixture => {
+  test("an earlier 0.11 lossless checkpoint is cleanly missing history, forcing a fresh full review", () => withFixture(fixture => {
     persistRound(fixture, 1)
-    const document = dualPassDocument({ head: headSha(2), root: fixture.reviewRoot, round: 2 })
-    Reflect.deleteProperty(document.review_context, "module_map")
-    persistDualDocument(fixture, 2, document)
-    expect(documentVerdict(fixture, 2)).toMatchObject({ ok: true, converged: true, missing_history: false,
-      counts: { actionable_total: 0 } })
+    const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
+    Object.assign(document, { source_findings: { axis_results: document.axis_status, pass_results: document.pass_results, totals: labelCounts() } })
+    for (const key of ["axis_status", "pass_results", "unit_results", "merge_log"]) Reflect.deleteProperty(document, key)
+    persistDualDocument(fixture, 1, document)
+    expect(() => verdict(fixture, { priorReviews: priorReviews(1) })).not.toThrow()
+    expect(verdict(fixture, { priorReviews: priorReviews(1) })).toMatchObject({ ok: true, round: 2, missing_history: true, refuse_delta: true })
+    persistDualDocument(fixture, 2, dualPassDocument({ head: headSha(2), root: fixture.reviewRoot, round: 2 }))
+    expect(documentVerdict(fixture, 2)).toMatchObject({ ok: true, converged: false, missing_history: true, refuse_delta: true,
+      convergence_reason: "missing-history" })
   }))
 
-  test.each(["unit inheritance", "raw report Finding", "nested ledger", "module map"] as const)("a << key in %s returns invalid-unit-contributions and cannot supply a clean round", location => withFixture(fixture => {
+  test.each(["unit inheritance", "nested unit", "merge log", "nested merge"] as const)("a << key in %s returns invalid-unit-contributions and cannot supply a clean round", location => withFixture(fixture => {
     persistRound(fixture, 1)
     const item = dualFinding("standards", "plain", "correctness")
     const document = dualPassDocument({ head: headSha(2), root: fixture.reviewRoot, round: 2, findings: [item] })
-    const moduleMap = document.review_context.module_map, key = tupleKey("plain", "std", "standards", "correctness")
-    const unit = moduleMap.unit_results[key]
-    if (location === "unit inheritance") {
-      Object.assign(moduleMap, { raw_reports: [unit] })
-      Object.assign(moduleMap.unit_results, { [key]: { "<<": unit } })
-    }
-    if (location === "raw report Finding") { Object.assign(item, { "<<": { confidence: 0.9 } }); Object.assign(moduleMap, { raw_reports: [item] }) }
-    if (location === "nested ledger") Object.assign(moduleMap, { coverage_ledger: [{ evidence: [{ "<<": { coverage_mode: "full" } }] }] })
-    if (location === "module map") Object.assign(moduleMap, { "<<": { gaps: [] } })
+    const key = tupleKey("plain", "std", "standards", "correctness"), unit = document.unit_results[key]
+    if (location === "unit inheritance") Object.assign(document.unit_results, { [key]: { "<<": unit } })
+    if (location === "nested unit") Object.assign(unit, { evidence: [{ "<<": { coverage_mode: "full" } }] })
+    if (location === "merge log") document.merge_log.push({ "<<": unit } as never)
+    if (location === "nested merge") document.merge_log.push({ evidence: [{ "<<": unit }] } as never)
     const source = yaml.dump({ REVIEW_DOCUMENT: document }).replace(/^(\s*)'<<':/gm, "$1<<:")
     expect(write_document({ reviewRoot: fixture.reviewRoot, headSha: headSha(2), sections: [{ heading: "REVIEW_DOCUMENT",
       body: `\`\`\`yaml\n${source}\`\`\`` }] }, fixture.opts)).toMatchObject({ ok: true, warnings: ["invalid-unit-contributions"] })
@@ -575,9 +549,9 @@ describe("dual-pass unit settlement verdicts", () => {
 
   test("merge-key diagnostics take precedence when inherited unit_results are also missing", () => withFixture(fixture => {
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-    const inherited = { unit_results: document.review_context.module_map.unit_results }
-    Reflect.deleteProperty(document.review_context.module_map, "unit_results")
-    Object.assign(document.review_context.module_map, { "<<": inherited })
+    const inherited = { unit_results: document.unit_results }
+    Reflect.deleteProperty(document, "unit_results")
+    document.merge_log.push({ "<<": inherited } as never)
     persistDualDocument(fixture, 1, document)
     expect(verdict(fixture, { code_head: headSha(1), priorReviews: priorReviews(0) }))
       .toEqual({ ok: false, reason: "invalid-unit-contributions" })
@@ -586,7 +560,7 @@ describe("dual-pass unit settlement verdicts", () => {
   for (const field of ["status", "reason", "summary", "finding_ids"] as const) test.each(["missing", "wrong type"] as const)(
     `unit-local ${field} %s returns invalid-unit-contributions, not generic coverage`, mutation => withFixture(fixture => {
       const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-      const unit = document.review_context.module_map.unit_results[tupleKey("plain", "std", "standards", "correctness")]
+      const unit = document.unit_results[tupleKey("plain", "std", "standards", "correctness")]
       if (mutation === "missing") Reflect.deleteProperty(unit, field)
       else Object.assign(unit, { [field]: null })
       persistDualDocument(fixture, 1, document)
@@ -598,7 +572,7 @@ describe("dual-pass unit settlement verdicts", () => {
 
   test.each(["null", "array", "scalar"] as const)("a %s unit record returns invalid-unit-contributions", mutation => withFixture(fixture => {
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-    Object.assign(document.review_context.module_map.unit_results, { [tupleKey("plain", "std", "standards", "correctness")]:
+    Object.assign(document.unit_results, { [tupleKey("plain", "std", "standards", "correctness")]:
       mutation === "null" ? null : mutation === "array" ? [] : 1 })
     persistDualDocument(fixture, 1, document)
     expect(verdict(fixture, { code_head: headSha(1), priorReviews: priorReviews(0) })).toEqual({ ok: false, reason: "invalid-unit-contributions" })
@@ -606,7 +580,7 @@ describe("dual-pass unit settlement verdicts", () => {
 
   test.each(["empty", "nonempty"] as const)("a row with %s findings is rejected instead of accepting duplicate Finding copies", mutation => withFixture(fixture => {
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-    Object.assign(document.review_context.module_map.unit_results[tupleKey("plain", "std", "standards", "correctness")], {
+    Object.assign(document.unit_results[tupleKey("plain", "std", "standards", "correctness")], {
       findings: mutation === "empty" ? [] : [dualFinding("standards", "plain", "correctness")],
     })
     persistDualDocument(fixture, 1, document)
@@ -616,50 +590,26 @@ describe("dual-pass unit settlement verdicts", () => {
   for (const field of ["status", "reason", "summary"] as const) test.each(["axis", "projection"] as const)(
     `aggregate ${field} defects in %s remain invalid-coverage`, location => withFixture(fixture => {
       const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-      const aggregate = location === "axis" ? document.source_findings.axis_results.standards.correctness : document.source_findings.pass_results.correctness
+      const aggregate = location === "axis" ? document.axis_status.standards.correctness : document.pass_results.correctness
       Object.assign(aggregate, { [field]: null })
       persistDualDocument(fixture, 1, document)
       expect(verdict(fixture, { code_head: headSha(1), priorReviews: priorReviews(0) })).toEqual({ ok: false, reason: "invalid-coverage" })
     }),
   )
 
-  test("lossless plain YAML anchors and aliases without merge keys remain readable and count normally", () => withFixture(fixture => {
+  test("ordinary YAML aliases without merge keys remain readable and count normally", () => withFixture(fixture => {
     persistRound(fixture, 1)
     const document = dualPassDocument({ head: headSha(2), root: fixture.reviewRoot, round: 2, findings: [dualFinding("standards", "plain", "correctness")] })
     const key = tupleKey("plain", "std", "standards", "correctness")
-    Object.assign(document.review_context.module_map, { raw_reports: [document.review_context.module_map.unit_results[key]] })
+    Object.assign(document.review_context, { receipt: document.unit_results[key] })
     const source = yaml.dump({ REVIEW_DOCUMENT: document })
     expect(source).toMatch(/&ref_[0-9]+/)
     expect(source).toMatch(/\*ref_[0-9]+/)
     const decoded = yaml.load(source, { schema: yaml.JSON_SCHEMA }) as { REVIEW_DOCUMENT: typeof document }
     expect(decoded.REVIEW_DOCUMENT).toEqual(document)
-    expect(decoded.REVIEW_DOCUMENT.review_context.module_map.raw_reports[0]).toBe(decoded.REVIEW_DOCUMENT.review_context.module_map.unit_results[key])
+    expect((decoded.REVIEW_DOCUMENT.review_context as Record<string, unknown>).receipt).toBe(decoded.REVIEW_DOCUMENT.unit_results[key])
     persistDualDocument(fixture, 2, document)
     expect(documentVerdict(fixture, 2)).toMatchObject({ converged: true, missing_history: false, counts: { total: { minor: 1 } } })
-  }))
-
-  test.each(["missing limitation", "paraphrased limitation", "missing Review limits", "invalid condensation flag"] as const)("rejects a condensed ledger with %s as invalid-ledger-disclosure", mutation => withFixture(fixture => {
-    const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-    const limitation = "Coverage ledger rows and probe receipts remain in immutable report r1."
-    document.review_context.ledger_condensed = true
-    document.review_context.ledger_limitation = limitation
-    if (mutation === "missing limitation") document.review_context.ledger_limitation = ""
-    if (mutation === "paraphrased limitation") document.review_body += "\nLedger and receipts are available in r1."
-    if (mutation === "missing Review limits") document.review_body = document.review_body.replace("Review limits", "Coverage") + `\n${limitation}`
-    if (mutation === "invalid condensation flag") Object.assign(document.review_context, { ledger_condensed: "true" })
-    persistDualDocument(fixture, 1, document)
-    expect(verdict(fixture, { code_head: headSha(1), priorReviews: priorReviews(0) }))
-      .toEqual({ ok: false, reason: "invalid-ledger-disclosure" })
-    expect(fs.existsSync(join(fixture.workspace, fixture.reviewRoot, headSha(1), "verdict.yaml"))).toBe(false)
-  }))
-
-  test("accepts a condensed ledger when its limitation appears verbatim in the review body", () => withFixture(fixture => {
-    const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-    document.review_context.ledger_condensed = true
-    document.review_context.ledger_limitation = "Coverage ledger rows remain in immutable report r1."
-    document.review_body += `\n${document.review_context.ledger_limitation}`
-    persistDualDocument(fixture, 1, document)
-    expect(documentVerdict(fixture, 1)).toMatchObject({ ok: true, counts: { actionable_total: 0 } })
   }))
 
   test("full dual-pass maps derive status-only projection findings and can converge", () => withFixture(fixture => {
@@ -667,7 +617,7 @@ describe("dual-pass unit settlement verdicts", () => {
     const findings = [dualFinding("standards", "plain", "correctness"), dualFinding("standards", "v3", "correctness")]
     const document = dualPassDocument({ head: headSha(2), root: fixture.reviewRoot, round: 2, findings })
     persistDualDocument(fixture, 2, document)
-    expect(document.source_findings.pass_results.correctness.findings).toBeUndefined()
+    expect(Object.hasOwn(document.pass_results.correctness, "findings")).toBe(false)
     expect(documentVerdict(fixture, 2)).toMatchObject({ converged: true, counts: { total: { minor: 2 }, actionable_total: 2 } })
   }))
 
@@ -675,7 +625,7 @@ describe("dual-pass unit settlement verdicts", () => {
     const item = dualFinding("standards", "plain", "correctness")
     const other = dualFinding("standards", "v3", "correctness")
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [item, other] })
-    const units = document.review_context.module_map.unit_results
+    const units = document.unit_results
     const plain = units[tupleKey("plain", "std", "standards", "correctness")], v3 = units[tupleKey("v3", "m001", "standards", "correctness")]
     if (mutation === "dangling") plain.finding_ids = [item.id.replace(/001$/, "999")]
     if (mutation === "unreferenced") plain.finding_ids = []
@@ -684,15 +634,16 @@ describe("dual-pass unit settlement verdicts", () => {
     if (mutation === "wrong tuple") { plain.finding_ids = [other.id]; v3.finding_ids = [item.id] }
     if (mutation === "non-completed IDs") plain.status = "error"
     persistDualDocument(fixture, 1, document)
-    expect(verdict(fixture, { code_head: headSha(1), priorReviews: priorReviews(0) })).toEqual({ ok: false, reason: "invalid-unit-contributions" })
+    expect(verdict(fixture, { code_head: headSha(1), priorReviews: priorReviews(0) })).toEqual({ ok: false,
+      reason: mutation === "unreferenced" ? "invalid-finding-provenance" : "invalid-unit-contributions" })
   }))
 
   test("finding ID and unit row ordering are set equality, not author-copy equality", () => withFixture(fixture => {
     const first = dualFinding("standards", "plain", "correctness"), second = { ...first, id: first.id.replace(/001$/, "002") }
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [first, second] })
-    const units = document.review_context.module_map.unit_results
+    const units = document.unit_results
     units[tupleKey("plain", "std", "standards", "correctness")].finding_ids.reverse()
-    document.review_context.module_map.unit_results = Object.fromEntries(Object.entries(units).reverse())
+    document.unit_results = Object.fromEntries(Object.entries(units).reverse())
     persistDualDocument(fixture, 1, document)
     expect(documentVerdict(fixture, 1)).toMatchObject({ ok: true, counts: { total: { minor: 2 } } })
   }))
@@ -701,22 +652,22 @@ describe("dual-pass unit settlement verdicts", () => {
     const findings = [dualFinding("standards", "plain", "correctness"), dualFinding("spec", "v3", "correctness")]
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings,
       ...(variant.startsWith("error") ? { failed: { pass_style: "v3", axis: "standards", dimension: "correctness" } as const } : {}) })
-    const projected = document.source_findings.pass_results.correctness
-    if (variant === "exact" || variant === "error exact") projected.findings = findings
-    if (variant === "empty completed" || variant === "error empty") projected.findings = []
-    if (variant === "wrong order") projected.findings = [...findings].reverse()
-    if (variant === "wrong object" || variant === "error wrong") projected.findings = [{ ...findings[0], title: "wrong" }]
+    const projected = document.pass_results.correctness
+    if (variant === "exact" || variant === "error exact") Object.assign(projected, { findings })
+    if (variant === "empty completed" || variant === "error empty") Object.assign(projected, { findings: [] })
+    if (variant === "wrong order") Object.assign(projected, { findings: [...findings].reverse() })
+    if (variant === "wrong object" || variant === "error wrong") Object.assign(projected, { findings: [{ ...findings[0], title: "wrong" }] })
     if (variant === "nonarray") Object.assign(projected, { findings: {} })
     if (variant === "wrong status") projected.status = "error"
     persistDualDocument(fixture, 1, document)
-    if (["absent", "exact", "error empty", "error exact"].includes(variant)) expect(documentVerdict(fixture, 1)).toMatchObject({ ok: true, counts: { total: { minor: 2 } } })
+    if (variant === "absent") expect(documentVerdict(fixture, 1)).toMatchObject({ ok: true, counts: { total: { minor: 2 } } })
     else expect(verdict(fixture, { code_head: headSha(1), priorReviews: priorReviews(0) })).toEqual({ ok: false,
       reason: variant === "wrong status" ? "invalid-projection" : "invalid-document" })
   }))
 
   test.each(["matching", "missing row", "unplanned row", "absent plan", "other head", "legacy input", "input head differs", "malformed plan", "missing payload", "extra payload", "invalid yaml"] as const)("parent-only head-scoped unit-plan.yaml: %s", scenario => withFixture(fixture => {
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
-    const plan = Object.keys(document.review_context.module_map.unit_results).map(key => JSON.parse(key))
+    const plan = Object.keys(document.unit_results).map(key => JSON.parse(key))
     if (scenario === "missing row" || scenario === "input head differs") plan.push(["v3", "q002", "spec", "correctness"])
     if (scenario === "unplanned row") plan.pop()
     if (scenario === "other head") plan.push(["v3", "q002", "spec", "correctness"])
@@ -740,7 +691,7 @@ describe("dual-pass unit settlement verdicts", () => {
     const legacy_root = ".corvus/reviews/example__project__pr42"
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot })
     persistDualDocument(fixture, 1, document)
-    const plan = Object.keys(document.review_context.module_map.unit_results).map(key => JSON.parse(key))
+    const plan = Object.keys(document.unit_results).map(key => JSON.parse(key))
     if (scenario === "missing row" || scenario === "primary precedence") plan.push(["v3", "q999", "spec", "correctness"])
     expect(write_meta({ reviewRoot: fixture.reviewRoot, headSha: headSha(1), name: "unit-plan.yaml", meta: { unit_plan: plan } }, fixture.opts)).toMatchObject({ ok: true })
     fs.mkdirSync(join(fixture.workspace, ".corvus/reviews"), { recursive: true })
@@ -749,7 +700,7 @@ describe("dual-pass unit settlement verdicts", () => {
     if (scenario === "primary precedence" || scenario === "malformed primary") {
       persistDualDocument(fixture, 1, document)
       expect(write_meta({ reviewRoot: fixture.reviewRoot, headSha: headSha(1), name: "unit-plan.yaml", meta: {
-        unit_plan: Object.keys(document.review_context.module_map.unit_results).map(key => JSON.parse(key)),
+        unit_plan: Object.keys(document.unit_results).map(key => JSON.parse(key)),
       } }, fixture.opts)).toMatchObject({ ok: true })
       if (scenario === "malformed primary") fs.writeFileSync(join(fixture.workspace, fixture.reviewRoot, headSha(1), "unit-plan.yaml"), "unit_plan: null\n")
     }
@@ -763,11 +714,11 @@ describe("dual-pass unit settlement verdicts", () => {
   test("an undispatched failed unit needs no fabricated report or attempt and cannot erase its successful sibling", () => withFixture(fixture => {
     const document = dualPassDocument({ head: headSha(1), root: fixture.reviewRoot, findings: [dualFinding("standards", "plain", "correctness")],
       failed: { pass_style: "v3", axis: "standards", dimension: "correctness" } })
-    Object.assign(document.review_context.module_map.unit_results[tupleKey("v3", "m001", "standards", "correctness")], { report_id: null, attempt: 0 })
-    expect(document.review_context.module_map.unit_results[tupleKey("v3", "m001", "standards", "correctness")])
+    Object.assign(document.unit_results[tupleKey("v3", "m001", "standards", "correctness")], { report_id: null, attempt: 0 })
+    expect(document.unit_results[tupleKey("v3", "m001", "standards", "correctness")])
       .toMatchObject({ status: "error", attempt: 0, report_id: null, finding_ids: [] })
     expect(write_meta({ reviewRoot: fixture.reviewRoot, headSha: headSha(1), name: "unit-plan.yaml", meta: {
-      unit_plan: Object.keys(document.review_context.module_map.unit_results).map(key => JSON.parse(key)),
+      unit_plan: Object.keys(document.unit_results).map(key => JSON.parse(key)),
     } }, fixture.opts)).toMatchObject({ ok: true })
     persistDualDocument(fixture, 1, document)
     expect(documentVerdict(fixture, 1)).toMatchObject({ ok: true, converged: false, counts: { standards: { minor: 1 }, total: { minor: 1 } } })

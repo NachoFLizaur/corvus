@@ -256,26 +256,21 @@ describe("review persist document shape warnings", () => {
     expect(result.sha256).toBe(sha256(fs.readFileSync(result.path)))
   }))
 
-  for (const staged of [false, true]) test.each(["missing units", "undisclosed ledger", "both", "well-formed",
-    "findings-free missing units", "findings-free null units", "findings-free array units", "findings-free string units", "legacy"] as const)(
+  for (const staged of [false, true]) test.each(["missing units", "well-formed",
+    "findings-free missing units", "findings-free null units", "findings-free array units", "findings-free string units"] as const)(
     `${staged ? "finalize" : "write_document"} saves %s with advisory warnings only`, scenario => withFixture(({ opts, reviewRoot, reviewPath }) => {
-      const findingsFree = scenario.startsWith("findings-free") || scenario === "legacy"
+      const findingsFree = scenario.startsWith("findings-free")
       const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings: findingsFree ? [] : [dualFinding("standards", "plain", "correctness")] })
-      document.review_context.ledger_condensed = true
-      document.review_context.ledger_limitation = `${BODY}: coverage rows and probe receipts remain in immutable report r1.`
-      const missingUnits = scenario === "missing units" || scenario === "both" || scenario.startsWith("findings-free")
-      const undisclosedLedger = scenario === "undisclosed ledger" || scenario === "both"
-      if (missingUnits) Reflect.deleteProperty(document.review_context.module_map, "unit_results")
-      if (scenario === "findings-free null units") Object.assign(document.review_context.module_map, { unit_results: null })
-      if (scenario === "findings-free array units") Object.assign(document.review_context.module_map, { unit_results: [] })
-      if (scenario === "findings-free string units") Object.assign(document.review_context.module_map, { unit_results: "external" })
-      if (scenario === "legacy") Reflect.deleteProperty(document.review_context, "module_map")
-      document.review_body += `\n${undisclosedLedger ? "Coverage records are external." : document.review_context.ledger_limitation}`
+      const missingUnits = scenario === "missing units" || scenario.startsWith("findings-free")
+      if (missingUnits) Reflect.deleteProperty(document, "unit_results")
+      if (scenario === "findings-free null units") Object.assign(document, { unit_results: null })
+      if (scenario === "findings-free array units") Object.assign(document, { unit_results: [] })
+      if (scenario === "findings-free string units") Object.assign(document, { unit_results: "external" })
       const section = { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document })}\`\`\`` }
       const result = saveShapeSection({ opts, reviewRoot }, section, staged)
       expect(result).toMatchObject({ ok: true, path: join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md") })
       if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
-      const expected = missingUnits ? ["missing-unit-contributions"] : undisclosedLedger ? ["invalid-ledger-disclosure"] : []
+      const expected = missingUnits ? ["missing-unit-contributions"] : []
       expect(result.warnings).toEqual(expected.length ? expected : undefined)
       expect(JSON.stringify(result)).not.toContain(BODY)
       if (document.findings.length) expect(JSON.stringify(result)).not.toContain(document.findings[0].body)
@@ -285,7 +280,7 @@ describe("review persist document shape warnings", () => {
       if (!saved.ok) throw new Error(JSON.stringify(saved))
       expect(saved.sha256).toBe(result.sha256)
       expect(yaml.load(saved.sections[0].body.slice(8, -3))).toEqual({ REVIEW_DOCUMENT: document })
-      // Warnings never become a candidate/freeze prerequisite, even when both occur.
+      // Warnings never become a candidate/freeze prerequisite.
       const candidateResult = write_candidate({ reviewRoot, candidate: { commit_id: HEAD_SHA, event: "COMMENT", body: document.review_body, comments: [] } }, opts)
       if (!candidateResult.ok) throw new Error(JSON.stringify(candidateResult))
       expect(candidateResult.warnings).toBeUndefined()
@@ -294,20 +289,19 @@ describe("review persist document shape warnings", () => {
     }),
   )
 
-  for (const staged of [false, true]) test.each(["unit inheritance", "nested ledger", "module map", "lossless aliases"] as const)(
+  for (const staged of [false, true]) test.each(["unit inheritance", "nested unit", "merge log", "ordinary aliases"] as const)(
     `${staged ? "finalize" : "write_document"} preserves %s and warns only for literal merge keys`, scenario => withFixture(({ opts, reviewRoot, reviewPath }) => {
       const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings: [dualFinding("standards", "plain", "correctness")] })
-      const moduleMap = document.review_context.module_map, key = tupleKey("plain", "std", "standards", "correctness")
-      const unit = moduleMap.unit_results[key]
-      Object.assign(moduleMap, { raw_reports: [unit] })
-      if (scenario === "unit inheritance") Object.assign(moduleMap.unit_results, { [key]: { "<<": unit } })
-      if (scenario === "nested ledger") Object.assign(moduleMap, { coverage_ledger: [{ evidence: [{ "<<": { coverage_mode: "full" } }] }] })
-      if (scenario === "module map") Object.assign(moduleMap, { "<<": { gaps: [] } })
+      const key = tupleKey("plain", "std", "standards", "correctness"), unit = document.unit_results[key]
+      Object.assign(document.review_context, { receipt: unit })
+      if (scenario === "unit inheritance") Object.assign(document.unit_results, { [key]: { "<<": unit } })
+      if (scenario === "nested unit") Object.assign(unit, { evidence: [{ "<<": { coverage_mode: "full" } }] })
+      if (scenario === "merge log") document.merge_log.push({ "<<": { gaps: [] } } as never)
       const source = yaml.dump({ REVIEW_DOCUMENT: document }).replace(/^(\s*)'<<':/gm, "$1<<:")
       const result = saveShapeSection({ opts, reviewRoot }, { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${source}\`\`\`` }, staged)
       expect(result).toMatchObject({ ok: true, path: join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md") })
       if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
-      expect(result.warnings).toEqual(scenario === "lossless aliases" ? undefined : ["invalid-unit-contributions"])
+      expect(result.warnings).toEqual(scenario === "ordinary aliases" ? undefined : ["invalid-unit-contributions"])
       const bytes = fs.readFileSync(result.path)
       expect(result.sha256).toBe(sha256(bytes))
       const saved = read_document({ reviewRoot, headSha: HEAD_SHA }, opts)
@@ -315,13 +309,13 @@ describe("review persist document shape warnings", () => {
       const decoded = yaml.load(saved.sections[0].body.slice(8, -3), { schema: yaml.JSON_SCHEMA }) as { REVIEW_DOCUMENT: typeof document }
       expect(decoded.REVIEW_DOCUMENT).toEqual(document)
       if (scenario === "unit inheritance") {
-        expect(Object.hasOwn(decoded.REVIEW_DOCUMENT.review_context.module_map.unit_results[key], "status")).toBe(false)
-        expect(Object.hasOwn(decoded.REVIEW_DOCUMENT.review_context.module_map.unit_results[key], "<<")).toBe(true)
+        expect(Object.hasOwn(decoded.REVIEW_DOCUMENT.unit_results[key], "status")).toBe(false)
+        expect(Object.hasOwn(decoded.REVIEW_DOCUMENT.unit_results[key], "<<")).toBe(true)
       }
-      if (scenario === "lossless aliases") {
+      if (scenario === "ordinary aliases") {
         expect(source).toMatch(/&ref_[0-9]+/)
         expect(source).toMatch(/\*ref_[0-9]+/)
-        expect(decoded.REVIEW_DOCUMENT.review_context.module_map.raw_reports[0]).toBe(decoded.REVIEW_DOCUMENT.review_context.module_map.unit_results[key])
+        expect((decoded.REVIEW_DOCUMENT.review_context as Record<string, unknown>).receipt).toBe(decoded.REVIEW_DOCUMENT.unit_results[key])
       }
       const produced = write_candidate({ reviewRoot, candidate: { commit_id: HEAD_SHA, event: "COMMENT", body: document.review_body, comments: [] } }, opts)
       if (!produced.ok) throw new Error(JSON.stringify(produced))
@@ -331,14 +325,13 @@ describe("review persist document shape warnings", () => {
     }),
   )
 
-  for (const staged of [false, true]) test.each(["invalid-coverage", "invalid-source-counts", "invalid-finding", "invalid-document", "invalid-unit-contributions"] as const)(
+  for (const staged of [false, true]) test.each(["invalid-coverage", "invalid-finding", "invalid-document", "invalid-unit-contributions"] as const)(
     `${staged ? "finalize" : "write_document"} saves while reporting the full offline diagnostic %s`, expected => withFixture(({ opts, reviewRoot, reviewPath }) => {
       const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings: [dualFinding("standards", "plain", "correctness")] })
-      if (expected === "invalid-coverage") Reflect.deleteProperty(document.source_findings.axis_results.standards, "architecture")
-      if (expected === "invalid-source-counts") document.source_findings.totals.minor++
+      if (expected === "invalid-coverage") Reflect.deleteProperty(document.axis_status.standards, "architecture")
       if (expected === "invalid-finding") Reflect.deleteProperty(document.findings[0], "body")
-      if (expected === "invalid-document") document.source_findings.pass_results.correctness.findings = []
-      if (expected === "invalid-unit-contributions") Object.assign(Object.values(document.review_context.module_map.unit_results)[0], { findings: [] })
+      if (expected === "invalid-document") Object.assign(document.pass_results.correctness, { findings: [] })
+      if (expected === "invalid-unit-contributions") Object.assign(Object.values(document.unit_results)[0], { findings: [] })
       const source = yaml.dump({ REVIEW_DOCUMENT: document })
       const result = saveShapeSection({ opts, reviewRoot }, { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${source}\`\`\`` }, staged)
       expect(result).toMatchObject({ ok: true, warnings: [expected] })
@@ -700,7 +693,8 @@ describe("review persist candidate staging", () => {
     const reviewBody = `${marker}\n## Standards\n${identity(0)}\n${findings[0].body}\n${fence}\n${midline}\n## Spec\nSee inline findings.`
     const comments = findings.slice(1).map((item, index) => ({ finding_id: item.id, axis: item.axis, dimension: item.dimension,
       path: item.file, line: 9 + index, start_line: 7 + index, side: "RIGHT" as const, body: `${identity(index + 1)}\n${item.body}` }))
-    const document = { ...dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings }), review_body: reviewBody, inline_comments: comments }
+    const document = { ...dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings }), review_body: reviewBody,
+      inline_comments: comments.map(({ body: _body, ...anchor }) => anchor) }
     const section = `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document })}\`\`\``
     const docSession = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
     const parts = Math.ceil(section.length / 700)
@@ -713,7 +707,8 @@ describe("review persist candidate staging", () => {
     expect(decoded).toEqual(document)
     const checkpointBytes = fs.readFileSync(join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md"))
     const request: CandidateRequest = { commit_id: HEAD_SHA, event: "COMMENT", body: decoded.review_body,
-      comments: decoded.inline_comments.map(({ path, line, start_line, side, body }) => ({ path, line, start_line, side, start_side: side, body })) }
+      comments: decoded.inline_comments.map(({ path, line, start_line, side, finding_id }) => ({ path, line, start_line, side, start_side: side,
+        body: comments.find(comment => comment.finding_id === finding_id)!.body })) }
     const expected: CandidateRequest = { ...request,
       body: `${marker}\n## Standards\n${identity(0)}\nEvidence of the defect.\n${fence}\n${midline}\n## Spec\nSee inline findings.`,
       comments: request.comments.map((comment, index) => ({ ...comment, body: `${identity(index + 1)}\nEvidence of the defect.` })) }

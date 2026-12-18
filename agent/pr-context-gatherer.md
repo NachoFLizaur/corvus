@@ -20,7 +20,7 @@ You MUST NOT modify files, run tests/builds/package scripts, execute repository 
 
 ### 1. Fetch Changed-Content Evidence
 
-Use `corvus_review_pr` ops `head`, `files` (`paginate: true`) and `diff` with validated `{owner, name, pr}`; default files/diff exclude `.corvus/**` from review scope (include_corvus is R0's layout inventory only); apply that exclusion to local/delta fallback reads too. Verify code_head/base around retrieval, use patches when oversized:true or diff text is truncated, and record has_patch:false or incomplete_pagination as gaps. Remote hunks are primary evidence; local reads supplement them. Done when every file has complete relevant hunks or an explicit gap.
+Use `corvus_review_pr` ops `head`, `files` (`paginate: true`, `expected_head: code_head`) and `diff` with validated `{owner, name, pr}`; default files/diff exclude `.corvus/**` (include_corvus is R0's layout inventory only); apply that exclusion to local/delta reads too. Verify code_head/base around retrieval and report head movement as an error. Inspect patches internally, using selected `files` paths when oversized/truncated; record has_patch:false or incomplete pagination as gaps. Return hunk IDs/ranges, not hunk text. Done when every file has revision-bound ranges or an explicit gap.
 
 ### 2. Establish Head Accuracy and Anchors
 
@@ -66,16 +66,16 @@ Return these sections using the REVIEW_CONTEXT fields supplied in the R1 dispatc
 | Section | Required evidence |
 |---------|-------------------|
 | Local Worktree Head Accuracy | head_accurate, observed_head_sha, expected_pr_head_sha, clean_tree, reason |
-| File Map | Every path: language/status, diff counts/hunks, imports/exports/callers/tests, git_history, postable_line_ranges, origin_ranges, evidence status/gaps |
+| File Map | Every path: language/status, diff counts, has_patch, hunk IDs/ranges, imports/exports/callers/tests, git_history, postable_line_ranges, origin_ranges, evidence status/gaps |
 | Dependency Graph | depends_on and depended_by per path |
 | File Triage and Module Map | Structured shapes from the shared reference: per-path reasons/counts, sized units/exceptions, producer/contract/consumer context, Spec sources and assigned probe tasks |
 | Conventions Detected | Five convention categories with examined-file citations |
 | Test Coverage | Files with/without associated tests and framework or unknown |
-| Diff Hunks | Complete relevant remote hunks per file, or limitation |
+| Hunk References | `{hunk_id, path, base_range, head_range, side, has_patch}` per hunk, or limitation; no hunk bodies |
 | Postable Line Ranges | API-derived RIGHT-side ranges, hunk boundaries, head provenance |
 | Head Excerpts | Only targeted excerpts fetched, each with reason and SHA/path/line provenance |
 | Prior-Review Delta | delta availability, reviewed_head_sha, files/lines when supplied; always prior_review with sourced findings and verified dispositions arrays |
 
-Special files still have entries: binaries unanalysed as text; deletions carry base exports/callers; renames carry old→new and stale-import searches; submodules carry old/new pointer evidence; generated/lockfiles retain hunks for security/advisories with reduced structural analysis; metadata-only changes have empty hunks and a reason. Large files focus on changed symbols and relevant scope, not whole-file delivery.
+Special files still have entries: binaries unanalysed as text; deletions carry base exports/callers; renames carry old→new and stale-import searches; submodules carry old/new pointer evidence; generated/lockfiles retain hunk references for security/advisories; metadata-only changes have empty ranges and a reason. Large files focus on changed symbols and relevant scope, not whole-file delivery.
 
 Done when every input file appears, convention claims are cited, anchor/head provenance is explicit, and gaps are distinguished from clean results. Return actual values or stated unavailable evidence; R1 decides whether the context can proceed.

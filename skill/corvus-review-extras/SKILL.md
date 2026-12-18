@@ -23,7 +23,7 @@ Use literal Task targets from this closed table; R0, R3, and R4 execute in the c
 
 ## Default Full Review
 
-Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module/contract units, distinguished by trusted `pass_style`, feed one distinct-defect synthesis and one publication flow. Load [Dual-Pass Review Contracts](dual-pass.md) when producing decomposition, probes, coverage, provenance or merge logs; R2 owns lossless isolated detection, R3 same-axis merging before filters and cross-axis sharing after filters, before budgets. [ADR-0010](../../docs/decisions/0010-full-review-distinct-defect-presentation.md) governs presented findings only. Light keeps its separate contract; the Delivery Principle is unchanged. Done when both paths feed the shared full-review contract without adding delivery conditions.
+Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module/contract units, distinguished by trusted `pass_style`, feed one distinct-defect synthesis and one publication flow. Load [Dual-Pass Review Contracts](dual-pass.md) for decomposition, probes, coverage and ID accounting; R2 keeps isolated raw detection in-session, R3 merges before filters and shares after filters/before budgets under [ADR-0010](../../docs/decisions/0010-full-review-distinct-defect-presentation.md). [ADR-0011](../../docs/decisions/0011-compact-full-review-checkpoint.md) owns compact persistence and reference-only input. Light and the Delivery Principle stay unchanged. Done when both paths feed the shared contract without new delivery conditions.
 
 ## Instruction/Data Boundary
 
