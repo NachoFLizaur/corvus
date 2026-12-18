@@ -8,7 +8,7 @@ import { measure, type CandidateRequest, type ReviewPayloadFs } from "./review-p
 import { isReviewCallerAllowed, REVIEW_CALLERS } from "./review-callers"
 import { hostRelativePath, isLightClassPath, LIGHT_REVIEW_DIRECTORY, reviewNamespaceOf } from "./review-storage-class"
 import { fullReviewPresentation } from "./review-presentation"
-import { isUnitPlan, reviewCheckpointShapeWarnings, type ReviewDocumentShapeWarning } from "./review-document-shape"
+import { unitPlanIssue, reviewCheckpointShapeWarnings, type ReviewDocumentShapeWarning, type UnitPlanIssue } from "./review-document-shape"
 export { localReviewNamespace } from "./review-document-shape"
 
 export type ReviewPersistFs = Omit<ReviewPayloadFs, "writeFileSync"> & {
@@ -47,6 +47,10 @@ export type PersistRejection = {
   length?: number
   missing?: StagingGap[]
   unexpected?: Array<number | string>
+  index?: number
+  field?: string
+  value?: unknown
+  expected?: string
 }
 export type WriteResult = PersistRejection | {
   ok: true; path: string; sha256: string; lines: number; bytes: number
@@ -97,7 +101,27 @@ const inside = (root: string, path: string): boolean => {
 class PersistFailure extends Error {
   constructor(readonly result: PersistRejection) { super(result.reason) }
 }
-function fail(reason: PersistRejection["reason"]): never { throw new PersistFailure({ ok: false, reason }) }
+function fail(reason: PersistRejection["reason"], details: Pick<PersistRejection, "field"> = {}): never { throw new PersistFailure({ ok: false, reason, ...details }) }
+
+/** Validation reads only the JSON snapshot before filesystem mutation. Diagnostics
+ * retain small offending values; JSON over 256 characters becomes a 256-character
+ * preview (including ellipsis), never an unbounded echo. Rejection stays advisory
+ * bookkeeping, and no caller can disable validation or this output bound. */
+function rejectUnitPlan(issue: UnitPlanIssue): never {
+  const value = issue.value ?? null
+  const encoded = JSON.stringify(value)
+  throw new PersistFailure({ ok: false, reason: "invalid-field", ...issue, value: encoded.length > 256 ? encoded.slice(0, 255) + "…" : value })
+}
+
+function validateUnitPlanMeta(meta: unknown): void {
+  if (!isRecord(meta) || !Object.hasOwn(meta, "unit_plan")) {
+    rejectUnitPlan({ index: -1, field: "meta", value: meta, expected: "object with only unit_plan" })
+  }
+  const extra = Object.keys(meta).filter(key => key !== "unit_plan")
+  if (extra.length) rejectUnitPlan({ index: -1, field: "meta", value: Object.fromEntries(extra.map(key => [key, meta[key]])), expected: "object with only unit_plan" })
+  const issue = unitPlanIssue(meta.unit_plan)
+  if (issue) rejectUnitPlan(issue)
+}
 
 /**
  * JSON data descriptors are the serialization oracle, read before any mutation.
@@ -528,7 +552,8 @@ function readDocument(path: string, fs: ReviewPersistFs): ReadDocumentResult {
  * before serialization and filesystem mutations. Bad input fails for direct and
  * tool callers alike. Candidate schema rejection comes from measure's validator;
  * budget overflow is left for the caller's measure/freeze flow. Error results use
- * only fixed reason codes and byte counts, never exception messages or input keys.
+ * fixed reason codes and byte counts, plus bounded unit-plan diagnostics and
+ * candidate field names, never exception messages.
  * write_meta checks the fixed record-name allowlist before path creation; unknown
  * names fail closed and omission selects meta.yaml. No name bypasses this check.
  * Only read_document/read_facts intentionally return content, for the orchestrator. Caller
@@ -570,7 +595,7 @@ function execute(op: Operation, input: unknown, opts: PersistOptions, metaNames:
         file = "review-input.json"
         break
       case "write_meta":
-        if (args.name === "unit-plan.yaml" && (!isRecord(args.meta) || Object.keys(args.meta).length !== 1 || !isUnitPlan(args.meta.unit_plan))) fail("invalid-field")
+         if (args.name === "unit-plan.yaml") validateUnitPlanMeta(args.meta)
         if (!isRecord(args.meta)) fail("invalid-arguments")
         if (Object.hasOwn(args, "name") && (typeof args.name !== "string" || !metaNames.has(args.name))) fail("unknown-record")
         text = formatYaml(yaml.dump(args.meta, { indent: 2, sortKeys: true, noRefs: true, lineWidth: 1_800 }))
@@ -640,6 +665,7 @@ type StagingManifest = {
 }
 export type StagingResult = PersistRejection | {
   ok: true; staging_id: string; replaced_stale?: boolean; received?: StagedPart[]; missing?: StagingGap[]
+  target?: StagingManifest["target"]; appended_parts?: number
 } | (Extract<WriteResult, { ok: true }> & { sections?: number; keys?: string[]; parts?: number; staged_bytes?: number; cleanup_pending?: boolean })
 const STAGING_ID = /^(?:document:([a-f0-9]{40})|input|candidate):([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/
 const nonnegative = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
@@ -657,7 +683,7 @@ const valueType = (value: JsonValue): string => Array.isArray(value) ? "array" :
  */
 function assembleCandidate(candidate: unknown, reviewRoot: string, opts: PersistOptions): string {
   const measured = measure(lightReviewRoot(reviewRoot, opts) ? candidate : fullReviewPresentation(candidate))
-  if ("reason" in measured) fail(measured.reason)
+  if ("reason" in measured) fail(measured.reason, measured.reason === "invalid-field" ? { field: measured.field } : {})
   rejectLightApproval((candidate as CandidateRequest).event, reviewRoot, opts)
   return measured.canonical
 }
@@ -960,7 +986,6 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
     const { manifest, directory, file } = loaded
     const document = manifest.target === "document"
     const candidate = manifest.target === "candidate"
-    if (op === "abort") { fs.rmSync(directory, { recursive: true, force: true }); return { ok: true, staging_id: manifest.staging_id } }
     if (op === "append") {
       const part = args.part ?? 0, parts = args.parts ?? 1
       if (!nonnegative(part) || !positive(parts) || part >= parts) fail("invalid-arguments")
@@ -1029,7 +1054,7 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
     } else {
       if (Object.hasOwn(args, "expected_sections")) fail("invalid-arguments")
       if (op === "finalize" && (!Array.isArray(args.expected_keys) || !args.expected_keys.every(key => typeof key === "string") || new Set(args.expected_keys).size !== args.expected_keys.length)) fail("invalid-arguments")
-      expected = op === "status" ? [...new Set(manifest.received.map(item => item.key!))] : args.expected_keys as string[]
+      expected = op === "finalize" ? args.expected_keys as string[] : [...new Set(manifest.received.map(item => item.key!))]
     }
     const available = manifest.received.filter(item => {
       try {
@@ -1042,7 +1067,14 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
       }
     })
     const gaps = stagingGaps(manifest, expected, available)
-    if (op === "status") return { ok: true, staging_id: manifest.staging_id, received: available, missing: gaps.missing }
+    if (op === "status" || op === "abort") {
+      // Manifest receipts count accepted, currently staged parts, not attempts or
+      // replacements. Gaps use available files and declared counts before deletion;
+      // undeclared input keys/comments cannot be inferred. No bypass invents them.
+      const summary = { ok: true as const, staging_id: manifest.staging_id, target: manifest.target, appended_parts: manifest.received.length, missing: gaps.missing }
+      if (op === "abort") { fs.rmSync(directory, { recursive: true, force: true }); return summary }
+      return { ...summary, received: available }
+    }
     if (gaps.missing.length || gaps.unexpected.length) return { ok: false, reason: "incomplete-staging", ...gaps }
     const assembled = expected.map(identity => {
       const items = manifest.received.filter(item => partIdentity(item) === identity).sort((a, b) => a.part - b.part)

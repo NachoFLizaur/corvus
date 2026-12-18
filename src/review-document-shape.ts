@@ -104,16 +104,34 @@ function containsMergeKey(value: unknown): boolean {
 }
 function unitKind(pass: string, id: string): string | undefined {
   const kinds: Record<string, string> = pass === "plain" ? { std: "whole_diff", sec: "whole_diff" }
-    : { security: "security", b001: "boundary", x001: "config_docs", i001: "inventory" }
-  return kinds[id] ?? (pass === "v3" ? ({ m: "module", q: "requirement", c: "contract_diff", k: "contract_consumers", t: "test_area" } as Record<string, string>)[/^([mqckt])[0-9]{3,}$/.exec(id)?.[1] ?? ""] : undefined)
+    : { security: "security" }
+  return kinds[id] ?? (pass === "v3" ? ({ m: "module", q: "requirement", c: "contract_diff", k: "contract_consumers", b: "boundary", t: "test_area", x: "config_docs", i: "inventory" } as Record<string, string>)[/^([mqckbtxi])[0-9]{3,}$/.exec(id)?.[1] ?? ""] : undefined)
 }
 function unitTuple(value: unknown): value is UnitTuple {
   return Array.isArray(value) && value.length === 4 && PASS_STYLES.includes(value[0]) && text(value[1])
     && !!unitKind(value[0], value[1]) && AXES.includes(value[2]) && DIMENSIONS.includes(value[3])
 }
-/** R2's optional plan is checked before parent-only metadata writes and head reconciliation. Duplicate/malformed tuples reject; absence alone disables this best-effort check. */
+export type UnitPlanIssue = { index: number; field: string; value: unknown; expected: string }
+/** Snapshotted tuples are inspected in order before metadata writes or head
+ * reconciliation. The first malformed/duplicate row rejects; no option bypasses
+ * row validation. An absent optional plan disables only reconciliation. Shape
+ * errors use meta and index -1 when no row exists; cells use zero-based indexes. */
+export function unitPlanIssue(value: unknown): UnitPlanIssue | undefined {
+  if (!Array.isArray(value)) return { index: -1, field: "meta", value: value ?? null, expected: "unit_plan must be an array of four-entry tuples" }
+  const seen = new Set<string>()
+  for (const [index, row] of value.entries()) {
+    if (!Array.isArray(row) || row.length !== 4) return { index, field: "meta", value: row, expected: "unit_plan row must be [pass_style, unit_id, axis, dimension]" }
+    const hints = ["plain | v3", row[0] === "plain" ? "std | sec" : "m/q/c/k/b/t/x/i plus 3+ digits, or security", "standards | spec", DIMENSIONS.join(" | ")]
+    const valid = [PASS_STYLES.includes(row[0]), text(row[1]) && !!unitKind(row[0], row[1]), AXES.includes(row[2]), DIMENSIONS.includes(row[3])]
+    const cell = valid.indexOf(false)
+    if (cell !== -1) return { index, field: `unit_plan[${index}][${cell}]`, value: row[cell], expected: hints[cell] }
+    const key = JSON.stringify(row)
+    if (seen.has(key)) return { index, field: "meta", value: row, expected: "unit_plan tuples must be unique" }
+    seen.add(key)
+  }
+}
 export function isUnitPlan(value: unknown): value is UnitTuple[] {
-  return Array.isArray(value) && value.every(unitTuple) && new Set(value.map(item => JSON.stringify(item))).size === value.length
+  return unitPlanIssue(value) === undefined
 }
 function finding(value: unknown, dualPass = false): Finding {
   const item = mapping(value)

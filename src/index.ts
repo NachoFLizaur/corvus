@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs"
-import { isAbsolute, resolve } from "node:path"
+import { resolve } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 import { z } from "zod"
 import { agentDir, commandDir, skillDir } from "./paths"
@@ -14,8 +14,9 @@ import { createLockExecutor } from "./review-lock"
 import { createPrExecutor, isPrCallerAllowed } from "./review-pr"
 import { createVerdictExecutor } from "./review-verdict"
 import { createSyncExecutor } from "./review-sync"
-import { createWorktreeExecutor, lightPrDirectory, lightReviewDirectory } from "./review-worktree"
+import { createWorktreeExecutor, lightPrDirectory } from "./review-worktree"
 import { isReviewCallerAllowed } from "./review-callers"
+import { reviewStateDirectory, reviewStorageDirectory } from "./review-state-root"
 
 /**
  * Extended config type that includes the `skills` field.
@@ -103,9 +104,10 @@ const enforceProtectedAgents = (
  */
 const plugin: Plugin = async (input) => {
   const directory = input.directory || input.worktree
-  const review = createReviewToolExecutors(directory)
-  const reviewStateRoot = typeof directory === "string" && isAbsolute(directory) ? resolve(directory, ".corvus") : ""
-  const post = createPostExecutor(reviewStateRoot, directory)
+  const stateDirectory = await reviewStateDirectory(directory)
+  const review = createReviewToolExecutors(stateDirectory)
+  const reviewStateRoot = stateDirectory ? resolve(stateDirectory, ".corvus") : ""
+  const post = createPostExecutor(reviewStateRoot, stateDirectory)
   const persist = createPersistExecutor(reviewStateRoot)
   const lock = createLockExecutor(reviewStateRoot)
   const pr = createPrExecutor({ cwd: directory })
@@ -150,7 +152,7 @@ const plugin: Plugin = async (input) => {
     },
     tool: {
       corvus_review_payload: {
-        description: "Measure, freeze or preview under .corvus/reviews or .corvus/tasks/<task>/reviews. Paths are relative to the session directory or absolute. Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256). Freeze fits over-budget candidates mechanically. Read-only preview verifies the digest and returns the JSON-decoded frozen artifact (commit_id, event, body, comments), sha256 and measurements. Only preview returns review text; failures never do. The module validates operation-specific arguments.",
+        description: "Measure, freeze or preview under .corvus/reviews or .corvus/tasks/<task>/reviews. Paths are relative to the main working tree (light: selected repository/session) or absolute. Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256). Freeze fits over-budget candidates mechanically. Read-only preview verifies the digest and returns the JSON-decoded frozen artifact (commit_id, event, body, comments), sha256 and measurements. Only preview returns review text; failures never do. The module validates operation-specific arguments.",
         args: {
           op: z.enum(["measure", "freeze", "preview"]),
           candidatePath: z.string().min(1).optional(),
@@ -160,12 +162,12 @@ const plugin: Plugin = async (input) => {
         /** Host ctx.agent is read before payload I/O; the shared review-callers roster admits orchestrators and fails closed for missing/unknown callers, without an argument bypass. */
         execute: async (args, ctx) => {
           if (!isReviewCallerAllowed("corvus_review_payload", ctx?.agent, args)) return JSON.stringify({ ok: false, reason: "caller-not-allowed" })
-          const cwd = lightReviewDirectory(directory, args, ctx?.agent)
-          return (cwd === directory ? review : createReviewToolExecutors(cwd)).payload(args, ctx?.agent)
+          const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
+          return (cwd === stateDirectory ? review : createReviewToolExecutors(cwd)).payload(args, ctx?.agent)
         },
       },
       corvus_review_post: {
-        description: "Post a frozen review artifact under .corvus/reviews or .corvus/tasks/<task>/reviews after verifying its digest and current PR code_head. Paths are relative to the session directory or absolute.",
+        description: "Post a frozen review artifact under .corvus/reviews or .corvus/tasks/<task>/reviews after verifying its digest and current PR code_head. Paths are relative to the main working tree (light: selected repository/session) or absolute.",
         args: {
           artifactPath: z.string().min(1),
           expectedSha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -178,11 +180,12 @@ const plugin: Plugin = async (input) => {
           event: z.enum(["APPROVE", "REQUEST_CHANGES", "COMMENT"]),
         },
         execute: async (args, ctx) => {
-          return post(args, ctx?.agent)
+          const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
+          return (cwd === stateDirectory ? post : createPostExecutor(resolve(cwd, ".corvus"), cwd))(args, ctx?.agent)
         },
       },
       corvus_review_persist: {
-        description: "Write or read review state under the host's .corvus/reviews or .corvus/tasks/<task>/reviews roots. Supply op and reviewRoot plus only that op's fields: write_document(headSha, sections, optional frontmatterYaml), write_input(input), write_meta(headSha, meta, optional name: meta.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml/unit-plan.yaml), write_candidate(candidate), read_document(headSha), write_facts(facts), read_facts(), begin(target: document|input|candidate), append(staging_id; document: index/heading/body; input: key/value; candidate: field/text, optional comment/anchor; part/parts), finalize(staging_id; document: expected_sections; input: ordered expected_keys; candidate: expected_comments), abort(staging_id), status(staging_id). The module validates operation-specific arguments.",
+        description: "Write or read review state under .corvus/reviews or .corvus/tasks/<task>/reviews in the main working tree (light keeps located-repo storage). Supply op and reviewRoot plus only that op's fields: write_document(headSha, sections, optional frontmatterYaml), write_input(input), write_meta(headSha, meta, optional name: meta.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml/unit-plan.yaml), write_candidate(candidate), read_document(headSha), write_facts(facts), read_facts(), begin(target: document|input|candidate), append(staging_id; document: index/heading/body; input: key/value; candidate: field/text, optional comment/anchor; part/parts), finalize(staging_id; document: expected_sections; input: ordered expected_keys; candidate: expected_comments), abort(staging_id), status(staging_id). Unit-plan invalid-field returns index (-1 without a row), field, bounded value and expected hint. Abort/status return target, appended_parts (staged receipt count) and missing parts; status also returns received. The module validates operation-specific arguments.",
         args: {
           op: z.enum(["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"]),
           reviewRoot: z.string(),
@@ -218,12 +221,12 @@ const plugin: Plugin = async (input) => {
         /** Host ctx.agent and op/target/ID are checked against review-callers before state I/O; light is candidate-only. Missing/unknown callers fail closed, without a bypass. */
         execute: async (args, ctx) => {
           if (!isReviewCallerAllowed("corvus_review_persist", ctx?.agent, args)) return JSON.stringify({ ok: false, reason: "caller-not-allowed" })
-          const cwd = lightReviewDirectory(directory, args, ctx?.agent)
-          return (cwd === directory ? persist : createPersistExecutor(resolve(cwd, ".corvus")))(args, ctx?.agent)
+          const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
+          return (cwd === stateDirectory ? persist : createPersistExecutor(resolve(cwd, ".corvus")))(args, ctx?.agent)
         },
       },
       corvus_review_lock: {
-        description: "Manage review locks under the host's .corvus/reviews or .corvus/tasks/<task>/reviews roots. Supply op and reviewRoot; acquire also needs runId and optional force, release needs runId and mode (delete or complete), status needs no other fields. The module validates operation-specific arguments.",
+        description: "Manage review locks under .corvus/reviews or .corvus/tasks/<task>/reviews in the main working tree (light: selected repository/session). Supply op and reviewRoot; acquire also needs runId and optional force, release needs runId and mode (delete or complete), status needs no other fields. The module validates operation-specific arguments.",
         args: {
           op: z.enum(["acquire", "release", "status"]),
           reviewRoot: z.string(),
@@ -234,8 +237,8 @@ const plugin: Plugin = async (input) => {
         /** Host ctx.agent is read before lock I/O; the shared review-callers roster admits orchestrators and fails closed for missing/unknown callers, without an argument bypass. */
         execute: async (args, ctx) => {
           if (!isReviewCallerAllowed("corvus_review_lock", ctx?.agent, args)) return JSON.stringify({ ok: false, reason: "caller-not-allowed" })
-          const cwd = lightReviewDirectory(directory, args, ctx?.agent)
-          return (cwd === directory ? lock : createLockExecutor(resolve(cwd, ".corvus")))(args, ctx?.agent)
+          const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
+          return (cwd === stateDirectory ? lock : createLockExecutor(resolve(cwd, ".corvus")))(args, ctx?.agent)
         },
       },
       corvus_review_pr: {
@@ -287,13 +290,13 @@ const plugin: Plugin = async (input) => {
         /** Host ctx.agent is read against review-callers before state I/O; unknown/non-review callers reject, with no argument bypass. */
         execute: async (args, ctx) => {
           if (!isReviewCallerAllowed("corvus_review_verdict", ctx?.agent, args)) return JSON.stringify({ ok: false, reason: "caller-not-allowed" })
-          const cwd = lightReviewDirectory(directory, args, ctx?.agent)
+          const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
           const prCwd = lightPrDirectory(directory, args, ctx?.agent)
-          return (cwd === directory && prCwd === directory ? verdict : createVerdictExecutor(resolve(cwd, ".corvus"), {}, { cwd: prCwd }))(args)
+          return (cwd === stateDirectory && prCwd === directory ? verdict : createVerdictExecutor(resolve(cwd, ".corvus"), {}, { cwd: prCwd }))(args)
         },
       },
       corvus_review_sync: {
-        description: "Sync committed review state. resolve takes pr and unfiltered changed_files; pull takes branch and optional remote; push takes root, head_sha, pr, branch and optional remote. cwd defaults to the host workspace. pr is {owner,name,number,isCrossRepository} from metadata, or {name,number:null,branch} for LOCAL. resolve returns root/task/legacy_root/remote; pull/push return synced/reason/state_commit/git_calls. Legacy roots are read-only; sync failures are notes.",
+        description: "Sync committed review state. resolve takes pr and unfiltered changed_files; pull takes branch and optional remote; push takes root, head_sha, pr, branch and optional remote. cwd defaults to the host workspace. pr is {owner,name,number,isCrossRepository} from metadata, or {name,number:null,branch} for LOCAL. resolve returns root/state_directory/task/legacy_root/remote; full state_directory is the main working tree, light retains cwd. Relative state paths use state_directory. Linked-worktree pull/push return linked-worktree-state-local without mutation. Pull/push return synced/reason/state_commit/git_calls. Legacy roots are read-only; sync failures are notes.",
         args: {
           op: z.enum(["resolve", "pull", "push"]),
           cwd: z.string().optional(),
@@ -307,7 +310,7 @@ const plugin: Plugin = async (input) => {
         /** Host ctx.agent and op are checked against review-callers before sync I/O; light gets resolve only. Missing/unknown callers fail closed with zero git calls; no argument bypass. */
         execute: async (args, ctx) => {
           if (!isReviewCallerAllowed("corvus_review_sync", ctx?.agent, args)) return JSON.stringify({ synced: false, reason: "caller-not-allowed", git_calls: 0 })
-          return sync(args)
+          return sync(args, ctx?.agent)
         },
       },
       corvus_review_worktree: {

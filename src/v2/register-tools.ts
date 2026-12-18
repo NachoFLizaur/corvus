@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from "node:path"
+import { resolve } from "node:path"
 import { createReviewToolExecutors } from "../review-payload"
 import { createPostExecutor } from "../review-post"
 import { createPersistExecutor } from "../review-persist"
@@ -6,8 +6,9 @@ import { createLockExecutor } from "../review-lock"
 import { createPrExecutor, isPrCallerAllowed } from "../review-pr"
 import { createVerdictExecutor } from "../review-verdict"
 import { createSyncExecutor } from "../review-sync"
-import { createWorktreeExecutor, lightPrDirectory, lightReviewDirectory } from "../review-worktree"
+import { createWorktreeExecutor, lightPrDirectory } from "../review-worktree"
 import { isReviewCallerAllowed } from "../review-callers"
+import { reviewStateDirectory, reviewStorageDirectory } from "../review-state-root"
 import type { Registrar, SetupContext } from "./types"
 
 type ToolDraft = Parameters<Parameters<SetupContext["tool"]["transform"]>[0]>[0]
@@ -21,9 +22,10 @@ type ToolDraft = Parameters<Parameters<SetupContext["tool"]["transform"]>[0]>[0]
  */
 export const registerTools: Registrar = async (ctx) => {
   const directory = ctx.location.directory
-  const review = createReviewToolExecutors(directory)
-  const reviewStateRoot = typeof directory === "string" && isAbsolute(directory) ? resolve(directory, ".corvus") : ""
-  const post = createPostExecutor(reviewStateRoot, directory)
+  const stateDirectory = await reviewStateDirectory(directory)
+  const review = createReviewToolExecutors(stateDirectory)
+  const reviewStateRoot = stateDirectory ? resolve(stateDirectory, ".corvus") : ""
+  const post = createPostExecutor(reviewStateRoot, stateDirectory)
   const persist = createPersistExecutor(reviewStateRoot)
   const lock = createLockExecutor(reviewStateRoot)
   const pr = createPrExecutor({ cwd: directory })
@@ -33,7 +35,7 @@ export const registerTools: Registrar = async (ctx) => {
   const registration = await ctx.tool.transform((draft: ToolDraft) => {
     draft.add({
       name: "corvus_review_payload",
-      description: "Measure, freeze or preview under .corvus/reviews or .corvus/tasks/<task>/reviews. Paths are relative to the session directory or absolute. Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256). Freeze fits over-budget candidates mechanically. Read-only preview verifies the digest and returns the JSON-decoded frozen artifact (commit_id, event, body, comments), sha256 and measurements. Only preview returns review text; failures never do. The module validates operation-specific arguments.",
+      description: "Measure, freeze or preview under .corvus/reviews or .corvus/tasks/<task>/reviews. Paths are relative to the main working tree (light: selected repository/session) or absolute. Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256). Freeze fits over-budget candidates mechanically. Read-only preview verifies the digest and returns the JSON-decoded frozen artifact (commit_id, event, body, comments), sha256 and measurements. Only preview returns review text; failures never do. The module validates operation-specific arguments.",
       input: {
         type: "object",
         properties: {
@@ -49,13 +51,13 @@ export const registerTools: Registrar = async (ctx) => {
       /** Host ctx.agent is read before payload I/O; the shared review-callers roster admits orchestrators and fails closed for missing/unknown callers, without an argument bypass. */
       execute: async (args: unknown, ctx) => {
         if (!isReviewCallerAllowed("corvus_review_payload", ctx?.agent, args)) return { content: JSON.stringify({ ok: false, reason: "caller-not-allowed" }) }
-        const cwd = lightReviewDirectory(directory, args, ctx?.agent)
-        return { content: (cwd === directory ? review : createReviewToolExecutors(cwd)).payload(args, ctx?.agent) }
+        const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
+        return { content: (cwd === stateDirectory ? review : createReviewToolExecutors(cwd)).payload(args, ctx?.agent) }
       },
     })
     draft.add({
       name: "corvus_review_post",
-      description: "Post a frozen review artifact under .corvus/reviews or .corvus/tasks/<task>/reviews after verifying its digest and current PR code_head. Paths are relative to the session directory or absolute.",
+      description: "Post a frozen review artifact under .corvus/reviews or .corvus/tasks/<task>/reviews after verifying its digest and current PR code_head. Paths are relative to the main working tree (light: selected repository/session) or absolute.",
       input: {
         type: "object",
         properties: {
@@ -79,12 +81,13 @@ export const registerTools: Registrar = async (ctx) => {
       },
       options: { codemode: false },
       execute: async (args: unknown, ctx) => {
-        return { content: await post(args, ctx?.agent) }
+        const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
+        return { content: await (cwd === stateDirectory ? post : createPostExecutor(resolve(cwd, ".corvus"), cwd))(args, ctx?.agent) }
       },
     })
     draft.add({
       name: "corvus_review_persist",
-      description: "Write or read review state under the host's .corvus/reviews or .corvus/tasks/<task>/reviews roots. Supply op and reviewRoot plus only that op's fields: write_document(headSha, sections, optional frontmatterYaml), write_input(input), write_meta(headSha, meta, optional name: meta.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml/unit-plan.yaml), write_candidate(candidate), read_document(headSha), write_facts(facts), read_facts(), begin(target: document|input|candidate), append(staging_id; document: index/heading/body; input: key/value; candidate: field/text, optional comment/anchor; part/parts), finalize(staging_id; document: expected_sections; input: ordered expected_keys; candidate: expected_comments), abort(staging_id), status(staging_id). The module validates operation-specific arguments.",
+      description: "Write or read review state under .corvus/reviews or .corvus/tasks/<task>/reviews in the main working tree (light keeps located-repo storage). Supply op and reviewRoot plus only that op's fields: write_document(headSha, sections, optional frontmatterYaml), write_input(input), write_meta(headSha, meta, optional name: meta.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml/unit-plan.yaml), write_candidate(candidate), read_document(headSha), write_facts(facts), read_facts(), begin(target: document|input|candidate), append(staging_id; document: index/heading/body; input: key/value; candidate: field/text, optional comment/anchor; part/parts), finalize(staging_id; document: expected_sections; input: ordered expected_keys; candidate: expected_comments), abort(staging_id), status(staging_id). Unit-plan invalid-field returns index (-1 without a row), field, bounded value and expected hint. Abort/status return target, appended_parts (staged receipt count) and missing parts; status also returns received. The module validates operation-specific arguments.",
       input: {
         type: "object",
         properties: {
@@ -125,13 +128,13 @@ export const registerTools: Registrar = async (ctx) => {
       /** Host ctx.agent and op/target/ID are checked against review-callers before state I/O; light is candidate-only. Missing/unknown callers fail closed, without a bypass. */
       execute: async (args: unknown, ctx) => {
         if (!isReviewCallerAllowed("corvus_review_persist", ctx?.agent, args)) return { content: JSON.stringify({ ok: false, reason: "caller-not-allowed" }) }
-        const cwd = lightReviewDirectory(directory, args, ctx?.agent)
-        return { content: (cwd === directory ? persist : createPersistExecutor(resolve(cwd, ".corvus")))(args, ctx?.agent) }
+        const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
+        return { content: (cwd === stateDirectory ? persist : createPersistExecutor(resolve(cwd, ".corvus")))(args, ctx?.agent) }
       },
     })
     draft.add({
       name: "corvus_review_lock",
-      description: "Manage review locks under the host's .corvus/reviews or .corvus/tasks/<task>/reviews roots. Supply op and reviewRoot; acquire also needs runId and optional force, release needs runId and mode (delete or complete), status needs no other fields. The module validates operation-specific arguments.",
+      description: "Manage review locks under .corvus/reviews or .corvus/tasks/<task>/reviews in the main working tree (light: selected repository/session). Supply op and reviewRoot; acquire also needs runId and optional force, release needs runId and mode (delete or complete), status needs no other fields. The module validates operation-specific arguments.",
       input: {
         type: "object",
         properties: {
@@ -148,8 +151,8 @@ export const registerTools: Registrar = async (ctx) => {
       /** Host ctx.agent is read before lock I/O; the shared review-callers roster admits orchestrators and fails closed for missing/unknown callers, without an argument bypass. */
       execute: async (args: unknown, ctx) => {
         if (!isReviewCallerAllowed("corvus_review_lock", ctx?.agent, args)) return { content: JSON.stringify({ ok: false, reason: "caller-not-allowed" }) }
-        const cwd = lightReviewDirectory(directory, args, ctx?.agent)
-        return { content: (cwd === directory ? lock : createLockExecutor(resolve(cwd, ".corvus")))(args, ctx?.agent) }
+        const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
+        return { content: (cwd === stateDirectory ? lock : createLockExecutor(resolve(cwd, ".corvus")))(args, ctx?.agent) }
       },
     })
     draft.add({
@@ -218,14 +221,14 @@ export const registerTools: Registrar = async (ctx) => {
       /** Host ctx.agent is read against review-callers before state I/O; unknown/non-review callers reject, with no argument bypass. */
       execute: async (args: unknown, ctx) => {
         if (!isReviewCallerAllowed("corvus_review_verdict", ctx?.agent, args)) return { content: JSON.stringify({ ok: false, reason: "caller-not-allowed" }) }
-        const cwd = lightReviewDirectory(directory, args, ctx?.agent)
+        const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
         const prCwd = lightPrDirectory(directory, args, ctx?.agent)
-        return { content: await (cwd === directory && prCwd === directory ? verdict : createVerdictExecutor(resolve(cwd, ".corvus"), {}, { cwd: prCwd }))(args) }
+        return { content: await (cwd === stateDirectory && prCwd === directory ? verdict : createVerdictExecutor(resolve(cwd, ".corvus"), {}, { cwd: prCwd }))(args) }
       },
     })
     draft.add({
       name: "corvus_review_sync",
-      description: "Sync committed review state. resolve takes pr and unfiltered changed_files; pull takes branch and optional remote; push takes root, head_sha, pr, branch and optional remote. cwd defaults to the host workspace. pr is {owner,name,number,isCrossRepository} from metadata, or {name,number:null,branch} for LOCAL. resolve returns root/task/legacy_root/remote; pull/push return synced/reason/state_commit/git_calls. Legacy roots are read-only; sync failures are notes.",
+      description: "Sync committed review state. resolve takes pr and unfiltered changed_files; pull takes branch and optional remote; push takes root, head_sha, pr, branch and optional remote. cwd defaults to the host workspace. pr is {owner,name,number,isCrossRepository} from metadata, or {name,number:null,branch} for LOCAL. resolve returns root/state_directory/task/legacy_root/remote; full state_directory is the main working tree, light retains cwd. Relative state paths use state_directory. Linked-worktree pull/push return linked-worktree-state-local without mutation. Pull/push return synced/reason/state_commit/git_calls. Legacy roots are read-only; sync failures are notes.",
       input: {
         type: "object",
         properties: {
@@ -245,7 +248,7 @@ export const registerTools: Registrar = async (ctx) => {
       /** Host ctx.agent and op are checked against review-callers before sync I/O; light gets resolve only. Missing/unknown callers fail closed with zero git calls; no argument bypass. */
       execute: async (args: unknown, ctx) => {
         if (!isReviewCallerAllowed("corvus_review_sync", ctx?.agent, args)) return { content: JSON.stringify({ synced: false, reason: "caller-not-allowed", git_calls: 0 }) }
-        return { content: await sync(args) }
+        return { content: await sync(args, ctx?.agent) }
       },
     })
     draft.add({

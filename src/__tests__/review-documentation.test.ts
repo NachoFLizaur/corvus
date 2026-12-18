@@ -15,6 +15,19 @@ const r2 = "skill/corvus-review-r2/SKILL.md", r3 = "skill/corvus-review-r3/SKILL
  * Missing or contradictory claims fail this static documentation check; it does
  * not prove model execution. No mode disables these checks or mutates the corpus. */
 describe("full-review documentation matches prompt contracts", () => {
+  test("0.11.2 records the numbered-unit, diagnostics, staging and durable-worktree patch", () => {
+    expect(read("CHANGELOG.md").match(/^## (.+)$/m)?.[1]).toBe("0.11.2 — 2026-12-18")
+    expect(JSON.parse(read("package.json")).version).toBe("0.11.2")
+    const entry = releaseEntry("0.11.2")
+    expect(entry).toContain("### Fixed")
+    for (const phrase of ["`bNNN`", "`xNNN`", "`iNNN`", "`invalid-field`", "retries once", "`none-attempted`", "main working tree", "LOCAL evidence", "light keeps its located-repo storage"]) expect(entry).toContain(phrase)
+    const rows = normalize(read("skill/corvus-review-extras/dual-pass.md"))
+    expect(rows).toContain("Unit-plan rows use unit IDs, not R1 record IDs")
+    expect(rows).toContain("Boundary records may share one unit, or each get their own numbered bNNN unit")
+    expect(normalize(read("skill/corvus-review-extras/state.md"))).toContain("Full-review relative state paths resolve against returned state_directory")
+    expect(normalize(read("skill/corvus-review-r0/SKILL.md"))).toContain("never redirect pull/push to the main checkout")
+  })
+
   test.each([
     {
       name: "one default batch and plain isolation",
@@ -104,7 +117,7 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(input).not.toContain("unit_plan")
     const rows = normalize(read("skill/corvus-review-extras/dual-pass.md"))
     expect(rows).toContain("Undispatched control-gap or failed-separation tuples remain planned, with status: error, attempt: 0, report_id: null, supersedes: null, finding_ids: []")
-    expect(rows).toContain("If writing the plan fails, R2 or R3 adds a non-empty review_context.coverage_gaps entry")
+    expect(rows).toContain("Only if that corrected retry also fails, R2 or R3 adds a non-empty review_context.coverage_gaps entry")
     expect(rows).toContain("coverage is not full")
   })
 
@@ -276,8 +289,7 @@ describe("full-review documentation matches prompt contracts", () => {
 
   test("0.11.1 presents distinct defects with a scoped proposed ADR and unchanged detection", () => {
     const changelog = read("CHANGELOG.md"), entry = releaseEntry("0.11.1")
-    expect(changelog.match(/^## (.+)$/m)?.[1]).toBe("0.11.1 — 2026-12-16")
-    expect(JSON.parse(read("package.json")).version).toBe("0.11.1")
+    expect(changelog).toContain("## 0.11.1 — 2026-12-16")
     for (const heading of ["Fixed", "Changed"]) expect(entry).toContain(`### ${heading}`)
     for (const phrase of ["distinct defects", "(+k shared)", "Detection and `axis_results` remain lossless", "event decision, convergence and light-review behavior are unchanged", "ADR-0010 (Proposed)"]) expect(entry).toContain(phrase)
     const adrPath = "docs/decisions/0010-full-review-distinct-defect-presentation.md", adr = read(adrPath)

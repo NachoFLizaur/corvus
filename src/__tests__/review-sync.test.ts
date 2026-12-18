@@ -7,6 +7,7 @@ import { createLockExecutor } from "../review-lock"
 import { createPersistExecutor } from "../review-persist"
 import { createReviewToolExecutors } from "../review-payload"
 import { createSyncExecutor, pull, push, resolve, type PushInput, type SyncExec, type SyncExecResult, type SyncPr } from "../review-sync"
+import { REVIEW_LOCATION_ARGS } from "../review-state-root"
 
 const PR: SyncPr = { owner: "example", name: "project", number: 42, isCrossRepository: false }
 const ROOT = ".corvus/tasks/feature/reviews/pr42"
@@ -49,6 +50,7 @@ function assertAllowed(argv: string[]): void {
     case "branch": exact([op, "--show-current"]); return
     case "rev-parse":
       exact(...["HEAD", "HEAD^", "FETCH_HEAD", "--show-toplevel"].map(ref => [op, ref]),
+        REVIEW_LOCATION_ARGS,
         [op, "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
         ...["index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"].map(name => [op, "--git-path", name]))
       return
@@ -237,7 +239,7 @@ describe("review sync layout", () => {
     { names: [".corvus/tasks/feature/PLAN.md", ".corvus/tasks/other/PLAN.md"], root: ".corvus/reviews/pr42", task: null },
   ])("resolves the changed-task inventory $names", row => withRepo(async f => {
     expect(await resolve({ cwd: f.workspace, pr: PR, changed_files: [...row.names] }, { exec: f.exec }))
-      .toEqual({ ok: true, root: row.root, task: row.task, remote: "origin", git_calls: 2 })
+      .toEqual({ ok: true, root: row.root, state_directory: f.workspace, task: row.task, remote: "origin", git_calls: 3 })
     expect(fs.existsSync(join(f.workspace, ".corvus"))).toBe(false)
   }))
 
@@ -248,7 +250,7 @@ describe("review sync layout", () => {
     for (const task of [null, "feature"]) {
       const root = `.corvus/${task ? `tasks/${task}/` : ""}reviews/local-feat-x-y-z`
       expect(await resolve({ cwd: f.workspace, pr, changed_files: task ? [`.corvus/tasks/${task}/PLAN.md`] : [] }, { exec: f.exec }))
-        .toEqual({ ok: true, root, task, legacy_root, remote: "origin", git_calls: 0 })
+        .toEqual({ ok: true, root, state_directory: f.workspace, task, legacy_root, remote: "origin", git_calls: 1 })
       expect(fs.existsSync(join(f.workspace, root))).toBe(false)
     }
     expect(fs.readFileSync(join(f.workspace, legacy_root, "input.md"), "utf8")).toBe(STATE_BYTES)

@@ -103,7 +103,7 @@ describe("plugin entry point", () => {
       expect(z.safeParse(z.object(result.tool!.corvus_review_pr.args), { ...filteredArgs, paths }).success).toBe(false)
     }
     const post = result.tool!.corvus_review_post
-    expect(post.description).toContain("Paths are relative to the session directory or absolute")
+    expect(post.description).toContain("Paths are relative to the main working tree (light: selected repository/session) or absolute")
     const postFields = ["artifactPath", "expectedSha256", "repo", "prNumber", "headSha", "event"]
     expect(Object.keys(post.args)).toEqual(postFields)
     expect(z.toJSONSchema(z.object(post.args)).required).toEqual(postFields)
