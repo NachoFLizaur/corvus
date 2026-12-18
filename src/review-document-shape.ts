@@ -1,24 +1,23 @@
 import { basename } from "node:path"
-import { isDeepStrictEqual } from "node:util"
 import yaml from "js-yaml"
 import { parseReviewMarker } from "./review-pr"
+import { measure, type CandidateRequest } from "./review-payload"
+import { parseFindingIdentityPrefix, parsePassFindingId } from "./review-finding-id"
 
 const AXES = ["standards", "spec"] as const
 const DIMENSIONS = ["architecture", "correctness", "conventions", "security"] as const
 const LABELS = ["blocker", "critical", "major", "minor", "nitpick", "praise", "thought", "note"] as const
 const ORIGINS = ["pr-code", "review-fix"] as const
 const PASS_STYLES = ["plain", "v3"] as const
-const TIERS = ["production", "tests", "fixtures", "contracts", "config", "docs", "generated_vendor_data"] as const
 type Axis = typeof AXES[number]
 type Label = typeof LABELS[number]
 type Origin = typeof ORIGINS[number]
 type Dimension = typeof DIMENSIONS[number]
 type PassStyle = typeof PASS_STYLES[number]
 type RecordValue = Record<string, unknown>
-type Finding = RecordValue & { id: string; axis: Axis; label: Label; origin: Origin; suppressed: boolean }
 export type LabelCounts = Record<Label, number>
 export type VerdictCounts = Record<Axis, LabelCounts> & { total: LabelCounts; actionable_total: number; by_origin: Record<Origin, Record<Axis, LabelCounts> & { total: LabelCounts }> }
-export type DocumentEvidence = { document: RecordValue; counts: VerdictCounts; full: boolean }
+export type DocumentEvidence = { document: RecordValue; counts: VerdictCounts; full: boolean; reviewability: string }
 export type Identity = ({ mode: "pr"; owner: string; repo: string; pr_number: number } | { mode: "local"; namespace: string }) & { path?: string }
 export type UnitTuple = [PassStyle, string, Axis, Dimension]
 export type DocumentCheckInput = { reviewRoot: string; code_head: string; owner?: string; name?: string; pr?: number | null; branch?: string; unit_plan?: UnitTuple[] }
@@ -133,65 +132,52 @@ export function unitPlanIssue(value: unknown): UnitPlanIssue | undefined {
 export function isUnitPlan(value: unknown): value is UnitTuple[] {
   return unitPlanIssue(value) === undefined
 }
-function finding(value: unknown, dualPass = false): Finding {
-  const item = mapping(value)
-  if (!text(item.id) || !AXES.includes(item.axis as Axis) || !ORIGINS.includes(item.origin as Origin)
-    || !LABELS.includes(item.label as Label) || !DIMENSIONS.includes(item.dimension as Dimension)
-    || item.pass !== item.dimension || typeof item.suppressed !== "boolean"
-    || item.severity !== ({ blocker: 5, critical: 4, major: 3, minor: 2, nitpick: 1, praise: 0, thought: 0, note: 0 }[item.label as Label])
-    || !text(item.file) || !integer(item.line_start, 1) || !(item.line_end === null || integer(item.line_end, item.line_start))
-    || !text(item.title) || !text(item.body) || !(item.suggestion === null || typeof item.suggestion === "string")
-    || typeof item.confidence !== "number" || !Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1
-    || !Array.isArray(item.related_to) || !item.related_to.every(text)) return fail("invalid-finding")
-  if (dualPass || Object.hasOwn(item, "pass_style") || Object.hasOwn(item, "tier")) {
-    if (!PASS_STYLES.includes(item.pass_style as PassStyle) || !TIERS.includes(item.tier as typeof TIERS[number])
-      || (item.title as string).length > 80 || (item.file as string).startsWith("/") || /[\\\0\r\n]/.test(item.file as string)
-      || (item.file as string).split("/").some(part => !part || part === "." || part === "..")) return fail("invalid-finding")
-  }
-  return item as Finding
-}
-function resultMetadata(value: unknown) {
-  const item = mapping(value)
-  if (!["completed", "skipped", "error"].includes(item.status as string) || !text(item.reason) || !text(item.summary)) return fail("invalid-coverage")
-  return item
-}
 const reducedStatus = (items: { status: unknown }[]) => items.some(item => item.status === "error") ? "error" : items.some(item => item.status === "completed") ? "completed" : "skipped"
-function countFindings(findings: Finding[]): VerdictCounts {
-  const counts: VerdictCounts = { ...axisCounts(), actionable_total: 0, by_origin: { "pr-code": axisCounts(), "review-fix": axisCounts() } }
-  const ids = new Set<string>()
-  for (const item of findings) {
-    if (ids.has(item.id)) return fail("duplicate-finding")
-    ids.add(item.id)
-    if (item.suppressed) continue
-    counts[item.axis][item.label]++; counts.total[item.label]++
-    counts.by_origin[item.origin][item.axis][item.label]++; counts.by_origin[item.origin].total[item.label]++
-    if (["blocker", "critical", "major", "minor"].includes(item.label)) counts.actionable_total++
-  }
-  return counts
+
+/** Required control values are read before identity/marker comparison. Missing or
+ * malformed fields reject as document errors, not candidate faults; neither a
+ * missing snapshot nor coverage_complete:false disables this shape check. */
+function requiredControls(document: RecordValue): RecordValue {
+  const controls = mapping(document.synthesis_controls)
+  const head = controls.code_head ?? controls.head_sha
+  if (!sha(head) || !sha(controls.base_sha)
+    || !integer(controls.series_round, 1) || typeof controls.coverage_complete !== "boolean") return fail("invalid-document")
+  try {
+    if (controls.pr_number === null) {
+      if (controls.mode !== "local" || typeof controls.repo !== "string") return fail("invalid-document")
+      const branch = controls.branch === null ? head : controls.branch
+      if (typeof branch !== "string") return fail("invalid-document")
+      localReviewNamespace(controls.repo, branch)
+    } else {
+      if (!integer(controls.pr_number, 1) || typeof controls.repo !== "string") return fail("invalid-document")
+      if (controls.owner === undefined && controls.repo.split("/").length !== 2) return fail("invalid-document")
+      const [owner, repo] = controls.owner === undefined ? controls.repo.split("/") : [controls.owner, controls.repo]
+      if (typeof owner !== "string" || typeof repo !== "string") return fail("invalid-document")
+      identityFromRoot(`${owner}__${repo}__pr${controls.pr_number}`)
+    }
+  } catch { return fail("invalid-document") }
+  return controls
 }
-function unitContributions(value: RecordValue, axes: Record<Axis, Record<Dimension, { status: unknown; findings: Finding[] }>>, plan?: UnitTuple[]) {
-  const seen = new Set<string>()
-  const units = Object.entries(value).map(([key, value]) => {
+
+/** Document-only oracle, also used before persistence. Identity, controls and unit
+ * status rows are inspected before any verdict write. Unknown presentation fields
+ * are ignored. Merge keys reject within unit_results; an optional plan reconciles
+ * tuple sets but never reconstructs rows. Save warnings are advisory, not gates. */
+function controlDocument(document: RecordValue, head: string, identity: Identity, plan?: UnitTuple[]) {
+  const controls = requiredControls(document), context = mapping(document.review_context)
+  if (!matchesIdentity(controls, identity) || (controls.code_head ?? controls.head_sha) !== head) return fail("document-identity-mismatch")
+  if (!Array.isArray(context.coverage_gaps) || !context.coverage_gaps.every(text)
+    || !(document.coverage_warning === null || text(document.coverage_warning))
+    || !["APPROVE", "REQUEST_CHANGES", "COMMENT_ONLY"].includes(document.action as string)
+    || !["converged", "not_converged"].includes(document.verdict as string)) return fail("invalid-document")
+  if (containsMergeKey(document.unit_results)) return fail("invalid-unit-contributions")
+  if (!record(document.unit_results)) return fail("missing-unit-contributions")
+  const units = Object.entries(document.unit_results).map(([key, value]) => {
     let tuple: unknown
     try { tuple = JSON.parse(key) } catch { return fail("invalid-unit-contributions") }
-    if (!unitTuple(tuple) || key !== JSON.stringify(tuple)) return fail("invalid-unit-contributions")
-    const [pass, id, axis, dimension] = tuple
-    if (!record(value) || Object.hasOwn(value, "findings") || !["completed", "skipped", "error"].includes(value.status as string)
-      || !text(value.reason) || !text(value.summary) || !Array.isArray(value.finding_ids) || !value.finding_ids.every(text)
-      || !(text(value.report_id) || value.status !== "completed" && value.report_id === null)
-      || !integer(value.attempt, value.status === "completed" ? 1 : 0) || !Object.hasOwn(value, "supersedes")
-      || value.status !== "completed" && value.finding_ids.length) return fail("invalid-unit-contributions")
-    const prefix = { architecture: "arch", correctness: "logic", conventions: "conv", security: "sec" }[dimension]
-    for (const findingId of value.finding_ids) {
-      const item = axes[axis][dimension].findings.find(item => item.id === findingId)
-      const stem = `${prefix}-${axis}-${pass}-${id}-`, kind = unitKind(pass, id)!
-      if (!item || seen.has(findingId) || item.pass_style !== pass || item.suppressed
-        || !item.id.startsWith(stem) || !/^[0-9]{3,}$/.test(item.id.slice(stem.length))
-        || !(item.body as string).startsWith(`[pass:${pass}][unit:${kind}:${id}]`)
-        || pass === "v3" && !(item.body as string).startsWith(`[pass:v3][unit:${kind}:${id}][tier:${item.tier}]`)) return fail("invalid-unit-contributions")
-      seen.add(findingId)
-    }
-    return { key, axis, dimension, status: value.status }
+    if (!unitTuple(tuple) || key !== JSON.stringify(tuple) || !record(value)
+      || !["completed", "error", "skipped"].includes(value.status as string) || !text(value.reason)) return fail("invalid-unit-contributions")
+    return { key, axis: tuple[2], dimension: tuple[3], status: value.status }
   })
   if (plan !== undefined) {
     if (!isUnitPlan(plan)) return fail("invalid-unit-contributions")
@@ -199,82 +185,67 @@ function unitContributions(value: RecordValue, axes: Record<Axis, Record<Dimensi
     if ([...planned].some(key => !actual.has(key))) return fail("missing-unit-contributions")
     if ([...actual].some(key => !planned.has(key))) return fail("invalid-unit-contributions")
   }
-  for (const axis of AXES) for (const dimension of DIMENSIONS) {
-    const item = axes[axis][dimension], siblings = units.filter(unit => unit.axis === axis && unit.dimension === dimension)
-    if (item.status !== reducedStatus(siblings) || item.findings.some(item => Object.hasOwn(item, "pass_style") && !seen.has(item.id))) return fail("invalid-unit-contributions")
-  }
+  const statuses = DIMENSIONS.map(dimension => reducedStatus(AXES.map(axis => ({ status: reducedStatus(units.filter(unit => unit.axis === axis && unit.dimension === dimension)) }))))
+  const reviewability = statuses.every(status => status === "completed") ? "complete" : statuses.some(status => status === "completed") ? "partial" : statuses.some(status => status === "error") ? "failed" : "skipped"
+  const full = units.every(unit => unit.status === "completed") && context.coverage_gaps.length === 0
+    && document.coverage_warning === null && controls.coverage_complete === true
+  return { controls, units, reviewability, full }
 }
 
-/** Full offline oracle: complete axis Findings plus explicit ID rows are read before
- * counts or persistence. Set membership/tuple provenance replaces author-copy equality;
- * missing units are never reconstructed. JSON_SCHEMA merge keys anywhere in module_map
- * reject, while lossless ordinary aliases remain readable. Optional plans only reconcile
- * supplied current-head tuples; no plan disables that check, not row validation.
- * Verdict errors close clean-round admission. Persist returns the same first diagnostic
- * as an advisory warning, never a saving/freeze/posting prerequisite. */
-export function reviewDocumentEvidence(document: RecordValue, head: string, identity: Identity, plan?: UnitTuple[]): DocumentEvidence {
-  const controls = mapping(document.synthesis_controls)
-  if (!matchesIdentity(controls, identity) || (controls.code_head ?? controls.head_sha) !== head || !sha(controls.base_sha)) return fail("document-identity-mismatch")
-  const source = mapping(document.source_findings), rawAxes = mapping(source.axis_results), projection = mapping(source.pass_results)
-  const context = mapping(document.review_context), moduleMap = record(context.module_map) ? context.module_map : {}
-  const hasPass = (value: unknown): boolean => Array.isArray(value) && value.some(item => record(item) && Object.hasOwn(item, "pass_style"))
-  const dualPass = plan !== undefined || Object.hasOwn(context, "module_map") || hasPass(document.findings)
-    || [projection, ...Object.values(rawAxes)].some(map => record(map) && Object.values(map).some(item => record(item) && hasPass(item.findings)))
-  if (dualPass && containsMergeKey(context.module_map)) return fail("invalid-unit-contributions")
-  if (dualPass && !record(moduleMap.unit_results)) return fail("missing-unit-contributions")
-  if (!isDeepStrictEqual(Object.keys(rawAxes).sort(), [...AXES].sort())) return fail("invalid-coverage")
-  for (const map of [...AXES.map(axis => mapping(rawAxes[axis])), projection]) {
-    if (!isDeepStrictEqual(Object.keys(map).sort(), [...DIMENSIONS].sort())) return fail("invalid-coverage")
+/** Candidate schema and column-zero identities are read before counting. A single
+ * ID anywhere across body/comments counts once and a repeated ID rejects. IDs
+ * must agree with their axis/dimension tags; indexes/quoted mentions do not match.
+ * Candidates carry no origin field: the compatibility by_origin series assigns
+ * presented labels to pr-code, never infers review-fix from untrusted prose. */
+export function candidateFindingCounts(candidate: unknown): VerdictCounts {
+  const result = measure(candidate)
+  if ("reason" in result) return fail("invalid-candidate")
+  const request = candidate as CandidateRequest
+  const counts: VerdictCounts = { ...axisCounts(), actionable_total: 0, by_origin: { "pr-code": axisCounts(), "review-fix": axisCounts() } }
+  const seen = new Set<string>()
+  for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of body.split(/\r?\n/)) {
+    const item = parseFindingIdentityPrefix(line)
+    if (!item) continue
+    if (seen.has(item.finding_id)) return fail("duplicate-finding")
+    seen.add(item.finding_id)
+    const identity = parsePassFindingId(item.finding_id)
+    if (!identity || identity.axis !== item.axis || identity.dimension !== item.dimension) return fail("invalid-finding-provenance")
+    counts[item.axis][item.label]++; counts.total[item.label]++
+    counts.by_origin["pr-code"][item.axis][item.label]++; counts.by_origin["pr-code"].total[item.label]++
+    if (["blocker", "critical", "major", "minor"].includes(item.label)) counts.actionable_total++
   }
-  const axes = Object.fromEntries(AXES.map(axis => [axis, Object.fromEntries(DIMENSIONS.map(dimension => {
-    const item = resultMetadata(mapping(rawAxes[axis])[dimension]), findings = list(item.findings).map(value => finding(value, dualPass))
-    if (findings.some(item => item.axis !== axis || item.dimension !== dimension) || !dualPass && item.status !== "completed" && findings.length) return fail("invalid-coverage")
-    return [dimension, { status: item.status, findings }]
-  }))])) as Record<Axis, Record<Dimension, { status: unknown; findings: Finding[] }>>
-  if (dualPass) unitContributions(moduleMap.unit_results as RecordValue, axes, plan)
-  const statuses: string[] = [], sourceFindings: Finding[] = []
-  let noErrors = true
-  for (const dimension of DIMENSIONS) {
-    const contributions = AXES.map(axis => axes[axis][dimension]), status = reducedStatus(contributions)
-    const projected = resultMetadata(projection[dimension]), derived = contributions.flatMap(item => item.findings)
-    if (projected.status !== status) return fail("invalid-projection")
-    if (Object.hasOwn(projected, "findings") && (!Array.isArray(projected.findings)
-      || !(projected.status !== "completed" && projected.findings.length === 0) && !isDeepStrictEqual(projected.findings, derived))) return fail("invalid-document")
-    sourceFindings.push(...derived)
-    noErrors &&= contributions.every(item => item.status !== "error")
-    statuses.push(status)
+  return counts
+}
+
+/** Round oracle: the control document and pre-fit head candidate are read before
+ * counts/convergence. Candidate commit and marker head/round bind presentation to
+ * controls; each pass ID needs a completed owning tuple. Missing/invalid evidence
+ * closes history admission. No action/config flag bypasses these checks. */
+function candidateControls(controls: RecordValue, head: string, identity: Identity, candidate: unknown): void {
+  const request = record(candidate) ? candidate : fail("invalid-candidate")
+  const marker = typeof request.body === "string" ? parseReviewMarker(request.body) : undefined
+  if (request.commit_id !== head || !marker || marker.head !== head || marker.round !== controls.series_round
+    || marker.path && identity.path && marker.path !== identity.path) return fail("invalid-candidate")
+}
+
+export function reviewDocumentEvidence(document: RecordValue, head: string, identity: Identity, candidate: unknown, plan?: UnitTuple[]): DocumentEvidence {
+  const { controls, units, reviewability, full } = controlDocument(document, head, identity, plan)
+  const counts = candidateFindingCounts(candidate), request = candidate as CandidateRequest
+  candidateControls(controls, head, identity, candidate)
+  for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of body.split(/\r?\n/)) {
+    const item = parseFindingIdentityPrefix(line)
+    if (!item) continue
+    const id = parsePassFindingId(item.finding_id)!
+    if (!units.some(unit => unit.key === JSON.stringify([id.pass_style, id.unit_id, id.axis, id.dimension]) && unit.status === "completed")) return fail("invalid-finding-provenance")
   }
-  const reviewability = statuses.every(status => status === "completed") ? "complete" : statuses.some(status => status === "completed") ? "partial" : statuses.some(status => status === "error") ? "failed" : "skipped"
-  if (document.reviewability !== reviewability) return fail("invalid-coverage")
-  const raw = countFindings(sourceFindings.map(item => ({ ...item, suppressed: false }))).total, totals = mapping(source.totals)
-  if (LABELS.some(label => totals[label] !== raw[label])) return fail("invalid-source-counts")
-  const findings = list(document.findings).map(value => finding(value, dualPass)), counts = countFindings(findings)
-  mapping(document.summary)
-  for (const key of ["state_notices", "inline_comments", "overflow_log", "dedup_log", "filtered_log", "edit_history"]) list(document[key])
-  if (dualPass) {
-    const edits = list(document.edit_history).map(mapping)
-    if (findings.some(item => !sourceFindings.some(source => source.id === item.id && source.axis === item.axis && source.dimension === item.dimension
-      && source.pass_style === item.pass_style && source.tier === item.tier && source.origin === item.origin)
-      && !edits.some(edit => text(edit.operation) && edit.finding_id === item.id && edit.axis === item.axis && edit.dimension === item.dimension && isDeepStrictEqual(edit.after, item)))) return fail("invalid-finding-provenance")
-  }
-  if (Object.hasOwn(context, "ledger_condensed") && typeof context.ledger_condensed !== "boolean"
-    || context.ledger_condensed === true && (!text(context.ledger_limitation) || typeof document.review_body !== "string"
-      || !/Review limits/i.test(document.review_body) || !document.review_body.includes(context.ledger_limitation))) return fail("invalid-ledger-disclosure")
-  if (!["APPROVE", "REQUEST_CHANGES", "COMMENT_ONLY"].includes(document.action as string) || !text(document.action_reasoning)
-    || !["converged", "not_converged"].includes(document.verdict as string) || typeof document.overflow !== "boolean"
-    || !(document.coverage_warning === null || text(document.coverage_warning)) || typeof document.review_body !== "string" || parseReviewMarker(document.review_body)?.head !== head) return fail("invalid-document")
-  const marker = parseReviewMarker(document.review_body)!
-  if (marker.path && identity.path && marker.path !== identity.path || marker.round !== undefined && controls.series_round !== undefined && marker.round !== controls.series_round) return fail("document-identity-mismatch")
-  const full = reviewability === "complete" && noErrors && document.coverage_warning === null && controls.coverage_complete === true
-    && (!Object.hasOwn(context, "coverage_gaps") || Array.isArray(context.coverage_gaps) && context.coverage_gaps.length === 0)
-  return { document, counts, full }
+  return { document, counts, full, reviewability }
 }
 
 export function reviewDocumentError(document: unknown, input: DocumentCheckInput): string | undefined {
   try {
     const args = mapping(documentSnapshot(input))
     if (!sha(args.code_head)) return fail("document-identity-mismatch")
-    reviewDocumentEvidence(mapping(documentSnapshot(document)), args.code_head, invocationIdentity(input.reviewRoot, args), input.unit_plan)
+    controlDocument(mapping(documentSnapshot(document)), args.code_head, invocationIdentity(input.reviewRoot, args), input.unit_plan)
   } catch (error) { return error instanceof VerdictError ? error.message : "invalid-document" }
 }
 export function parseReviewCheckpoint(input: Checkpoint): RecordValue {
@@ -282,7 +253,7 @@ export function parseReviewCheckpoint(input: Checkpoint): RecordValue {
   const accept = (source: string, direct = false) => {
     const value: unknown = documentSnapshot(yaml.load(source, { schema: yaml.JSON_SCHEMA }))
     if (record(value) && Object.hasOwn(value, "REVIEW_DOCUMENT")) candidates.push(mapping(value.REVIEW_DOCUMENT))
-    else if (direct && record(value) && Object.hasOwn(value, "source_findings")) candidates.push(value)
+    else if (direct && record(value) && Object.hasOwn(value, "synthesis_controls")) candidates.push(value)
   }
   if (input.frontmatterYaml !== null) accept(input.frontmatterYaml, true)
   for (const section of input.sections) {
@@ -304,14 +275,18 @@ export function parseReviewCheckpoint(input: Checkpoint): RecordValue {
  * head/path are the oracle; namespace identity is inferred from the document only
  * where persist lacks invocation owner/repo fields. This is advisory, not identity
  * admission. Unparseable/missing checkpoint shapes also yield advisory diagnostics.
- * No history/input file is read; verdict alone supplies the trusted unit plan. */
-export function reviewCheckpointShapeWarnings(checkpoint: Checkpoint, input: Pick<DocumentCheckInput, "reviewRoot" | "code_head">): ReviewDocumentShapeWarning[] {
+ * No history/input file is read; verdict alone supplies the trusted unit plan.
+ * An optional already-read head candidate checks marker binding only, after valid
+ * controls. Absence skips that advisory comparison, never required-field checks. */
+export function reviewCheckpointShapeWarnings(checkpoint: Checkpoint, input: Pick<DocumentCheckInput, "reviewRoot" | "code_head">, candidate?: unknown): ReviewDocumentShapeWarning[] {
   try {
-    const document = parseReviewCheckpoint(checkpoint), controls = mapping(document.synthesis_controls)
+    const document = parseReviewCheckpoint(checkpoint), controls = requiredControls(document)
     const repo = typeof controls.repo === "string" ? controls.repo.split("/") : []
     const args = { ...input, ...(controls.pr_number === null ? { pr: null, name: controls.repo, branch: controls.branch ?? controls.code_head ?? controls.head_sha }
       : { pr: controls.pr_number, owner: controls.owner ?? repo[0], name: controls.owner ? controls.repo : repo[1] }) }
     const error = reviewDocumentError(document, args as DocumentCheckInput)
-    return error ? [error] : []
-  } catch (error) { return [error instanceof VerdictError ? error.message : "invalid-document"] }
+    if (error) return [error === "document-identity-mismatch" || error === "invalid-review-identity" ? "invalid-document" : error]
+    if (candidate !== undefined) candidateControls(controls, input.code_head, invocationIdentity(input.reviewRoot, args), candidate)
+    return []
+  } catch (error) { return [error instanceof VerdictError && error.message !== "invalid-review-identity" ? error.message : "invalid-document"] }
 }

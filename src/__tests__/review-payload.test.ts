@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { LIMITS, canonicalize, createReviewToolExecutors, freeze, measure, measureFile, preview, verify } from "../review-payload"
 import type { CandidateRequest, ReviewPayloadFs, ReviewPayloadOptions } from "../review-payload"
 import { post } from "../review-post"
+import { write_candidate } from "../review-persist"
 
 type Comment = CandidateRequest["comments"][number]
 
@@ -74,6 +75,19 @@ function totalBoundary(): CandidateRequest {
 const escapeCases = ["parent traversal", "absolute outside root", "symlink outside root"] as const
 
 describe("caller-selected payload storage", () => {
+  test("fitting changes only the frozen artifact, never the tool-produced head snapshot", () => withFixture(({ opts }) => {
+    const root = "reviews/pr42", directory = join(opts.reviewStateRoot, root)
+    const request = candidate(`<!-- corvus-review v2 path=.corvus/reviews/pr42 head=${"a".repeat(40)} round=1 -->\n` + "x".repeat(24_001))
+    expect(write_candidate({ reviewRoot: root, candidate: request }, opts)).toMatchObject({ ok: true })
+    const snapshot = join(directory, request.commit_id, "candidate.json"), before = fs.readFileSync(snapshot)
+    const artifact = join(directory, "post-request.json")
+    const frozen = freeze(join(directory, "candidate.json"), artifact, opts)
+    expect(frozen).toMatchObject({ ok: true, fitted: true })
+    expect(before).toEqual(fs.readFileSync(join(directory, "candidate.json")))
+    expect(fs.readFileSync(snapshot)).toEqual(before)
+    expect(fs.readFileSync(artifact)).not.toEqual(before)
+    if (frozen.ok) expect(preview(artifact, frozen.sha256, opts)).toMatchObject({ ok: true })
+  }))
   test("light APPROVE cannot freeze or overwrite an artifact even without a library class option; full APPROVE stays valid", () => withFixture(({ opts }) => {
     const directory = join(opts.reviewStateRoot, "workspace")
     const state = join(directory, ".corvus"), root = join(state, "reviews/pr42")

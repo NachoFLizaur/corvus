@@ -127,7 +127,7 @@ const bodyPins: Record<string, BodyPin[]> = {
   [r2]: [
     { name: "evidence-file", section: "Evidence Envelope", required: /<review_root>\/review-input\.json/ },
     { name: "dispatch-cap", section: "Evidence Envelope", required: /each complete dispatch prompt is ≤ (?:12,000|12000) characters/i },
-    { name: "compaction", section: "Evidence Envelope", required: /compaction ladder.*drop pasted hunks → drop file summaries → pointer-only/i },
+    { name: "compaction", section: "Evidence Envelope", required: /compaction ladder.*group ranges per path → drop redundant file summaries → retain decisive pointers/i },
   ],
   [r4]: [
     { name: "authorized-artifact", section: "Exit", required: /For authorized post\/auto_post, hand R5 only the current frozen descriptor with authorization bound to its previewed digest/i },
@@ -172,7 +172,7 @@ const bodyPins: Record<string, BodyPin[]> = {
   ],
 }
 const safetyFixtureBodies: Corpus = {
-  [r2]: "## Evidence Envelope\n<review_root>/review-input.json\nEach complete dispatch prompt is ≤ 12,000 characters. The compaction ladder is: drop pasted hunks → drop file summaries → pointer-only evidence.",
+  [r2]: "## Evidence Envelope\n<review_root>/review-input.json\nEach complete dispatch prompt is ≤ 12,000 characters. The compaction ladder is: group ranges per path → drop redundant file summaries → retain decisive pointers.",
   [r4]: [
     '## Preflight',
     'stage candidate → measure (size violations are expected input to freeze, not a stop) → freeze → `preview` op → authorization → R5.',
@@ -480,7 +480,7 @@ describe("prompt structure", () => {
     layers.forEach((layer, i) => expect(numbered(precedence)[i]).toContain(`${i + 1}. **${layer}**:`))
     expect(numbered(precedence + "\n5. **State caps**: downgrade identity.")).not.toHaveLength(layers.length)
     const document = requiredSection(corpus[`${extras}schemas.md`], "REVIEW_DOCUMENT — R3")
-    const notices = document.match(/^\s+state_notices:.*$/m)?.[0]
+    const notices = document.match(/State notices remain rendered informational blockquotes:.*$/m)?.[0]
     expect(notices).toBeDefined()
     for (const token of ["draft_pr", "self_review", "identity_unknown"]) {
       expect(notices).toContain(token)
@@ -873,12 +873,12 @@ describe("prompt structure", () => {
           "re-emit `auto_post` bound to the new digest", "retain the previous auto_post"],
         [r5, "Anchor Relocation", /invalidate the old descriptor.*stage → measure → freeze → preview → renew authorization.*→ revalidate → dispatch.*Retry while progress is made/,
           "Retry while progress is made", "Abandon delivery after a fixed count"],
-        [r5, "Anchor Relocation", /Use R3 for the best-effort revised complete checkpoint and candidate staging\/measurement.*R4 Preflight/,
-          "candidate staging/measurement", "reuse the old candidate"],
-        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /gatherer reports an oversized\/truncated diff.*additions\+deletions exceeds 20,000.*prefer body placement.*patches are unavailable in review-input\.json.*R4 needs no new payload-tool preflight/,
+        [r5, "Anchor Relocation", /Use R3 for candidate-first staging, small controls, one head recompute for changed bytes and measurement.*R4 Preflight/,
+          "candidate-first staging", "reuse the old candidate"],
+        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /oversized\/truncated diff evidence.*additions\+deletions >20,000.*prefer body placement.*revision-pinned file patches remain unavailable.*reference-only review-input\.json never contains patches.*R4 needs no new payload-tool preflight/,
           "prefer body placement", "guess inline positions"],
-        [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true.*before advertising the file to either child/,
-          'op: "write_input"', 'op: "write_document"'],
+        [r2, "Evidence Envelope", /persist under the owned lock with write_input.*serialized arguments fit.*Require ok:true.*before advertising it/,
+          'with `write_input`', 'with `write_document`'],
       ]
       for (const [path, section, guard, before, after] of cases) {
         const prose = requiredSection(corpus[path], section)
@@ -1107,21 +1107,21 @@ describe("prompt structure", () => {
       const cases: [string, string, RegExp, string, string][] = [
         [`${extras}config.md`, "Defaults and Validation", /max_nits: 3\b/, "max_nits: 3", "max_nits: 4"],
         [`${extras}schemas.md`, "PR_CONTEXT — R0", /\bmode: pr \\\| local/, "mode:", "removed_mode:"],
-        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /LOCAL mode: after finalize \/verdict\/ write_meta\s*, skip candidate construction, write_candidate\s*, measure and freeze; hand off to \[R4 Local Summary\]/, "skip candidate construction", "construct a candidate"],
+        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /LOCAL mode stages a candidate with commit_id code_head under the LOCAL root before controls\/verdict\/write_meta.*skip measure, freeze, preview-for-post and post/, "skip measure, freeze, preview-for-post and post", "freeze and post"],
         [`${extras}config.md`, "Defaults and Validation", /max_minors: 6\b/, "max_minors: 6", "max_minors: 10"],
         [`${extras}config.md`, "Defaults and Validation", /hard totals across both axes/, "hard totals across both axes", "independent allowances"],
         [`${extras}config.md`, "Defaults and Validation", /post_converged_summary \| false \| Boolean/, "post_converged_summary", "removed_summary"],
         [`${extras}config.md`, "Defaults and Validation", /force_delta \| false \| Boolean, trusted invocation only; ignore base-config values/, "force_delta", "removed_override"],
         [`${extras}schemas.md`, "Finding", /\borigin: "pr-code \| review-fix"/, "origin:", "removed_origin:"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /one pretty-printed \(2-space\) JSON object/, "pretty-printed (2-space)", "compact"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /strings ≤1,500 characters/, "1,500 characters", "any length"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /description_chunks.*hunk_lines.*children concatenate chunks in order/, "description_chunks", "description"],
-        [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true/, 'op: "write_input"', 'op: "write_meta"'],
-        [r2, "Progress-Based Recovery", /Malformed\/partial child reports get re-dispatched with the same brief.*while progress is made.*two identical consecutive results, synthesize from what exists/, "same brief", "unrelated brief"],
-        ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /Concatenate _chunks arrays and hunk_lines in order/, "Concatenate", "Ignore"],
-        ["agent/security-reviewer.md", "Trust and Capability Boundary", /Concatenate _chunks arrays and hunk_lines in order.*description_chunks/, "Concatenate", "Ignore"],
+        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /pretty-printed 2-space JSON/, "pretty-printed 2-space", "compact"],
+        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /strings ≤1,500/, "1,500", "any length"],
+        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /checker rejects patch, hunk_lines, keys with a hunks word.*inputs over 64 KB\. No hunk inventory\/lookup list, bodies or bulky context is persisted/, "64 KB", "unlimited size"],
+        [r2, "Evidence Envelope", /persist under the owned lock with write_input.*Require ok:true/, 'with `write_input`', 'with `write_meta`'],
+        [r2, "Progress-Based Recovery", /Malformed\/partial reports get the same brief.*while progress is made.*two identical consecutive results, synthesize what exists/, "same brief", "unrelated brief"],
+        ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /concatenate _chunks in order/, "concatenate", "Ignore"],
+        ["agent/security-reviewer.md", "Trust and Capability Boundary", /concatenate _chunks in order, including description_chunks/, "concatenate", "Ignore"],
         [r2, "Detection and Report Contract", /\borigin: "<pr-code\|review-fix>"/, "origin:", "removed_origin:"],
-        [r2, "Detection and Report Contract", /evidence_status: unreachable means physical unreachability only.*cannot be read.*Evidence outside the PR.*is not a coverage error.*evidence_status: complete\s*, records the gap under summary\.limitations.*calibrates dependent claims to minor with pending verification/, "physical unreachability only", "any missing evidence"],
+        [r2, "Detection and Report Contract", /evidence_status: unreachable means a file\/hunk\/line in the trusted scope\/ranges cannot be read.*External runtime\/upstream evidence is not a coverage error.*keep evidence_status complete, record summary\.limitations, and calibrate dependent claims to minor with pending verification/, "trusted scope/ranges", "any missing evidence"],
         ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /evidence_status: unreachable marks physical unreachability only.*evidence outside the PR.*keeps evidence_status: complete\s*, is recorded under summary\.limitations.*pending verification/, "physical unreachability only", "any missing evidence"],
         ["agent/security-reviewer.md", "Trust and Capability Boundary", /evidence_status: unreachable marks physical unreachability only.*evidence outside the PR.*keeps evidence_status: complete\s*, is recorded under summary\.limitations.*pending verification/, "physical unreachability only", "any missing evidence"],
         ["agent/pr-context-gatherer.md", "5. Resolve Prior-Review Delta When Present", /prior_corvus_review\.reviewed_head_sha.*git blame --line-porcelain.*git log --format=%H.*Confirmed no prior review → all pr-code/, "git blame --line-porcelain", "infer from reply text"],
@@ -1144,7 +1144,7 @@ describe("prompt structure", () => {
         [`${extras}state.md`, "Complete at R5", /including local-only, the verdict tool persists verdict\.yaml.*without clearing convergence/, "including local-only", "only when posted"],
         ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /Then call corvus_review_verdict.*op: "compute".*without headSha or code_head \(history-only\).*Before R1\/R2, record refuse_delta \/refuse_reason unchanged.*review once with a note/, "Before R1/R2", "After R1/R2"],
         ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /record refuse_delta \/refuse_reason unchanged.*review once with a note/, "review once with a note", "stop without reviewing"],
-        [r4, "Preflight", /Reuse R3's head-verdict result or diagnostic.*recompute only if the document changed.*never invent tool counts/, "never invent tool counts", "invent tool counts"],
+        [r4, "Preflight", /Reuse R3's head-verdict result or diagnostic.*BOTH head candidate and control-document bytes; recompute only if either changed.*never invent tool counts/, "never invent tool counts", "invent tool counts"],
         [`${extras}state.md`, "Complete at R5", /write_meta retains the Persist at R3 field set — never copy counts/, "never copy counts", "copy counts"],
         ...([[r5, "Complete Locally or Remotely"], [`${extras}state.md`, "Persist at R3"]] as const)
           .map(([path, section]): [string, string, RegExp, string, string] => [path, section,
@@ -1176,15 +1176,16 @@ describe("prompt structure", () => {
       // Oracle: owning procedure clauses, read before seeded in-memory mutations.
       // Missing staging, bounds or continuation fails these pins; no rollout flag disables them.
       const cases: [string, string, RegExp, string, string][] = [
-        [r3, "Render and Persist", /ALWAYS stage.*PR and LOCAL alike.*begin.*append per section.*6,000.*finalize with expected_sections.*warning repair below.*verdict compute.*write_meta/, "ALWAYS stage", "Optionally stage"],
-        [r3, "Render and Persist", /Never call write_document for the checkpoint/, "Never call `write_document`", "Call `write_document`"],
-        [r3, "Render and Persist", /Never drop, summarize or abbreviate fields to fit.*both axis maps\/projection.*review_context.*review_body.*inline comments.*every log and edit_history/, "Never drop, summarize or abbreviate", "Drop, summarize or abbreviate"],
+        [r3, "Render and Persist", /Stage candidate FIRST.*PR and LOCAL alike.*Then ALWAYS stage the small controls.*begin target document → append → finalize → warning repair → one head verdict compute → write_meta/, "ALWAYS stage", "Optionally stage"],
+        [r3, "Render and Persist", /Never call write_document for the checkpoint/, "Never call write_document", "Call write_document"],
+        [r3, "Render and Persist", /Keep findings, summaries, logs, aggregate statuses and inline text in-session, not REVIEW_DOCUMENT/, "in-session, not REVIEW_DOCUMENT", "in REVIEW_DOCUMENT"],
         [state, "Persist at R3", /R3 revisions use this same protocol/, "R3 revisions use this same protocol", "R3 revisions use single-call writes"],
-        [r2, "Evidence Envelope", /only when changed_files ≤ 5 AND every patch ≤ 2,000 characters.*otherwise.*begin.*target: "input".*append per top-level key.*finalize.*expected_keys/, "AND every patch", "OR every patch"],
-        [r2, "Evidence Envelope", /only when changed_files ≤ 5 AND every patch ≤ 2,000 characters/, "changed_files ≤ 5", "changed_files ≤ 50"],
-        [r2, "Evidence Envelope", /only when changed_files ≤ 5 AND every patch ≤ 2,000 characters/, "patch ≤ 2,000", "patch ≤ 20,000"],
-        [r2, "Evidence Envelope", /string parts.*patch strings.*checkpoint_failed.*stage: review-input.*then continue synthesis/, "stage: review-input", "stage: document"],
-        [state, "Persist at R3", /arguments stay ≤6,000 characters per call; oversized candidate strings use the staged candidate target/, "≤6,000", "≤60,000"],
+        [r2, "Evidence Envelope", /write_input through corvus_review_persist when complete serialized arguments fit.*otherwise use a few begin target input → append per top-level key.*finalize with ordered expected_keys/, "a few", "unbounded"],
+        [r2, "Evidence Envelope", /checkpoint_failed with stage review-input.*retrieve evidence themselves/, "stage review-input", "stage document"],
+        [r3, "Render and Persist", /small wrapped controls \(about 2–6 KB\).*candidate is the round's presented record/, "candidate is the round's presented record", "document is the presented record"],
+        [r3, "Render and Persist", /Require synthesis_controls identity, code_head\/head_sha, base_sha, series_round and coverage_complete; series_round must equal the candidate marker's round/, "series_round must equal", "series_round can differ from"],
+        [state, "Stage Candidate", /Keep each part's text at or below 5,000 characters.*verify the complete serialized call stays ≤6,000 and split further/, "5,000 characters", "6,000 characters"],
+        [state, "Persist at R3", /arguments stay ≤6,000 characters per call; oversized candidate strings use the staged target/, "≤6,000", "≤60,000"],
         [state, "Persist at R3", /op begin.*expected_sections: N.*op append.*staging_id, index, heading, body, part, parts.*op finalize.*expected_sections: N.*returned sha256, and retain warnings/, "op `finalize`", "op `write_input`"],
         [state, "Persist at R3", /When a rejection repeats and progress stalls, call op abort.*checkpoint_failed.*continue from in-memory synthesis/, "continue from in-memory synthesis", "stop all work"],
         [state, "Checkpoint Shape", /status: "synthesized \| checkpoint-failed \|.*checkpoint-failed requires a non-null reason and recoverable: true/, "`checkpoint-failed` requires a non-null reason", "`checkpoint-failed` permits a null reason"],
@@ -1225,8 +1226,9 @@ describe("prompt structure", () => {
       const rendering = requiredSection(corpus[r3], "Size Overflow")
       expect(safetyText(schema)).toMatch(/limits are owned by corvus_review_payload \( LIMITS \), reported with measurements\/violations/)
       expect(schema).toMatch(/code points and UTF-8 bytes/)
-      expect(schema).toMatch(/overflow:.*compatibility field, false for new synthesis/)
-      expect(schema).toMatch(/overflow_log:.*compatibility field; \[\] for new synthesis/)
+      const controls = schema.split("## REVIEW_DOCUMENT — R3\n")[1]?.split("## REVIEW_ACTION — R4\n")[0] ?? ""
+      expect(controls).toContain("Other keys are ignored")
+      expect(controls).not.toMatch(/^  (?:findings|summary|pass_results|axis_status|merge_log|overflow|overflow_log|review_body):/m)
       expect(rendering.trimEnd()).toMatch(/freeze fits mechanically\.$/)
       expect(rendering).not.toMatch(/^\s*\d+\./m)
       expect(rendering + "\n1. Re-measure for size.").toMatch(/^\s*\d+\./m)
@@ -1234,20 +1236,20 @@ describe("prompt structure", () => {
       // Current owner sections are the oracle before mutation. Missing preview, fitting,
       // digest binding or renewal fails in every mode; no rollout flag disables these pins.
       const guards: [string, string, RegExp, string, string][] = [
-        [r3, "Render and Persist", /ALWAYS stage the full REVIEW_DOCUMENT checkpoint.*BEFORE measurement.*### Measure Candidate.*op: "measure", candidatePath:/,
-          "BEFORE measurement", "after measurement"],
+        [r3, "Render and Persist", /Stage candidate FIRST.*Then ALWAYS stage the small controls.*one head verdict compute.*### Measure Candidate.*Only then, for PR, call corvus_review_payload.*op: "measure", candidatePath:/,
+          "Stage candidate FIRST", "Stage candidate after compute"],
         [r3, "Measure Candidate", /body or ANY comment string \( path or body \).*staged target candidate/,
           "ANY comment string", "only comment bodies"],
-        [r3, "Measure Candidate", /zero-based parts with a fixed parts count.*scalar anchors travel exactly once, on its path part 0/,
+        [r3, "Measure Candidate", /zero-based parts with a fixed count.*scalar anchors travel exactly once, on its path part 0/,
           "scalar anchors travel exactly once", "scalar anchors are optional"],
-        [r3, "Measure Candidate", /op: "measure".*once for that revision/,
-          "once for that revision", "repeatedly until size fits"],
+        [r3, "Measure Candidate", /op: "measure".*once per presentation revision/,
+          "once per presentation revision", "repeatedly until size fits"],
         [r4, "Preflight", /stage candidate → measure .*→ freeze → preview op → authorization → R5/,
           "→ freeze → `preview` op → authorization", "→ authorization → freeze → `preview` op"],
         [r4, "Preflight", /corvus_review_payload op freeze.*before either mode's authorization/,
           "before either mode's authorization", "after authorization"],
         [r4, "Preflight", /fitted:true\s*, record size_fit.*omitted\.comments.*omitted\.findings/,
-          "record `size_fit`", "omit size_fit"],
+          "record size_fit", "omit size_fit"],
         [r4, "Exit", /authorization bound to its previewed digest; freeze\/preview already occurred in Preflight/,
           "bound to its previewed digest", "bound to the candidate digest"],
         [state, "Freeze at R4", /op: "freeze", candidatePath:.*artifactPath:.*BEFORE preview\/authorization/,
@@ -1285,17 +1287,17 @@ describe("prompt structure", () => {
       const failures = safetyText(requiredSection(state, "Posting Validation Failures"))
       expect(failures).toMatch(/not-exposed means.*host-advertised callable-tool inventory.*denied requires an explicit permission denial result.*violation means an explicit tool rejection reason/)
       expect(failures).toContain("not-exposed, cause unknown")
-      expect(failures).toMatch(/Retain the complete checkpoint and Invocation Mode.*Repair candidates under the Delivery Principle/)
+      expect(failures).toMatch(/Retain the head candidate, control document and Invocation Mode.*Repair candidates under the Delivery Principle/)
       const question = requiredSection(state, "Missing Question")
       expect(question).toContain("question tool not advertised by this host")
       expect(question).toContain("run `post` in an environment with the question tool, or use corvus-review-auto deliberately")
-      const route = /fresh R0 → revalidate code_head\/base\/config.*schema-valid recoverable unposted checkpoint for the SAME code_head.*skip R1\/R2.*corvus_review_payload.*R4 fresh preview and re-authorization.*→ R5/
+      const route = /fresh R0 → validate code_head\/base\/config and control schema.*restore recoverable unposted presentation from the SAME head candidate plus controls.*skip R1\/R2.*R3 Measure Candidate.*R4 fresh preview\/authorization.*→ R5/
       expect(safetyText(recovery)).toMatch(route)
-      const stale = recovery.replace("rerun `corvus_review_payload` measure", "reuse old measurement")
+      const stale = recovery.replace("R3 Measure Candidate", "reuse old measurement")
       expect(stale).not.toBe(recovery)
       expect(safetyText(stale)).not.toMatch(route)
       expect(safetyText(recovery)).toMatch(/Interactive recovery requires question; prior authorization never carries over/)
-      expect(safetyText(recovery)).toMatch(/Different code_head or incompatible base\/config\/source evidence uses the existing fresh R1–R3 analysis route/)
+      expect(safetyText(recovery)).toMatch(/Missing candidate or changed base\/config\/code_head uses.*fresh route/)
     })
 
     test("command and delivery pins reject each seeded violation with rollout flags off", () => {

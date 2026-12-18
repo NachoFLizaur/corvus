@@ -20,7 +20,7 @@ You MUST NOT modify files, run tests/builds/package scripts, execute repository 
 
 ### 1. Fetch Changed-Content Evidence
 
-Use `corvus_review_pr` ops `head`, `files` (`paginate: true`) and `diff` with validated `{owner, name, pr}`; default files/diff exclude `.corvus/**` from review scope (include_corvus is R0's layout inventory only); apply that exclusion to local/delta fallback reads too. Verify code_head/base around retrieval, use patches when oversized:true or diff text is truncated, and record has_patch:false or incomplete_pagination as gaps. Remote hunks are primary evidence; local reads supplement them. Done when every file has complete relevant hunks or an explicit gap.
+Use corvus_review_pr head/files/diff with validated owner/name/pr; selected files calls use paginate true, paths and expected_head code_head. Number hunks from exactly that per-file patch's @@ headers, including its automatic local fallback, not a raw whole-PR diff with different segmentation. Apply default .corvus exclusion to remote/local/delta evidence. Verify code_head/base and report movement as error; patch/pagination gaps stay explicit. Return self-describing IDs plus @@ base/head ranges in the handoff, not text or a persisted list. Done when each file has source-bound coordinates or a gap.
 
 ### 2. Establish Head Accuracy and Anchors
 
@@ -44,7 +44,7 @@ For non-executable content distinguish normative schema/OpenAPI/AsyncAPI/catalog
 
 ### Module Map
 <!-- Map oracle: complete base/head hunks, producer definitions, symbol edges and cited requirements are read before grouping. Missing sources or measurements stay named gaps, never assumed compliance. R1 validates evidence before R2 derives controls; exclusions affect detection scope, not necessary context. -->
-Build the [Module Map](../skill/corvus-review-extras/dual-pass.md#decomposition-map) from cohesive responsibility, shared state/workflow and dependency neighborhoods. Assign stable hunk IDs including deletions and explicit binary/metadata/unavailable rows. Code hunks belong to module packets; contracts to coherent families; assertions/data to test areas; remaining content to config/docs or inventory units. Give every unit its own key, source-qualified slices and cross-links. Done when every eligible hunk has a routed owner or named gap.
+Build the [Module Map](../skill/corvus-review-extras/dual-pass.md#decomposition-map) from cohesive responsibilities and dependency neighborhoods. Emit `<path>#<n>` IDs using [Hunk Coordinates](../skill/corvus-review-extras/dual-pass.md#hunk-coordinates), retaining @@ ranges in this handoff; binary/metadata/unavailable records use #* with explicit gaps/receipts. Code hunks route to module packets, contracts to families, assertions/data to test areas, remaining content to config/docs or inventory. Keep distinct unit keys, slices and cross-links. Done when every eligible hunk has a routed owner or named gap.
 Target 300–800 added+deleted executable lines per code packet, with changed hunks plus targeted context bounded by 1,800 physical evidence lines and 100,000 UTF-8 bytes. Count shared context again per packet. Merge sub-300 units sharing a neighborhood; split at responsibility/workflow/function boundaries for changed-line or context bounds, including slices within a large single hunk. Record actual physical/executable counts, counting basis and measured justified isolated-small/indivisible-large exceptions; unavailable measurements are gaps. Done when each packet has size receipts and complete slice coverage, not a file/hunk-count partition.
 Read actual changed and unchanged input-value producer definitions, not just import/type names: builders, defaults, serializers, projections, copied fixtures and both comparator sides. Record producer → transformation → consuming decision → downstream consumer, with callers/dependencies, types/nullability/sentinels and base/head pointers. Build boundary provider/old-new expectation/consumer inventories. Done when every consumed value and boundary has an evidence chain or named missing link.
 Extract Spec slices from the PR description/issues fetched for this review and version-pinned repository contracts/consumer expectations for touched operations. Trace resolver/pin → selected version/blob → exact obligation/condition → producers/implementation/consumers/tests; conditional prose can impose obligations beyond schema-optional fields. Retain citations and conflicts; LOCAL marks PR/issue evidence unavailable and still uses repository contracts. Assign applicable [Named Invariant Probes](../skill/corvus-review-extras/dual-pass.md#named-invariant-probes), with finite cases and done-whens, inside module/Spec units. Keep source quotations/pointers separate from q/unit/probe assignments. Done when every obligation/task has an owner and proof path or explicit gap.
@@ -66,16 +66,16 @@ Return these sections using the REVIEW_CONTEXT fields supplied in the R1 dispatc
 | Section | Required evidence |
 |---------|-------------------|
 | Local Worktree Head Accuracy | head_accurate, observed_head_sha, expected_pr_head_sha, clean_tree, reason |
-| File Map | Every path: language/status, diff counts/hunks, imports/exports/callers/tests, git_history, postable_line_ranges, origin_ranges, evidence status/gaps |
+| File Map | Every path: language/status, diff counts, has_patch, hunk IDs/ranges, imports/exports/callers/tests, git_history, postable_line_ranges, origin_ranges, evidence status/gaps |
 | Dependency Graph | depends_on and depended_by per path |
 | File Triage and Module Map | Structured shapes from the shared reference: per-path reasons/counts, sized units/exceptions, producer/contract/consumer context, Spec sources and assigned probe tasks |
 | Conventions Detected | Five convention categories with examined-file citations |
 | Test Coverage | Files with/without associated tests and framework or unknown |
-| Diff Hunks | Complete relevant remote hunks per file, or limitation |
+| Hunk References | `{hunk_id, path, base_range, head_range, side, has_patch}` per hunk, or limitation; no hunk bodies |
 | Postable Line Ranges | API-derived RIGHT-side ranges, hunk boundaries, head provenance |
 | Head Excerpts | Only targeted excerpts fetched, each with reason and SHA/path/line provenance |
 | Prior-Review Delta | delta availability, reviewed_head_sha, files/lines when supplied; always prior_review with sourced findings and verified dispositions arrays |
 
-Special files still have entries: binaries unanalysed as text; deletions carry base exports/callers; renames carry old→new and stale-import searches; submodules carry old/new pointer evidence; generated/lockfiles retain hunks for security/advisories with reduced structural analysis; metadata-only changes have empty hunks and a reason. Large files focus on changed symbols and relevant scope, not whole-file delivery.
+Special files still have entries: binaries unanalysed as text; deletions carry base exports/callers; renames carry old→new and stale-import searches; submodules carry old/new pointer evidence; generated/lockfiles retain hunk references for security/advisories; metadata-only changes have empty ranges and a reason. Large files focus on changed symbols and relevant scope, not whole-file delivery.
 
 Done when every input file appears, convention claims are cited, anchor/head provenance is explicit, and gaps are distinguished from clean results. Return actual values or stated unavailable evidence; R1 decides whether the context can proceed.

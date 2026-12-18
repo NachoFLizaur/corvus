@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.12.0 — 2026-12-18
+
+### Changed
+
+- Full review uses a small control document (about 2–6 KB, usually one append) and the candidate as the round's presented record. Full-review candidate production also writes a byte-identical `<review_root>/<commit_id>/candidate.json` snapshot, overwritten on re-staging. Controls contain synthesis controls, delta/coverage gaps, unit status/reason rows, coverage_warning, action and verdict; other keys are ignored. Findings, summary, aggregate statuses, merge/filter logs and edit history stay in-session. ADR-0011 (Proposed) records the accepted trade-off.
+- `review-input.json` is reference-only and limited to 64 KB: small PR/head/base facts, verbatim description, requirement quotes, file metadata and origin/anchor ranges, not patches, hunk bodies or bulky R1 context. Gatherers return hunk references; detectors fetch patches themselves with `files`/`paths` and `expected_head`, stop on `head-moved`, and disclose unavailable API/local evidence. Plain-pass isolation is unchanged.
+
+### Fixed
+
+- R3 stages candidate first, then controls, then computes one head verdict. This removes the second large presentation write that models repeatedly omitted even after reference-only input succeeded; no new live-run success is claimed. The unchanged-bytes rule covers candidate and controls together; changed interactive candidates enable one R3 recompute. LOCAL also stages a candidate for round evidence but never freezes, previews-for-post or posts.
+- The verdict derives findings/counts from candidate identity lines and checks completed planned-unit provenance and duplicate IDs. Missing/invalid candidates yield missing-candidate/invalid-candidate; missing/unplanned unit rows still fail. Merged-away or filtered findings are no longer unit-checked, and omitted originals cannot be recovered. Resume restores candidate presentation plus controls, not edit history or filtered originals. Required R3 write_facts now explicitly covers schema-empty writes after read_facts not-found; unsafe, failed or omitted writes require disclosure.
+
+### Upgrade Note
+
+- Earlier 0.11 checkpoints lack candidate-backed round evidence. The first round after upgrade is a fresh full review, not a delta or restored 0.11 synthesis; missing valid prior evidence also prevents convergence until sufficient candidate/control rounds exist.
+
 ## 0.11.2 — 2026-12-18
 
 ### Fixed

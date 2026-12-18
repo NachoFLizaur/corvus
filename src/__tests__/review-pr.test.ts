@@ -30,6 +30,36 @@ function recordingExec(...responses: Array<PrExecResult | Promise<PrExecResult>>
 }
 
 describe("review PR metadata, head and files", () => {
+  test.each(["files", "diff"] as const)("%s refuses an already moved expected_head before fetching patches", async op => {
+    const { exec, calls } = recordingExec(success(JSON.stringify({ head: { sha: BASE_SHA } })))
+    const result = JSON.parse(await createPrExecutor({ exec })({ op, ...locator, ...(op === "files" ? { paginate: true } : {}), expected_head: HEAD_SHA }))
+    expect(result).toMatchObject({ ok: false, reason: "head-moved", head_sha: BASE_SHA, api_calls: 1 })
+    expect(result.files).toBeUndefined()
+    expect(result.text).toBeUndefined()
+    expect(calls).toHaveLength(1)
+  })
+
+  test.each(["files", "diff"] as const)("%s brackets evidence retrieval and withholds all evidence on a mid-read move", async op => {
+    for (const moved of [false, true]) {
+      const response = op === "files" ? JSON.stringify([{ filename: "src/example.ts", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+secret-evidence" }])
+        : "diff --git a/src/example.ts b/src/example.ts\n@@ -0,0 +1 @@\n+secret-evidence"
+      const { exec, calls } = recordingExec(success(JSON.stringify({ head: { sha: HEAD_SHA } })), success(response),
+        success(JSON.stringify({ head: { sha: moved ? BASE_SHA : HEAD_SHA } })))
+      const result = JSON.parse(await createPrExecutor({ exec })({ op, ...locator, ...(op === "files" ? { paginate: true } : {}), expected_head: HEAD_SHA.toUpperCase() }))
+      expect(calls).toHaveLength(3)
+      expect(result).toMatchObject(moved ? { ok: false, reason: "head-moved", head_sha: BASE_SHA, api_calls: 3 } : { ok: true, api_calls: 3 })
+      expect(JSON.stringify(result).includes("secret-evidence")).toBe(!moved)
+    }
+  })
+
+  test.each([null, "", "a".repeat(39), "a".repeat(41), "g".repeat(40), HEAD_SHA + "\n"])("invalid expected_head %j rejects before I/O", async expected_head => {
+    const { exec, calls } = recordingExec()
+    const run = createPrExecutor({ exec })
+    for (const op of ["files", "diff"]) expect(JSON.parse(await run({ op, ...locator, ...(op === "files" ? { paginate: true } : {}), expected_head })).reason).toBe("invalid-input:expected_head")
+    expect(JSON.parse(await run({ op: "head", ...locator, expected_head: HEAD_SHA })).reason).toBe("invalid-arguments")
+    expect(calls).toEqual([])
+  })
+
   test("detectors can recover PR evidence but cannot read invocation controls", () => {
     for (const caller of ["pr-code-reviewer", "security-reviewer", "pr-light-reviewer"]) {
       for (const op of ["metadata", "head", "files", "diff", "reviews", "checks"]) expect(isPrCallerAllowed(caller, op)).toBe(true)
@@ -147,13 +177,14 @@ describe("review PR bounded per-path patches", () => {
   })
 
   test("filters after full pagination, deduplicates selectors and preserves entire patches in listing order", async () => {
-    const { exec, calls } = recordingExec(success(listing))
+    const { exec, calls } = recordingExec(success(listing), forbidden)
     const result = JSON.parse(await createPrExecutor({ exec })({ ...input, paths: [binary.filename, anchor.filename, anchor.filename] }))
     expect(result).toEqual({
       ok: true, files: [anchored, anchoredBinary],
-      excluded_corvus: 1, missing_paths: [], complete_pagination: true, api_calls: 2,
+      excluded_corvus: 1, missing_paths: [], complete_pagination: true, api_calls: 3,
     })
-    expect(calls).toEqual([["gh", "api", "--method", "GET", "--paginate", `${endpoint}/files`, "-H", "Accept: application/vnd.github+json"]])
+    expect(calls).toEqual([["gh", "api", "--method", "GET", "--paginate", `${endpoint}/files`, "-H", "Accept: application/vnd.github+json"],
+      ["gh", "api", "--method", "GET", endpoint, "-H", "Accept: application/vnd.github+json"]])
   })
 
   test("reports missing paths once in request order without treating excluded state files as absent", async () => {
@@ -330,7 +361,7 @@ describe("review PR tool-verified RIGHT anchors", () => {
   })
 
   test("anchors combine with independent paths selection and preserve empty-selector semantics", async () => {
-    const { exec } = recordingExec(success(listing), success(listing))
+    const { exec } = recordingExec(success(listing), forbidden, success(listing))
     const run = createPrExecutor({ exec })
     const result = JSON.parse(await run({ ...input, paths: [binary.filename], anchors: [{ path: added.filename, line: 2 }] }))
     expect(result.files).toEqual([{ ...binary, has_patch: false, diff_anchor: resultAnchor(binary.filename, 1).diff_anchor }])
@@ -404,6 +435,21 @@ describe("review PR tool-verified RIGHT anchors", () => {
     return { exec, calls }
   }
 
+  test("paths-only missing patches reuse the stable local object fallback without returning unrelated files", async () => {
+    const { exec, calls } = localExec()
+    const result = await files({ ...locator, paginate: true, paths: [":(glob)*.ts", "absent.ts"] }, { exec })
+    expect(result).toMatchObject({ ok: true, complete_pagination: true, missing_paths: ["absent.ts"], files: [{ filename: ":(glob)*.ts", has_patch: true,
+      patch: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n context\n+added\n" }] })
+    expect(calls.filter(call => call.argv.includes("diff"))).toHaveLength(1)
+  })
+
+  test.each(["missing", "head-moved", "base-moved", "listing-moved", "truncated", "previous-filename"])("paths fallback %s leaves patch unavailable rather than guessing", async mode => {
+    const { exec } = localExec(mode)
+    const result = await files({ ...locator, paginate: true, paths: [":(glob)*.ts"] }, { exec })
+    expect(result).toMatchObject({ ok: true, files: [{ filename: ":(glob)*.ts", has_patch: false }] })
+    if (result.ok) expect((result.files?.[0] as { patch?: string }).patch).toBeUndefined()
+  })
+
   test.each(["modified", "patch omitted"])("API %s without a patch verifies local object hunks with literal paths and scrubbed env", async status => {
     const { exec, calls } = localExec("success", status)
     const result = await files({ ...locator, paginate: true, anchors: [{ path: ":(glob)*.ts", line: 2 }] }, { exec, cwd: "/session/repo/subdir" })
@@ -431,14 +477,14 @@ describe("review PR tool-verified RIGHT anchors", () => {
     expect(calls.some(call => call.argv[0] === "git")).toBe(false)
   })
 
-  test("patchless unfiltered/paths output is byte-identical and performs no fallback I/O", async () => {
+  test("patchless unfiltered output skips fallback; paths preserves unavailable bytes after a failed fallback", async () => {
     const record = { ...binary, filename: "huge.ts" }
     for (const paths of [undefined, [record.filename]]) {
-      const { exec, calls } = recordingExec(success(JSON.stringify([record])))
+      const { exec, calls } = recordingExec(success(JSON.stringify([record])), forbidden)
       const projected = { ...record, has_patch: false, ...(paths ? { diff_anchor: resultAnchor(record.filename, 1).diff_anchor } : {}) }
       expect(await createPrExecutor({ exec })({ ...input, ...(paths ? { paths } : {}) })).toBe(JSON.stringify({ ok: true,
-        files: [projected], excluded_corvus: 0, ...(paths ? { missing_paths: [] } : {}), complete_pagination: true, api_calls: 1 }))
-      expect(calls).toHaveLength(1)
+        files: [projected], excluded_corvus: 0, ...(paths ? { missing_paths: [] } : {}), complete_pagination: true, api_calls: paths ? 2 : 1 }))
+      expect(calls).toHaveLength(paths ? 2 : 1)
     }
   })
 

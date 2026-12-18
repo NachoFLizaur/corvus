@@ -109,7 +109,20 @@ function currentUnitPlan(roots: string[], head: string, opts: VerdictOptions): U
 function loadEvidence(root: string, head: string, identity: Identity, opts: VerdictOptions, plan?: UnitTuple[]): DocumentEvidence {
   const result = read_document({ reviewRoot: root, headSha: head }, opts)
   if (!result.ok) return fail(result.reason)
-  return reviewDocumentEvidence(parseReviewCheckpoint(result), head, identity, plan)
+  const fs = opts.fs ?? nodeFs
+  let candidate: unknown
+  try {
+    const directory = resolveReviewDirectory(`${root}/${head}`, opts.reviewStateRoot, fs, false).path
+    const path = resolve(directory, "candidate.json"), stat = fs.lstatSync(path)
+    if (stat.isSymbolicLink() || !fs.statSync(path).isFile()) return fail("invalid-candidate")
+    const bytes = fs.readFileSync(path), source = bytes.toString("utf8")
+    if (!Buffer.from(source).equals(bytes)) return fail("invalid-candidate")
+    candidate = JSON.parse(source)
+  } catch (error) {
+    if (record(error) && error.code === "ENOENT") return fail("missing-candidate")
+    return fail("invalid-candidate")
+  }
+  return reviewDocumentEvidence(parseReviewCheckpoint(result), head, identity, candidate, plan)
 }
 const clean = (round: Round | undefined): boolean => !!round?.evidence?.full
   && ["blocker", "critical", "major"].every(label => round.evidence!.counts.total[label as keyof LabelCounts] === 0)
@@ -135,8 +148,8 @@ function historyDirectory(root: string, opts: VerdictOptions): string | undefine
  * Policy: skill/corvus-review-extras/SKILL.md#convergence-and-continuation.
  * Identity-matching persisted documents/metadata, series knowledge and the complete
  * PR reviews result are the history oracle, read before any verdict write;
- * history-only calls never mutate state. Counts use retained unsuppressed findings,
- * not unit ID references, projection metadata or model totals.
+ * history-only calls never mutate state. Counts use presented candidate identities,
+ * not control-document presentation fields, unit references or model totals.
  * Missing/contradictory history closes convergence and delta admission; invalid
  * current evidence returns an error.
  * Only the trusted invocation's forceDelta argument disables delta refusal, not

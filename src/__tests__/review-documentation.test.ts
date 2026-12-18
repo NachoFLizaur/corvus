@@ -15,9 +15,9 @@ const r2 = "skill/corvus-review-r2/SKILL.md", r3 = "skill/corvus-review-r3/SKILL
  * Missing or contradictory claims fail this static documentation check; it does
  * not prove model execution. No mode disables these checks or mutates the corpus. */
 describe("full-review documentation matches prompt contracts", () => {
-  test("0.11.2 records the numbered-unit, diagnostics, staging and durable-worktree patch", () => {
-    expect(read("CHANGELOG.md").match(/^## (.+)$/m)?.[1]).toBe("0.11.2 — 2026-12-18")
-    expect(JSON.parse(read("package.json")).version).toBe("0.11.2")
+  test("0.12.0 is current and 0.11.2 retains its patch history", () => {
+    expect(read("CHANGELOG.md").match(/^## (.+)$/m)?.[1]).toBe("0.12.0 — 2026-12-18")
+    expect(JSON.parse(read("package.json")).version).toBe("0.12.0")
     const entry = releaseEntry("0.11.2")
     expect(entry).toContain("### Fixed")
     for (const phrase of ["`bNNN`", "`xNNN`", "`iNNN`", "`invalid-field`", "retries once", "`none-attempted`", "main working tree", "LOCAL evidence", "light keeps its located-repo storage"]) expect(entry).toContain(phrase)
@@ -39,11 +39,11 @@ describe("full-review documentation matches prompt contracts", () => {
       name: "cross-dimension merge, origins and singleton preservation",
       document: /merges equivalent defects across passes and dimensions within each axis: same normalized path, overlapping evidenced lines.*higher-severity original \(ties: R2 order\).*Also at: path:line, ….*Singletons, ambiguous pairs and distinct defects survive.*Configured filters\/suppressions retain their authority before.*cross-axis sharing/,
       owner: r3,
-      contract: /same normalized path, overlapping evidenced line ranges and equivalent defect and fix.*retain singletons and distinct defects, and retain ambiguous pairs linked by related_to.*Keep the higher-severity original.*Record all pass\/unit\/report origins.*apply the existing filters below with unchanged authority/,
+      contract: /same normalized path, overlapping evidenced line ranges and equivalent defect and fix.*retain singletons and distinct defects, and retain ambiguous pairs linked by related_to.*Keep the higher-severity original.*originals and removed-ID aliases\/reasons in the in-session.*apply the existing filters below with unchanged authority/,
     },
     {
       name: "partial failure preserves validated sibling findings",
-      document: /preserves validated sibling findings when a required unit fails, while marking coverage incomplete/,
+      document: /preserves validated siblings behind errors and scopes rerun replacement/,
       owner: r2,
       contract: /any required unit error → error.*Axis findings retain independently validated successful-unit arrays from detector reports.*even when the aggregate status is error/,
     },
@@ -61,10 +61,11 @@ describe("full-review documentation matches prompt contracts", () => {
   test("public presentation notes distinguish posted prefixes, local provenance and short plain IDs", () => {
     const readmeDetection = read("README.md").split("### Full Review Detection\n")[1]?.split("### When to Use\n")[0] ?? ""
     const unreleased = releaseEntry("0.11.0")
-    for (const prose of [readmeDetection, detection, unreleased].map(normalize)) {
-      expect(prose).toContain("Full-review GitHub comments omit the internal [pass:…][unit:…][tier:…] provenance prefixes, while the local REVIEW_DOCUMENT and checkpoints keep them")
+    for (const prose of [readmeDetection, detection].map(normalize)) {
+      expect(prose).toContain("Full-review candidate/GitHub text omits internal [pass:…][unit:…][tier:…] prefixes; full structured provenance stays in-session")
       expect(prose).toContain("Plain-pass finding IDs use the short std (Standards) and sec (Spec/security) unit tokens, for example logic-standards-plain-std-001")
     }
+    expect(unreleased).toContain("while the local `REVIEW_DOCUMENT` and checkpoints keep them")
     // Link the summaries to their owners without asserting model execution.
     const mapping = normalize(read("skill/corvus-review-extras/schemas.md"))
     expect(mapping).toContain("For full-review roots only, persistence mechanically strips line-start")
@@ -79,29 +80,29 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(unreleased).toContain("Document write_document/finalize return advisory warnings from the verdict's document validator without unit-plan or invocation-identity checks, including invalid-coverage; warnings never block saving, and finalize returns sha256")
     const owner = normalize(read(r3))
     expect(owner).toContain("Document write_document/finalize return advisory warnings from the verdict's document validator without the unit-plan and invocation-identity checks, including invalid-coverage; saving remains non-blocking and finalize returns sha256")
-    expect(owner).toContain("If finalize returns any warnings entry, run the single repair attempt before computing the head verdict")
+    expect(owner).toContain("If finalize returns any warnings entry, run the single repair attempt before head compute")
     expect(owner).toContain("Both triggers share exactly one attempt per run, PR and LOCAL alike")
-    expect(owner).toContain("Confirm changed checkpoint bytes using the new finalize sha256")
+    expect(owner).toContain("Confirm changed candidate OR document bytes from tool receipts")
     expect(owner).toContain("this repair is not a posting prerequisite")
-    expect(owner).toContain("if no head compute has run, compute once over the current on-disk bytes even when the warning-triggered repair failed; this is the first compute, not a retry")
+    expect(owner).toContain("if no head compute has run, compute once over the pair even after a failed warning repair")
   })
 
-  test("public checkpoint redesign matches ID rows, status projection and the pre-dispatch plan", () => {
+  test("public controls and head candidates retain the pre-dispatch plan", () => {
     const readme = normalize(read("README.md")), docs = normalize(reference)
-    const change = normalize(releaseEntry("0.11.0"))
-    for (const text of [readme, docs, change]) {
-      expect(text).toMatch(/Checkpoint unit rows reference (?:axis )?finding IDs.*rather than duplicating Finding objects/)
-      expect(text).toContain("unit_plan")
-      expect(text).toMatch(/before dispatch|before dispatching|before dispatch,|before dispatch\./)
-      expect(text).toMatch(/dropped (?:zero-finding or failed )?units|dropped tuples/)
+    for (const text of [readme, docs]) {
+      expect(text).toContain("unit_results")
+      expect(text).toContain("status/reason")
+      expect(text).toContain("candidate")
+      expect(text).toContain("2–6 KB")
+      expect(text).toMatch(/missing (?:failed\/zero-finding|zero-finding\/failed) tuples/)
     }
     const owner = normalize(read("skill/corvus-review-extras/dual-pass.md"))
-    expect(owner).toContain("{status, reason, summary, report_id, attempt, supersedes, finding_ids} and no findings key")
-    expect(owner).toContain("non-completed rows have finding_ids: []")
-    expect(owner).toContain("every pass_style axis Finding is referenced by exactly one completed row")
+    expect(owner).toContain("only {status, reason}")
+    expect(owner).toContain("finding IDs stay in-session, not in these rows")
+    expect(owner).toContain("Every presented ID must resolve to a completed planned unit")
     expect(owner).toContain("a missing tuple yields missing-unit-contributions; an unplanned row or bad reference yields invalid-unit-contributions")
     const decision = normalize(read("docs/decisions/0008-full-review-dual-pass-detection.md").split("## Decision\n")[1]?.split("## Consequences\n")[0] ?? "")
-    expect(decision).toContain("Checkpoint unit rows reference finding IDs in the source axis maps rather than duplicating Finding objects, and the four-slot projection is status-only")
+    expect(decision).toContain("Control-document unit rows carry only status/reason under ADR-0011; the candidate supplies presented identities")
     expect(decision).toContain("write_meta to <review_root>/<code_head>/unit-plan.yaml immediately before dispatch")
     expect(decision).toContain("detectors never receive or read this parent-only file")
     expect(decision).toContain("because a pre-result inventory catches dropped units that self-consistency alone cannot")
@@ -110,13 +111,12 @@ describe("full-review documentation matches prompt contracts", () => {
   test("head-scoped plans preserve detector input and record errors and storage gaps", () => {
     for (const prose of [reference, read("README.md"), releaseEntry("0.11.0")].map(normalize)) {
       expect(prose).toContain("<review_root>/<code_head>/unit-plan.yaml")
-      expect(prose).toContain("review_context.coverage_gaps")
-      expect(prose).toContain("undispatched")
+      expect(prose).toContain("coverage_gaps")
     }
     const input = normalize(read("skill/corvus-review-extras/schemas.md").split("## REVIEW_INPUT — R2 Children\n")[1]?.split("## REVIEW_FINDINGS — R2\n")[0] ?? "")
     expect(input).not.toContain("unit_plan")
     const rows = normalize(read("skill/corvus-review-extras/dual-pass.md"))
-    expect(rows).toContain("Undispatched control-gap or failed-separation tuples remain planned, with status: error, attempt: 0, report_id: null, supersedes: null, finding_ids: []")
+    expect(rows).toContain("Undispatched control-gap or failed-separation tuples remain planned as error rows with the actual reason")
     expect(rows).toContain("Only if that corrected retry also fails, R2 or R3 adds a non-empty review_context.coverage_gaps entry")
     expect(rows).toContain("coverage is not full")
   })
@@ -124,10 +124,10 @@ describe("full-review documentation matches prompt contracts", () => {
   test("head-verdict ownership, success-only file pointer and literal terminal disclosure agree", () => {
     const state = normalize(read("skill/corvus-review-extras/state.md"))
     expect(state).toContain("R3 is the single head-verdict owner")
-    expect(state).toContain("handle any warnings through [Checkpoint Repair]")
+    expect(state).toContain("handle warnings through [Checkpoint Repair]")
     expect(state).toContain("On failure omit verdict_file")
     const r4 = normalize(read("skill/corvus-review-r4/SKILL.md")), r5 = normalize(read("skill/corvus-review-r5/SKILL.md"))
-    expect(r4).toContain("recompute only if the document changed")
+    expect(r4).toContain("BOTH head candidate and control-document bytes; recompute only if either changed")
     for (const text of [normalize(reference), normalize(read("README.md"))]) {
       expect(text).toContain("R4 reuses")
       expect(text).toContain("only after successful compute")
@@ -185,14 +185,16 @@ describe("full-review documentation matches prompt contracts", () => {
       expect(detection).toContain(`\`${name}\``)
     }
     for (const name of [
-      "non-condensable unit contributions", "explicit checkpoint records", "closed ledger external storage",
-      "ledger condensation disclosure", "wrapped flat document", "shape check not a posting prerequisite",
+      "small control unit rows", "explicit checkpoint records", "session-only raw ledger",
+      "presented record not completeness proof", "wrapped control document", "shape check not a posting prerequisite",
       "single bounded staged section", "single head-verdict settlement repair", "checkpoint repair remains best effort",
       "metadata before file inventory", "R4 exact writer rail", "R5 exact writer rail",
       "terminal named operation and diagnostic", "persist warnings share single repair", "repair rebuilds explicit settlements", "repair uses new document staging", "repair verifies changed checkpoint", "repair records second verdict",
-      "unit plan before batch", "single-call unit plan budget", "unit contribution records", "unit references resolve once", "unit plan completeness", "status-only projection",
+      "unit plan before batch", "single-call unit plan budget", "unit contribution records", "candidate identities require completed units", "unit plan completeness", "status-only projection",
       "single head-verdict owner", "verdict pointer after success", "R4 reuses head verdict", "unchanged verdict is not retry", "orchestrator exact shell forms", "line disputes use tools",
       "undispatched unit errors", "recovery extends unit plan", "plan failure reduces coverage", "first verdict after failed repair", "unavailable history terminal",
+      "reference-only closed input", "explicit v3 retrieval references", "small control size", "resume presentation only", "candidate before controls before verdict", "head candidate snapshot", "required facts write",
+      "self-describing hunk grammar", "coordinate neutrality and no lookup list", "changed-file coverage done-when", "required control round binding", "R3 validates control fields", "candidate part text ceiling",
     ]) {
       expect(pins).toContain(`name: "${name}"`)
       expect(detection).toContain(`\`${name}\``)
@@ -241,11 +243,12 @@ describe("full-review documentation matches prompt contracts", () => {
     const targets = ["agent/corvus-review.md", "agent/corvus-review-auto.md", r2,
       "skill/corvus-review-extras/schemas.md", "skill/corvus-review-extras/interactive.md"]
     for (const path of targets) expect(read(path), path).not.toMatch(/parallel two-child review|both children|Both detectors' briefs|before advertising the file to either child,/i)
-    expect(normalize(read(r2))).toMatch(/corvus_review_persist.*op: "write_input".*Require ok:true.*before advertising the file to either child identity/)
+    expect(normalize(read(r2))).toMatch(/persist under the owned lock with write_input.*serialized arguments fit.*Require ok:true.*before advertising it/)
     expect(read("skill/corvus-review-extras/interactive.md")).toContain("Both pass styles across all eligible units")
     const decision = read("docs/decisions/0008-full-review-dual-pass-detection.md").split("## Decision\n")[1]?.split("## Consequences\n")[0] ?? ""
     expect(decision).not.toMatch(/\. Because (?:merging across axes|these lower recall)/)
-    expect(normalize(decision)).toContain("source axis maps and unit references stay lossless and axis-separated, because distinct-defect counts should not discard either pass's evidence")
+    expect(normalize(decision)).toContain("in-session source axis maps stay lossless and axis-separated, because synthesis needs both passes' evidence")
+    expect(decision).toContain("0011-compact-full-review-checkpoint.md")
     expect(decision).toContain("0010-full-review-distinct-defect-presentation.md")
     expect(decision).toContain("no repeat setting, finding cap or majority filter, because")
   })
@@ -268,7 +271,7 @@ describe("full-review documentation matches prompt contracts", () => {
     expect({ agents, commands, skills }).toEqual({ agents: 18, commands: 4, skills: 19 })
     const routing = read("AGENTS.md")
     expect(routing).toContain(`${agents} agents, ${commands} commands, ${skills} skills, and ${agents + commands + skills} prompt files`)
-    expect(routing).toContain("isolated plain pair plus v3 module/contract units in one concurrent batch, with lossless axis evidence and distinct-defect presentation")
+    expect(routing).toContain("isolated plain pair plus v3 module/contract units in one concurrent batch, with in-session raw axes and distinct-defect presentation")
     expect(routing).not.toContain("R2 launches two parallel children")
     expect(normalize(detection)).toContain("dual-pass.md adds no skill or agent identity")
   })
@@ -285,6 +288,37 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(entry).toContain("light's detection prompts are unchanged")
     for (const prose of [entry, detection]) expect(prose).not.toMatch(/\$\d|\d+(?:\.\d+)?\s*(?:%|times|minutes)/i)
     expect(read("docs/decisions/0008-full-review-dual-pass-detection.md")).toMatch(/^status: proposed$/m)
+  })
+
+  test("0.12.0 documents candidate-derived verdicts, small controls and upgrade fallback", () => {
+    const entry = releaseEntry("0.12.0"), adr = read("docs/decisions/0011-compact-full-review-checkpoint.md")
+    for (const heading of ["Changed", "Fixed", "Upgrade Note"]) expect(entry).toContain(`### ${heading}`)
+    for (const phrase of ["reference-only", "64 KB", "expected_head", "head-moved", "2–6 KB", "one append", "first round after upgrade is a fresh full review", "candidate identity lines", "edit history", "write_facts"]) expect(entry).toContain(phrase)
+    expect(entry).not.toMatch(/100–130K|20 ordered appends|full presented findings/)
+    expect(adr).toMatch(/^id: ADR-0011$/m)
+    expect(adr).toMatch(/^status: proposed$/m)
+    expect(adr).toMatch(/^date: 2026-12-18$/m)
+    expect(adr).toMatch(/^scope:\n(?:  - .+\n)+/m)
+    for (const heading of ["Context and Problem", "Considered Options", "Decision", "Consequences"]) expect(adr).toContain(`## ${heading}`)
+    for (const phrase of ["2 MB", "476K", "models abandoning", "Keep lossless persistence", "chunk harder", "previews and real runs", "Tool-side copy from files", "deferred", "Candidate-derived findings plus a small control document", "56-file", "fifth model refusal", "candidate is the one write", "after upgrade"]) expect(adr).toContain(phrase)
+    for (const path of ["docs/decisions/0008-full-review-dual-pass-detection.md", "docs/decisions/0010-full-review-distinct-defect-presentation.md"]) expect(read(path)).toContain("0011-compact-full-review-checkpoint.md")
+    for (const path of ["README.md", "AGENTS.md", "docs/CORVUS-REVIEW-SKILL-SET.md"]) expect(read(path)).toContain("0011-compact-full-review-checkpoint.md")
+  })
+
+  test("self-describing hunk IDs remove persisted inventories without contaminating plain isolation", () => {
+    const input = normalize(read("skill/corvus-review-extras/schemas.md"))
+    expect(input).toContain("No hunk inventory/lookup list, bodies or bulky context is persisted")
+    for (const path of ["README.md", "docs/CORVUS-REVIEW-SKILL-SET.md", "docs/decisions/0011-compact-full-review-checkpoint.md"]) {
+      const text = read(path)
+      expect(text).not.toContain("hunk_index")
+      expect(text).toContain("Hunk Coordinates")
+      expect(text).not.toMatch(/unit_evidence carries explicit resolvable ranges|v3 briefs group explicit path\/base\/head ranges/)
+    }
+    const state = read("skill/corvus-review-extras/state.md"), stage = normalize(state.split("### Stage Candidate\n")[1]?.split("## Posting Validation Failures\n")[0] ?? "")
+    expect(stage).toContain("Keep each part's text at or below 5,000 characters")
+    expect(stage).toContain("verify the complete serialized call stays ≤6,000 and split further")
+    expect(read(r3)).toContain("state.md#stage-candidate")
+    expect(read(r3)).not.toContain("5,000 characters")
   })
 
   test("0.11.1 presents distinct defects with a scoped proposed ADR and unchanged detection", () => {

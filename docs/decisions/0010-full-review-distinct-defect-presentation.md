@@ -31,9 +31,9 @@ Full review's independent plain/v3 passes can describe one defect across dimensi
 producer/consumer locations and axes. The former same-dimension merge and posted-axis
 separation kept those reports apart (ADR-0008, Decision; ADR-0001:136–140).
 
-The runtime already distinguishes lossless evidence from presentation: unit references
-resolve against source axes (`src/review-document-shape.ts:216`), while presented findings
-retain a source ID and axis/dimension/pass/tier/origin provenance (`:236–241`).
+The pre-0.12 runtime distinguished lossless source axes from presentation; [ADR-0011](0011-compact-full-review-checkpoint.md)
+now keeps originals/logs in-session and derives findings from the head candidate with small controls.
+Presented findings retain ID and axis/dimension/pass/tier/origin provenance.
 Posted identity grammar and per-axis count parity remain compatibility constraints:
 `src/review-fit.ts:44–49` recognizes only standards/spec identity prefixes,
 `src/review-pr.ts:556–558` requires exactly one ID per inline root, and
@@ -52,9 +52,10 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
 
 ## Decision
 
-- Keep R2, detector prompts, identities and `axis_results` lossless and axis-separated,
-  because unit-reference checks and detection independence need every original. Merging
-  and sharing change only `document.findings`, not source evidence or coverage.
+- Keep R2's in-session `axis_results` lossless and axis-separated, because synthesis and
+  detection independence need every original. Merging/sharing change presentation, not
+  in-session source evidence or coverage. Persist only the compact checkpoint under
+  ADR-0011, because ID accounting replaces durable original-field comparison.
 - Merge across passes and dimensions within an axis before configured filters, because
   dimension is classification rather than defect identity. Require the same normalized
   path, overlapping evidenced lines and equivalent defect/fix: same trigger/preconditions,
@@ -79,7 +80,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
   `(+k shared)` on the other axis's headline, because stats must still match verdict
   per-axis counts. Keep informational shared counts outside stats and derive them from
   visible representatives after budgets, because local-only overflow is not posted work.
-- Widen the local `cross_pass_merge_log`: replace `axis` with `axes` and add
+- Keep `merge_log` in-session only under ADR-0011: replace `axis` with `axes` and add
   `kind: same_axis | cross_axis`, because one audit now covers merging and sharing.
   Record every merged/shared ID alias there only; resolve earlier-feedback and suppression
   matches through aliases/originals, because ID changes must not revive suppressed concerns.
@@ -91,18 +92,19 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
 ## Consequences
 
 **Good**: one defect yields one presented finding and one counted correction; additional
-locations and requirement context remain visible, with complete local provenance.
+locations and requirement context remain visible in the candidate; merge aliases are in-session only.
 
 **Bad**: evidence-based equivalence remains a synthesis judgment; ambiguous pairs can
 still repeat work, and primary-axis trends can move when the higher-severity axis changes.
 
-**Neutral**: detection, unit receipts, raw totals, filtering authority, coverage, event
-selection, convergence, fitting and freeze → preview → authorization remain unchanged.
+**Neutral**: detection, in-session receipts/totals, filtering authority, coverage, event
+selection, convergence, fitting and freeze → preview → authorization remain unchanged;
+ADR-0011 changes persistence and accepts fresh-full fallback for earlier checkpoints.
 
 ## Verification
 
 Contract pins cover same-axis identity, cross-dimension and producer/consumer equivalence,
 non-transitivity, representative preservation, filter/share/budget ordering, primary-axis
 counts, unchanged label grammar and local aliases. Runtime verdict regression coverage
-keeps both source copies with one presented primary and rejects a repeated presented ID
+keeps both source copies/logs in-session with one presented primary, and rejects a repeated candidate identity
 as `duplicate-finding`; it does not claim to prove model deduplication behavior.

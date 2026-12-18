@@ -358,10 +358,21 @@ if [[ "$INTAKE" == local ]]; then
   [[ -f "$WORK/fixture/README.md" ]] || die 4 'LOCAL fixture README missing'
   printf '\nLOCAL smoke review: uncommitted fixture change.\n' >>"$WORK/fixture/README.md"
 fi
+BASE_SHA=""
 if [[ "$INTAKE" == local ]]; then
   git -C "$WORK/fixture" rev-parse HEAD >"$WORK/head-sha" || die 4 'LOCAL HEAD lookup failed'
 else
-  cap 60 "$CORVUS_SMOKE_REAL_GH" pr view "$PR" --json headRefOid --jq .headRefOid >"$WORK/head-sha" 2>"$WORK/pr.stderr" || die 4 'GitHub PR lookup failed (see pr.stderr)'
+  cap 60 "$CORVUS_SMOKE_REAL_GH" pr view "$PR" --json headRefOid,baseRefOid >"$WORK/pr-revisions.json" 2>"$WORK/pr.stderr" || die 4 'GitHub PR lookup failed (see pr.stderr)'
+  bun -e '
+    const { readFileSync, writeFileSync } = await import("node:fs")
+    const root = process.env.SMOKE_WORK, pr = JSON.parse(readFileSync(root + "/pr-revisions.json", "utf8"))
+    for (const [field, file] of [["headRefOid", "head-sha"], ["baseRefOid", "base-sha"]]) {
+      if (typeof pr[field] !== "string" || !/^[a-f0-9]{40}$/.test(pr[field])) process.exit(1)
+      writeFileSync(root + "/" + file, pr[field] + "\n")
+    }
+  ' || die 4 'invalid PR base/head revisions'
+  IFS= read -r BASE_SHA <"$WORK/base-sha"
+  git -C "$WORK/fixture" cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || cap 60 git -C "$WORK/fixture" fetch --no-tags github "$BASE_SHA" || die 4 'PR base object unavailable'
 fi
 IFS= read -r HEAD_SHA <"$WORK/head-sha"
 [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]] || die 4 'review head is not a lowercase 40-hex SHA'
@@ -370,9 +381,9 @@ if [[ "$AGENT" == light && "$INTAKE" != local ]]; then
 else
   [[ "$INTAKE" != branch || "$(git -C "$WORK/fixture" rev-parse HEAD)" == "$HEAD_SHA" ]] || die 4 'checked-out branch differs from PR head'
 fi
-SMOKE_HEAD="$HEAD_SHA" SMOKE_INTAKE="$INTAKE" bun -e '
+SMOKE_HEAD="$HEAD_SHA" SMOKE_BASE="$BASE_SHA" SMOKE_INTAKE="$INTAKE" bun -e '
   const cwd = process.env.SMOKE_WORK + "/fixture"
-  const args = process.env.SMOKE_INTAKE === "local" ? ["refs/remotes/github/HEAD"] : ["refs/remotes/github/HEAD..." + process.env.SMOKE_HEAD]
+  const args = process.env.SMOKE_INTAKE === "local" ? ["refs/remotes/github/HEAD"] : [process.env.SMOKE_BASE + "..." + process.env.SMOKE_HEAD]
   const result = Bun.spawnSync(["git", "diff", "--name-only", "-z", ...args, "--"], { cwd })
   if (result.exitCode) process.exit(1)
   await Bun.write(process.env.SMOKE_WORK + "/changed-files.json", JSON.stringify(result.stdout.toString().split("\0").filter(Boolean)))

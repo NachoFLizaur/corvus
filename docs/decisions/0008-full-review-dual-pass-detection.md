@@ -72,18 +72,19 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
 - R3 merges equivalent defects across passes and dimensions within an axis, then shares
   surviving cross-axis equivalents after each axis's filters/suppressions and before budgets,
   under [ADR-0010](0010-full-review-distinct-defect-presentation.md). Only presented findings
-  change; detection, source axis maps and unit references stay lossless and axis-separated,
-  because distinct-defect counts should not discard either pass's evidence. Singletons,
+  change; detection and in-session source axis maps stay lossless and axis-separated,
+  because synthesis needs both passes' evidence. Persistence follows [ADR-0011](0011-compact-full-review-checkpoint.md):
+  candidate-derived presentation and small controls, not raw originals or merge logs. Singletons,
   ambiguous pairs and distinct defects remain; filters retain their authority.
 - Full-review candidate production mechanically strips line-start pass/unit and optional tier
   prefixes outside fenced blocks from review and inline bodies before measurement, because posted
-  provenance noise need not duplicate the lossless labelled local findings/checkpoints. Single-call
+  provenance noise need not duplicate the labelled presented local findings/checkpoints. Single-call
   and staged production and the offline audit share the projection; identities, anchors, mid-line
   evidence and light bytes stay unchanged. Freeze → preview → authorization remains ADR-0004's flow.
 - There is no repeat setting, finding cap or majority filter, because these lower recall
   without a measured precision need.
-- Checkpoint unit rows reference finding IDs in the source axis maps rather than duplicating
-  Finding objects, and the four-slot projection is status-only. R2 writes `unit_plan` via
+- Control-document unit rows carry only status/reason under ADR-0011; the candidate supplies
+  presented identities, and the four-slot projection stays in-session. R2 writes `unit_plan` via
   `write_meta` to `<review_root>/<code_head>/unit-plan.yaml` immediately before dispatch;
   detectors never receive or read this parent-only file. Recovery/rerun units extend the plan,
   and undispatched errors retain error rows, because a pre-result inventory catches
