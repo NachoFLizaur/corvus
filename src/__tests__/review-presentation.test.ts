@@ -1,11 +1,20 @@
 import { describe, expect, test } from "bun:test"
-import { fullReviewPresentation, stripReviewProvenance } from "../review-presentation"
+import { fullReviewPresentation, stripReviewProvenance, unfencedLines } from "../review-presentation"
 import { measure } from "../review-payload"
 
 const plain = "[pass:plain][unit:whole_diff:std]"
 const v3 = "[pass:v3][unit:module:m001][tier:production]"
 
 describe("full-review presentation", () => {
+  test.each(["```text", "~~~~text", "   ```text"])("shared fence tracking protects %s contents and accepts longer closers", opening => {
+    const marker = opening.trim().match(/^[`~]+/)![0]
+    expect(unfencedLines(["before", opening, "inside", marker + marker[0], "after"].join("\r\n"))).toEqual(["before", "after"])
+  })
+  test("invalid backtick info strings and four-space indentation do not open fences", () => {
+    expect(unfencedLines("```bad`info\nplain")).toEqual(["```bad`info", "plain"])
+    expect(unfencedLines("    ```\nplain")).toEqual(["    ```", "plain"])
+    expect(unfencedLines("~~~info`\nquoted")).toEqual([])
+  })
   test("strips only line-start pass/unit and optional tier prefixes and their horizontal separator", () => {
     const body = `${plain} **minor** (standards/correctness, logic-standards-plain-std-001): Fix\n${v3}\tEvidence\n[pass:plain][unit:whole_diff:sec][tier:tests] Spec evidence`
     const expected = "**minor** (standards/correctness, logic-standards-plain-std-001): Fix\nEvidence\nSpec evidence"

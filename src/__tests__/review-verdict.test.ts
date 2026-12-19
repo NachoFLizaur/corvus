@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
+import { createHash } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import yaml from "js-yaml"
 import { write_candidate, write_document, write_meta } from "../review-persist"
 import { compute, createVerdictExecutor, type VerdictInput, type VerdictOptions } from "../review-verdict"
 import type { PrData, PrResult } from "../review-pr"
-import { dualFinding, dualPassRound, tupleKey, type FixtureFinding } from "./fixtures/review-dual-pass"
+import { bindCandidate, dualFinding, dualPassRound, tupleKey, type FixtureFinding } from "./fixtures/review-dual-pass"
 
 const root = ".corvus/tasks/example/reviews/pr42", head = (n: number) => n.toString(16).padStart(40, "0")
 type Fixture = { workspace: string; root: string; opts: VerdictOptions }
@@ -26,9 +27,14 @@ function args(f: Fixture, extra: Partial<VerdictInput> = {}): VerdictInput {
 }
 function save(f: Fixture, n: number, findings: FixtureFinding[] = [], local = false) {
   const round = dualPassRound({ head: head(n), root: f.root, round: n, findings, ...(local ? { pr: null, branch: "topic" } : {}) })
+  const candidate = write_candidate({ reviewRoot: f.root, candidate: round.candidate }, f.opts)
+  expect(candidate).toMatchObject({ ok: true })
+  if (!candidate.ok) throw new Error(JSON.stringify(candidate))
+  expect(candidate.sha256).toBe(createHash("sha256").update(fs.readFileSync(join(f.workspace, f.root, head(n), "candidate.json"))).digest("hex"))
+  round.document.synthesis_controls.candidate_sha256 = candidate.sha256
+  expect(write_meta({ reviewRoot: f.root, headSha: head(n), name: "unit-plan.yaml", meta: { unit_plan: Object.keys(round.document.unit_results).map(key => JSON.parse(key)) } }, f.opts)).toMatchObject({ ok: true })
   expect(write_document({ reviewRoot: f.root, headSha: head(n), sections: [{ heading: "REVIEW_DOCUMENT",
     body: `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: round.document })}\`\`\`` }] }, f.opts)).toMatchObject({ ok: true })
-  expect(write_candidate({ reviewRoot: f.root, candidate: round.candidate }, f.opts)).toMatchObject({ ok: true })
   return round
 }
 function history(f: Fixture, n: number, findings: FixtureFinding[] = [], local = false) {
@@ -59,8 +65,9 @@ describe("candidate-derived round verdict", () => {
     Object.assign(round.document, { findings: [], summary: { stats: { majors: 999 } }, pass_results: "ignored" })
     round.candidate.body = round.candidate.body.split(`**major**`)[0] + `- \`src/example.ts:1\`: major, title (${spec.id})`
     round.candidate.comments = [{ path: spec.file, line: 1, side: "RIGHT", body: `**major** (spec/security, ${spec.id}): Title\nEvidence` }]
-    expect(writeControl(f, 1, round.document)).toMatchObject({ ok: true })
     expect(write_candidate({ reviewRoot: f.root, candidate: round.candidate }, f.opts)).toMatchObject({ ok: true })
+    bindCandidate(round.document, round.candidate)
+    expect(writeControl(f, 1, round.document)).toMatchObject({ ok: true })
     const result = compute(args(f, { code_head: head(1) }), f.opts)
     expect(result).toMatchObject({ ok: true, round: 1, converged: false, counts: { standards: { minor: 1 }, spec: { major: 1 }, total: { major: 1, minor: 1 }, actionable_total: 2 } })
     expect(JSON.stringify(result)).not.toContain("Evidence")
@@ -76,6 +83,10 @@ describe("candidate-derived round verdict", () => {
     if (variant === "duplicate") round.candidate.body += "\n" + round.candidate.body.split("\n").find(line => line.startsWith("**"))
     if (variant === "provenance") round.candidate.body = round.candidate.body.replace("plain-std", "v3-m999")
     if (["commit", "marker head", "marker round", "duplicate", "provenance"].includes(variant)) fs.writeFileSync(path, JSON.stringify(round.candidate))
+    if (variant === "duplicate" || variant === "provenance") {
+      round.document.synthesis_controls.candidate_sha256 = createHash("sha256").update(fs.readFileSync(path)).digest("hex")
+      writeControl(f, 1, round.document)
+    }
     if (variant === "symlink") { fs.unlinkSync(path); fs.symlinkSync(join(f.workspace, f.root, "candidate.json"), path) }
     expect(compute(args(f, { code_head: head(1) }), f.opts)).toEqual({ ok: false, reason: variant === "missing" ? "missing-candidate"
       : variant === "duplicate" ? "duplicate-finding" : variant === "provenance" ? "invalid-finding-provenance" : "invalid-candidate" })
@@ -86,6 +97,9 @@ describe("candidate-derived round verdict", () => {
     expect(compute(args(f, { code_head: head(1) }), f.opts)).toMatchObject({ counts: { total: { major: 1 } } })
     round.candidate.body = round.candidate.body.split("**major**")[0]
     expect(write_candidate({ reviewRoot: f.root, candidate: round.candidate }, f.opts)).toMatchObject({ ok: true })
+    expect(compute(args(f, { code_head: head(1) }), f.opts)).toEqual({ ok: false, reason: "invalid-candidate" })
+    bindCandidate(round.document, round.candidate)
+    writeControl(f, 1, round.document)
     expect(compute(args(f, { code_head: head(1) }), f.opts)).toMatchObject({ counts: { total: { major: 0 } } })
   }))
   test.each(["minor", "nitpick"] as const)("aggregate %s presentation cap remains enforced", label => fixture(f => {
@@ -122,9 +136,59 @@ describe("candidate-derived round verdict", () => {
     expect(stored).toEqual(expected)
     expect(write_meta({ reviewRoot: f.root, headSha: head(1), name: "verdict.yaml", meta: expected }, f.opts)).toMatchObject({ ok: false, reason: "unknown-record" })
   }))
+  test("snapshot byte changes reject even when decoded labels are identical", () => fixture(f => {
+    const round = save(f, 1)
+    fs.writeFileSync(candidatePath(f, 1), JSON.stringify(round.candidate, null, 2))
+    expect(compute(args(f, { code_head: head(1) }), f.opts)).toEqual({ ok: false, reason: "invalid-candidate" })
+  }))
+  test.each(["missing", "malformed", "mismatched"])("candidate digest control: %s", variant => fixture(f => {
+    const round = save(f, 1)
+    if (variant === "missing") Reflect.deleteProperty(round.document.synthesis_controls, "candidate_sha256")
+    if (variant === "malformed") round.document.synthesis_controls.candidate_sha256 = "A".repeat(64)
+    if (variant === "mismatched") round.document.synthesis_controls.candidate_sha256 = "0".repeat(64)
+    expect(writeControl(f, 1, round.document)).toMatchObject({ ok: true, warnings: [variant === "mismatched" ? "invalid-candidate" : "invalid-document"] })
+    expect(compute(args(f, { code_head: head(1) }), f.opts)).toEqual({ ok: false, reason: variant === "mismatched" ? "invalid-candidate" : "invalid-document" })
+  }))
+  test.each([undefined, null, [], {}, { available: "false" }].map(delta => [delta]))("malformed delta control %j rejects instead of defaulting scope", delta => fixture(f => {
+    const round = save(f, 1)
+    if (delta === undefined) Reflect.deleteProperty(round.document.review_context, "delta")
+    else Object.assign(round.document.review_context, { delta })
+    expect(writeControl(f, 1, round.document)).toMatchObject({ ok: true, warnings: ["invalid-document"] })
+    expect(compute(args(f, { code_head: head(1) }), f.opts)).toEqual({ ok: false, reason: "invalid-document" })
+  }))
+  test("an absent current plan computes counts but prevents full convergence", () => fixture(f => {
+    history(f, 1)
+    save(f, 2, [dualFinding("standards", "plain", "correctness")])
+    fs.unlinkSync(join(f.workspace, f.root, head(2), "unit-plan.yaml"))
+    expect(compute(args(f, { code_head: head(2), priorReviews: prior(1) }), f.opts)).toMatchObject({ ok: true, converged: false, convergence_reason: "incomplete-coverage", counts: { total: { minor: 1 }, origin_available: false,
+      by_origin: { "pr-code": { total: { minor: 0 } }, "review-fix": { total: { minor: 0 } } } } })
+  }))
 })
 
 describe("candidate-backed history and convergence", () => {
+  test("candidate-backed rounds recover after foreign prefix heads without resetting series numbering", () => fixture(f => {
+    for (const n of [1, 2]) { history(f, n); fs.unlinkSync(candidatePath(f, n)) }
+    history(f, 3)
+    expect(compute(args(f, { code_head: head(3), priorReviews: prior(2) }), f.opts)).toMatchObject({ ok: true, round: 3, missing_history: true, refuse_delta: true, converged: false })
+    save(f, 4)
+    expect(compute(args(f, { code_head: head(4), priorReviews: prior(3) }), f.opts)).toMatchObject({ ok: true, round: 4, missing_history: false, refuse_delta: false, converged: true })
+  }))
+  test("a gap between backed rounds remains missing after newer clean rounds", () => fixture(f => {
+    for (let n = 1; n <= 5; n++) history(f, n)
+    for (const n of [1, 2, 4]) fs.unlinkSync(candidatePath(f, n))
+    save(f, 6)
+    expect(compute(args(f, { code_head: head(6), priorReviews: prior(5) }), f.opts)).toMatchObject({ ok: true, missing_history: true, refuse_delta: true, converged: false })
+  }))
+  test.each(["missing tuple", "unplanned tuple", "malformed", "absent"])("historical plan reconciliation rejects %s as clean history", variant => fixture(f => {
+    history(f, 1)
+    const path = join(f.workspace, f.root, head(1), "unit-plan.yaml"), stored = yaml.load(fs.readFileSync(path, "utf8")) as { unit_plan: unknown[][] }
+    if (variant === "missing tuple") stored.unit_plan.push(["v3", "q900", "spec", "correctness"])
+    if (variant === "unplanned tuple") stored.unit_plan.pop()
+    if (variant === "absent") fs.unlinkSync(path)
+    else fs.writeFileSync(path, variant === "malformed" ? "unit_plan: invalid\n" : yaml.dump(stored))
+    save(f, 2)
+    expect(compute(args(f, { code_head: head(2), priorReviews: prior(1) }), f.opts)).toMatchObject({ ok: true, converged: false, missing_history: true, refuse_delta: true })
+  }))
   test("two clean full rounds converge; metadata resumes the same head once", () => fixture(f => {
     history(f, 1); history(f, 2, [dualFinding("spec", "plain", "correctness", "minor")])
     expect(compute(args(f, { code_head: head(2), priorReviews: prior(1) }), f.opts)).toMatchObject({ ok: true, round: 2, converged: true, missing_history: false, refuse_delta: false })

@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade Note
 
-- Earlier 0.11 checkpoints lack candidate-backed round evidence. The first round after upgrade is a fresh full review, not a delta or restored 0.11 synthesis; missing valid prior evidence also prevents convergence until sufficient candidate/control rounds exist.
+- Earlier 0.11 checkpoints lack candidate-backed round evidence. The first round after upgrade is a fresh full review. Once candidate-backed rounds exist, delta and convergence work from those rounds; earlier 0.11 rounds are ignored rather than permanently poisoning history. Gaps within the new candidate-backed series remain unknown.
 
 ## 0.11.2 — 2026-12-18
 

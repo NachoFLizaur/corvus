@@ -90,7 +90,7 @@ describe("README.md", () => {
 
   test("documents candidate-backed rounds, small controls and single-owner repair", () => {
     const text = normalize(readme)
-    expect(text).toContain("unit_results status/reason rows")
+    expect(text).toContain("unit_results status/reason")
     expect(text).toContain("Every presented ID must belong to a completed planned unit")
     expect(text).toContain("Merged-away and filtered findings are no longer unit-checked")
     expect(text).toContain("byte-identical <review_root>/<commit_id>/candidate.json snapshot")
@@ -101,10 +101,10 @@ describe("README.md", () => {
     expect(text).toContain("shared input stays byte-unchanged across dispatches and recovery")
     expect(text).toContain("failed plan storage adds review_context.coverage_gaps so coverage is not full")
     expect(text).toContain("review-input.json is reference-only (≤64 KB)")
-    expect(text).toContain("expected_head: <code_head>")
+    expect(text).toContain("expected_head is the code head; a review-state commit at the raw tip is not a head move")
     expect(text).toContain("Self-describing Hunk Coordinates")
     expect(text).toContain("IDs are neutral diff coordinates; plain still reads the whole eligible diff in path batches without v3 planning")
-    expect(text).toContain("v3 unit_evidence prefers # or ordinal ranges")
+    expect(text).toContain("#!all covers every eligible path only for plain passes and the single security unit")
     expect(text).toContain("Invalid/out-of-range IDs are brief errors for recovery")
     expect(text).toContain("R2 checks every changed file against unit evidence or a logged tier/skip row with a reason")
     expect(readme).not.toContain("hunk_index")

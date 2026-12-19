@@ -19,7 +19,7 @@ export type PrAnchorResult = PrAnchor & {
   reason?: "path-not-in-pr" | "no-patch" | "outside-hunk" | "spans-hunks" | "incomplete-pagination"
   diff_anchor: string
 }
-export type PrDiffInput = PrLocator & { expected_head?: string }
+export type PrDiffInput = PrLocator & { expected_head?: string; expected_base?: string }
 export type PrFilesInput = PrDiffInput & { paginate: true; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[] }
 export type PrConfigInput = { owner: string; name: string; ref: string }
 export type PrMetadata = {
@@ -103,7 +103,7 @@ export function isPrCallerAllowed(caller: unknown, op: unknown): boolean {
   return isReviewCallerAllowed("corvus_review_pr", caller, { op })
 }
 export type PrFailure = {
-  reason: string; http_status?: number; unavailable?: true; login?: null; head_sha?: string
+  reason: string; http_status?: number; unavailable?: true; login?: null; head_sha?: string; base_sha?: string
   files?: PrFile[] | string[]; excluded_corvus?: number; missing_paths?: string[]; anchors?: PrAnchorResult[]; reviews?: PrReview[]; threads?: PrThread[]; dispositions?: PrDisposition[]; prior_threads?: PrFeedbackThread[]
   complete_pagination?: false; complete_threads?: boolean
 }
@@ -133,7 +133,7 @@ const ACCEPT_JSON = ["-H", "Accept: application/vnd.github+json"]
 const METADATA_FIELDS = "number,url,title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,labels,reviewRequests,isDraft,mergeable,state,mergedAt,additions,deletions,changedFiles,files,closingIssuesReferences,latestReviews,reviewDecision,isCrossRepository"
 const KEYS: Record<PrOperation, readonly string[]> = {
   metadata: ["owner", "name", "pr"], head: ["owner", "name", "pr"],
-  files: ["owner", "name", "pr", "paginate", "include_corvus", "names_only", "paths", "anchors", "expected_head"], diff: ["owner", "name", "pr", "expected_head"],
+  files: ["owner", "name", "pr", "paginate", "include_corvus", "names_only", "paths", "anchors", "expected_head", "expected_base"], diff: ["owner", "name", "pr", "expected_head", "expected_base"],
   reviews: ["owner", "name", "pr"], checks: ["owner", "name", "pr"],
   identity: [], config: ["owner", "name", "ref"], repo: ["cwd"],
   find: ["cwd", "branch"], local: ["cwd", "base"],
@@ -209,7 +209,7 @@ function fileAnchors(value: unknown): PrAnchor[] {
   return anchors
 }
 
-type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; expected_head?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[] }
+type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; expected_head?: string; expected_base?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[] }
 function target(op: PrOperation, input: unknown): Target {
   const args = argumentsObject(input)
   if (Object.keys(args).some(key => !KEYS[op].includes(key))) return fail("invalid-arguments")
@@ -234,6 +234,7 @@ function target(op: PrOperation, input: unknown): Target {
   if (!matches(pr, /^[1-9][0-9]*$/) || !Number.isSafeInteger(Number(pr))) return fail("invalid-input:pr")
   if (op === "files" && args.paginate !== true) return fail("invalid-input:paginate")
   if (args.expected_head !== undefined && !matches(args.expected_head, SHA)) return fail("invalid-input:expected_head")
+  if (args.expected_base !== undefined && !matches(args.expected_base, SHA)) return fail("invalid-input:expected_base")
   for (const key of ["include_corvus", "names_only"] as const) {
     if (args[key] !== undefined && typeof args[key] !== "boolean") return fail(`invalid-input:${key}`)
   }
@@ -243,6 +244,7 @@ function target(op: PrOperation, input: unknown): Target {
   if (anchors !== undefined && (args.names_only === true || args.include_corvus === true)) return fail("invalid-input:anchors")
   return { repo, endpoint: `repos/${repo}/pulls/${pr}`, pr,
     ...(typeof args.expected_head === "string" ? { expected_head: args.expected_head.toLowerCase() } : {}),
+    ...(typeof args.expected_base === "string" ? { expected_base: args.expected_base.toLowerCase() } : {}),
     include_corvus: args.include_corvus === true, names_only: args.names_only === true || args.include_corvus === true,
     ...(paths === undefined ? {} : { paths }), ...(anchors === undefined ? {} : { anchors }) }
 }
@@ -923,16 +925,23 @@ const handlers: Handlers = {
   },
 }
 
-/** Optional raw-head oracle: live REST heads bracket files/diff retrieval, before
- * any evidence is returned. Movement fails closed with only the observed SHA,
- * never patches/partial pages. Omission disables pinning; code-head/state-commit
- * equivalence does not bypass an explicit raw-head pin. */
+/** Live REST revisions and complete commit history bracket evidence retrieval.
+ * Head pins compare the newest non-state commit, so state-only tip changes pass;
+ * base pins compare the base SHA. Mismatches return observed revisions without
+ * patches. Omission disables only that pin; incomplete history fails closed. */
 async function checkExpectedHead(target: Target, context: Context): Promise<void> {
-  if (target.expected_head === undefined) return
+  if (target.expected_head === undefined && target.expected_base === undefined) return
   const result = await context.run(["gh", "api", "--method", "GET", target.endpoint, ...ACCEPT_JSON])
   requireSuccess(result)
-  const head_sha = sha(record(record(json(result.stdout)).head).sha)
-  if (head_sha !== target.expected_head) throw new ReadFailure({ reason: "head-moved", head_sha })
+  const item = record(json(result.stdout))
+  if (target.expected_base !== undefined) {
+    const base_sha = sha(record(item.base).sha)
+    if (base_sha !== target.expected_base) throw new ReadFailure({ reason: "base-moved", base_sha })
+  }
+  if (target.expected_head !== undefined) {
+    const head_sha = sha(record(item.head).sha)
+    if (await codeHead(target, context, head_sha) !== target.expected_head) throw new ReadFailure({ reason: "head-moved", head_sha })
+  }
 }
 
 /**

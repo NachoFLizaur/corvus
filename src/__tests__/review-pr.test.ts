@@ -31,25 +31,62 @@ function recordingExec(...responses: Array<PrExecResult | Promise<PrExecResult>>
 
 describe("review PR metadata, head and files", () => {
   test.each(["files", "diff"] as const)("%s refuses an already moved expected_head before fetching patches", async op => {
-    const { exec, calls } = recordingExec(success(JSON.stringify({ head: { sha: BASE_SHA } })))
+    const { exec, calls } = recordingExec(success(JSON.stringify({ head: { sha: BASE_SHA } })), success(JSON.stringify([{ sha: BASE_SHA, commit: { message: "Code change" } }])))
     const result = JSON.parse(await createPrExecutor({ exec })({ op, ...locator, ...(op === "files" ? { paginate: true } : {}), expected_head: HEAD_SHA }))
-    expect(result).toMatchObject({ ok: false, reason: "head-moved", head_sha: BASE_SHA, api_calls: 1 })
+    expect(result).toMatchObject({ ok: false, reason: "head-moved", head_sha: BASE_SHA, api_calls: 2 })
     expect(result.files).toBeUndefined()
     expect(result.text).toBeUndefined()
-    expect(calls).toHaveLength(1)
+    expect(calls).toHaveLength(2)
   })
 
   test.each(["files", "diff"] as const)("%s brackets evidence retrieval and withholds all evidence on a mid-read move", async op => {
     for (const moved of [false, true]) {
       const response = op === "files" ? JSON.stringify([{ filename: "src/example.ts", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+secret-evidence" }])
         : "diff --git a/src/example.ts b/src/example.ts\n@@ -0,0 +1 @@\n+secret-evidence"
-      const { exec, calls } = recordingExec(success(JSON.stringify({ head: { sha: HEAD_SHA } })), success(response),
-        success(JSON.stringify({ head: { sha: moved ? BASE_SHA : HEAD_SHA } })))
+      const { exec, calls } = recordingExec(success(JSON.stringify({ head: { sha: HEAD_SHA } })), commits, success(response),
+        success(JSON.stringify({ head: { sha: moved ? BASE_SHA : HEAD_SHA } })),
+        success(JSON.stringify([{ sha: moved ? BASE_SHA : HEAD_SHA, commit: { message: "Code change" } }])))
       const result = JSON.parse(await createPrExecutor({ exec })({ op, ...locator, ...(op === "files" ? { paginate: true } : {}), expected_head: HEAD_SHA.toUpperCase() }))
-      expect(calls).toHaveLength(3)
-      expect(result).toMatchObject(moved ? { ok: false, reason: "head-moved", head_sha: BASE_SHA, api_calls: 3 } : { ok: true, api_calls: 3 })
+      expect(calls).toHaveLength(5)
+      expect(result).toMatchObject(moved ? { ok: false, reason: "head-moved", head_sha: BASE_SHA, api_calls: 5 } : { ok: true, api_calls: 5 })
       expect(JSON.stringify(result).includes("secret-evidence")).toBe(!moved)
     }
+  })
+
+  for (const op of ["files", "diff"] as const) test.each(["state tip", "state-only movement", "code movement"])(`${op} pins code identity through %s`, variant => {
+    const first = "c".repeat(40), last = variant === "state tip" ? first : "d".repeat(40)
+    const history = (tip: string, moved: boolean) => success(JSON.stringify([
+      { sha: HEAD_SHA, commit: { message: "Code change" } },
+      ...(moved ? [{ sha: "e".repeat(40), commit: { message: "Another code change" } }] : []),
+      { sha: tip, commit: { message: "corvus(review-state): save review" } },
+    ]))
+    const patch = op === "files" ? "[]" : "diff --git a/x b/x\n@@ -0,0 +1 @@\n+new"
+    const { exec } = recordingExec(success(JSON.stringify({ head: { sha: first }, base: { sha: BASE_SHA } })), history(first, false), success(patch),
+      success(JSON.stringify({ head: { sha: last }, base: { sha: BASE_SHA } })), history(last, variant === "code movement"))
+    return createPrExecutor({ exec })({ op, ...locator, ...(op === "files" ? { paginate: true } : {}), expected_head: HEAD_SHA, expected_base: BASE_SHA }).then(value => {
+      const result = JSON.parse(value)
+      expect(result).toMatchObject(variant === "code movement" ? { ok: false, reason: "head-moved", head_sha: last } : { ok: true })
+      if (!result.ok) { expect(result.files).toBeUndefined(); expect(result.text).toBeUndefined() }
+    })
+  })
+
+  for (const op of ["files", "diff"] as const) test.each(["stable", "moved before", "moved during"])(`${op} base pin: %s`, variant => {
+    const observed = "c".repeat(40), moved = variant !== "stable"
+    const { exec, calls } = recordingExec(success(JSON.stringify({ base: { sha: variant === "moved before" ? observed : BASE_SHA } })),
+      success(op === "files" ? "[]" : "diff --git a/x b/x\n@@ -0,0 +1 @@\n+new"), success(JSON.stringify({ base: { sha: moved ? observed : BASE_SHA } })))
+    return createPrExecutor({ exec })({ op, ...locator, ...(op === "files" ? { paginate: true } : {}), expected_base: BASE_SHA.toUpperCase() }).then(value => {
+      const result = JSON.parse(value)
+      expect(result).toMatchObject(moved ? { ok: false, reason: "base-moved", base_sha: observed } : { ok: true })
+      expect(calls).toHaveLength(variant === "moved before" ? 1 : 3)
+      if (moved) { expect(result.files).toBeUndefined(); expect(result.text).toBeUndefined() }
+    })
+  })
+
+  test.each([null, "", "a".repeat(39), "g".repeat(40), BASE_SHA + "\n"])("invalid expected_base %j rejects before I/O", async expected_base => {
+    const { exec, calls } = recordingExec(), run = createPrExecutor({ exec })
+    for (const op of ["files", "diff"]) expect(JSON.parse(await run({ op, ...locator, ...(op === "files" ? { paginate: true } : {}), expected_base })).reason).toBe("invalid-input:expected_base")
+    expect(JSON.parse(await run({ op: "head", ...locator, expected_base: BASE_SHA })).reason).toBe("invalid-arguments")
+    expect(calls).toEqual([])
   })
 
   test.each([null, "", "a".repeat(39), "a".repeat(41), "g".repeat(40), HEAD_SHA + "\n"])("invalid expected_head %j rejects before I/O", async expected_head => {

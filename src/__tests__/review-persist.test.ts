@@ -68,9 +68,11 @@ describe("head candidate snapshots", () => {
       expect(append({ reviewRoot: root, staging_id: started.staging_id, field: "body", text: request.body, part: 0, parts: 1 }, opts)).toMatchObject({ ok: true })
       return finalize({ reviewRoot: root, staging_id: started.staging_id, expected_comments: 0 }, opts)
     }
-    expect(produce()).toMatchObject({ ok: true })
+    const produced = produce()
+    expect(produced).toMatchObject({ ok: true })
     const snapshot = join(directory, HEAD_SHA, "candidate.json")
     const first = fs.readFileSync(snapshot)
+    expect(produced.ok && "sha256" in produced ? produced.sha256 : undefined).toBe(sha256(first))
     expect(first).toEqual(fs.readFileSync(join(directory, "candidate.json")))
     request.body += " edited"
     expect(produce()).toMatchObject({ ok: true })
@@ -294,7 +296,7 @@ function saveShapeSection({ opts, reviewRoot }: Pick<Fixture, "opts" | "reviewRo
 
 describe("review persist document shape warnings", () => {
   for (const staged of [false, true]) for (const malformed of [false, true]) test.each([
-    "synthesis_controls", "owner", "repo", "pr_number", "head", "base_sha", "series_round", "coverage_complete",
+    "synthesis_controls", "owner", "repo", "pr_number", "head", "base_sha", "series_round", "coverage_complete", "candidate_sha256",
   ])(`${staged ? "finalize" : "write_document"} saves with invalid-document for ${malformed ? "invalid" : "missing"} %s`, field => withFixture(({ opts, reviewRoot }) => {
     const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot }), controls = document.synthesis_controls
     if (field === "synthesis_controls") {
@@ -315,7 +317,7 @@ describe("review persist document shape warnings", () => {
     expect(yaml.load(saved.sections[0].body.slice(8, -3))).toEqual({ REVIEW_DOCUMENT: document })
   }))
 
-  for (const staged of [false, true]) test.each(["absent", "matching", "marker head", "marker round", "invalid JSON", "symlink"])(
+  for (const staged of [false, true]) test.each(["absent", "matching", "marker head", "marker round", "changed bytes", "invalid JSON", "symlink"])(
     `${staged ? "finalize" : "write_document"} optionally checks an existing head snapshot: %s`, variant => withFixture(({ opts, reviewRoot, reviewPath, outsidePath }) => {
       const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot }), candidate = candidateFor(document, reviewRoot)
       if (variant === "marker head") candidate.body = candidate.body.replace(HEAD_SHA, "b".repeat(40))
@@ -323,6 +325,7 @@ describe("review persist document shape warnings", () => {
       if (variant !== "absent") expect(write_candidate({ reviewRoot, candidate }, opts)).toMatchObject({ ok: true })
       const snapshot = join(reviewPath, HEAD_SHA, "candidate.json")
       if (variant === "invalid JSON") fs.writeFileSync(snapshot, "{")
+      if (variant === "changed bytes") fs.appendFileSync(snapshot, " ")
       if (variant === "symlink") {
         fs.writeFileSync(outsidePath, "untouched")
         fs.unlinkSync(snapshot); fs.symlinkSync(outsidePath, snapshot)
@@ -332,6 +335,16 @@ describe("review persist document shape warnings", () => {
       expect(result).toMatchObject({ ok: true })
       expect(result.ok ? result.warnings : undefined).toEqual(["absent", "matching"].includes(variant) ? undefined : ["invalid-candidate"])
       if (variant === "symlink") expect(fs.readFileSync(outsidePath, "utf8")).toBe("untouched")
+    }),
+  )
+
+  for (const staged of [false, true]) test.each([undefined, null, [], {}, { available: "false" }].map(delta => [delta]))(
+    `${staged ? "finalize" : "write_document"} warns without blocking malformed delta %j`, delta => withFixture(({ opts, reviewRoot }) => {
+      const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot })
+      if (delta === undefined) Reflect.deleteProperty(document.review_context, "delta")
+      else Object.assign(document.review_context, { delta })
+      const section = { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document })}\`\`\`` }
+      expect(saveShapeSection({ opts, reviewRoot }, section, staged)).toMatchObject({ ok: true, warnings: ["invalid-document"] })
     }),
   )
   test.each([false, true])("a missing checkpoint wrapper is still saved with invalid-document (staged=%s)", staged => withFixture(({ opts, reviewRoot }) => {

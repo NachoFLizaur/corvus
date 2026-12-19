@@ -94,7 +94,7 @@ describe("full-review documentation matches prompt contracts", () => {
       expect(text).toContain("status/reason")
       expect(text).toContain("candidate")
       expect(text).toContain("2–6 KB")
-      expect(text).toMatch(/missing (?:failed\/zero-finding|zero-finding\/failed) tuples/)
+      expect(text).toMatch(/missing (?:failed\/zero-finding|zero-finding\/failed) tuples/i)
     }
     const owner = normalize(read("skill/corvus-review-extras/dual-pass.md"))
     expect(owner).toContain("only {status, reason}")
@@ -300,7 +300,7 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(adr).toMatch(/^date: 2026-12-18$/m)
     expect(adr).toMatch(/^scope:\n(?:  - .+\n)+/m)
     for (const heading of ["Context and Problem", "Considered Options", "Decision", "Consequences"]) expect(adr).toContain(`## ${heading}`)
-    for (const phrase of ["2 MB", "476K", "models abandoning", "Keep lossless persistence", "chunk harder", "previews and real runs", "Tool-side copy from files", "deferred", "Candidate-derived findings plus a small control document", "56-file", "fifth model refusal", "candidate is the one write", "after upgrade"]) expect(adr).toContain(phrase)
+    for (const phrase of ["2 MB", "476K", "models abandoning", "Keep lossless persistence", "chunk harder", "previews and real runs", "Tool-side copy from files", "deferred", "Candidate-derived findings plus a small control document", "56-file", "fifth model refusal", "candidate is the one write", "first upgraded round"]) expect(adr).toContain(phrase)
     for (const path of ["docs/decisions/0008-full-review-dual-pass-detection.md", "docs/decisions/0010-full-review-distinct-defect-presentation.md"]) expect(read(path)).toContain("0011-compact-full-review-checkpoint.md")
     for (const path of ["README.md", "AGENTS.md", "docs/CORVUS-REVIEW-SKILL-SET.md"]) expect(read(path)).toContain("0011-compact-full-review-checkpoint.md")
   })
@@ -319,6 +319,22 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(stage).toContain("verify the complete serialized call stays ≤6,000 and split further")
     expect(read(r3)).toContain("state.md#stage-candidate")
     expect(read(r3)).not.toContain("5,000 characters")
+  })
+
+  test("LOCAL candidate evidence and the upgrade boundary are explicit", () => {
+    const localReadme = normalize(read("README.md").split("**LOCAL mode:**")[1]?.split("**Review state and layout:**")[0] ?? "")
+    const localReference = normalize(reference.split("LOCAL keeps R1/R2")[1]?.split("##")[0] ?? "")
+    expect(localReadme).toContain("Full review stages a candidate and its head snapshot")
+    expect(localReadme).toContain("R3 never freezes or posts")
+    expect(localReference).toContain("R3 stages a candidate but never freezes/posts")
+    for (const text of [read("README.md"), reference]) expect(text).not.toMatch(/R3 creates no candidate|R3 skips candidate\/measure\/freeze/)
+    const entry = releaseEntry("0.12.0")
+    expect(entry).toContain("The first round after upgrade is a fresh full review")
+    expect(entry).toContain("Once candidate-backed rounds exist, delta and convergence work from those rounds; earlier 0.11 rounds are ignored")
+    expect(normalize(read("README.md"))).toContain("once candidate-backed rounds exist, delta/convergence use them and ignore earlier 0.11 rounds")
+    const adr = read("docs/decisions/0011-compact-full-review-checkpoint.md")
+    for (const token of ["candidate_sha256", "expected_base", "#!all", "<path>#<n>:-<start>-<end>"]) expect(adr).toContain(token)
+    expect(adr).not.toMatch(/(?:REPORT|FINDINGS)\.md|task preview-/)
   })
 
   test("0.11.1 presents distinct defects with a scoped proposed ADR and unchanged detection", () => {

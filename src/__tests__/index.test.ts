@@ -461,6 +461,8 @@ describe("review tool hooks", () => {
       const description = hooks.tool!.corvus_review_pr.description
       expect(fake.tools.get("corvus_review_pr")!.description).toBe(description)
       expect(description.length).toBeLessThanOrEqual(1_250)
+      expect(description).toContain("expected_head/expected_base pin code_head/base SHA")
+      expect(description).toContain("base-moved/base_sha")
       expect(description).toContain("paths selects intact patches, missing_paths")
       expect(description).toContain("anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk")
       expect(description).toContain("no patches or files unless paths also supplied")

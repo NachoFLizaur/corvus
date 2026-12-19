@@ -1,4 +1,5 @@
 import * as nodeFs from "node:fs"
+import { createHash } from "node:crypto"
 import { resolve } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import yaml from "js-yaml"
@@ -106,11 +107,12 @@ function currentUnitPlan(roots: string[], head: string, opts: VerdictOptions): U
     }
   }
 }
-function loadEvidence(root: string, head: string, identity: Identity, opts: VerdictOptions, plan?: UnitTuple[]): DocumentEvidence {
+function loadEvidence(root: string, head: string, identity: Identity, opts: VerdictOptions, planRoots = [root]): DocumentEvidence {
   const result = read_document({ reviewRoot: root, headSha: head }, opts)
   if (!result.ok) return fail(result.reason)
   const fs = opts.fs ?? nodeFs
   let candidate: unknown
+  let candidateSha256: string
   try {
     const directory = resolveReviewDirectory(`${root}/${head}`, opts.reviewStateRoot, fs, false).path
     const path = resolve(directory, "candidate.json"), stat = fs.lstatSync(path)
@@ -118,11 +120,12 @@ function loadEvidence(root: string, head: string, identity: Identity, opts: Verd
     const bytes = fs.readFileSync(path), source = bytes.toString("utf8")
     if (!Buffer.from(source).equals(bytes)) return fail("invalid-candidate")
     candidate = JSON.parse(source)
+    candidateSha256 = createHash("sha256").update(bytes).digest("hex")
   } catch (error) {
     if (record(error) && error.code === "ENOENT") return fail("missing-candidate")
     return fail("invalid-candidate")
   }
-  return reviewDocumentEvidence(parseReviewCheckpoint(result), head, identity, candidate, plan)
+  return reviewDocumentEvidence(parseReviewCheckpoint(result), head, identity, candidate, currentUnitPlan(planRoots, head, opts), candidateSha256)
 }
 const clean = (round: Round | undefined): boolean => !!round?.evidence?.full
   && ["blocker", "critical", "major"].every(label => round.evidence!.counts.total[label as keyof LabelCounts] === 0)
@@ -215,7 +218,18 @@ export function compute(input: VerdictInput, opts: VerdictOptions): VerdictResul
           : undefined
         const round = Object.hasOwn(meta, "verdict_file") ? stored?.ok === true ? stored.round : undefined : meta.series_round
         if (!integer(round, 1)) { missing = true; continue }
-        if (!local.some(item => item.head === candidate)) local.push({ round, head: candidate, evidence: loadEvidence(historyRoot.root, candidate, identity, opts) })
+        if (!local.some(item => item.head === candidate && item.evidence)) {
+          const item: Round = { round, head: candidate }
+          try {
+            item.evidence = loadEvidence(historyRoot.root, candidate, identity, opts)
+            if (mapping(item.evidence.document.synthesis_controls).series_round !== round) { item.evidence = undefined; missing = true }
+          } catch (error) {
+            if (!(error instanceof VerdictError) || error.message !== "missing-candidate") missing = true
+          }
+          const existing = local.find(value => value.head === candidate)
+          if (existing) Object.assign(existing, item)
+          else local.push(item)
+        }
       } catch { missing = true }
     }
     for (const item of local) {
@@ -226,23 +240,34 @@ export function compute(input: VerdictInput, opts: VerdictOptions): VerdictResul
         same.evidence = item.evidence
       } else rounds.push(item)
     }
-    if (Object.hasOwn(factsMap, "review_history")) {
-      if (!Array.isArray(factsMap.review_history)) missing = true
-      else for (const value of factsMap.review_history) {
-        if (!record(value) || !matchesIdentity(value, identity) || !sha(value.code_head ?? value.head_sha) || !integer(value.series_round, 1)) { missing = true; continue }
-        const same = rounds.find(round => round.head === (value.code_head ?? value.head_sha) && round.round === value.series_round)
-        if (!same?.evidence) missing = true
-      }
-    }
     rounds.sort((a, b) => a.round - b.round)
-    if (rounds.some((round, index) => round.round !== index + 1)) missing = true
     const resumed = head ? local.find(round => round.head === head) : undefined
     const apiResume = head ? rounds.find(round => round.head === head) : undefined
     const round = resumed?.round ?? apiResume?.round ?? (rounds.at(-1)?.round ?? 0) + 1
     if (!integer(round, 1)) return fail("invalid-history")
     const previous = rounds.find(item => item.round === round - 1)
     const currentRoot = historyRoots.find(item => item.directory && fs.readdirSync(item.directory).includes(head ?? ""))?.root ?? root
-    const current = head ? loadEvidence(currentRoot, head, identity, opts, currentUnitPlan(historyRoots.map(item => item.root), head, opts)) : undefined
+    const current = head ? loadEvidence(currentRoot, head, identity, opts, historyRoots.map(item => item.root)) : undefined
+    if (current) {
+      const indexed = rounds.find(item => item.head === head)
+      if (indexed) indexed.evidence = current
+    }
+    // Candidate-backed evidence establishes the format boundary. Earlier foreign
+    // heads retain round numbering, but cannot poison later complete history;
+    // the first backed round and any gap within the backed suffix remain missing.
+    const backed = [...rounds.filter(item => item.evidence).map(item => item.round), ...(current ? [round] : [])]
+    const boundary = backed.length ? Math.min(...backed) : 1
+    const active = rounds.filter(item => item.round >= boundary)
+    if (active.some((item, index) => item.round !== boundary + index || !item.evidence)) missing = true
+    if (Object.hasOwn(factsMap, "review_history")) {
+      if (!Array.isArray(factsMap.review_history)) missing = true
+      else for (const value of factsMap.review_history) {
+        if (!record(value) || !matchesIdentity(value, identity) || !sha(value.code_head ?? value.head_sha) || !integer(value.series_round, 1)) { missing = true; continue }
+        if (value.series_round < boundary) continue
+        const same = rounds.find(item => item.head === (value.code_head ?? value.head_sha) && item.round === value.series_round)
+        if (!same?.evidence) missing = true
+      }
+    }
     const currentControls = current ? mapping(current.document.synthesis_controls) : undefined
     const context = current ? mapping(current.document.review_context) : undefined
     const delta = !!context && record(context.delta) && context.delta.available === true

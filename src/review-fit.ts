@@ -1,6 +1,7 @@
 import { LIMITS, measure, type CandidateRequest } from "./review-payload"
 import { parseReviewMarker } from "./review-pr"
 import { parseFindingId, parseFindingIdentityPrefix } from "./review-finding-id"
+import { unfencedLines } from "./review-presentation"
 
 export type ReviewOmissions = { comments: number; findings: number }
 type FitLimits = Readonly<{ body: number; comment: number; total: number }>
@@ -49,7 +50,7 @@ function findingIdentity(line: string): string | undefined {
 }
 
 function identities(lines: string[]): Set<string> {
-  return new Set(lines.map(findingIdentity).filter((id): id is string => id !== undefined))
+  return new Set(unfencedLines(lines.join("\n")).map(findingIdentity).filter((id): id is string => id !== undefined))
 }
 
 function shorten(text: string, cap: number): string {

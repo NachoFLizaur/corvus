@@ -1,5 +1,26 @@
 const PROVENANCE = /^\[pass:(?:plain|v3)\]\[unit:[a-z][a-z0-9_]*:[a-z0-9]+(?:-[a-z0-9]+)*\](?:\[tier:[a-z][a-z0-9_]*\])?[ \t]*/
 
+/** CommonMark fence state is read line-by-line before presentation parsing.
+ * Delimiters and fenced contents are protected; unclosed fences protect the rest. */
+export function markdownFenceTracker(): (line: string) => boolean {
+  let fence = ""
+  return line => {
+    if (fence) {
+      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/.exec(line)
+      if (closing && closing[1][0] === fence[0] && closing[1].length >= fence.length) fence = ""
+      return true
+    }
+    const opening = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line)
+    if (opening && (opening[1][0] !== "`" || !opening[2].includes("`"))) { fence = opening[1]; return true }
+    return false
+  }
+}
+
+export function unfencedLines(body: string): string[] {
+  const fenced = markdownFenceTracker()
+  return body.split(/\r?\n/).filter(line => !fenced(line))
+}
+
 /** Local body lines are the presentation oracle, read before candidate measurement
  * or writes. Only column-zero pass/unit prefixes (and their optional tier and
  * separator) are removed; fenced examples and mid-line evidence remain literal.
@@ -8,16 +29,11 @@ const PROVENANCE = /^\[pass:(?:plain|v3)\]\[unit:[a-z][a-z0-9_]*:[a-z0-9]+(?:-[a
  * never changes finding identities, anchors, checkpoints or frozen artifacts.
  */
 export function stripReviewProvenance(body: string): string {
-  let fence = ""
+  const fenced = markdownFenceTracker()
   return body.split("\n").map(line => {
-    if (fence) {
-      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/.exec(line)
-      if (closing && closing[1][0] === fence[0] && closing[1].length >= fence.length) fence = ""
-      return line
-    }
+    if (fenced(line)) return line
     const presented = line.replace(PROVENANCE, "")
-    const opening = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/.exec(presented)
-    if (opening && (opening[1][0] !== "`" || !opening[2].includes("`"))) fence = opening[1]
+    if (presented !== line) fenced(presented)
     return presented
   }).join("\n")
 }

@@ -157,7 +157,7 @@ export const registerTools: Registrar = async (ctx) => {
     })
     draft.add({
       name: "corvus_review_pr",
-      description: "Fixed-operation PR reads. metadata/head/diff/reviews/checks: owner/name/pr; files: paginate:true. files/diff expected_head: head-moved on mismatch. paths selects intact patches, missing_paths and diff_anchor=diff-<SHA256(path)> (Files-tab #<diff_anchor>R<line> or R<start>-R<end>). anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk; returns postable/reason/diff_anchor, source:api|local, complete_pagination, no patches or files unless paths also supplied. Missing patches: stable local PR diffs. Selectors <=50; normalized paths <=1,024 chars; paths deduplicated; both reject names_only/include_corvus true. include_corvus implies names-only; files/diffs exclude .corvus (excluded_corvus); local changed_files unfiltered. metadata/head/local: head_sha and code_head skipping state commits. config: owner/name/ref (base SHA); identity: no fields; repo: cwd?, gh/origin; find: optional cwd/branch; local: optional cwd/base, bounded tracked diff. Callers: pr-comment-writer head/diff/files/reviews; pr-code-reviewer, security-reviewer, pr-light-reviewer metadata/head/files/diff/reviews/checks; corvus-review, corvus-review-auto, corvus-review-light, pr-context-gatherer all ops. Unknown: caller-not-allowed.",
+      description: "PR reads: metadata/head/diff/reviews/checks owner/name/pr; files paginate:true. files/diff expected_head/expected_base pin code_head/base SHA; mismatch: head-moved/head_sha or base-moved/base_sha. paths selects intact patches, missing_paths and diff_anchor=diff-<SHA256(path)> (Files-tab #<diff_anchor>R<line> or R<start>-R<end>). anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk; returns postable/reason/diff_anchor, source:api|local, complete_pagination, no patches or files unless paths also supplied. Missing patches: stable local PR diffs. Selectors <=50; normalized paths <=1,024 chars; paths deduplicated; both reject names_only/include_corvus true. include_corvus implies names-only; files/diffs exclude .corvus (excluded_corvus); local changed_files unfiltered. metadata/head/local return head_sha/code_head skipping state commits. config: owner/name/ref; identity: no fields; repo: cwd?, gh/origin; find: optional cwd/branch; local: optional cwd/base. Callers: pr-comment-writer head/diff/files/reviews; detectors metadata/head/files/diff/reviews/checks; orchestrators/pr-context-gatherer all ops. Unknown: caller-not-allowed.",
       input: {
         type: "object",
         properties: {
@@ -170,6 +170,7 @@ export const registerTools: Registrar = async (ctx) => {
           pr: { type: ["number", "string"] },
           paginate: { type: "boolean", const: true },
           expected_head: { type: "string", pattern: "^[A-Fa-f0-9]{40}$" },
+          expected_base: { type: "string", pattern: "^[A-Fa-f0-9]{40}$" },
           include_corvus: { type: "boolean" },
           names_only: { type: "boolean" },
           paths: { type: "array", items: { type: "string", minLength: 1, maxLength: 1_024 }, maxItems: 50 },

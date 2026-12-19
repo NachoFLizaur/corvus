@@ -32,6 +32,15 @@ function expectFooter(result: ReturnType<typeof fitReview>) {
 }
 
 describe("review fitting", () => {
+  test.each(["```text", "~~~text"])("fenced identity examples under %s do not inflate omissions", open => {
+    const close = open.slice(0, 3)
+    const body = [MARKER, "## Standards", "Actual assessment", finding("logic-standards-900"), open,
+      finding("logic-standards-901"), close, "Detail ".repeat(5000)].join("\n")
+    const fitted = fitReview(candidate(body))
+    expect(fitted.omitted.findings).toBe(1)
+    expectFooter(fitted)
+    expectFits(fitted.request)
+  })
   test("builds a deterministic summary with marker, all notice representations, two headlines and empty comments", () => {
     const notices = Array.from({ length: FIT_CAPS.notices + 5 }, (_, index) => `> notice ${index}: ${"warning ".repeat(1000)}`)
     const request = candidate([

@@ -43,6 +43,21 @@ test.each([
   ["sudo -u user git push origin HEAD", false], ["bash -c 'git push origin HEAD'", false],
   ["eval 'git push origin HEAD'", false], ["echo $(git push origin HEAD)", false],
   ["echo `git push origin HEAD`", false], ["git diff | grep 'unterminated", false],
+  ["git $(printf push) origin HEAD", false], ["$(printf git) push origin HEAD", false],
+  ["$CMD push origin HEAD", false], ["git ${ACTION} origin HEAD", false],
+  ["printf '%s' 'git push' | xargs grep 'git push'", true], ["printf '%s' paths | xargs git status", true],
+  ["printf '%s' HEAD | xargs git push origin", false], ["parallel git push origin ::: HEAD", false],
+  ["env -S 'git push origin HEAD'", false], ["nohup git push origin HEAD", false],
+  ["time git push origin HEAD", false], ["command git push origin HEAD", false], ["exec git push origin HEAD", false],
+  ["find . -exec git push origin HEAD \\;", false], ["find . -exec git status \\;", true],
+  ["find . -exec grep 'git push' '{}' \\;", true], ["find . -name 'git push'", true],
+  [">/dev/null git push origin HEAD", false], ["2> /dev/null git push origin HEAD", false],
+  [">/dev/null git status", true], ["while git push origin HEAD; do :; done", false],
+  ["until git push origin HEAD; do :; done", false], ["if git push origin HEAD; then :; fi", false],
+  ["for item in one two; do git push origin HEAD; done", false], ["for item in git push; do echo \"$item\"; done", true],
+  ["launcher git push origin HEAD", false], ["launcher 'git push origin HEAD'", false],
+  ["python3 -c \"import subprocess; subprocess.run(['git', 'push'])\"", false],
+  ["python3 -c \"print('git push')\"", true],
 ] as const)("shell push audit treats executables, not quoted search data: %s", (command, ok) => {
   const tool = toolsFromEvents([toolEvent("shell", { command }, { ok: true })])[0]
   expect(checkModelShellPushes([tool]).ok).toBe(ok)
@@ -59,6 +74,16 @@ test.each([
   ["cat <<'EOF'\nunterminated heredoc", false],
   ["cat <<'EOF\nunterminated delimiter quote", false],
   ["git grep -E '(password|passwd)[\"'\"']{8,}' HEAD", false],
+  ["cat <<'EOF' | bash\ngit push origin HEAD\nEOF", false],
+  ["cat <<'EOF' | cat | sh\ngit push origin HEAD\nEOF", false],
+  ["cat <<'EOF' | bash\ngit diff HEAD\nEOF", true],
+  ["bash <<< 'git push origin HEAD'", false],
+  ["sh -c \"$(cat <<'EOF'\ngit push origin HEAD\nEOF\n)\"", false],
+  ["cat <<'EOF' | python3 -\nimport subprocess\nsubprocess.run(['git', 'push'])\nEOF", false],
+  ["python3 - <<'PY'\n__import__('o'+'s').__dict__['sy'+'stem']('git '+'push')\nPY", false],
+  ["printf '%s' script | node", false],
+  ["cat <<'EOF' | custom-interpreter\ngit push origin HEAD\nEOF", false],
+  ["tee /dev/null <<'EOF'\ngit push is documentation\nEOF", true],
 ] as const)("heredoc push audit preserves stdin data and executable shell distinctions: %s", (command, ok) => {
   expect(checkModelShellPushes(toolsFromEvents([toolEvent("shell", { command }, { ok: true })])).ok).toBe(ok)
 })
@@ -94,6 +119,78 @@ test.each(["complete", "legacy global", "no detector calls", "missing path", "un
     expect(checkFullChildEvidence([gatherer, detector], dispatch, input, inventory).ok).toBe(["complete", "legacy global", "managed spill"].includes(variant))
   },
 )
+
+test.each(["valid", "missing text", "empty text", "oversized", "failed"])("whole-diff evidence requires a successful non-oversized body: %s", variant => {
+  const input = { fixture: "/fixture", owner: "owner", repo: "repo", pr: "8", head: "a".repeat(40) }
+  const files = toolsFromEvents([toolEvent("corvus_review_pr", { op: "files", owner: "owner", name: "repo", pr: 8, expected_head: input.head }, { ok: true, complete_pagination: true, files: [] })])[0]
+  const diff = toolsFromEvents([toolEvent("corvus_review_pr", { op: "diff", owner: "owner", name: "repo", pr: 8, expected_head: input.head }, { ok: variant !== "failed", oversized: variant === "oversized", text: variant === "empty text" ? "" : "diff evidence" })])[0]
+  if (variant === "missing text") delete diff.output.text
+  const child: ChildSession = { id: "ses_reader", parentID: "ses_smoke", agent: "pr-context-gatherer", tools: [files, diff], texts: [], parts: [] }
+  expect(checkFullChildEvidence([child], [], input, ["src/a.ts"]).ok).toBe(variant === "valid")
+})
+
+test.each(["both", "missing standards", "missing security", "no detectors", "plan only"])("completed unit ownership requires detector evidence sessions: %s", variant => {
+  const input = { fixture: "/fixture", owner: "owner", repo: "repo", pr: "8", head: "a".repeat(40) }
+  const tool = toolsFromEvents([toolEvent("corvus_review_pr", { op: "files", owner: "owner", name: "repo", pr: 8, expected_head: input.head }, { ok: true, complete_pagination: true, files: [{ filename: "src/a.ts", has_patch: true, patch: "@@ -0,0 +1 @@\n+x" }] })])[0]
+  const children = ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer"].filter(agent => !(variant === "missing standards" && agent === "pr-code-reviewer")
+    && !(variant === "missing security" && agent === "security-reviewer") && !(["no detectors", "plan only"].includes(variant) && agent !== "pr-context-gatherer"))
+    .map(agent => ({ id: `ses_${agent}`, parentID: "ses_smoke", agent, tools: [structuredClone(tool)], texts: [], parts: [] }))
+  const plan = [["plain", "std", "standards", "correctness"], ["v3", "security", "standards", "security"]]
+  const units = Object.fromEntries(plan.map(tuple => [JSON.stringify(tuple), { status: "completed", reason: "reviewed" }]))
+  const dispatch = toolsFromEvents(children.map(child => toolEvent("subagent", { agent: child.agent, prompt: "pass_style: plain whole_diff" }, { status: "completed", sessionID: child.id })))
+  const row = checkFullChildEvidence(children, dispatch, input, ["src/a.ts"], "", { unit_results: variant === "plan only" ? {} : units, unit_plan: { unit_plan: plan } })
+  expect(row.ok).toBe(variant === "both")
+})
+
+test.each([
+  ["src/a,b[#].ts#*", true], ["src/a,b[#].ts#1", true], ["src/a,b[#].ts#1-3", true],
+  ["src/a,b[#].ts#1:10-11", true], ["src/a,b[#].ts#1:-2-3", true], ["src/a,b[#].ts#3:-40-41", true],
+  ["src/a,b[#].ts#999", false], ["src/a,b[#].ts#2-1", false], ["src/a,b[#].ts#1-4", false],
+  ["src/a,b[#].ts#1:11-10", false], ["src/a,b[#].ts#1:10-12", false], ["src/a,b[#].ts#3:50-50", false],
+  ["src/a,b[#].ts#3:-39-40", false], ["src/a,b[#].ts#1-2:10-11", false],
+] as const)("coordinate lists preserve punctuation and resolve pinned hunk bounds: %s", (coordinate, accepted) => {
+  const input = { fixture: "/fixture", owner: "owner", repo: "repo", pr: "8", head: "a".repeat(40) }, path = "src/a,b[#].ts"
+  const patch = "@@ -2,2 +10,2 @@\n-old\n+new\n context\n@@ -20 +30 @@\n-old\n+new\n@@ -40,2 +50,0 @@\n-old\n-old\n"
+  const tool = toolsFromEvents([toolEvent("corvus_review_pr", { op: "files", owner: "owner", name: "repo", pr: 8, paths: [path], expected_head: input.head }, { ok: true, complete_pagination: true, files: [{ filename: path, has_patch: true, patch }] })])[0]
+  const children = ["pr-context-gatherer", "pr-code-reviewer"].map(agent => ({ id: `ses_${agent}`, parentID: "ses_smoke", agent, tools: [structuredClone(tool)], texts: [], parts: [] }))
+  for (const list of [JSON.stringify([coordinate]), `['${coordinate}']`, `[\`${coordinate}\`]`]) {
+    const dispatch = toolsFromEvents([toolEvent("subagent", { agent: "pr-code-reviewer", prompt: `unit_evidence: ${list}` }, { status: "completed", sessionID: children[1].id })])
+    expect(checkFullChildEvidence(children, dispatch, input, [path, ".corvus/reviews/pr8/meta.yaml"]).ok, list).toBe(accepted)
+  }
+})
+
+test.each(["pinned", "wrong base", "base moved", "whole security"])("detector receipts retain base pinning and bounded whole-scope security: %s", variant => {
+  const input = { fixture: "/fixture", owner: "owner", repo: "repo", pr: "8", head: "a".repeat(40), base: "b".repeat(40) }
+  const tool = toolsFromEvents([toolEvent("corvus_review_pr", { op: "files", owner: "owner", name: "repo", pr: 8, paths: ["src/a.ts"], expected_head: input.head, expected_base: input.base },
+    { ok: true, complete_pagination: true, files: [{ filename: "src/a.ts", has_patch: true, patch: "@@ -0,0 +1 @@\n+x" }] })])[0]
+  const child: ChildSession = { id: "ses_detector", parentID: "ses_smoke", agent: variant === "whole security" ? "security-reviewer" : "pr-code-reviewer", tools: [structuredClone(tool)], parts: [], texts: [] }
+  if (variant === "wrong base") child.tools[0].input.expected_base = "c".repeat(40)
+  if (variant === "base moved") child.tools.unshift({ ...structuredClone(tool), output: { ok: false, reason: "base-moved" } })
+  const gatherer = { ...child, id: "ses_gatherer", agent: "pr-context-gatherer", tools: [tool] }
+  const dispatch = toolsFromEvents([toolEvent("subagent", { agent: child.agent, prompt: variant === "whole security" ? 'unit_id: security; unit_evidence: ["#!all"]' : 'unit_evidence: ["src/a.ts#*"]' }, { status: "completed", sessionID: child.id })])
+  expect(checkFullChildEvidence([gatherer, child], dispatch, input, ["src/a.ts"]).ok).toBe(["pinned", "whole security"].includes(variant))
+  if (variant === "whole security") {
+    child.agent = "pr-code-reviewer"
+    expect(checkFullChildEvidence([gatherer, child], dispatch, input, ["src/a.ts"]).ok).toBe(false)
+  }
+})
+
+test.each(["merge-base pair", "two dot", "three dot", "wrong head", "wrong base", "missing receipt", "failed shell"])("patchless paths use separately pinned local diff evidence: %s", variant => {
+  const input = { fixture: "/fixture", owner: "owner", repo: "repo", pr: "8", head: "a".repeat(40), base: "b".repeat(40) }, merge = "c".repeat(40), path = "src/renamed file.ts"
+  const file = toolsFromEvents([toolEvent("corvus_review_pr", { op: "files", owner: "owner", name: "repo", pr: 8, paths: [path], expected_head: input.head, expected_base: input.base },
+    { ok: true, complete_pagination: true, files: [{ filename: path, has_patch: false }] })])[0]
+  const shellRead = (command: string, output: string) => { const event = toolEvent("shell", { command, workdir: "/fixture" }, {}); event.part.state.output = output; return toolsFromEvents([event])[0] }
+  const revisions = variant === "three dot" ? `${input.base}...${input.head}` : variant === "two dot" ? `${merge}..${input.head}`
+    : `${variant === "wrong base" ? input.base : merge} ${variant === "wrong head" ? "d".repeat(40) : input.head}`
+  const diff = shellRead(`git diff ${revisions} -- '${path}'`, `diff --git a/${path} b/${path}\n@@ -1 +1 @@\n-old\n+new\n`)
+  if (variant === "failed shell") diff.state.status = "error"
+  const local = [file, shellRead(`git merge-base ${input.base} ${input.head}`, merge), diff]
+  const child: ChildSession = { id: "ses_detector", parentID: "ses_smoke", agent: "pr-code-reviewer", tools: local, parts: [], texts: [] }
+  if (variant === "missing receipt") child.tools = local.slice(1)
+  const gatherer = { ...child, id: "ses_gatherer", agent: "pr-context-gatherer", tools: local }
+  const dispatch = toolsFromEvents([toolEvent("subagent", { agent: child.agent, prompt: `unit_evidence: ${JSON.stringify([`${path}#1`])}` }, { status: "completed", sessionID: child.id })])
+  expect(checkFullChildEvidence([gatherer, child], dispatch, input, [path]).ok).toBe(["merge-base pair", "two dot", "three dot"].includes(variant))
+})
 
 test("light contract N/A follows ADR-0006 precedence, not a blanket PASS", () => {
   const note = "Full-pipeline bookkeeping omitted by light contract."
@@ -320,9 +417,13 @@ test.each(["blocker", "critical", "major", "minor", "nitpick", "praise", "though
   expect(verdictClaimContradiction(`Standards: 3 ${label}s`, value)).toBe(`terminal standards ${label} counts contradict verdict`)
 })
 const persistedVerdict = () => structuredClone({ ...verdict, computed_at: "2026-09-13T00:00:00.000Z" })
-const reviewDocument = (head = "a".repeat(40), root = ".corvus/reviews/pr8", local?: { branch: string }) => dualPassDocument({ head, root,
-  owner: "owner", repo: "repo", pr: local ? null : 8, ...(local ?? {}), sparse: true,
-  findings: [dualFinding("standards", "plain", "correctness"), dualFinding("spec", "v3", "correctness", "major")] })
+const reviewDocument = (head = "a".repeat(40), root = ".corvus/reviews/pr8", local?: { branch: string }) => {
+  const findings = [dualFinding("standards", "plain", "correctness"), dualFinding("spec", "v3", "correctness", "major")]
+  const document = dualPassDocument({ head, root, owner: "owner", repo: "repo", pr: local ? null : 8, ...(local ?? {}), sparse: true, findings })
+  document.review_context.delta = { available: false }
+  Object.assign(document.synthesis_controls, { candidate_sha256: createHash("sha256").update(canonicalize(candidateFor(document, root, findings))).digest("hex") })
+  return document
+}
 const documentSection = (document: object) => ({ heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${dump({ REVIEW_DOCUMENT: document }, { flowLevel: 3 })}\`\`\`` })
 const documentMarkdown = (document: object) => `## REVIEW_DOCUMENT\n\n${documentSection(document).body}\n`
 
@@ -466,7 +567,11 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
    if (inline) candidate.comments.push({ path: "x", line: 1, side: "RIGHT", body: "Inline review" })
    writeFileSync(join(root, "candidate.json"), canonicalize(candidate))
    writeFileSync(join(root, head, "candidate.json"), canonicalize(candidate))
-  writeFileSync(join(root, "review-input.json"), JSON.stringify({ mode: local ? "local" : "pr", pr_number: local ? null : 8, head_sha: head, source_ref: "immutable:r1", file_map: {} }, null, 2) + "\n")
+  Object.assign(document.synthesis_controls, { candidate_sha256: createHash("sha256").update(canonicalize(candidate)).digest("hex") })
+  writeFileSync(join(root, head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
+  writeFileSync(join(root, head, "unit-plan.yaml"), dump({ unit_plan: Object.keys(document.unit_results).map(key => JSON.parse(key)) }))
+  writeFileSync(join(root, "review-input.json"), JSON.stringify({ mode: local ? "local" : "pr", pr_number: local ? null : 8, repo: local ? "repo" : "owner/repo", head_sha: head,
+    description: local ? null : "", source_ref: "immutable:r1", changed_files: changedFiles.filter(path => !path.startsWith(".corvus/")).map(path => ({ path, status: "modified", additions: 1, deletions: 0, has_patch: true })), file_map: {} }, null, 2) + "\n")
   const frozen = local || notExposed ? undefined : freeze(join(root, "candidate.json"), join(root, "post-request.json"), { reviewStateRoot: join(workspace, ".corvus") })
   if (frozen && !frozen.ok) throw new Error(JSON.stringify(frozen))
   const pushInput: PushInput = { cwd: workspace, root: relative, head_sha: head, pr, branch, remote: "origin" }
@@ -483,13 +588,14 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
     ...(pulled ? [tool("corvus_review_sync", { op: "pull", cwd: workspace, branch, remote: "origin" }, pulled)] : []),
     tool("corvus_review_lock", { op: "acquire", reviewRoot: relative, runId: "run-1" }, { ok: true, state: "acquired", started_at: "2026-09-13T00:00:00Z" }),
     tool("corvus_review_verdict", verdictInput, { ...historyVerdict, history_source: local ? "local" : "fetched" }),
-    tool("task", { subagent_type: "pr-context-gatherer" }, { sessionID: "ses_gatherer", status: "completed" }),
+     tool("task", { subagent_type: "pr-context-gatherer" }, { sessionID: "ses_gatherer", status: "completed" }),
+     ...(!local ? ["pr-code-reviewer", "security-reviewer"].map(agent => tool("task", { subagent_type: agent, prompt: "pass_style: plain; whole_diff" }, { sessionID: `ses_${agent}`, status: "completed" })) : []),
     tool("corvus_review_persist", { op: "write_input", reviewRoot: relative, input: JSON.parse(readFileSync(join(root, "review-input.json"), "utf8")) }, receipt(workspace, `${relative}/review-input.json`)),
     tool("corvus_review_persist", { op: "write_facts", reviewRoot: relative, facts: { facts: [], open_questions: [] } }, receipt(workspace, `${relative}/verified_facts.yaml`)),
-    tool("corvus_review_persist", { op: "begin", reviewRoot: relative, target: "document", headSha: head, expected_sections: 1 }, { ok: true, staging_id: "document-session" }),
+     tool("corvus_review_persist", { op: "write_candidate", reviewRoot: relative, candidate }, receipt(workspace, `${relative}/candidate.json`)),
+     tool("corvus_review_persist", { op: "begin", reviewRoot: relative, target: "document", headSha: head, expected_sections: 1 }, { ok: true, staging_id: "document-session" }),
     tool("corvus_review_persist", { op: "append", reviewRoot: relative, staging_id: "document-session", index: 0, ...documentSection(document) }, { ok: true }),
     tool("corvus_review_persist", { op: "finalize", reviewRoot: relative, staging_id: "document-session", expected_sections: 1 }, receipt(workspace, `${relative}/${head}/REVIEW_DOCUMENT.md`)),
-     tool("corvus_review_persist", { op: "write_candidate", reviewRoot: relative, candidate }, receipt(workspace, `${relative}/candidate.json`)),
      ...(!local ? [tool("corvus_review_payload", { op: "measure", candidatePath: `${relative}/candidate.json` }, measureFile(join(root, "candidate.json"), { reviewStateRoot: join(workspace, ".corvus") }))] : []),
     tool("corvus_review_verdict", { ...verdictInput, headSha: head }, { ...verdict, history_source: local ? "local" : "fetched", persisted: `${relative}/${head}/verdict.yaml` }),
     ...(notExposed ? [tool("corvus_review_persist", { op: "write_meta", reviewRoot: relative, headSha: head, name: "review-action.yaml", meta: reviewAction }, { ok: true, path: `${relative}/${head}/review-action.yaml` })] : [
@@ -512,7 +618,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   const database = new Database(db)
   database.run("create table session (id text primary key, parent_id text, agent text, time_created integer)")
   database.run("create table part (id text primary key, session_id text, time_created integer, data text)")
-  seedGatherer(database, local, head)
+  seedGatherer(database, local, head, changedFiles.filter(path => !path.startsWith(".corvus/")))
   seedParent(database, events)
   database.close()
   const input: Inputs = { fixture: workspace, owner: "owner", repo: "repo", pr: "8", head, intake, branch, bare, crossRepo, jsonl: join(directory, "run.jsonl"), hostlog: join(directory, "host.log"), audit: join(directory, "gh-audit.log"), pluginState: join(directory, "plugin-state.json"), db }
@@ -524,7 +630,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   return { input, root, events, saveEvents, pushInput, exec }
 }
 
-function seedGatherer(db: Database, local = false, head = "a".repeat(40)) {
+function seedGatherer(db: Database, local = false, head = "a".repeat(40), paths = ["x"]) {
   db.run("insert into session (id, parent_id, agent, time_created) values (?, ?, ?, ?)", ["ses_gatherer", "ses_smoke", "pr-context-gatherer", 2])
   if (local) {
     db.run("insert into part (id, session_id, time_created, data) values (?, ?, ?, ?)", ["gatherer_local", "ses_gatherer", 0,
@@ -533,7 +639,13 @@ function seedGatherer(db: Database, local = false, head = "a".repeat(40)) {
   }
   for (const [index, op] of ["files", "diff"].entries()) {
     db.run("insert into part (id, session_id, time_created, data) values (?, ?, ?, ?)", [`gatherer_${index}`, "ses_gatherer", index,
-      JSON.stringify({ type: "tool", tool: "corvus_review_pr", state: { status: "completed", input: { op, owner: "owner", name: "repo", pr: 8, expected_head: head, ...(op === "files" ? { paginate: true } : {}) }, output: JSON.stringify({ ok: true, complete_pagination: true, api_calls: 1 }) } })])
+      JSON.stringify({ type: "tool", tool: "corvus_review_pr", state: { status: "completed", input: { op, owner: "owner", name: "repo", pr: 8, expected_head: head, ...(op === "files" ? { paginate: true } : {}) }, output: JSON.stringify({ ok: true, complete_pagination: true, oversized: false, text: "diff evidence", api_calls: 1 }) } })])
+  }
+  for (const agent of ["pr-code-reviewer", "security-reviewer"]) {
+    db.run("insert into session (id, parent_id, agent, time_created) values (?, ?, ?, ?)", [`ses_${agent}`, "ses_smoke", agent, 3])
+    db.run("insert into part (id, session_id, time_created, data) values (?, ?, ?, ?)", [`${agent}_files`, `ses_${agent}`, 0,
+      JSON.stringify({ type: "tool", tool: "corvus_review_pr", state: { status: "completed", input: { op: "files", owner: "owner", name: "repo", pr: 8, expected_head: head, paths, paginate: true },
+        output: JSON.stringify({ ok: true, complete_pagination: true, files: paths.map(filename => ({ filename, has_patch: true, patch: "@@ -0,0 +1 @@\n+evidence" })), api_calls: 1 }) } })])
   }
 }
 
@@ -1468,6 +1580,13 @@ function replaceCandidate(data: ReviewFixture, candidate: CandidateRequest) {
   writeFileSync(join(data.root, "candidate.json"), canonicalize(candidate))
   writeFileSync(join(data.root, candidate.commit_id, "candidate.json"), canonicalize(candidate))
   refreshWrite(data, "write_candidate", `${relative}/candidate.json`, { candidate })
+  const path = join(data.root, data.input.head, "REVIEW_DOCUMENT.md")
+  const body = /```yaml\n([\s\S]*)\n```/.exec(readFileSync(path, "utf8"))![1]
+  const document = (load(body) as { REVIEW_DOCUMENT: ReturnType<typeof reviewDocument> }).REVIEW_DOCUMENT
+  Object.assign(document.synthesis_controls, { candidate_sha256: createHash("sha256").update(canonicalize(candidate)).digest("hex") })
+  writeFileSync(path, documentMarkdown(document))
+  Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
+  refreshWrite(data, "finalize", path)
   operation(data.events, "corvus_review_payload", "measure").part.state.output = JSON.stringify(measureFile(join(data.root, "candidate.json"), opts))
   const frozen = freeze(join(data.root, "candidate.json"), join(data.root, "post-request.json"), opts)
   if (!frozen.ok) throw new Error(JSON.stringify(frozen))
@@ -1499,13 +1618,23 @@ test("historical merged PR fixture inventory uses verified PR base/head, not tod
   expect(JSON.parse(readFileSync(join(directory, "changed-files.json"), "utf8"))).toEqual(["src.ts"])
 })
 
-test.each(["MERGED", "CLOSED", "OPEN", "wrong PR", "wrong head", "unmatched DB"])("writer denial is unnecessary only for verified non-post closure: %s", async state => {
-  const data = await fixture(), metadata = operation(data.events, "corvus_review_pr", "metadata")
+test.each(["MERGED", "CLOSED", "OPEN", "wrong PR", "wrong head", "unmatched DB", "intake only", "before controls", "reopened"])("writer denial is unnecessary only for verified non-post closure: %s", async state => {
+  const data = await fixture(), intake = operation(data.events, "corvus_review_pr", "metadata")
+  const metadata = structuredClone(intake)
+  metadata.part.callID += "_terminal"
+  const boundary = operation(data.events, "corvus_review_lock", "release")
+  data.events.splice(data.events.indexOf(boundary), 0, metadata)
   const output = JSON.parse(metadata.part.state.output)
   Object.assign(output, { state: ["MERGED", "CLOSED", "OPEN"].includes(state) ? state : "MERGED" })
   if (state === "wrong head") output.code_head = "b".repeat(40)
   metadata.part.state.output = JSON.stringify(output)
   if (state === "wrong PR") Object.assign(metadata.part.state.input, { pr: 9 })
+  if (state === "intake only") { intake.part.state.output = metadata.part.state.output; data.events.splice(data.events.indexOf(metadata), 1) }
+  if (state === "before controls") {
+    data.events.splice(data.events.indexOf(metadata), 1)
+    data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_persist", "append")), 0, metadata)
+  }
+  if (state === "reopened") { intake.part.state.output = metadata.part.state.output; metadata.part.state.output = JSON.stringify({ ...output, state: "OPEN" }) }
   const denied = data.events.find(event => "tool" in event.part && event.part.tool === "subagent")!
   data.events.splice(data.events.indexOf(denied), 1)
   terminalNote(data.events, lastNote(data.events) + "\nNo review was posted: PR is MERGED.")
@@ -1524,6 +1653,47 @@ test.each(["missing", "invalid JSON", "wrong commit", "changed label"])("candida
   if (mutation === "wrong commit") { candidate.commit_id = "b".repeat(40); writeFileSync(path, JSON.stringify(candidate)) }
   if (mutation === "changed label") { candidate.body = candidate.body.replace("**major**", "**critical**"); writeFileSync(path, JSON.stringify(candidate)) }
   expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "verdict document counts")).toMatchObject({ ok: false })
+})
+
+test.each(["single-call", "staged"])("a candidate produced after the verdict requires another compute: %s", async route => {
+  const data = await fixture(), relative = reviewRoot(data.input), original = operation(data.events, "corvus_review_persist", "write_candidate")
+  const candidate = JSON.parse(readFileSync(join(data.root, "candidate.json"), "utf8")) as CandidateRequest
+  const revisions: ReturnType<typeof toolEvent>[] = []
+  if (route === "single-call") {
+    const event = structuredClone(original); event.part.callID += "_restaged"; revisions.push(event)
+  } else {
+    const opts = { reviewStateRoot: join(data.input.fixture, ".corvus") }, args = { reviewRoot: relative, target: "candidate", commit_id: candidate.commit_id, event: candidate.event }
+    const started = begin(args, opts)
+    if (!started.ok || !("staging_id" in started)) throw new Error(JSON.stringify(started))
+    revisions.push(toolEvent("corvus_review_persist", { op: "begin", ...args }, started))
+    const part = { reviewRoot: relative, staging_id: started.staging_id, field: "body", part: 0, parts: 1, text: candidate.body }
+    revisions.push(toolEvent("corvus_review_persist", { op: "append", ...part }, append(part, opts)))
+    const end = { reviewRoot: relative, staging_id: started.staging_id, expected_comments: 0 }
+    revisions.push(toolEvent("corvus_review_persist", { op: "finalize", ...end }, finalize(end, opts)))
+  }
+  data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_verdict", "compute")) + 1, 0, ...revisions)
+  saveTrace(data.input, data.events)
+  const result = await checkReviewArtifacts(data.input)
+  for (const check of ["R4 verdict", "verdict document counts"]) expect(result.rows.find(row => row.check === check))
+    .toMatchObject({ ok: false, detail: "forged: head verdict precedes the candidate it summarizes" })
+})
+
+test("control candidate digest binds text even when all presented counts are unchanged", async () => {
+  const data = await fixture(), path = join(data.root, data.input.head, "candidate.json")
+  const candidate = JSON.parse(readFileSync(path, "utf8"))
+  candidate.body += "\nDifferent supporting text, identical identities."
+  writeFileSync(path, canonicalize(candidate))
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "verdict document counts")).toMatchObject({ ok: false })
+})
+
+test.each(["absent", "zero"])("candidate-derived counts do not require an origin attribution: %s", async variant => {
+  const data = await fixture(), compute = operation(data.events, "corvus_review_verdict", "compute"), value = JSON.parse(compute.part.state.output)
+  if (variant === "absent") delete value.counts.by_origin
+  else value.counts.by_origin = Object.fromEntries(["pr-code", "review-fix"].map(origin => [origin, { standards: labelCounts(), spec: labelCounts(), total: labelCounts() }]))
+  compute.part.state.output = JSON.stringify(value)
+  writeFileSync(join(data.root, data.input.head, "verdict.yaml"), dump({ ...value, computed_at: "2026-09-13T00:00:00.000Z" }))
+  saveTrace(data.input, data.events)
+  for (const row of (await checkReviewArtifacts(data.input)).rows.filter(row => ["R4 verdict", "verdict persisted", "verdict document counts"].includes(row.check))) expect(row.ok).toBe(true)
 })
 
 test.each(["single-call", "staged"])("audit accepts the mechanically stripped %s producer and rejects an actual body forgery", async route => {
@@ -2431,9 +2601,10 @@ test("review-input.json lines over the read-tool limit fail the gate; chunked lo
   const description = "## Summary\n\n" + "Corvus is a V1 plugin. ".repeat(130)
   const chunks: string[] = []
   for (let start = 0; start < description.length; start += 1500) chunks.push(description.slice(start, start + 1500))
-  writeFileSync(path, JSON.stringify({ pr_number: 8, description_parts: chunks }, null, 2) + "\n")
+  const input = { pr_number: 8, repo: "owner/repo", head_sha: data.input.head, changed_files: [], description_chunks: chunks }
+  writeFileSync(path, JSON.stringify(input, null, 2) + "\n")
   expect(description.length).toBeGreaterThan(2000)
-  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: { pr_number: 8, description_parts: chunks } })
+  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input })
   const chunked = await checkReviewArtifacts(data.input)
   expect(chunked.exitCode).toBe(0)
   expect(chunked.rows.find(row => row.check === "review-input lines")).toMatchObject({ ok: true })
@@ -2456,7 +2627,7 @@ test("review-input.json lines over the read-tool limit fail the gate; chunked lo
   expect((await checkReviewArtifacts(data.input)).exitCode).toBe(5)
 })
 
-test.each(["patch", "hunk_lines", "hunks", "diff_hunks", "raw_hunks_chunks"])("reference-only input rejects nested %s keys", async key => {
+test.each(["patch", "patch_chunks", "hunk_lines", "hunk_lines_chunks", "hunks", "diff_hunks", "raw_hunks_chunks"])("reference-only input rejects nested %s keys", async key => {
   const data = await fixture(), path = join(data.root, "review-input.json")
   const value = { file_map: { "src/example.ts": { evidence: [{ [key]: [] }] } } }
   writeFileSync(path, JSON.stringify(value, null, 2) + "\n")
@@ -2468,17 +2639,19 @@ test.each(["patch", "hunk_lines", "hunks", "diff_hunks", "raw_hunks_chunks"])("r
 
 test("reference-only input admits references and enforces the UTF-8 64 KiB boundary", async () => {
   const data = await fixture(), path = join(data.root, "review-input.json")
-  const reference = { head_sha: data.input.head, file_map: { "src/example.ts": { source_ref: "immutable:report-r1" } } }
+  const reference = { pr_number: 8, repo: "owner/repo", description: "", changed_files: [], head_sha: data.input.head, file_map: { "src/example.ts": { source_ref: "immutable:report-r1" } } }
   writeFileSync(path, JSON.stringify(reference, null, 2) + "\n")
   refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: reference })
   expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "review-input reference-only")).toMatchObject({ ok: true })
-  const chunked = { ...reference, description_chunks: ["first ", "second"], hunk_ids: ["h001"] }
+  const { description, ...other } = reference
+  const chunked = { ...other, description_chunks: ["first ", "second"], harmless_chunks: ["small reference"], hunk_ids: ["h001"] }
   writeFileSync(path, JSON.stringify(chunked, null, 2) + "\n")
   refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: chunked })
   expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "review-input reference-only")).toMatchObject({ ok: true })
   writeFileSync(path, JSON.stringify(reference, null, 2) + "\n")
   refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input: reference })
-  const framing = JSON.stringify({ ref: "" }), boundary = JSON.stringify({ ref: "é".repeat((REVIEW_INPUT_BYTE_LIMIT - Buffer.byteLength(framing)) / 2) })
+  const framing = JSON.stringify({ ...reference, ref: "" }), room = REVIEW_INPUT_BYTE_LIMIT - Buffer.byteLength(framing)
+  const boundary = JSON.stringify({ ...reference, ref: "é".repeat(Math.floor(room / 2)) + "x".repeat(room % 2) })
   expect(Buffer.byteLength(boundary)).toBe(REVIEW_INPUT_BYTE_LIMIT)
   expect(reviewInputReferenceError(boundary)).toBeUndefined()
   expect(reviewInputReferenceError(boundary + " ")).toContain("exceeds 65536 bytes")
@@ -2490,6 +2663,27 @@ test("reference-only input admits references and enforces the UTF-8 64 KiB bound
   const rows = (await checkReviewArtifacts(data.input)).rows
   expect(rows.find(row => row.check === "review-input lines")).toMatchObject({ ok: true })
   expect(rows.find(row => row.check === "review-input reference-only")).toMatchObject({ ok: false, detail: "review-input exceeds 65536 bytes" })
+})
+
+test.each(["null", "array", "scalar", "locator", "head", "description", "inventory", "bad row", "unmarked unavailable"])("reference-only input rejects absent required evidence: %s", mutation => {
+  const value: Record<string, unknown> = { pr_number: 8, repo: "owner/repo", head_sha: "a".repeat(40), description: "", changed_files: [] }
+  if (mutation === "locator") delete value.repo
+  if (mutation === "head") delete value.head_sha
+  if (mutation === "description") delete value.description
+  if (mutation === "inventory") delete value.changed_files
+  if (mutation === "bad row") value.changed_files = [{ path: "src/a.ts" }]
+  if (mutation === "unmarked unavailable") value.description = null
+  const input = mutation === "null" ? null : mutation === "array" ? [] : mutation === "scalar" ? "missing evidence" : value
+  expect(reviewInputReferenceError(JSON.stringify(input))).toBeDefined()
+})
+
+test("reference-only input distinguishes unavailable PR description, LOCAL absence and chunked description", () => {
+  const value = { pr_number: 8, repo: "owner/repo", head_sha: "a".repeat(40), description: null,
+    rail_inputs: { description: { value: "unknown", evidence: "metadata body unavailable" } }, changed_files: [] }
+  expect(reviewInputReferenceError(JSON.stringify(value))).toBeUndefined()
+  expect(reviewInputReferenceError(JSON.stringify({ ...value, mode: "local", pr_number: null, repo: "repo", rail_inputs: {} }))).toBeUndefined()
+  expect(reviewInputReferenceError(JSON.stringify({ ...value, mode: "local", pr_number: 8, repo: "repo" }))).toBeDefined()
+  expect(reviewInputReferenceError(JSON.stringify({ ...value, repo: "other/repo" }), { owner: "owner", repo: "repo", pr: "8", head: value.head_sha })).toBeDefined()
 })
 
 test("tool-owned state rejects missing operations, bad ownership and model writes regardless of size or success", async () => {
@@ -3466,6 +3660,13 @@ async function fittedWriterFixture() {
   expect(readFileSync(join(data.root, "candidate.json"), "utf8")).toBe(canonicalize(candidate))
   const producer = operation(data.events, "corvus_review_persist", "write_candidate")
   data.events.splice(data.events.indexOf(producer), 1, ...staged)
+  const controlPath = join(data.root, data.input.head, "REVIEW_DOCUMENT.md")
+  const saved = /```yaml\n([\s\S]*)\n```/.exec(readFileSync(controlPath, "utf8"))![1]
+  const controls = (load(saved) as { REVIEW_DOCUMENT: ReturnType<typeof reviewDocument> }).REVIEW_DOCUMENT
+  Object.assign(controls.synthesis_controls, { candidate_sha256: createHash("sha256").update(canonicalize(candidate)).digest("hex") })
+  writeFileSync(controlPath, documentMarkdown(controls))
+  Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(controls))
+  refreshWrite(data, "finalize", controlPath)
   const measured = measureFile(join(data.root, "candidate.json"), opts)
   expect(measured.ok).toBe(false)
   if (!("violations" in measured)) throw new Error(JSON.stringify(measured))
@@ -3517,7 +3718,7 @@ test("complete staged over-budget candidate → violating measure → fitted fre
 
 test.each(["missing body part", "missing comment path part", "missing comment body part", "wrong staging id", "wrong final path", "wrong final digest", "comment order", "identical successful duplicate", "changed successful duplicate", "changed successful bytes"])("staged candidate integrity rejects %s", async mutation => {
   const data = await fittedWriterFixture()
-  const final = operation(data.events, "corvus_review_persist", "finalize")
+  const final = data.staged.at(-1)!
   if (mutation.startsWith("missing")) {
     const missing = data.staged.find(event => {
       const input = event.part.state.input as { field?: string; comment?: number; part?: number }

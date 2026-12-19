@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import yaml from "js-yaml"
 import { candidateFindingCounts, isUnitPlan, parseReviewCheckpoint, reviewDocumentError, reviewDocumentEvidence, type UnitTuple } from "../review-document-shape"
-import { dualFinding, dualPassRound, tupleKey } from "./fixtures/review-dual-pass"
+import { bindCandidate, candidateFor, dualFinding, dualPassRound, tupleKey } from "./fixtures/review-dual-pass"
 
 const head = "a".repeat(40), root = ".corvus/reviews/pr42"
 const input = { reviewRoot: root, code_head: head, owner: "example", name: "project", pr: 42 }
 const identity = { mode: "pr" as const, owner: "example", repo: "project", pr_number: 42, path: root }
 const fixture = () => dualPassRound({ head, root, findings: [dualFinding("standards", "plain", "correctness")] })
-const evidence = (round: ReturnType<typeof fixture>, plan?: UnitTuple[]) => reviewDocumentEvidence(round.document, head, identity, round.candidate, plan)
+const evidence = (round: ReturnType<typeof fixture>, plan: UnitTuple[] = Object.keys(round.document.unit_results).map(key => JSON.parse(key))) => reviewDocumentEvidence(round.document, head, identity, round.candidate, plan)
 
 describe("control checkpoint and candidate evidence", () => {
   test("only controls and status rows are required; former presentation fields are ignored", () => {
@@ -18,7 +18,7 @@ describe("control checkpoint and candidate evidence", () => {
     expect(evidence(round)).toMatchObject({ full: true, reviewability: "complete", counts: { standards: { minor: 1 }, total: { minor: 1 } } })
     expect(parseReviewCheckpoint({ sections: [], frontmatterYaml: yaml.dump(round.document) })).toEqual(round.document)
   })
-  test.each(["identity", "head", "base_sha", "series_round", "coverage_complete"])("missing required %s is a document fault before candidate comparison", field => {
+  test.each(["identity", "head", "base_sha", "series_round", "coverage_complete", "candidate_sha256"])("missing required %s is a document fault before candidate comparison", field => {
     const round = fixture(), controls = round.document.synthesis_controls
     if (field === "identity") Reflect.deleteProperty(controls, "pr_number")
     else if (field === "head") { Reflect.deleteProperty(controls, "code_head"); Reflect.deleteProperty(controls, "head_sha") }
@@ -85,6 +85,7 @@ describe("control checkpoint and candidate evidence", () => {
     if (variant === "error row" || variant === "skipped row") round.document.unit_results[tupleKey("plain", "std", "standards", "correctness")].status = variant === "error row" ? "error" : "skipped"
     if (variant === "wrong axis") round.candidate.body = round.candidate.body.replace("standards/correctness", "spec/correctness")
     if (variant === "wrong dimension") round.candidate.body = round.candidate.body.replace("standards/correctness", "standards/security")
+    bindCandidate(round.document, round.candidate)
     expect(() => evidence(round)).toThrow("invalid-finding-provenance")
   })
   test("inline indexes are not identities; body and inline details count once each", () => {
@@ -92,14 +93,17 @@ describe("control checkpoint and candidate evidence", () => {
     round.document.unit_results[tupleKey("v3", "security", "spec", "security")] = { status: "completed", reason: "reviewed" }
     round.candidate.body += `\n- \`src/example.ts:1\`: major, title (${inline.id})\n> **major** (spec/security, ${inline.id}): quoted\n  **major** (spec/security, ${inline.id}): indented`
     round.candidate.comments.push({ path: inline.file, line: 1, side: "RIGHT", body: `**major** (spec/security, ${inline.id}): Title\nEvidence.` })
+    bindCandidate(round.document, round.candidate)
     expect(evidence(round).counts).toMatchObject({ standards: { minor: 1 }, spec: { major: 1 }, actionable_total: 2 })
     round.candidate.body += `\n**major** (spec/security, ${inline.id}): repeated`
+    bindCandidate(round.document, round.candidate)
     expect(() => evidence(round)).toThrow("duplicate-finding")
   })
   test.each(["body", "comments"])("duplicate IDs within %s reject", where => {
     const round = fixture(), line = round.candidate.body.split("\n").find(line => line.startsWith("**"))!
     if (where === "body") round.candidate.body += `\n${line}`
     else round.candidate.comments = [0, 1].map(() => ({ path: "x", line: 1, side: "RIGHT", body: line }))
+    bindCandidate(round.document, round.candidate)
     expect(() => evidence(round)).toThrow("duplicate-finding")
   })
   test.each(["error", "skipped", "gap", "warning", "incomplete control"])("full coverage closes for %s", variant => {
@@ -114,8 +118,58 @@ describe("control checkpoint and candidate evidence", () => {
     const round = fixture(), id = `logic-standards-v3-${prefix}1000-001`, tuple: UnitTuple = ["v3", `${prefix}1000`, "standards", "correctness"]
     round.document.unit_results[JSON.stringify(tuple)] = { status: "completed", reason: "reviewed" }
     round.candidate.body += `\n**note** (standards/correctness, ${id}): Valid numbered unit`
+    bindCandidate(round.document, round.candidate)
     expect(isUnitPlan([tuple])).toBe(true)
     expect(candidateFindingCounts(round.candidate).total.note).toBe(1)
     expect(evidence(round).counts.total.note).toBe(1)
+  })
+
+  test.each(["empty", "partial"])("completed %s plans cannot claim full coverage", variant => {
+    const round = fixture()
+    round.document.unit_results = variant === "empty" ? {} : Object.fromEntries(Object.entries(round.document.unit_results).filter(([key]) => JSON.parse(key)[3] === "correctness"))
+    round.candidate = candidateFor(round.document, root)
+    bindCandidate(round.document, round.candidate)
+    expect(evidence(round)).toMatchObject({ full: false, reviewability: variant === "empty" ? "skipped" : "partial" })
+  })
+  test("missing plan still counts findings but cannot establish full coverage", () => {
+    const round = fixture()
+    expect(reviewDocumentEvidence(round.document, head, identity, round.candidate)).toMatchObject({ full: false, counts: { total: { minor: 1 } } })
+    expect(evidence(round).full).toBe(true)
+  })
+  test.each([undefined, null, [], {}, { available: "true" }, { available: 1 }].map(delta => [delta]))("malformed delta %j is a document error", delta => {
+    const round = fixture()
+    if (delta === undefined) Reflect.deleteProperty(round.document.review_context, "delta")
+    else Object.assign(round.document.review_context, { delta })
+    expect(reviewDocumentError(round.document, input)).toBe("invalid-document")
+    expect(() => evidence(round)).toThrow("invalid-document")
+  })
+  test.each(["", "A".repeat(64), "a".repeat(63), "a".repeat(64) + "\n"])("malformed candidate digest rejects %j", candidate_sha256 => {
+    const round = fixture()
+    round.document.synthesis_controls.candidate_sha256 = candidate_sha256
+    expect(reviewDocumentError(round.document, input)).toBe("invalid-document")
+  })
+  test("candidate bytes must remain bound even when labels and units do not change", () => {
+    const round = fixture()
+    round.candidate.body += "\nChanged explanation, unchanged identities."
+    expect(() => evidence(round)).toThrow("invalid-candidate")
+    bindCandidate(round.document, round.candidate)
+    expect(evidence(round).counts.total.minor).toBe(1)
+  })
+  test("candidate origin accounting is explicitly unavailable", () => {
+    const round = fixture()
+    round.candidate.body += "\norigin: review-fix"
+    const counts = candidateFindingCounts(round.candidate)
+    expect(counts).toMatchObject({ origin_available: false, total: { minor: 1 }, actionable_total: 1 })
+    expect(Object.values(counts.by_origin).flatMap(group => Object.values(group).flatMap(labels => Object.values(labels))).every(value => value === 0)).toBe(true)
+  })
+  test.each([
+    ["```text", "```", true], ["~~~text", "~~~", true], ["````text", "````", true],
+    ["   ~~~text", "   ~~~~", true], ["````text", "```", false], ["~~~text", "```", false], ["```text", "", false],
+  ] as const)("fenced candidate examples use %s / %s boundaries", (open, close, closes) => {
+    const round = fixture(), duplicate = round.candidate.body.split("\n").find(line => line.startsWith("**"))!
+    round.candidate.body += `\n${open}\n${duplicate}\n**major** (spec/security, not-a-unit-id): quoted example\n${close}\n**note** (standards/correctness, logic-standards-plain-std-900): actual note`
+    round.candidate.comments.push({ path: "src/example.ts", line: 1, side: "RIGHT", body: "~~~example\n**major** (spec/security, not-a-unit-id): quoted\n~~~" })
+    bindCandidate(round.document, round.candidate)
+    expect(evidence(round).counts.total).toMatchObject({ minor: 1, major: 0, note: closes ? 1 : 0 })
   })
 })

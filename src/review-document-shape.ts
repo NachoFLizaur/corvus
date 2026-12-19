@@ -3,6 +3,7 @@ import yaml from "js-yaml"
 import { parseReviewMarker } from "./review-pr"
 import { measure, type CandidateRequest } from "./review-payload"
 import { parseFindingIdentityPrefix, parsePassFindingId } from "./review-finding-id"
+import { unfencedLines } from "./review-presentation"
 
 const AXES = ["standards", "spec"] as const
 const DIMENSIONS = ["architecture", "correctness", "conventions", "security"] as const
@@ -16,7 +17,7 @@ type Dimension = typeof DIMENSIONS[number]
 type PassStyle = typeof PASS_STYLES[number]
 type RecordValue = Record<string, unknown>
 export type LabelCounts = Record<Label, number>
-export type VerdictCounts = Record<Axis, LabelCounts> & { total: LabelCounts; actionable_total: number; by_origin: Record<Origin, Record<Axis, LabelCounts> & { total: LabelCounts }> }
+export type VerdictCounts = Record<Axis, LabelCounts> & { total: LabelCounts; actionable_total: number; origin_available: false; by_origin: Record<Origin, Record<Axis, LabelCounts> & { total: LabelCounts }> }
 export type DocumentEvidence = { document: RecordValue; counts: VerdictCounts; full: boolean; reviewability: string }
 export type Identity = ({ mode: "pr"; owner: string; repo: string; pr_number: number } | { mode: "local"; namespace: string }) & { path?: string }
 export type UnitTuple = [PassStyle, string, Axis, Dimension]
@@ -141,7 +142,8 @@ function requiredControls(document: RecordValue): RecordValue {
   const controls = mapping(document.synthesis_controls)
   const head = controls.code_head ?? controls.head_sha
   if (!sha(head) || !sha(controls.base_sha)
-    || !integer(controls.series_round, 1) || typeof controls.coverage_complete !== "boolean") return fail("invalid-document")
+    || !integer(controls.series_round, 1) || typeof controls.coverage_complete !== "boolean"
+    || typeof controls.candidate_sha256 !== "string" || controls.candidate_sha256.length !== 64 || !/^[a-f0-9]{64}$/.test(controls.candidate_sha256)) return fail("invalid-document")
   try {
     if (controls.pr_number === null) {
       if (controls.mode !== "local" || typeof controls.repo !== "string") return fail("invalid-document")
@@ -162,11 +164,13 @@ function requiredControls(document: RecordValue): RecordValue {
 /** Document-only oracle, also used before persistence. Identity, controls and unit
  * status rows are inspected before any verdict write. Unknown presentation fields
  * are ignored. Merge keys reject within unit_results; an optional plan reconciles
- * tuple sets but never reconstructs rows. Save warnings are advisory, not gates. */
+ * tuple sets but never reconstructs rows. Missing plans or incomplete projections
+ * prevent full coverage. Save warnings are advisory, not gates. */
 function controlDocument(document: RecordValue, head: string, identity: Identity, plan?: UnitTuple[]) {
   const controls = requiredControls(document), context = mapping(document.review_context)
   if (!matchesIdentity(controls, identity) || (controls.code_head ?? controls.head_sha) !== head) return fail("document-identity-mismatch")
-  if (!Array.isArray(context.coverage_gaps) || !context.coverage_gaps.every(text)
+  if (!record(context.delta) || typeof context.delta.available !== "boolean"
+    || !Array.isArray(context.coverage_gaps) || !context.coverage_gaps.every(text)
     || !(document.coverage_warning === null || text(document.coverage_warning))
     || !["APPROVE", "REQUEST_CHANGES", "COMMENT_ONLY"].includes(document.action as string)
     || !["converged", "not_converged"].includes(document.verdict as string)) return fail("invalid-document")
@@ -187,7 +191,7 @@ function controlDocument(document: RecordValue, head: string, identity: Identity
   }
   const statuses = DIMENSIONS.map(dimension => reducedStatus(AXES.map(axis => ({ status: reducedStatus(units.filter(unit => unit.axis === axis && unit.dimension === dimension)) }))))
   const reviewability = statuses.every(status => status === "completed") ? "complete" : statuses.some(status => status === "completed") ? "partial" : statuses.some(status => status === "error") ? "failed" : "skipped"
-  const full = units.every(unit => unit.status === "completed") && context.coverage_gaps.length === 0
+  const full = plan !== undefined && reviewability === "complete" && units.every(unit => unit.status === "completed") && context.coverage_gaps.length === 0
     && document.coverage_warning === null && controls.coverage_complete === true
   return { controls, units, reviewability, full }
 }
@@ -195,15 +199,15 @@ function controlDocument(document: RecordValue, head: string, identity: Identity
 /** Candidate schema and column-zero identities are read before counting. A single
  * ID anywhere across body/comments counts once and a repeated ID rejects. IDs
  * must agree with their axis/dimension tags; indexes/quoted mentions do not match.
- * Candidates carry no origin field: the compatibility by_origin series assigns
- * presented labels to pr-code, never infers review-fix from untrusted prose. */
+ * Candidates carry no origin field: origin_available is false and compatibility
+ * by_origin groups stay zero rather than inferring origin from prose. */
 export function candidateFindingCounts(candidate: unknown): VerdictCounts {
   const result = measure(candidate)
   if ("reason" in result) return fail("invalid-candidate")
   const request = candidate as CandidateRequest
-  const counts: VerdictCounts = { ...axisCounts(), actionable_total: 0, by_origin: { "pr-code": axisCounts(), "review-fix": axisCounts() } }
+  const counts: VerdictCounts = { ...axisCounts(), actionable_total: 0, origin_available: false, by_origin: { "pr-code": axisCounts(), "review-fix": axisCounts() } }
   const seen = new Set<string>()
-  for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of body.split(/\r?\n/)) {
+  for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of unfencedLines(body)) {
     const item = parseFindingIdentityPrefix(line)
     if (!item) continue
     if (seen.has(item.finding_id)) return fail("duplicate-finding")
@@ -211,28 +215,30 @@ export function candidateFindingCounts(candidate: unknown): VerdictCounts {
     const identity = parsePassFindingId(item.finding_id)
     if (!identity || identity.axis !== item.axis || identity.dimension !== item.dimension) return fail("invalid-finding-provenance")
     counts[item.axis][item.label]++; counts.total[item.label]++
-    counts.by_origin["pr-code"][item.axis][item.label]++; counts.by_origin["pr-code"].total[item.label]++
     if (["blocker", "critical", "major", "minor"].includes(item.label)) counts.actionable_total++
   }
   return counts
 }
 
 /** Round oracle: the control document and pre-fit head candidate are read before
- * counts/convergence. Candidate commit and marker head/round bind presentation to
- * controls; each pass ID needs a completed owning tuple. Missing/invalid evidence
+ * counts/convergence. Commit, marker and snapshot SHA bind presentation to controls;
+ * decoded-only callers use the canonical digest. Each pass ID needs a completed
+ * owning tuple. Missing/invalid evidence
  * closes history admission. No action/config flag bypasses these checks. */
-function candidateControls(controls: RecordValue, head: string, identity: Identity, candidate: unknown): void {
+function candidateControls(controls: RecordValue, head: string, identity: Identity, candidate: unknown, candidateSha256?: string): void {
   const request = record(candidate) ? candidate : fail("invalid-candidate")
   const marker = typeof request.body === "string" ? parseReviewMarker(request.body) : undefined
   if (request.commit_id !== head || !marker || marker.head !== head || marker.round !== controls.series_round
     || marker.path && identity.path && marker.path !== identity.path) return fail("invalid-candidate")
+  const measured = measure(candidate)
+  if ("reason" in measured || controls.candidate_sha256 !== (candidateSha256 ?? measured.sha256)) return fail("invalid-candidate")
 }
 
-export function reviewDocumentEvidence(document: RecordValue, head: string, identity: Identity, candidate: unknown, plan?: UnitTuple[]): DocumentEvidence {
+export function reviewDocumentEvidence(document: RecordValue, head: string, identity: Identity, candidate: unknown, plan?: UnitTuple[], candidateSha256?: string): DocumentEvidence {
   const { controls, units, reviewability, full } = controlDocument(document, head, identity, plan)
+  candidateControls(controls, head, identity, candidate, candidateSha256)
   const counts = candidateFindingCounts(candidate), request = candidate as CandidateRequest
-  candidateControls(controls, head, identity, candidate)
-  for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of body.split(/\r?\n/)) {
+  for (const body of [request.body, ...request.comments.map(comment => comment.body)]) for (const line of unfencedLines(body)) {
     const item = parseFindingIdentityPrefix(line)
     if (!item) continue
     const id = parsePassFindingId(item.finding_id)!
@@ -276,9 +282,9 @@ export function parseReviewCheckpoint(input: Checkpoint): RecordValue {
  * where persist lacks invocation owner/repo fields. This is advisory, not identity
  * admission. Unparseable/missing checkpoint shapes also yield advisory diagnostics.
  * No history/input file is read; verdict alone supplies the trusted unit plan.
- * An optional already-read head candidate checks marker binding only, after valid
+ * An optional already-read head candidate checks marker/digest binding after valid
  * controls. Absence skips that advisory comparison, never required-field checks. */
-export function reviewCheckpointShapeWarnings(checkpoint: Checkpoint, input: Pick<DocumentCheckInput, "reviewRoot" | "code_head">, candidate?: unknown): ReviewDocumentShapeWarning[] {
+export function reviewCheckpointShapeWarnings(checkpoint: Checkpoint, input: Pick<DocumentCheckInput, "reviewRoot" | "code_head">, candidate?: unknown, candidateSha256?: string): ReviewDocumentShapeWarning[] {
   try {
     const document = parseReviewCheckpoint(checkpoint), controls = requiredControls(document)
     const repo = typeof controls.repo === "string" ? controls.repo.split("/") : []
@@ -286,7 +292,7 @@ export function reviewCheckpointShapeWarnings(checkpoint: Checkpoint, input: Pic
       : { pr: controls.pr_number, owner: controls.owner ?? repo[0], name: controls.owner ? controls.repo : repo[1] }) }
     const error = reviewDocumentError(document, args as DocumentCheckInput)
     if (error) return [error === "document-identity-mismatch" || error === "invalid-review-identity" ? "invalid-document" : error]
-    if (candidate !== undefined) candidateControls(controls, input.code_head, invocationIdentity(input.reviewRoot, args), candidate)
+    if (candidate !== undefined) candidateControls(controls, input.code_head, invocationIdentity(input.reviewRoot, args), candidate, candidateSha256)
     return []
   } catch (error) { return [error instanceof VerdictError && error.message !== "invalid-review-identity" ? error.message : "invalid-document"] }
 }

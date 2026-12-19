@@ -20,7 +20,7 @@ You MUST NOT modify files, run tests/builds/package scripts, execute repository 
 
 ### 1. Fetch Changed-Content Evidence
 
-Use corvus_review_pr head/files/diff with validated owner/name/pr; selected files calls use paginate true, paths and expected_head code_head. Number hunks from exactly that per-file patch's @@ headers, including its automatic local fallback, not a raw whole-PR diff with different segmentation. Apply default .corvus exclusion to remote/local/delta evidence. Verify code_head/base and report movement as error; patch/pagination gaps stay explicit. Return self-describing IDs plus @@ base/head ranges in the handoff, not text or a persisted list. Done when each file has source-bound coordinates or a gap.
+Use corvus_review_pr head/files/diff with validated owner/name/pr; selected files calls use paginate true, paths and expected_head code_head, plus expected_base base_sha when the tool accepts it. Number hunks from exactly that per-file patch's @@ headers, including its automatic local fallback, not a raw whole-PR diff with different segmentation. Apply default .corvus exclusion to remote/local/delta evidence. Check code_head/base before and after retrieval; state-only raw-tip changes are not code movement. Return errors on head-moved/base-moved or changed base; patch/pagination gaps stay explicit. Return self-describing IDs/@@ ranges in-session, not a persisted list. Done when each file has source-bound coordinates or a gap.
 
 ### 2. Establish Head Accuracy and Anchors
 

@@ -9,6 +9,7 @@ Show the complete decoded `body` and `comments` returned by `corvus_review_paylo
 Before a question call, apply [Missing Question](state.md#missing-question) if the host does not advertise the tool; preserve the preview/checkpoint without authorizing a post.
 
 Use question() with Post Review, Edit Comments, Save Locally, and Re-run Review buttons. Post describes the constrained action and actual previewed inline count. Post emits decision post only for this final preview's digest and event; Save Locally emits local_only and `This review was NOT posted to GitHub.` Done when the user has explicitly selected a route.
+After resume, explain on Re-run Review that only fresh full detection is available; scoped reruns cannot preserve unknown merged/shared membership. Do not offer dimension-only options on that route.
 
 ## Edit Within Axis Groups
 Present findings in their primary Standards/Spec groups, addressable by stable retained ID; resolve merged/shared aliases locally through R3's merge log. Remove/edit overlays cover the represented members so replay cannot revive a removed copy. Support remove ID, edit ID, add, change action, and done. Additions require all Finding fields, including explicit axis and dimension/pass, fresh collision-free ID, and cited evidence; a Spec addition requires its spec source/quote. Preserve tags on ordinary edits; an explicit user reclassification records both before/after identities rather than silently moving groups. Retain the original finding on an incomplete edit; leave incomplete additions unapplied and note the gap. Done when valid edits proceed and incomplete requests remain visible.
@@ -17,7 +18,7 @@ Keep edit_history and before/after values in-session only; preserve unit outcome
 Emit an intermediate edit decision, then R3 re-synthesizes: stage candidate → write controls → one head verdict compute for changed candidate/document bytes. Identical pair reuses the result; R3 stays sole verdict owner. Restore notices, measure/freeze and re-run R4 Preflight, disclose gaps and ask on the new complete preview. Earlier approval never carries over.
 
 ## Dimension-Scoped Rerun
-<!-- Rerun oracle: trusted user scope, retained presentation/ID rows and available in-session sources are read before replacement. Missing evidence preserves existing review with a limitation. User scope disables only unselected work; no rerun revives dropped originals without new detection evidence. -->
+<!-- Rerun oracle: trusted scope and original-session source/merge membership are read before replacement. Missing membership, including resume, disables scoped replacement and requires fresh full detection. User scope selects work, never proof of preservation; no mode revives dropped originals without new evidence. -->
 Use supplied scope or offer question(); without a selection retain the existing review, note that no rerun occurred, and return to the preview without a replacement dispatch. Retain dimension names as the wire vocabulary:
 | Option | rerun_scope | Work via R2 |
 |--------|-------------|-------------|
@@ -27,6 +28,6 @@ Use supplied scope or offer question(); without a selection retain the existing 
 | Conventions Dimension | conventions | Standards child plus eligible Spec work |
 | Security Child | security | Specialist only: independent security plus eligible Spec security |
 
-Emit decision rerun with scope, empty edits and reason. Preserve untouched presentation and unit status/reason rows; replace selected tuples through R2 without deleting unrelated unit_plan tuples/IDs. Keep raw axis_results if still in-session; after resume merge against candidate presentation only. Retire replaced overlays with an in-session note. Done when no unrelated result is lost.
+In the original session, emit rerun with scope, empty edits and reason; preserve unselected contributions from in-session originals/merge membership and untouched unit_plan tuples. Replace selected tuples only, retiring replaced overlays with a note. After resume refuse a scoped rerun and require fresh full detection: retained representatives do not reveal merged/shared membership, so preservation cannot be proved. Done when reruns preserve unselected work or select full detection.
 
 Run R3/R4 again with candidate-first persistence and one recompute for the changed pair. Retry with progress; retain scope and disclose stalled results. Done when rerun output/limits reach a fresh preview.

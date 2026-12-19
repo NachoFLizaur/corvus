@@ -686,7 +686,7 @@ export function read_document(input: ReadDocumentInput, opts: PersistOptions): R
 }
 
 /** Before document mutation, validate controls independently of candidate storage.
- * Only a contained, regular head snapshot is optionally read for marker binding;
+ * Only a contained, regular head snapshot is read for marker/digest binding;
  * absent snapshots skip this comparison. Other read/parse failures warn, never
  * block saving. No candidate counts, history, plan or root candidate is consumed. */
 function documentShapeWarnings(text: string, reviewRoot: string, head: string, opts: PersistOptions): ReviewDocumentShapeWarning[] {
@@ -697,7 +697,7 @@ function documentShapeWarnings(text: string, reviewRoot: string, head: string, o
     const bytes = (opts.fs ?? nodeFs).readFileSync(targetPath(reviewRoot, `${head}/candidate.json`, opts, false))
     const source = bytes.toString("utf8")
     if (!Buffer.from(source, "utf8").equals(bytes)) return ["invalid-candidate"]
-    return reviewCheckpointShapeWarnings(checkpoint, input, JSON.parse(source))
+    return reviewCheckpointShapeWarnings(checkpoint, input, JSON.parse(source), digest(bytes))
   } catch (error) {
     return missing(error) || error instanceof PersistFailure && error.result.reason === "not-found" ? [] : ["invalid-candidate"]
   }
