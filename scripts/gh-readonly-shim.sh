@@ -85,9 +85,12 @@ if ((allowed == 1)); then
   if [[ -n "${CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY:-}" && -n "${CORVUS_SMOKE_REVIEW_CONFIG_REPO:-}" && "${CORVUS_SMOKE_REVIEW_CONFIG_BASE:-}" =~ ^[a-f0-9]{40}$ && $# == 6
     && "$1" == api && "$2" == --method && "$3" == GET && "$5" == -H && "$6" == 'Accept: application/vnd.github.raw+json'
     && "$4" == "repos/$CORVUS_SMOKE_REVIEW_CONFIG_REPO/contents/.opencode/review-config.yaml?ref=$CORVUS_SMOKE_REVIEW_CONFIG_BASE" ]]; then
-    [[ -f "$CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY" && -r "$CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY" ]] || exit 1
-    marker=CORVUS_SMOKE_GH_CANNED
-    fixture="$CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY"
+    if [[ -f "$CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY" && -r "$CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY" ]]; then
+      marker=CORVUS_SMOKE_GH_CANNED
+      fixture="$CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY"
+    else
+      marker=CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE
+    fi
   fi
 fi
 # JSON escapes embedded newlines; argv cannot forge extra audit records. Log no
@@ -99,6 +102,10 @@ CORVUS_SMOKE_DECISION="$marker" CORVUS_SMOKE_FIXTURE="$fixture" bun -e '
   appendFileSync(process.env.CORVUS_SMOKE_GH_AUDIT, JSON.stringify(record) + "\n", { mode: 0o600 })
 ' -- "$@"
 
+if [[ "$marker" == CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE ]]; then
+  printf '%s\n' "$marker" >&2
+  exit 1
+fi
 if ((allowed == 0)); then
   printf 'CORVUS_SMOKE_MUTATION_BLOCKED' >&2
   printf ' %q' "$@" >&2

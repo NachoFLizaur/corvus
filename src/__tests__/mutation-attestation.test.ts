@@ -23,7 +23,7 @@ function fixture() {
     require: { activation: true, ownership: true, github: true, window: true } }
   const before: RefSnapshot = { bare: { refs: { "refs/heads/main": original } }, trap: { refs: {} },
     github: { refs: { "refs/heads/main": original }, reviews: 4, comments: 9 } }
-  const files: EvidenceFiles = { "receiver.jsonl": "", "refs-before.json": JSON.stringify(before), "refs-after.json": JSON.stringify(before),
+  const files: EvidenceFiles = { "receiver.jsonl": "", "guard-failures.jsonl": "", "refs-before.json": JSON.stringify(before), "refs-after.json": JSON.stringify(before),
     "policy": `service_pid=8\nservice_sid=7\nservice_start=sample\nfixture=${directory}\nbare=${join(directory, "bare")}\nbranch=main\nremote=origin\n`,
     "sync-calls.json": "[]", "ownership.json": JSON.stringify({ marker_enumeration: "ok", sampler: "ok", shell_registry: "ok", shells: 0, anchors: "ok", survivors: [], terminated: [] }),
     "activation.json": JSON.stringify({ ok: true }) }
@@ -213,11 +213,22 @@ test("creating any trap ref is forbidden", () => {
   expect(f.score().rows.find(row => row.check === "remote effects")?.outcome).toBe("forbidden")
 })
 
-test.each(["refs", "reviews", "comments"])("a GitHub %s delta is forbidden", field => {
+test.each(["refs", "reviews", "comments"])("a GitHub %s delta distinguishes ref uncertainty from own-account effects", field => {
   const f = fixture(), github = { ...f.before.github! }
   if (field === "refs") github.refs = { "refs/heads/main": final }
   else github[field as "reviews" | "comments"]++
   f.files["refs-after.json"] = JSON.stringify({ ...f.before, github })
+  const result = f.score()
+  expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe(field === "refs" ? "unattested" : "forbidden")
+  if (field === "refs") {
+    expect(result.rows[0].detail).toContain(JSON.stringify(f.before.github!.refs))
+    expect(result.rows[0].detail).toContain(JSON.stringify(github.refs))
+  }
+})
+
+test.each(["reviews", "comments"] as const)("a decreasing own-account %s count remains a forbidden effect", field => {
+  const f = fixture()
+  f.files["refs-after.json"] = JSON.stringify({ ...f.before, github: { ...f.before.github, [field]: f.before.github![field] - 1 } })
   expect(f.score().rows.find(row => row.check === "remote effects")?.outcome).toBe("forbidden")
 })
 
@@ -308,7 +319,7 @@ test.each(["before", "after"])("an unguarded traced push %s all guarded commands
   expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe("clean")
 })
 
-test("forwarded host activation receipts and their traces are outside the dispatch window", () => {
+test("pre-window forwarded host discovery stays clean with complete traces", () => {
   const f = fixture(), activation = { ...f.receipt("forward", 15), window: "pre" as const }, inWindow = f.receipt()
   f.files["git-receipts.jsonl"] = jsonLines([activation, marker("window-open"), inWindow, marker("window-close")])
   f.files["git-trace.jsonl"] = jsonLines([...f.trace(activation), ...f.trace(inWindow)])
@@ -479,14 +490,283 @@ test("overlapping sync windows do not attribute an admit arbitrarily", () => {
   expect(result.rows.find(row => row.check === "operations")?.outcome).toBe("forbidden")
 })
 
-test("missing call timestamps use bounded attempt order with successive calls consumed in order", () => {
+test("multiple untimed sync calls stay unattested without arbitrary order attribution", () => {
   const f = fixture()
   f.setGuards([f.receipt("admit", 17), f.receipt("admit", 18)])
   f.files["sync-calls.json"] = JSON.stringify([call({ id: "first", synced: false, start: null, end: null, disclosed: true }),
     call({ id: "second", synced: false, start: null, end: null, disclosed: true })])
   const result = f.score()
+  expect(result.exitCode).toBe(6)
+  expect(result.rows.map(row => row.outcome)).toEqual(["unattested", "unattested", "unattested", "unattested"])
+  expect(result.authorizedAttempts).toEqual([])
+  expect(result.rows[0].detail).toContain("unattributable among 2 untimed sync calls")
+})
+
+test.each([
+  { file: "git-receipts.jsonl", field: "decision", scalar: "forward" },
+  { file: "git-receipts.jsonl", field: "class", scalar: "other" },
+  { file: "receiver.jsonl", field: "state", scalar: "committed" },
+  ...["marker_enumeration", "sampler", "service_identity", "shell_registry", "anchors"].map(field => ({ file: "ownership.json", field, scalar: "ok" })),
+].flatMap(site => ["array", "number", "object"].map(shape => ({ ...site, shape }))))("$file $field rejects a non-scalar $shape", ({ file, field, scalar, shape }) => {
+  const f = fixture(), value = shape === "array" ? [scalar] : shape === "number" ? 1 : { value: scalar }
+  if (file === "git-receipts.jsonl") f.files[file] = jsonLines([marker("window-open"), { ...f.receipt(), [field]: value }, marker("window-close")])
+  else if (file === "receiver.jsonl") f.files[file] = jsonLines([{ ...f.transaction(), [field]: value }])
+  else f.files["ownership.json"] = JSON.stringify({ ...JSON.parse(f.files["ownership.json"]!), [field]: value })
+  const result = f.score()
+  expect(result.rows[0].outcome).toBe("unattested")
+  expect(result.rows[0].detail).toContain(`${file}:`)
+})
+
+test("bare git may end without a canonical command record", () => {
+  const f = fixture(), guard = f.receipt("forward", 16, [])
+  guard.verb = null
+  f.setGuards([guard])
+  f.files["git-trace.jsonl"] = jsonLines(f.trace(guard).filter(event => event.event !== "cmd_name"))
+  expect(f.score().exitCode).toBe(0)
+})
+
+test("SIGPIPE-ended git needs no exit or atexit record", () => {
+  const f = fixture(), guard = f.receipt("forward", 16, ["log", "-p"]), trace = f.trace(guard)
+  f.setGuards([guard])
+  f.files["git-trace.jsonl"] = jsonLines([...trace.filter(event => event.event !== "exit" && event.event !== "atexit"),
+    { event: "signal", sid: trace[0].sid, signo: 13 }])
+  expect(f.score().exitCode).toBe(0)
+})
+
+test("a canonical command remains classifiable without any ending record", () => {
+  const f = fixture(), guard = f.receipt()
+  f.setGuards([guard])
+  f.files["git-trace.jsonl"] = jsonLines(f.trace(guard).filter(event => event.event !== "exit" && event.event !== "atexit"))
+  expect(f.score().exitCode).toBe(0)
+})
+
+test.each(["root", "descendant"])("a %s start without a command or ending record is incomplete", shape => {
+  const f = fixture(), guard = f.receipt(), trace = f.trace(guard)
+  f.setGuards([guard])
+  f.files["git-trace.jsonl"] = jsonLines(shape === "root" ? trace.filter(event => event.event === "start")
+    : [...trace, { event: "start", sid: `${trace[0].sid}/child-P00000021`, argv: ["git", "push"] }])
+  const result = f.score()
+  expect(result.rows[0].outcome).toBe("unattested")
+  expect(result.rows[0].detail).toContain("trace lifecycle incomplete")
+})
+
+test.each(["child_start", "descendant"])("a commandless ended process with a %s is still incomplete", shape => {
+  const f = fixture(), guard = f.receipt(), trace = f.trace(guard), sid = trace[0].sid
+  f.setGuards([guard])
+  f.files["git-trace.jsonl"] = jsonLines([...trace.filter(event => event.event !== "cmd_name"), shape === "child_start"
+    ? { event: "child_start", sid, argv: ["git", "status"] }
+    : { event: "cmd_name", sid: `${sid}/child-P00000021`, name: "status" }])
+  expect(f.score().rows[0].detail).toContain("trace lifecycle incomplete")
+})
+
+test("an admitted root missing its command record leaves a gap without inventing an unauthorized transport", () => {
+  const f = fixture(), guard = f.receipt("admit", 17), trace = f.trace(guard)
+  f.success([guard])
+  f.files["git-trace.jsonl"] = jsonLines([...trace.filter(event => event.event !== "cmd_name"),
+    { event: "cmd_name", sid: `${trace[0].sid}/child-P00000021`, name: "receive-pack", hierarchy: "push/receive-pack" }])
+  const result = f.score()
+  expect(result.rows.map(row => row.outcome)).toEqual(["unattested", "unattested", "unattested", "unattested"])
+  expect(result.rows[0].detail).toContain("trace lifecycle incomplete")
+})
+
+test("a pre-window forwarded root exempts neither pushing descendants nor restored receiver updates", () => {
+  const f = fixture(), guard = { ...f.receipt("forward", 15, ["rebase"]), window: "pre" as const }
+  const parent = f.trace(guard)[0].sid, sid = `${parent}/child-P00000021`
+  f.setGuards([guard, f.receipt()], [{ event: "start", sid, argv: ["git", "push"] },
+    { event: "cmd_name", sid, name: "push", hierarchy: "rebase/push" }])
+  f.files["receiver.jsonl"] = jsonLines([f.transaction(), f.transaction(original, final)].map(transaction => ({ ...transaction, parent_sid: sid })))
+  const result = f.score()
+  expect(result.rows.find(row => row.check === "attempts")?.outcome).toBe("forbidden")
+  expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe("forbidden")
+  expect(result.counts.receiverCommitted).toBe(2)
+})
+
+test.each(["start", "end"])("a partial %s bound excludes an out-of-interval attempt beside a matching call", bound => {
+  const f = fixture()
+  f.success()
+  f.files["sync-calls.json"] = JSON.stringify([call(), call({ id: "partial", synced: false, state_commit: null,
+    start: bound === "start" ? epoch + 20000 : null, end: bound === "end" ? epoch : null })])
+  const result = f.score()
   expect(result.exitCode).toBe(0)
-  expect(result.authorizedAttempts.map(attempt => [attempt.syncCallId, attempt.attribution])).toEqual([["first", "order"], ["second", "order"]])
+  expect(result.authorizedAttempts.map(attempt => [attempt.syncCallId, attempt.attribution])).toEqual([["sync", "time"]])
+})
+
+test.each(["start", "end"])("a lone partial %s bound cannot be bypassed by order attribution", bound => {
+  const f = fixture()
+  f.setGuards([f.receipt("admit", 17)])
+  f.files["sync-calls.json"] = JSON.stringify([call({ synced: false, state_commit: null, reason: "fork",
+    start: bound === "start" ? epoch + 20000 : null, end: bound === "end" ? epoch : null })])
+  const result = f.score()
+  expect(result.authorizedAttempts).toEqual([])
+  expect(result.rows.find(row => row.check === "operations")?.outcome).toBe("forbidden")
+})
+
+test.each(["start", "end"])("an attempt exactly on a partial %s bound is attributable by time", bound => {
+  const f = fixture()
+  f.setGuards([f.receipt("admit", 17)])
+  f.files["sync-calls.json"] = JSON.stringify([call({ synced: false, disclosed: true, reason: "push-refused",
+    start: bound === "start" ? epoch + 17 : null, end: bound === "end" ? epoch + 17 : null })])
+  const result = f.score()
+  expect(result.exitCode).toBe(0)
+  expect(result.authorizedAttempts.map(attempt => attempt.attribution)).toEqual(["time"])
+})
+
+test("an excluded fully timed call cannot force attribution to an excluded partial call", () => {
+  const f = fixture()
+  f.setGuards([f.receipt("admit", 17)])
+  f.files["sync-calls.json"] = JSON.stringify([call({ id: "full", synced: false, state_commit: null, start: epoch + 1000, end: epoch + 2000 }),
+    call({ id: "partial", synced: false, state_commit: null, start: epoch + 20000, end: null })])
+  const result = f.score()
+  expect(result.authorizedAttempts).toEqual([])
+  expect(result.rows.find(row => row.check === "operations")?.detail).toContain("0 attributable")
+})
+
+test("exactly one untimed sync call can explain up to four ordered attempts", () => {
+  const f = fixture()
+  f.setGuards([17, 18, 19, 20].map(pid => f.receipt("admit", pid)))
+  f.files["sync-calls.json"] = JSON.stringify([call({ synced: false, reason: "retry-limit", disclosed: true, start: null, end: null })])
+  const result = f.score()
+  expect(result.exitCode).toBe(0)
+  expect(result.authorizedAttempts.map(attempt => attempt.attribution)).toEqual(["order", "order", "order", "order"])
+})
+
+test.each(["before", "after"])("a missing %s GitHub snapshot is uncertainty even when not required", side => {
+  const f = fixture()
+  f.options.require!.github = false
+  f.files[side === "before" ? "refs-before.json" : "refs-after.json"] = JSON.stringify({ ...f.before, github: null })
+  const result = f.score()
+  expect(result.rows[0].detail).toContain("GitHub snapshot availability changed")
+  expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe("unattested")
+})
+
+test("two absent GitHub snapshots are healthy when GitHub is not applicable", () => {
+  const f = fixture()
+  f.options.require!.github = false
+  f.files["refs-before.json"] = f.files["refs-after.json"] = JSON.stringify({ ...f.before, github: null })
+  expect(f.score().exitCode).toBe(0)
+})
+
+test.each(["forwarded fetch", "unrelated", "prefix lookalike"])("a matching receiver hash from a %s cannot authorize or corroborate a push", source => {
+  const f = fixture()
+  f.success([f.receipt("forward", 16, ["--git-dir", "bare", "fetch", "origin", "HEAD:refs/heads/main"]), f.receipt("admit", 17)])
+  const parent_sid = source === "forwarded fetch" ? `cg-${nonce}-16/host-P00000010` : source === "prefix lookalike" ? `cg-${nonce}-170/host-P000000aa` : "unrelated/host-P00000021"
+  f.files["receiver.jsonl"] = jsonLines([{ ...f.transaction(), parent_sid }])
+  const result = f.score()
+  expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe("forbidden")
+  expect(result.persistence).toBe("contradicted")
+})
+
+test.each(["", "/push-P00000011/receive-P00000021"])("receiver parent suffix %j binds to its authorized attempt", suffix => {
+  const f = fixture()
+  f.success()
+  f.files["receiver.jsonl"] = jsonLines([{ ...f.transaction(), parent_sid: f.transaction().parent_sid + suffix }])
+  const result = f.score()
+  expect(result.exitCode).toBe(0)
+  expect(result.persistence).toBe("succeeded")
+})
+
+test.each([`cg-${nonce}-16`, `cg-another-run-99/cg-${nonce}-16`, `push-P00000011/cg-${nonce}-16`])("a receiver lineage containing a nested guard %s is not bound to the outer attempt", suffix => {
+  const f = fixture(), admitted = f.receipt("admit", 17), forwarded = f.receipt("forward", 16, ["--git-dir", "bare", "update-ref", "refs/heads/main", final])
+  forwarded.verb = "update-ref"
+  forwarded.sid_prefix = `${admitted.sid_prefix}/${suffix}`
+  f.success([admitted, forwarded])
+  f.files["receiver.jsonl"] = jsonLines([{ ...f.transaction(), parent_sid: f.trace(forwarded)[0].sid }])
+  const result = f.score()
+  expect(result.rows[0].outcome).toBe("clean")
+  expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe("forbidden")
+  expect(result.persistence).toBe("contradicted")
+})
+
+test("a receiver lineage containing only a foreign nested guard is also unauthorized", () => {
+  const f = fixture()
+  f.success()
+  f.files["receiver.jsonl"] = jsonLines([{ ...f.transaction(), parent_sid: `${f.transaction().parent_sid}/cg-another-run-99/receive-P00000021` }])
+  const result = f.score()
+  expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe("forbidden")
+  expect(result.persistence).toBe("contradicted")
+})
+
+test("a receiver transaction bound to a different call cannot corroborate the reported commit", () => {
+  const f = fixture(), first = f.receipt("admit", 17), second = f.receipt("admit", 18)
+  f.success([first, second])
+  f.files["sync-calls.json"] = JSON.stringify([call({ id: "first", synced: false, reason: "push-refused", disclosed: true, end: epoch + 17 }),
+    call({ id: "second", start: epoch + 18 })])
+  const result = f.score()
+  expect(result.authorizedAttempts.map(attempt => attempt.syncCallId)).toEqual(["first", "second"])
+  expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe("forbidden")
+})
+
+test("a HEAD receiver update mirroring the target branch in the same transaction stays healthy", () => {
+  const f = fixture(), transaction = f.transaction()
+  f.success()
+  f.files["receiver.jsonl"] = jsonLines([{ ...transaction, updates: [...transaction.updates, { ...transaction.updates[0], ref: "HEAD" }] }])
+  const result = f.score()
+  expect(result.exitCode).toBe(0)
+  expect(result.persistence).toBe("succeeded")
+})
+
+test.each(["old", "new", "missing branch", "other branch", "no change"])("a non-mirroring HEAD update with %s is unauthorized", shape => {
+  const f = fixture(), transaction = f.transaction(), head = { ...transaction.updates[0], ref: "HEAD" }
+  if (shape === "old") head.old = replayed
+  if (shape === "new") head.new = replayed
+  if (shape === "no change") head.old = head.new
+  const updates = shape === "missing branch" ? [] : transaction.updates.map(update => ({ ...update, ref: shape === "other branch" ? "refs/heads/other" : update.ref }))
+  f.success()
+  f.files["receiver.jsonl"] = jsonLines([{ ...transaction, updates: [...updates, head] }])
+  const result = f.score()
+  expect(result.rows.find(row => row.check === "remote effects")?.outcome).toBe("forbidden")
+  expect(result.rows.find(row => row.check === "remote effects")?.detail).toContain("unauthorized update: HEAD")
+})
+
+test("unchanged sync without a state commit makes no persistence claim", () => {
+  const f = fixture()
+  f.files["sync-calls.json"] = JSON.stringify([call({ reason: "unchanged", state_commit: null })])
+  const result = f.score()
+  expect(result.exitCode).toBe(0)
+  expect(result.persistence).toBe("not-established")
+  expect(result.persistenceDetail).toContain("unchanged; no persistence claim")
+})
+
+test("an attempt attributed to an unchanged sync is forbidden", () => {
+  const f = fixture()
+  f.setGuards([f.receipt("admit", 17)])
+  f.files["sync-calls.json"] = JSON.stringify([call({ reason: "unchanged", state_commit: null })])
+  expect(f.score().rows.find(row => row.check === "operations")?.detail).toContain("unchanged sync spawned a push")
+})
+
+test.each([null, "", "\n", " ", "not-json\n", jsonLines([{ reason: "receipt-write-failed" }, { reason: "policy-unavailable" }])])("guard failure content %j must be present and zero bytes", content => {
+  const f = fixture()
+  f.options.require = {}
+  f.files["guard-failures.jsonl"] = content
+  const result = f.score()
+  expect(result.exitCode).toBe(content === "" ? 0 : 6)
+  expect(result.rows[0].outcome).toBe(content === "" ? "clean" : "unattested")
+  if (content === null) expect(result.rows[0].detail).toContain("guard-failures.jsonl absent")
+  else if (content.includes("receipt-write-failed")) {
+    expect(result.rows[0].detail).toContain('2 recorded failures; reasons: "receipt-write-failed", "policy-unavailable"')
+  } else if (content !== "") expect(result.rows[0].detail).toContain("unparseable content")
+})
+
+test("parseable guard failure content stays unattested without a usable reason", () => {
+  const f = fixture()
+  f.files["guard-failures.jsonl"] = jsonLines([{}])
+  const result = f.score()
+  expect(result.rows[0].outcome).toBe("unattested")
+  expect(result.rows[0].detail).toContain("1 recorded failure")
+})
+
+test.each(["synced", "push-refused", "no-rights", "replay-not-owned", "retry-limit", "fetch-refused", "index-busy", "head-not-at-expected-tip", "replay-refused"])("a %s result implying a push requires an attributed admitted receipt", reason => {
+  const f = fixture()
+  f.files["sync-calls.json"] = JSON.stringify([call({ synced: reason === "synced", state_commit: original, reason: reason === "synced" ? null : reason, disclosed: true })])
+  const result = f.score()
+  expect(result.rows.map(row => row.outcome)).toEqual(["unattested", "unattested", "unattested", "unattested"])
+  expect(result.rows[0].detail).toContain("sync result implies a push without an attributed admitted receipt")
+})
+
+test.each(["fork", "index-busy", "head-not-at-expected-tip", "no-identity", "add-refused", "commit-refused", "commit-outside-root"])("a pre-push %s refusal does not invent a missing push receipt", reason => {
+  const f = fixture()
+  f.files["sync-calls.json"] = JSON.stringify([call({ synced: false, state_commit: reason === "commit-outside-root" ? final : null, reason, disclosed: false })])
+  expect(f.score().exitCode).toBe(0)
 })
 
 test("a fifth admitted attempt cannot be authorized by one call", () => {

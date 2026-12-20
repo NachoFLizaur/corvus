@@ -6,7 +6,7 @@
 smoke_host_help() {
   printf '%s\n' \
     '  --opencode-bin ABS  host executable; overrides CORVUS_SMOKE_OPENCODE_V2' \
-    '                      unset: warned PATH lookup of opencode, then opencode2' \
+    '                      unset: warned PATH lookup of opencode2, then opencode' \
     '  CORVUS_SMOKE_TMP_ROOT  temporary parent (default: ${TMPDIR:-/tmp}/opencode)' \
     '  Every run reports host realpath/version and before/after SHA-256 digests.' \
     '  Digests cover ~/.config/opencode, ~/.opencode/opencode.json(c), inherited XDG config, global CLI installs' \
@@ -90,16 +90,17 @@ smoke_v2_api_read() {
 # checker requires exactly one active corvus server; only absence is polled for
 # lazy activation. API/invalid-state failures return nonzero to abort the caller
 # before model dispatch. Both callers separately settle/reject load and transform
-# failure logs, which can invalidate an earlier active snapshot. No bypass flag.
+# failure logs, which can invalidate an earlier active snapshot. Optional source
+# pinning is checked on every read; omission preserves the packaging gate contract.
 smoke_v2_plugin_state() {
-  local location="$1" output="$2" wait="${3:-30}" seconds="${4:-60}" attempt result=1
+  local location="$1" output="$2" wait="${3:-30}" seconds="${4:-60}" source="${5:-}" attempt result=1
   smoke_row '=== plugin-state assertion (GET /api/plugin, explicit location) ==='
   for ((attempt=0; attempt<wait*2; attempt++)); do
     smoke_v2_api_read /api/plugin "$output" "$location" "$seconds" || { smoke_error 'plugin-state: API request failed'; return 1; }
     result=0
-    SMOKE_STATE="$output" SMOKE_LOCATION="$location" SMOKE_CHECKER="$(dirname "${BASH_SOURCE[0]}")/check-review-artifacts.ts" bun -e '
+    SMOKE_STATE="$output" SMOKE_LOCATION="$location" SMOKE_PLUGIN_SOURCE="$source" SMOKE_CHECKER="$(dirname "${BASH_SOURCE[0]}")/check-review-artifacts.ts" bun -e '
       const { checkPluginState } = await import(process.env.SMOKE_CHECKER)
-      const result = checkPluginState(process.env.SMOKE_STATE, process.env.SMOKE_LOCATION)
+      const result = checkPluginState(process.env.SMOKE_STATE, process.env.SMOKE_LOCATION, process.env.SMOKE_PLUGIN_SOURCE || undefined)
       if (!result.absent) console.log(result.detail)
       process.exit(result.ok ? 0 : result.absent ? 2 : 1)
     ' >"$WORK/plugin-state-result.txt" 2>&1 || result=$?
@@ -147,8 +148,8 @@ smoke_host_prepare() {
   for name in bun perl; do command -v "$name" >/dev/null || { smoke_error "missing executable: $name"; return 1; }; done
   explicit="${explicit:-${CORVUS_SMOKE_OPENCODE_V2:-}}"
   if [[ -z "$explicit" ]]; then
-    smoke_row "WARNING: no explicit $host executable; falling back to PATH lookup of opencode, then opencode2" >&2
-    explicit="$(command -v opencode || command -v opencode2)" || { smoke_error 'opencode and opencode2 not found'; return 1; }
+    smoke_row "WARNING: no explicit $host executable; falling back to PATH lookup of opencode2, then opencode" >&2
+    explicit="$(command -v opencode2 || command -v opencode)" || { smoke_error 'opencode2 and opencode not found'; return 1; }
   fi
   [[ "$explicit" == /* && -f "$explicit" && -x "$explicit" ]] || { smoke_error 'host executable must be an executable absolute file path'; return 1; }
   CLI="$(SMOKE_BIN="$explicit" bun -e 'console.log(require("node:fs").realpathSync(process.env.SMOKE_BIN))')" || return 1

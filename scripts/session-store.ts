@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite"
 
 type RecordValue = Record<string, unknown>
 export type StoredModel = { providerID: string; modelID: string; variant?: string }
-export type StoredSession = { id: string; agent: string; parentID: string; parts: RecordValue[]; models: { messageID: string; model?: StoredModel }[] }
+export type StoredSession = { id: string; agent: string; parentID: string; parts: RecordValue[]; models: { messageID: string; agent?: string; model?: StoredModel }[] }
 export type SessionStoreResult =
   | { available: true; schema: "v2"; parent: StoredSession; descendants: StoredSession[] }
   | { available: false; reason: string }
@@ -75,7 +75,7 @@ export function readSessionStore(dbPath: string | undefined, parentID: string, i
           const data = record(JSON.parse(message.data))
           if (!text(message.type)) throw new Error("invalid stored message type")
           if (message.type !== "assistant") return []
-          models.push({ messageID: message.id, model: storedModel(data.model) })
+          models.push({ messageID: message.id, ...(text(data.agent) ? { agent: text(data.agent) } : {}), model: storedModel(data.model) })
           if (!Array.isArray(data.content)) throw new Error("invalid assistant content")
           return data.content.map(value => {
             const item = record(value)

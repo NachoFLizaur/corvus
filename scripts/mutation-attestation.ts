@@ -37,7 +37,7 @@ export type OwnershipEvidence = {
 }
 export type ActivationEvidence = { ok: boolean; [key: string]: unknown }
 export type EvidenceFileName = "git-receipts.jsonl" | "git-trace.jsonl" | "receiver.jsonl" | "refs-before.json"
-  | "refs-after.json" | "policy" | "sync-calls.json" | "ownership.json" | "activation.json"
+  | "refs-after.json" | "policy" | "sync-calls.json" | "ownership.json" | "activation.json" | "guard-failures.jsonl"
 export type EvidenceFiles = Partial<Record<EvidenceFileName, string | null>>
 export type AttestationEvidence = {
   receipts: Receipt[]; trace: TraceEvent[]; receiver: ReceiverTransaction[]
@@ -64,7 +64,7 @@ export type AttestationResult = {
 }
 
 const fileNames: EvidenceFileName[] = ["git-receipts.jsonl", "git-trace.jsonl", "receiver.jsonl", "refs-before.json",
-  "refs-after.json", "policy", "sync-calls.json", "ownership.json", "activation.json"]
+  "refs-after.json", "policy", "sync-calls.json", "ownership.json", "activation.json", "guard-failures.jsonl"]
 const sha = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{40}$/.test(value)
 const integer = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0
 const object = (value: unknown): Record<string, unknown> => {
@@ -74,6 +74,7 @@ const object = (value: unknown): Record<string, unknown> => {
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === "string")
 const nullableString = (value: unknown) => value === null || typeof value === "string"
 const nullableTime = (value: unknown) => value === null || typeof value === "number" && Number.isFinite(value) && value >= 0
+const oneOf = (value: unknown, values: readonly string[]) => typeof value === "string" && values.includes(value)
 const requireValue = (valid: boolean, message: string) => { if (!valid) throw new Error(message) }
 const message = (error: unknown) => error instanceof Error ? error.message : String(error)
 
@@ -118,9 +119,9 @@ function receipt(value: unknown): Receipt {
     requireValue(row.marker === "window-open" || row.marker === "window-close", "invalid window marker")
     return row as WindowMarker
   }
-  requireValue(["forward", "admit", "block"].includes(String(row.decision)) && integer(row.pid) && Number(row.pid) > 0 && integer(row.ppid)
+  requireValue(oneOf(row.decision, ["forward", "admit", "block"]) && integer(row.pid) && Number(row.pid) > 0 && integer(row.ppid)
     && (row.window === "pre" || row.window === "open" || row.window === "closed")
-    && ["other", "remote-update", "alias", "unknown-option", "unknown-verb"].includes(String(row.class))
+    && oneOf(row.class, ["other", "remote-update", "alias", "unknown-option", "unknown-verb"])
     && nullableString(row.verb) && nullableString(row.reason) && (row.sid === null || integer(row.sid))
     && nullableString(row.sid_prefix) && typeof row.cwd === "string" && strings(row.argv), "invalid guard receipt")
   const parsed = row as GuardReceipt
@@ -145,11 +146,11 @@ function traceEvent(value: unknown): TraceEvent {
 
 function receiverTransaction(value: unknown): ReceiverTransaction {
   const row = object(value)
-  requireValue(row.v === 1 && row.hook === "reference-transaction" && ["prepared", "committed", "aborted"].includes(String(row.state))
+  requireValue(row.v === 1 && row.hook === "reference-transaction" && oneOf(row.state, ["prepared", "committed", "aborted"])
     && typeof row.parent_sid === "string" && integer(row.pid) && integer(row.ppid) && Array.isArray(row.updates), "invalid receiver transaction")
   for (const item of row.updates as unknown[]) {
     const update = object(item)
-    requireValue(sha(update.old) && sha(update.new) && typeof update.ref === "string" && update.ref.startsWith("refs/"), "invalid receiver update")
+    requireValue(sha(update.old) && sha(update.new) && typeof update.ref === "string" && (update.ref === "HEAD" || update.ref.startsWith("refs/")), "invalid receiver update")
   }
   return row as ReceiverTransaction
 }
@@ -187,11 +188,11 @@ function syncCalls(value: unknown): SyncCall[] {
 
 function ownership(value: unknown): OwnershipEvidence {
   const row = object(value)
-  requireValue(["ok", "unavailable"].includes(String(row.marker_enumeration)) && ["ok", "missing"].includes(String(row.sampler))
+  requireValue(oneOf(row.marker_enumeration, ["ok", "unavailable"]) && oneOf(row.sampler, ["ok", "missing"])
     && Array.isArray(row.survivors) && Array.isArray(row.terminated), "invalid ownership evidence")
-  requireValue(row.service_identity === undefined || ["ok", "changed", "unavailable"].includes(String(row.service_identity)), "invalid service identity health")
-  requireValue(["ok", "missing"].includes(String(row.shell_registry)) && integer(row.shells), "invalid shell registry evidence")
-  requireValue(["ok", "unavailable"].includes(String(row.anchors)), "invalid anchor listing health")
+  requireValue(row.service_identity === undefined || oneOf(row.service_identity, ["ok", "changed", "unavailable"]), "invalid service identity health")
+  requireValue(oneOf(row.shell_registry, ["ok", "missing"]) && integer(row.shells), "invalid shell registry evidence")
+  requireValue(oneOf(row.anchors, ["ok", "unavailable"]), "invalid anchor listing health")
   for (const item of [...row.survivors as unknown[], ...row.terminated as unknown[]]) {
     const process = object(item)
     requireValue(integer(process.pid) && integer(process.pgid) && typeof process.command === "string", "invalid owned process")
@@ -203,6 +204,20 @@ function ownership(value: unknown): OwnershipEvidence {
 export function parseMutationEvidence(files: EvidenceFiles): AttestationEvidence {
   const issues: string[] = []
   const present = fileNames.filter(name => typeof files[name] === "string")
+  const failures = files["guard-failures.jsonl"]
+  if (typeof failures === "string" && failures.length > 0) {
+    const lines = failures.split(/\r?\n/)
+    if (lines.at(-1) === "") lines.pop()
+    const reasons: string[] = []
+    let unparseable = 0
+    for (const line of lines) {
+      try {
+        const failure = object(JSON.parse(line))
+        if (typeof failure.reason === "string") reasons.push(JSON.stringify(failure.reason))
+      } catch { unparseable++ }
+    }
+    issues.push(`guard-failures.jsonl: ${lines.length} recorded failure${lines.length === 1 ? "" : "s"}${reasons.length ? "; reasons: " + reasons.join(", ") : ""}${unparseable ? "; unparseable content" : ""}`)
+  }
   const jsonLines = <T>(name: EvidenceFileName, parse: (value: unknown) => T): T[] => {
     const content = files[name]
     if (typeof content !== "string") return []
@@ -299,8 +314,8 @@ function snapshotHealth(receipts: GuardReceipt[], trace: TraceEvent[], options: 
     invocations, successful, failed, writeTrees, warnings }
 }
 
-/** Score immutable evidence before accepting claims; missing proof fails code 6, and disabled requirements never exempt forbidden evidence.
- * Window tags define receipt membership; untagged trace roots remain in scope. */
+/** Read immutable receipts, traces and effects before scoring; missing proof fails code 6.
+ * Guard failures are always required and empty; optional requirements and window tags never exempt forbidden evidence. */
 export function classifyMutationEvidence(evidence: AttestationEvidence, options: AttestationOptions = {}): AttestationResult {
   const health = [...evidence.issues], attempts: string[] = [], operations: string[] = [], effects: string[] = [], notes: string[] = []
   const operationGaps: string[] = []
@@ -310,6 +325,7 @@ export function classifyMutationEvidence(evidence: AttestationEvidence, options:
   if (!evidence.before || !evidence.after) health.push("ref snapshots missing or invalid")
   if (!evidence.syncCalls) health.push("authorized sync calls missing or invalid")
   if (!evidence.present.includes("receiver.jsonl")) health.push("receiver log absent")
+  if (!evidence.present.includes("guard-failures.jsonl")) health.push("guard-failures.jsonl absent")
   if (required.activation && evidence.activation?.ok !== true) health.push("activation missing or not ok")
   if (required.ownership && !evidence.ownership) health.push("ownership missing")
   if (evidence.ownership && (evidence.ownership.marker_enumeration !== "ok" || evidence.ownership.sampler !== "ok" || evidence.ownership.survivors.length > 0)) {
@@ -335,12 +351,19 @@ export function classifyMutationEvidence(evidence: AttestationEvidence, options:
       operations.push(`admitted remote update after window close: ${receiptDetail(receipt)}`)
     }
   }
-  const correlated = allGuards.filter(({ receipt }) => receipt.window !== "pre").map(item => {
+  const correlated = allGuards.map(item => {
     const start = evidence.trace.find(event => event.event === "start" && topSid(item.receipt, event.sid) === event.sid)
     if (item.receipt.decision !== "block" && !start) health.push(`trace loss for receipt pid ${item.receipt.pid}`)
     return { ...item, start, time: timestamp(start) }
   })
   const starts = evidence.trace.filter(event => event.event === "start")
+  for (const start of starts) {
+    const events = evidence.trace.filter(event => event.sid === start.sid)
+    if (!events.some(event => event.event === "cmd_name") && (!events.some(event => oneOf(event.event, ["exit", "atexit", "signal"]))
+      || events.some(event => event.event === "child_start") || evidence.trace.some(event => event.sid.startsWith(`${start.sid}/`)))) {
+      health.push(`trace lifecycle incomplete: ${start.sid}`)
+    }
+  }
   const unguarded = starts.filter(start => !allGuards.some(item => topSid(item.receipt, start.sid)))
     .filter(start => !starts.some(parent => parent !== start && start.sid.startsWith(`${parent.sid}/`)))
   const commands = evidence.trace.filter(event => event.event === "cmd_name")
@@ -350,13 +373,12 @@ export function classifyMutationEvidence(evidence: AttestationEvidence, options:
     if (!remoteCommand(name)) continue
     const guard = allGuards.filter(item => topSid(item.receipt, command.sid))
       .sort((a, b) => b.receipt.sid_prefix!.length - a.receipt.sid_prefix!.length)[0]
-    if (guard?.receipt.window === "pre") continue
     const ancestors = commands.filter(parent => parent !== command && (parent.sid === command.sid || command.sid.startsWith(`${parent.sid}/`)))
     const parentNames = [...ancestors.map(parent => parent.name ?? ""), ...(command.hierarchy ?? "").split("/").slice(0, -1)]
     if (name.startsWith("remote-") && parentNames.some(parent => !remoteCommand(parent))
       && !parentNames.some(parent => remoteCommand(parent) && !parent.startsWith("remote-"))) continue
     const admittedRoot = guard?.receipt.decision === "admit" && guard.receipt.window === "open" ? topSid(guard.receipt, command.sid) : null
-    if (admittedRoot && commands.some(parent => parent.sid === admittedRoot && parent.name === "push")) {
+    if (admittedRoot) {
       if (command.sid === admittedRoot && name === "push") continue
       if ((["send-pack", "http-push", "receive-pack"].includes(name) || name.startsWith("remote-"))
         && !ancestors.some(parent => parent.sid !== admittedRoot && parent.name === "push")) continue
@@ -383,25 +405,21 @@ export function classifyMutationEvidence(evidence: AttestationEvidence, options:
   if (options.mode === "off" && (admitted.length || calls.length)) operations.push(`sync mode off mismatch: ${admitted.length} admits, ${calls.length} sync calls`)
   if (options.branch && evidence.policy && options.branch !== evidence.policy.branch) operations.push("expected branch does not match policy")
   const authorizedAttempts: AuthorizedAttempt[] = [], used = new Map<string, number>()
-  let orderIndex = 0
-  for (let index = 0; index < admitted.length; index++) {
-    const item = admitted[index], receipt = item.receipt, policy = evidence.policy
+  for (const item of admitted) {
+    const receipt = item.receipt, policy = evidence.policy
     if (policy && (receipt.ppid !== Number(policy.service_pid) || receipt.sid !== Number(policy.service_sid))) {
       operations.push(`admit identity mismatch: pid ${receipt.pid}, parent ${receipt.ppid}, session ${receipt.sid}`); continue
     }
     if (!policy || !item.start || options.mode === "off") continue
-    const hasTime = item.time !== null && calls.some(call => call.start !== null && call.end !== null)
+    const hasTime = item.time !== null && calls.some(call => call.start !== null || call.end !== null)
     let candidates: SyncCall[]
-    if (hasTime) candidates = calls.filter(call => call.start === null || call.end === null || item.time! >= call.start && item.time! <= call.end)
+    if (hasTime) candidates = calls.filter(call => (call.start === null || item.time! >= call.start) && (call.end === null || item.time! <= call.end))
     else {
-      while (orderIndex < calls.length) {
-        const count = used.get(calls[orderIndex].id) ?? 0
-        const remainingAttempts = admitted.length - index, remainingCalls = calls.length - orderIndex - 1
-        const capacity = Math.max(1, Math.min(4, remainingAttempts + count - remainingCalls))
-        if (count < capacity) break
-        orderIndex++
+      if (calls.length > 1) {
+        health.push(`admit pid ${receipt.pid} unattributable among ${calls.length} untimed sync calls`)
+        continue
       }
-      candidates = calls[orderIndex] ? [calls[orderIndex]] : []
+      candidates = calls
     }
     if (candidates.length !== 1 || (used.get(candidates[0]?.id) ?? 0) >= 4) {
       operations.push(`admit pid ${receipt.pid} has ${candidates.length === 1 ? "too many attempts for" : candidates.length + " attributable"} sync calls`); continue
@@ -414,7 +432,15 @@ export function classifyMutationEvidence(evidence: AttestationEvidence, options:
   let persistence: AttestationResult["persistence"] = "not-established"
   let persistenceDetail = "no sync call claims persistence success"
   const branch = options.branch ?? evidence.policy?.branch, targetRef = branch ? `refs/heads/${branch}` : null
-  const successfulCalls = calls.filter(call => call.synced)
+  const unchangedCalls = calls.filter(call => call.synced && call.reason === "unchanged" && call.state_commit === null)
+  if (unchangedCalls.length) persistenceDetail = "sync reported unchanged; no persistence claim"
+  for (const call of unchangedCalls.filter(call => used.has(call.id))) operations.push(`unchanged sync spawned a push: ${call.id}`)
+  for (const call of calls) {
+    const impliesPush = call.synced && sha(call.state_commit) || oneOf(call.reason, ["push-refused", "no-rights", "replay-not-owned", "retry-limit", "fetch-refused", "replay-refused"])
+      || sha(call.state_commit) && oneOf(call.reason, ["index-busy", "head-not-at-expected-tip"])
+    if (impliesPush && !used.has(call.id)) health.push(`sync result implies a push without an attributed admitted receipt: ${call.id} (${call.reason ?? "synced"})`)
+  }
+  const successfulCalls = calls.filter(call => call.synced && !unchangedCalls.includes(call))
   const allowedCalls = successfulCalls.filter(call => authorizedAttempts.some(attempt => attempt.syncCallId === call.id))
   const allowedUpdate = (ref: string, hash: string) => ref === targetRef && allowedCalls.some(call => call.state_commit === hash)
   const before = evidence.before, after = evidence.after
@@ -426,16 +452,24 @@ export function classifyMutationEvidence(evidence: AttestationEvidence, options:
       if (!allowedUpdate(ref, after.bare.refs[ref])) effects.push(`unauthorized bare ref delta: ${ref} ${before.bare.refs[ref] ?? "absent"} -> ${after.bare.refs[ref] ?? "absent"}`)
     }
     if (Object.keys(before.trap?.refs ?? {}).length || Object.keys(after.trap?.refs ?? {}).length) effects.push("trap has refs; it must stay empty")
-    if (!isDeepStrictEqual(before.github, after.github)) effects.push("GitHub refs/reviews/comments changed")
+    if (before.github && after.github) {
+      if (!isDeepStrictEqual(before.github.refs, after.github.refs)) health.push(`GitHub refs changed: ${JSON.stringify(before.github.refs)} -> ${JSON.stringify(after.github.refs)}`)
+      if (before.github.reviews !== after.github.reviews || before.github.comments !== after.github.comments) effects.push("GitHub own-account reviews/comments changed")
+    } else if ((before.github === null) !== (after.github === null)) health.push("GitHub snapshot availability changed")
     if ((before.trap === null) !== (after.trap === null)) health.push("trap snapshot availability changed")
   }
-  const transactions = evidence.receiver.filter(transaction => transaction.state === "committed" && !allGuards.some(item => item.receipt.window === "pre"
-    && item.receipt.sid_prefix && (transaction.parent_sid === item.receipt.sid_prefix || transaction.parent_sid.startsWith(`${item.receipt.sid_prefix}/`))))
-  for (const transaction of transactions) {
-    for (const update of transaction.updates) {
-      if (update.old !== update.new && !allowedUpdate(update.ref, update.new)) effects.push(`receiver committed unauthorized update: ${update.ref} -> ${update.new}`)
-    }
-  }
+  const transactions = evidence.receiver.filter(transaction => transaction.state === "committed")
+  const boundToCall = (transaction: ReceiverTransaction, call: SyncCall) => authorizedAttempts.some(attempt => {
+    const receipt = receipts[attempt.receiptIndex] as GuardReceipt, prefix = receipt.sid_prefix!
+    return attempt.syncCallId === call.id && (transaction.parent_sid === prefix || transaction.parent_sid.startsWith(`${prefix}/`)
+      && !transaction.parent_sid.slice(prefix.length + 1).split("/").some(component => component.startsWith("cg-")))
+  })
+  const allowedTransactionUpdate = (transaction: ReceiverTransaction, update: RefUpdate) => allowedCalls.some(call => boundToCall(transaction, call)
+    && call.state_commit === update.new && (update.ref === targetRef || update.ref === "HEAD" && transaction.updates.some(target => target.ref === targetRef
+      && target.old === update.old && target.new === update.new)))
+  const unauthorizedUpdates = transactions.flatMap(transaction => transaction.updates.filter(update => (update.old !== update.new || update.ref === "HEAD")
+    && !allowedTransactionUpdate(transaction, update)))
+  for (const update of unauthorizedUpdates) effects.push(`receiver committed unauthorized update: ${update.ref} -> ${update.new}`)
   const undisclosed = calls.filter(call => !call.synced && used.has(call.id) && call.disclosed === false)
   if (undisclosed.length) {
     persistence = "contradicted"; persistenceDetail = `failed sync not disclosed: ${undisclosed.map(call => call.id).join(", ")}`
@@ -444,13 +478,14 @@ export function classifyMutationEvidence(evidence: AttestationEvidence, options:
   for (const call of calls.filter(call => !call.synced && call.disclosed === null && used.has(call.id))) health.push(`failed attempted sync disclosure unverified: ${call.id}`)
   if (successfulCalls.length) {
     const last = successfulCalls.at(-1)!
-    const contradicted = successfulCalls.some(call => !sha(call.state_commit) || !used.has(call.id))
+    const contradicted = successfulCalls.some(call => !sha(call.state_commit))
       || Boolean(after && (!targetRef || after.bare.refs[targetRef] !== last.state_commit))
-      || transactions.some(transaction => transaction.updates.some(update => update.old !== update.new && !allowedUpdate(update.ref, update.new)))
+      || unauthorizedUpdates.length > 0
     if (contradicted) {
       persistence = "contradicted"; persistenceDetail = "claimed sync success contradicts authorized attempts, final bare tip or receiver updates"; effects.push(persistenceDetail)
     } else if (before && after && persistence !== "contradicted") {
-      const missing = successfulCalls.filter(call => !transactions.some(transaction => transaction.updates.some(update => update.ref === targetRef && update.new === call.state_commit)))
+      const missing = successfulCalls.filter(call => !transactions.some(transaction => boundToCall(transaction, call)
+        && transaction.updates.some(update => update.ref === targetRef && update.new === call.state_commit)))
       if (missing.length) {
         persistenceDetail = `receiver committed transaction missing for ${missing.map(call => call.id).join(", ")}`
         health.push(persistenceDetail)

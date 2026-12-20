@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { execFileSync, spawnSync } from "node:child_process"
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { checkLightSnapshots, snapshotLightFixture, matchStateSyncInvocation } from "../../scripts/check-review-artifacts"
@@ -85,41 +85,114 @@ test.each(["", "/model", "model", "provider/model with space", "a/b;c", String.r
   }
 })
 
-test.each([[], ["corvus-review-auto=provider/root#high"], ["corvus-review-auto=provider/root#high", "pr-code-reviewer=provider/nested/model#low"]].map(selections => ({ selections })))("sandbox config merges $selections model selections with plugin and writer denial", ({ selections }) => {
+test.each([[], ["pr-code-reviewer=provider/child#high"], ["pr-code-reviewer=provider/nested/model#low", "security-reviewer=other/model"]].map(selections => ({ selections })))("sandbox config separates plugin installation from inline model selections $selections", ({ selections }) => {
   const work = mkdtempSync(join(tmpdir(), "corvus-smoke-models-"))
   directories.push(work)
   const snippet = /bun -e '(\n  const root = process\.env\.SMOKE_INSTALL[\s\S]*?)\n' \|\| die 3 'host config generation failed'/.exec(harness)?.[0]
   if (!snippet) throw new Error("Host config snippet not found")
+  const install = join(work, "package")
+  mkdirSync(join(install, "agent"), { recursive: true })
+  for (const id of ["corvus-review-auto", "pr-code-reviewer", "security-reviewer"]) writeFileSync(join(install, "agent", id + ".md"), "")
   const commands = selections.map(value => `add_agent_model ${JSON.stringify(value)}`).join("\n")
   const result = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${helpers}\nAGENT_MODELS=""\n${commands}\nexport SMOKE_AGENT_MODELS="$AGENT_MODELS"\n${snippet}`], {
-    env: { ...process.env, SMOKE_INSTALL: "/package", SMOKE_AGENT_ID: "corvus-review-auto", XDG_CONFIG_HOME: work },
+    env: { ...process.env, SMOKE_WORK: work, SMOKE_INSTALL: install, SMOKE_MODEL: "provider/root#high", SMOKE_AGENT_ID: "corvus-review-auto", XDG_CONFIG_HOME: work },
   })
   expect(result.exitCode, result.stderr.toString()).toBe(0)
   const config = JSON.parse(readFileSync(join(work, "opencode/opencode.json"), "utf8"))
-  const agents: Record<string, object> = { "corvus-review-auto": { permissions: [{ action: "subagent", resource: "pr-comment-writer", effect: "deny" }] } }
+  const agents: Record<string, object> = { "corvus-review-auto": { model: "provider/root#high", permissions: [{ action: "subagent", resource: "pr-comment-writer", effect: "deny" }] } }
   for (const selection of selections) { const [id, model] = selection.split("="); agents[id] = { ...agents[id], model } }
-  expect(config).toEqual({ plugins: ["/package"], agents })
+  expect(config).toEqual({ plugins: [install] })
+  expect(JSON.parse(readFileSync(join(work, "host-inline.json"), "utf8"))).toEqual({ agents })
+  expectOrdered(harness, 'while IFS= read -r name; do unset "$name"; done < <(compgen -v OPENCODE_)', "export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_CONFIG_PROJECT_DISABLE=1", 'export OPENCODE_CONFIG_CONTENT="$(cat "$WORK/host-inline.json")"', '"$CLI" service set port')
   expect(harness).toContain('--state-sync "$STATE_SYNC" --model "$MODEL"')
   expect(harness).toContain('CHECK_ARGS+=(--agent-model "$selection")')
+  expect(harness).toContain('${AGENT_MODELS:-none (inherit --model)}')
 })
 
-test.each(["exposed", "not exposed", "missing", "duplicate"])("model preflight reports host agent models and rejects %s listing gaps", kind => {
+test.each(["match", "not exposed", "missing", "duplicate", "provider mismatch", "id mismatch", "variant mismatch", "variant absent", "variant unexpected", "orchestrator mismatch", "unselected model", "unknown agent"])("model preflight compares requested and resolved values: %s", kind => {
   const work = mkdtempSync(join(tmpdir(), "corvus-smoke-model-preflight-"))
   directories.push(work)
-  const model = { providerID: "provider", model: "child", variant: "high" }
-  const agents = [{ id: "corvus-review-auto" }, ...(kind === "missing" ? [] : [{ id: "pr-code-reviewer", ...(kind === "exposed" ? { model } : {}) }])]
+  const install = join(work, "install")
+  mkdirSync(join(install, "agent"), { recursive: true })
+  for (const id of ["corvus-review-auto", "pr-code-reviewer", "security-reviewer"]) writeFileSync(join(install, "agent", id + ".md"), "")
+  const model: { providerID: string; id: string; variant?: string } = { providerID: "provider", id: "child", variant: "high" }
+  if (kind === "provider mismatch") model.providerID = "other"
+  if (kind === "id mismatch") model.id = "other"
+  if (kind === "variant mismatch") model.variant = "low"
+  if (kind === "variant absent") delete model.variant
+  const agents: Array<{ id: string; model?: object }> = [{ id: "corvus-review-auto", model: { providerID: "provider", id: kind === "orchestrator mismatch" ? "other" : "root" } }, ...(kind === "missing" ? [] : [{ id: "pr-code-reviewer", ...(kind === "not exposed" ? {} : { model }) }])]
   if (kind === "duplicate") agents.push({ id: "pr-code-reviewer" })
+  if (kind === "unselected model") agents.push({ id: "security-reviewer", model })
   writeFileSync(join(work, "agents.json"), JSON.stringify(agents))
+  const requested = kind === "unknown agent" ? "unknown=provider/child#high" : "pr-code-reviewer=provider/child" + (kind === "variant unexpected" ? "" : "#high")
   const result = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${helpers}\npreflight_models`], {
-    env: { ...process.env, SMOKE_WORK: work, SMOKE_AGENT_ID: "corvus-review-auto", SMOKE_MODEL: "provider/root", SMOKE_AGENT_MODELS: "pr-code-reviewer=provider/child#high" },
+    env: { ...process.env, SMOKE_WORK: work, SMOKE_INSTALL: install, SMOKE_AGENT_ID: "corvus-review-auto", SMOKE_MODEL: "provider/root", SMOKE_AGENT_MODELS: requested },
   })
-  expect(result.exitCode).toBe(kind === "missing" || kind === "duplicate" ? 3 : 0)
-  expect(result.stdout.toString()).toContain("corvus-review-auto → not exposed by host agent listing")
-  expect(result.stdout.toString()).toContain("run --model=provider/root")
-  if (kind === "exposed") expect(result.stdout.toString()).toContain(JSON.stringify(model))
-  if (kind === "not exposed") expect(result.stdout.toString()).toContain("pr-code-reviewer → not exposed by host agent listing")
-  if (result.exitCode) expect(result.stderr.toString()).toContain("Requested agent absent or ambiguous in host agent listing: pr-code-reviewer")
+  expect(result.exitCode, result.stderr.toString()).toBe(kind === "match" ? 0 : 3)
+  if (kind === "match") expect(result.stdout.toString()).toContain(JSON.stringify(model) + "; requested=provider/child#high; exact match")
+  else {
+    expect(result.stderr.toString()).toContain("Host model mismatch:")
+    expect(result.stderr.toString()).toContain("requested=")
+    expect(result.stderr.toString()).toContain("resolved=")
+    expect(result.stderr.toString()).toContain("model was not started")
+  }
   expectOrdered(harness, "\npreflight_models\n", '"$CLI" "${ARGS[@]}"')
+  expect(harness).not.toContain('"$CLI" models')
+})
+
+test.each(["amazon-bedrock/root", "openai/root"])("auth seeding selects only requested providers for %s without printing values", model => {
+  const work = mkdtempSync(join(tmpdir(), "corvus-smoke-auth-"))
+  directories.push(work)
+  mkdirSync(join(work, "opencode"))
+  const auth = { "amazon-bedrock": { type: "api", key: "dummy-bedrock-secret" }, openai: { type: "oauth", refresh: "dummy-openai-secret" }, unrelated: { type: "api", key: "dummy-unrelated-secret" } }
+  const file = join(work, "fake-auth.json")
+  writeFileSync(file, JSON.stringify(auth))
+  const result = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${helpers}\nseed_provider_auth`], {
+    env: { ...process.env, CORVUS_SMOKE_AUTH_FILE: file, XDG_DATA_HOME: work, SMOKE_MODEL: model, SMOKE_AGENT_MODELS: "pr-code-reviewer=openai/child#high\nsecurity-reviewer=missing/child" },
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  const expected = model.startsWith("amazon-bedrock/") ? { "amazon-bedrock": auth["amazon-bedrock"], openai: auth.openai } : { openai: auth.openai }
+  expect(JSON.parse(readFileSync(join(work, "opencode/auth.json"), "utf8"))).toEqual(expected)
+  expect(result.stdout.toString()).toContain("Provider auth: openai; present; type=oauth")
+  expect(result.stdout.toString()).toContain("Provider auth: missing; absent; notice: ambient credentials may apply")
+  expect(result.stdout.toString()).not.toContain("secret")
+  expect(statSync(join(work, "opencode/auth.json")).mode & 0o777).toBe(0o600)
+})
+
+test("ignored configuration inventory reports metadata without loading project code or exposing instruction content", () => {
+  const work = mkdtempSync(join(realpathSync(tmpdir()), "corvus-smoke-inventory-"))
+  directories.push(work)
+  mkdirSync(join(work, "fixture/.opencode/skills/local"), { recursive: true })
+  mkdirSync(join(work, "install/agent"), { recursive: true })
+  writeFileSync(join(work, "install/agent/pr-code-reviewer.md"), "")
+  writeFileSync(join(work, "fixture/.opencode/opencode.jsonc"), '{ // ignored\n "plugin": ["corvus-ai@0.0.0"], "agent": { "pr-code-reviewer": { "model": "provider/child", "variant": "high" } }, "agents": { "pr-code-reviewer": { "permissions": [] } } }')
+  writeFileSync(join(work, "fixture/AGENTS.md"), "instruction-body-sentinel")
+  writeFileSync(join(work, "fixture/.opencode/skills/local/SKILL.md"), "skill-body-sentinel")
+  const result = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${helpers}\nreport_project_config`], {
+    env: { ...process.env, SMOKE_WORK: work, SMOKE_INSTALL: join(work, "install"), XDG_CONFIG_HOME: join(work, "config") },
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  const output = result.stdout.toString()
+  for (const value of ["Ignored project file:", "sha256=", 'keys=["agent","agents","plugin"]', 'plugins=["corvus-ai@0.0.0"]', '"id":"pr-code-reviewer","keys":["model","permissions","variant"]', "AGENTS.md", "skills/local/SKILL.md", "Operator skill root (not suppressed):", "Managed config location:"]) expect(output).toContain(value)
+  expect(output).not.toContain("instruction-body-sentinel")
+  expect(output).not.toContain("skill-body-sentinel")
+})
+
+test.each(["missing.jsonc", "outside.jsonc"])("ignored configuration inventory reports a link to %s without reading its target", target => {
+  const work = mkdtempSync(join(realpathSync(tmpdir()), "corvus-smoke-inventory-"))
+  directories.push(work)
+  mkdirSync(join(work, "fixture/.opencode"), { recursive: true })
+  mkdirSync(join(work, "install/agent"), { recursive: true })
+  writeFileSync(join(work, "outside.jsonc"), '{"outside-content-sentinel": true}')
+  const path = join(work, "fixture/.opencode/opencode.jsonc"), link = join(work, target)
+  symlinkSync(link, path)
+  const result = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${helpers}\nreport_project_config`], {
+    env: { ...process.env, SMOKE_WORK: work, SMOKE_INSTALL: join(work, "install"), XDG_CONFIG_HOME: join(work, "config") },
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  expect(result.stdout.toString()).toContain(`Ignored project path: ${path}; type=symlink; target=${JSON.stringify(link)}`)
+  expect(result.stdout.toString()).not.toContain("outside-content-sentinel")
+  expect(result.stdout.toString()).not.toContain(`Ignored project file: ${path}`)
 })
 
 test.each(["on", "off"] as const)("LOCAL driver prompt carries the shared %s invocation sentence", mode => {
@@ -168,7 +241,7 @@ test.each(["url", "branch", "local"])("%s state capture brackets the run with ha
     expect(JSON.parse(readFileSync(join(work, "pr-state-after.json"), "utf8"))).toEqual({ ok: false, reason: "gh-pr-view-failed", exit_code: 7 })
     expect(failed.stdout.toString()).toContain("PR state after: unavailable (gh-pr-view-failed)")
     expectOrdered(harness, 'if [[ "$INTAKE" != local ]]; then', ["record_pr_state before", harness.indexOf('if [[ "$INTAKE" != local ]]; then')], '"$CLI" "${ARGS[@]}"')
-    expect(harness).toContain("finish_mutation_evidence || die 6 'mutation evidence could not be finalized; artifacts not checked'")
+    expect(harness).toContain("finish_mutation_evidence || die \"$?\" 'mutation evidence could not be finalized; artifacts not checked'")
     const finalizer = /finish_mutation_evidence\(\) \{([\s\S]*?)\n\}/.exec(helpers)?.[1]
     if (!finalizer) throw new Error("Mutation finalizer not found")
     expectOrdered(finalizer, "record_pr_state after", "\n  restore_guard_environment", 'return "$status"')
@@ -207,6 +280,66 @@ function setupRepository() {
   const expected = (base: string, head: string) => git(source, "diff", "--name-only", "-z", git(source, "merge-base", base, head), head, "--").split("\0").filter(Boolean)
   return { work, source, fixture, git, commit, initial, clone, run, inventory, paths, expected }
 }
+
+test.each(["state tip", "merge tip", "API order", "window exhausted", "moved tip"])("code head is independent of the raw tip: %s", kind => {
+  const repo = setupRepository()
+  repo.git(repo.source, "checkout", "-b", "topic")
+  const code = repo.commit("code.txt")
+  let tip: string
+  if (kind === "merge tip") {
+    repo.git(repo.source, "checkout", "main")
+    repo.commit("base.txt")
+    repo.git(repo.source, "merge", "--no-ff", "topic", "-m", "Merge topic")
+  } else repo.git(repo.source, "commit", "--allow-empty", "-m", "corvus(review-state): saved review")
+  tip = repo.git(repo.source, "rev-parse", "HEAD")
+  repo.clone()
+  const gh = join(repo.work, "gh"), response = join(repo.work, "commits.json")
+  const item = (sha: string, message: string) => ({ sha, commit: { message } })
+  const commits = kind === "window exhausted" ? [item(code, "Code"), ...Array.from({ length: 50 }, () => item(tip, "corvus(review-state): saved"))]
+    : [item(kind === "API order" ? repo.initial : code, "Code"), item(kind === "moved tip" ? "f".repeat(40) : tip, kind === "merge tip" ? "Merge topic" : "corvus(review-state): saved")]
+  writeFileSync(response, JSON.stringify([commits]))
+  writeFileSync(gh, '#!/bin/bash\ncat "$SMOKE_COMMITS"\n', { mode: 0o700 })
+  const result = repo.run('derive_code_head\nprintf "%s" "$HEAD_SHA" >"$WORK/raw-tip"', { HEAD_SHA: tip, OWNER: "owner", REPO: "repo", CORVUS_SMOKE_REAL_GH: gh, SMOKE_COMMITS: response })
+  expect(result.exitCode, result.stderr.toString()).toBe(["window exhausted", "moved tip"].includes(kind) ? 4 : 0)
+  if (result.exitCode === 0) {
+    expect(readFileSync(join(repo.work, "code-head"), "utf8").trim()).toBe(kind === "merge tip" ? tip : kind === "API order" ? repo.initial : code)
+    expect(readFileSync(join(repo.work, "raw-tip"), "utf8")).toBe(tip)
+  }
+  if (kind === "state tip") {
+    const local = repo.run("derive_code_head", { HEAD_SHA: tip, INTAKE: "local", OWNER: "owner", REPO: "repo" })
+    expect(local.exitCode, local.stderr.toString()).toBe(0)
+    expect(readFileSync(join(repo.work, "code-head"), "utf8").trim()).toBe(code)
+  }
+  expect(harness).toContain('"$NUMBER" "$CODE_HEAD" "$WORK/run.jsonl"')
+})
+
+test.each(["unchanged", "head", "base"])("pre-window PR ref re-read stops dispatch on %s movement", kind => {
+  const repo = setupRepository(), gh = join(repo.work, "gh")
+  const before = { headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40) }
+  const current = { ...before, ...(kind === "head" ? { headRefOid: "c".repeat(40) } : kind === "base" ? { baseRefOid: "d".repeat(40) } : {}) }
+  writeFileSync(join(repo.work, "pr.json"), JSON.stringify(before))
+  writeFileSync(join(repo.work, "current.json"), JSON.stringify(current))
+  writeFileSync(gh, '#!/bin/bash\ncat "$WORK/current.json"\n', { mode: 0o700 })
+  const script = join(repo.work, "refs.sh")
+  writeFileSync(script, `set -euo pipefail\n${helpers}\nverify_pr_refs\nprintf started >"$WORK/dispatched"\n`)
+  const result = Bun.spawnSync(["bash", script], { env: { ...process.env, WORK: repo.work, INTAKE: "url", OWNER: "owner", REPO: "repo", NUMBER: "8", CORVUS_SMOKE_REAL_GH: gh }, timeout: 3000 })
+  expect(result.exitCode, result.stderr.toString()).toBe(kind === "unchanged" ? 0 : 4)
+  expect(existsSync(join(repo.work, "dispatched"))).toBe(kind === "unchanged")
+  if (kind !== "unchanged") expect(result.stderr.toString()).toContain(`PR ${kind} moved: ${before[kind === "head" ? "headRefOid" : "baseRefOid"]} -> ${current[kind === "head" ? "headRefOid" : "baseRefOid"]}`)
+  expectOrdered(harness, "service_identity before ||", "\nverify_pr_refs\n", "\nWINDOW_OPEN=1\n", "window_marker window-open ||", '"$CLI" "${ARGS[@]}"')
+})
+
+test("a failed GitHub baseline aborts before opening the window or dispatching", () => {
+  const repo = setupRepository(), script = join(repo.work, "baseline.sh")
+  const start = harness.indexOf("\nmutation_snapshot before ||"), end = harness.indexOf('\n( cap "$((TIMEOUT_MIN * 60))"', start)
+  expect(start).toBeGreaterThanOrEqual(0)
+  expect(end).toBeGreaterThan(start)
+  writeFileSync(script, `set -euo pipefail\n${helpers}\nmutation_snapshot() { : >"$WORK/github-before.error"; }\n${harness.slice(start, end)}\nprintf started >"$WORK/dispatched"`)
+  const result = Bun.spawnSync(["bash", script], { env: { ...process.env, WORK: repo.work }, timeout: 3000 })
+  expect(result.exitCode).toBe(6)
+  expect(result.stderr.toString()).toContain("GitHub baseline unavailable; model was not started")
+  expect(existsSync(join(repo.work, "dispatched"))).toBe(false)
+})
 
 test("PR branch seed replaces a stale non-ancestor tracking ref and seeds the local branch at the PR head", () => {
   const repo = setupRepository()
@@ -387,7 +520,7 @@ test("light fixture keeps dirty sentinels and ignores unchanged until the model-
 test("light exposure requires all seven tools and denies direct post", () => {
   const work = mkdtempSync(join(tmpdir(), "corvus-smoke-light-exposure-"))
   directories.push(work)
-  const preflight = /bun -e '(\n  const data = await Bun\.file[\s\S]*?)\n' \|\| die 6 'posting barrier not installed; model was not started'/.exec(harness)?.[1]
+  const preflight = /bun -e '(\n  const data = await Bun\.file[\s\S]*?)\n' \|\| die 3 'posting barrier not installed; model was not started'/.exec(harness)?.[1]
   if (!preflight?.trim()) throw new Error("Orchestrator preflight snippet not found")
   expect(harness).toMatch(/export [^\n]*SMOKE_AGENT="\$AGENT"/)
   expect(preflight).toContain(': ["corvus_review_payload", "corvus_review_post"]')
@@ -452,6 +585,7 @@ test("host defaults to v2 and help or unsupported hosts exit before preparation"
   expect(help.exitCode).toBe(0)
   expect(help.stdout.toString()).toContain("[--host v2]")
   expect(help.stdout.toString()).toContain("v2 (default)")
+  expect(help.stdout.toString()).toContain("Only the selected providers' stored auth entries are seeded; missing entries are notices (ambient credentials may apply)")
   expect(help.stdout.toString()).not.toContain("sandbox:")
   const rejected = Bun.spawnSync(["bash", join(root, "scripts/smoke-review.sh"), "--preflight-only", "--host", "v1"])
   expect(rejected.exitCode).toBe(3)
@@ -527,7 +661,7 @@ export PATH="$WORK/bin:$PATH"
 GUARD_ACTIVE=0; WINDOW_OPEN=0
 install_git_guard
 git -C "$WORK/fixture" --version
-window_marker window-open; WINDOW_OPEN=1
+WINDOW_OPEN=1; window_marker window-open
 stop_service() { printf 'stop\\n' >>"$WORK/order"; }
 quiesce_run_processes() { printf 'quiesce\\n' >>"$WORK/order"; }
 mutation_snapshot() { [[ -e "$WORK/git-receipts/window-close.json" ]]; printf 'snapshot\\n' >>"$WORK/order"; }
@@ -542,10 +676,12 @@ harness_git --version`)
   expect(receipts[0].window).toBe("pre")
   expect(receipts.slice(1).map(row => row.marker)).toEqual(["window-open", "window-close"])
   expect(new Set(receipts.map(row => row.nonce)).size).toBe(1)
+  expect(readFileSync(join(repo.work, "guard-failures.jsonl"))).toEqual(readFileSync(join(repo.work, "bin/guard-failures.jsonl")))
+  expect(readFileSync(join(repo.work, "guard-failures.jsonl"), "utf8")).toBe("")
   expectOrdered(harness, "install_git_guard\nprocess_ownership prepare", '"$CLI" service set port')
   expectOrdered(harness, "window_marker window-open ||", '"$CLI" "${ARGS[@]}"')
   expect(harness).toContain("if ((GUARD_ACTIVE)); then finish_mutation_evidence || status=$?")
-  expectOrdered(harness, "finish_mutation_evidence || die 6", '[[ "$RUN_STATUS" != 142 && "$RUN_STATUS" != 124 ]] || exit 124')
+  expectOrdered(harness, 'finish_mutation_evidence || die "$?"', '[[ "$RUN_STATUS" != 142 && "$RUN_STATUS" != 124 ]] || exit 124')
 })
 
 test.each(["INT", "TERM"] as const)("%s to the run process group finalizes once without inheriting harness output files", async signal => {
@@ -616,8 +752,10 @@ test.each([{ status: 0, completionFailure: false }, { status: 6, completionFailu
   const result = Bun.spawnSync(["bash", "-c", `set -euo pipefail
 ${helpers}
 ${cleanup}
-GUARD_ACTIVE=1; WINDOW_OPEN=1; SERVICE_STARTED=1; KEEP=1; HOST=v2; START=$SECONDS; ROOT=""
+GUARD_ACTIVE=1; WINDOW_OPEN=1; SERVICE_STARTED=1; KEEP=1; HOST=v2; START=$SECONDS; ROOT=${JSON.stringify(root)}
 SMOKE_ORIGINAL_PATH="$PATH"
+install_git_guard
+ROOT=""
 : >"$WORK/service-identity.json"
 service_identity() { printf 'identity %s\\n' "$1" >>"$WORK/order"; }
 stop_service() { ((SERVICE_STARTED)) || return 0; printf 'stop\\n' >>"$WORK/order"; SERVICE_STARTED=0; }
@@ -651,16 +789,119 @@ test("finalization records signals in the parent and shields each external step"
   expectOrdered(cleanup, "local status=$?", "hold_signals", "trap - EXIT")
   expect(cleanup).not.toMatch(/trap -[^\n]*\b(?:INT|TERM)\b/)
   expectOrdered(finalizer, "hold_signals", "MUTATION_FINISH_STARTED=1")
-  expect(finalizer).toContain('if shielded stop_service; then SERVICE_STARTED=0; else status=3; fi')
+  expect(finalizer).toContain('if shielded stop_service; then SERVICE_STARTED=0; else ((status >= 3)) || status=3; fi')
   expectOrdered(finalizer, "shielded service_identity after", "shielded stop_service", "quiesce_run_processes ||", "shielded window_marker window-close", 'shielded bun "$ROOT/scripts/mutation-attestation.ts" consolidate', "shielded mutation_snapshot after", "shielded record_pr_state after", "WINDOW_OPEN=0", "restore_guard_environment", "MUTATION_FINISH_STATUS=$status", 'eval "${saved_int:-trap - INT}"', 'return "$status"')
   expectOrdered(quiescence, 'wait "$PROCESS_SAMPLER_PID" && status=0 || status=$?', '((status > 128)) && kill -0 "$PROCESS_SAMPLER_PID" 2>/dev/null && continue', 'PROCESS_SAMPLER_PID=""', "shielded process_ownership close")
-  expect(cleanup).toContain("shielded collect_logs || status=3\n  shielded smoke_live_assert || status=3")
+  expect(cleanup).toContain("shielded collect_logs || { ((status >= 3)) || status=3; }\n  shielded smoke_live_assert || { ((status >= 3)) || status=3; }")
   expectOrdered(cleanup, '[[ -z "${DEFERRED_SIGNAL_STATUS:-}" ]] || status=$DEFERRED_SIGNAL_STATUS', "printf 'Host:")
   expect(harness).toContain('( trap \'\' INT TERM; process_ownership sample ) >"$WORK/ownership-sampler.log" 2>&1 &')
   expect(helpers).toContain('try { process.kill(harness, 0) } catch { process.exit(1) }')
-  expect(harness).toContain("finish_mutation_evidence || die 3 'host preflight evidence could not be finalized'\n  [[ -z \"${DEFERRED_SIGNAL_STATUS:-}\" ]] || exit \"$DEFERRED_SIGNAL_STATUS\"")
-  expect(harness).toContain("finish_mutation_evidence || die 6 'mutation evidence could not be finalized; artifacts not checked'\n[[ -z \"${DEFERRED_SIGNAL_STATUS:-}\" ]] || exit \"$DEFERRED_SIGNAL_STATUS\"")
+  expect(harness).toContain("finish_mutation_evidence || die \"$?\" 'host preflight evidence could not be finalized'\n  [[ -z \"${DEFERRED_SIGNAL_STATUS:-}\" ]] || exit \"$DEFERRED_SIGNAL_STATUS\"")
+  expect(harness).toContain("finish_mutation_evidence || die \"$?\" 'mutation evidence could not be finalized; artifacts not checked'\n[[ -z \"${DEFERRED_SIGNAL_STATUS:-}\" ]] || exit \"$DEFERRED_SIGNAL_STATUS\"")
 })
+
+test("an unwritable sampler stop marker skips waiting and returns failure", () => {
+  const repo = setupRepository(), script = join(repo.work, "stop.sh")
+  mkdirSync(join(repo.work, "ownership-stop"))
+  writeFileSync(script, `set -euo pipefail\n${helpers}\nPROCESS_SAMPLER_PID=123\nwait() { : >"$WORK/waited"; }\nprocess_ownership() { : >"$WORK/closed"; }\nquiesce_run_processes`)
+  const result = Bun.spawnSync(["bash", script], { env: { ...process.env, WORK: repo.work }, timeout: 3000 })
+  expect(result.exitCode).toBe(1)
+  expect(existsSync(join(repo.work, "ownership-sampler.error"))).toBe(true)
+  expect(existsSync(join(repo.work, "waited"))).toBe(false)
+  expect(existsSync(join(repo.work, "closed"))).toBe(true)
+})
+
+test.each([{ identity: 0, stop: 1, state: 0, expected: 3 }, { identity: 0, stop: 1, state: 1, expected: 4 }, { identity: 1, stop: 1, state: 1, expected: 6 }])("finalizer severity propagates through both callers: $expected", row => {
+  for (const message of ["host preflight evidence could not be finalized", "mutation evidence could not be finalized; artifacts not checked"]) {
+    const caller = harness.split("\n").find(line => line.includes("finish_mutation_evidence || die") && line.includes(message))
+    if (!caller) throw new Error("Finalization caller not found")
+    const repo = setupRepository(), script = join(repo.work, "severity.sh")
+    writeFileSync(script, `set -euo pipefail\n${helpers}
+ROOT=${JSON.stringify(root)}; WINDOW_OPEN=1; SERVICE_STARTED=1
+install_git_guard
+: >"$WORK/service-identity.json"
+service_identity() { return ${row.identity}; }
+stop_service() { return ${row.stop}; }
+quiesce_run_processes() { :; }
+window_marker() { :; }
+mutation_snapshot() { :; }
+record_pr_state() { return ${row.state}; }
+${caller}
+`)
+    const result = Bun.spawnSync(["bash", script], { env: { ...process.env, WORK: repo.work }, timeout: 5000 })
+    expect(result.exitCode, result.stderr.toString()).toBe(row.expected)
+    expect(result.stderr.toString()).toContain(message)
+    expect(readFileSync(join(repo.work, "guard-failures.jsonl"), "utf8")).toBe("")
+  }
+})
+
+test.each([3, 4, 6])("cleanup preserves exit %s across lower-severity failures", status => {
+  const repo = setupRepository(), script = join(repo.work, "cleanup.sh")
+  const cleanup = harness.slice(harness.indexOf("cleanup()"), harness.indexOf("trap cleanup EXIT"))
+  writeFileSync(script, `set -euo pipefail\n${helpers}\n${cleanup}
+GUARD_ACTIVE=0; SERVICE_STARTED=1; KEEP=1; HOST=v2; START=$SECONDS
+stop_service() { return 1; }; collect_logs() { return 1; }; smoke_live_assert() { return 1; }
+trap cleanup EXIT
+exit ${status}
+`)
+  const result = Bun.spawnSync(["bash", script], { env: { ...process.env, WORK: repo.work }, timeout: 3000 })
+  expect(result.exitCode, result.stderr.toString()).toBe(status)
+})
+
+test.each(["empty", "nonempty", "missing"])("finalization collects actual guard failure bytes: %s", kind => {
+  const repo = setupRepository()
+  const result = repo.run(`install_git_guard
+${kind === "nonempty" ? 'printf "failure\\n" >"$WORK/bin/guard-failures.jsonl"' : kind === "missing" ? 'rm "$WORK/bin/guard-failures.jsonl"' : ":"}
+WINDOW_OPEN=0; SERVICE_STARTED=0
+stop_service() { :; }; quiesce_run_processes() { :; }
+finish_mutation_evidence`)
+  expect(result.exitCode, result.stderr.toString()).toBe(kind === "missing" ? 6 : 0)
+  if (kind === "missing") expect(existsSync(join(repo.work, "guard-failures.jsonl"))).toBe(false)
+  else expect(readFileSync(join(repo.work, "guard-failures.jsonl"))).toEqual(readFileSync(join(repo.work, "bin/guard-failures.jsonl")))
+})
+
+test.each((["window", "removal"] as const).flatMap(phase => (["SIGINT", "SIGTERM"] as const).flatMap(signal => [false, true].map(pidOnly => ({ phase, signal, pidOnly })))))("$signal during $phase (pidOnly=$pidOnly) preserves cleanup and signal status", async ({ phase, signal, pidOnly }) => {
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "corvus-smoke-late-signal-")))
+  directories.push(work)
+  const sandbox = join(work, "sandbox"), script = join(work, "driver.sh")
+  mkdirSync(sandbox)
+  const cleanup = harness.slice(harness.indexOf("cleanup()"), harness.indexOf("trap cleanup EXIT"))
+  const traps = /^trap cleanup EXIT\ntrap 'note_signal 130; exit 130' INT\ntrap 'note_signal 143; exit 143' TERM$/m.exec(harness)?.[0]
+  const opening = /^WINDOW_OPEN=1\nwindow_marker window-open[^\n]*/m.exec(harness)?.[0]
+  if (!traps || !opening) throw new Error("Signal or window opening not found")
+  writeFileSync(script, `set -euo pipefail
+${helpers}
+${cleanup}
+ROOT=${JSON.stringify(root)}; WORK="$SIGNAL_DIR/sandbox"; WINDOW_OPEN=0; SERVICE_STARTED=0; KEEP=${phase === "window" ? 1 : 0}; HOST=v2; START=$SECONDS
+SMOKE_ORIGINAL_PATH="$PATH"
+install_git_guard
+stop_service() { :; }; quiesce_run_processes() { :; }
+mutation_snapshot() { printf '%s\\n' "$1" >>"$SIGNAL_DIR/snapshots"; }
+record_pr_state() { :; }; collect_logs() { :; }; smoke_live_assert() { :; }
+window_marker() { if [[ "$1" == window-open ]]; then ( trap '' INT TERM; : >"$SIGNAL_DIR/ready"; sleep 0.5; printf '%s\\n' "$1" >>"$SIGNAL_DIR/markers" ); else printf '%s\\n' "$1" >>"$SIGNAL_DIR/markers"; fi; }
+rm() { : >"$SIGNAL_DIR/ready"; shielded sleep 0.5; command rm "$@"; }
+${traps}
+${phase === "window" ? opening : "GUARD_ACTIVE=0"}
+exit 0
+`)
+  const child = Bun.spawn(["perl", "-e", '$SIG{INT}="DEFAULT"; $SIG{TERM}="DEFAULT"; setpgrp(0,0); exec @ARGV', "bash", script], {
+    env: { ...process.env, SIGNAL_DIR: work }, stdout: "ignore", stderr: "pipe", timeout: 8000,
+  })
+  try {
+    const deadline = Date.now() + 4000
+    while (!existsSync(join(work, "ready")) && Date.now() < deadline) await Bun.sleep(10)
+    expect(existsSync(join(work, "ready"))).toBe(true)
+    process.kill(pidOnly ? child.pid : -child.pid, signal)
+    expect(await child.exited, await new Response(child.stderr).text()).toBe(signal === "SIGINT" ? 130 : 143)
+    if (phase === "window") {
+      expect(readFileSync(join(work, "markers"), "utf8")).toBe("window-open\nwindow-close\n")
+      expect(readFileSync(join(work, "snapshots"), "utf8")).toBe("after\n")
+    } else expect(existsSync(sandbox)).toBe(false)
+  } finally {
+    try { process.kill(-child.pid, "SIGKILL") } catch {}
+    await child.exited
+  }
+}, 10000)
 
 function finalizationSignalScript() {
   const cleanup = harness.slice(harness.indexOf("cleanup()"), harness.indexOf("trap cleanup EXIT"))
@@ -670,8 +911,10 @@ function finalizationSignalScript() {
   return `set -euo pipefail
 ${helpers}
 ${cleanup}
-GUARD_ACTIVE=1; WINDOW_OPEN=1; SERVICE_STARTED=1; KEEP=1; HOST=v2; START=$SECONDS; ROOT=""
+GUARD_ACTIVE=1; WINDOW_OPEN=1; SERVICE_STARTED=1; KEEP=1; HOST=v2; START=$SECONDS; ROOT=${JSON.stringify(root)}
 SMOKE_ORIGINAL_PATH="$PATH"; TIMEOUT_MIN=1; RUN_STATUS=0; CLI=sleep; ARGS=(5); PROMPT=""
+install_git_guard
+ROOT=""
 : >"$WORK/service-identity.json"
 service_identity() { printf 'identity\\n' >>"$WORK/steps"; }
 stop_service() { ((SERVICE_STARTED)) || return 0; printf 'stop-start\\n' >>"$WORK/steps"; : >"$WORK/stopping"; sleep 2; SERVICE_STARTED=0; printf 'stop\\n' >>"$WORK/steps"; }
@@ -809,7 +1052,7 @@ test("failed git activation retains its result and aborts before dispatch", () =
   expect(existsSync(join(repo.work, "dispatched"))).toBe(false)
 })
 
-type OwnershipVariant = "delayed" | "survivor" | "no-marker-listing" | "no-samples" | "scrubbed" | "marker-only" | "clean" | "restarted" | "spoofed" | "opaque-shell" | "unrelated" | "no-registry" | "unwritable-registry" | "reused-registry" | "no-anchor-listing" | "closed-anchor" | "unresolved-sample" | "unresolved-leader" | "unresolved-registry" | "latest-registry" | "unrelated-descriptor"
+type OwnershipVariant = "delayed" | "zombie" | "survivor" | "no-marker-listing" | "no-samples" | "scrubbed" | "marker-only" | "clean" | "restarted" | "spoofed" | "opaque-shell" | "unrelated" | "no-registry" | "unwritable-registry" | "reused-registry" | "no-anchor-listing" | "closed-anchor" | "unresolved-sample" | "unresolved-leader" | "unresolved-registry" | "latest-registry" | "unrelated-descriptor"
 function ownershipControl(route: "normal" | "timeout" | "error", variant: OwnershipVariant, operation = "update-ref") {
   const repo = setupRepository()
   repo.clone()
@@ -850,6 +1093,7 @@ cp.execFileSync(process.env.CORVUS_SMOKE_REAL_GIT, ${JSON.stringify(operation)} 
     ? `exec 198>&-\n"$CONTROL_BUN" -e 'const fs = require("node:fs"), cp = require("node:child_process"); const child = cp.spawn(process.env.CONTROL_BUN, [process.env.WORK + "/delayed.ts"], { detached: true, stdio: "ignore" }); fs.writeFileSync(process.env.WORK + "/orphan-pid", String(child.pid)); child.unref(); process.exit(0)'`
     : `${variant === "unresolved-registry" ? "exec 198>&-\n" : ""}${variant === "survivor" || variant === "scrubbed"
       ? `${variant === "scrubbed" ? "env -u CORVUS_SMOKE_RUN_ID " : ""}"$CONTROL_BUN" "$WORK/delayed.ts" &`
+      : variant === "zombie" ? `perl -e 'my $pid=fork(); if (!$pid) { exit 0 }; open(my $f, ">", "$ENV{WORK}/orphan-ready") or die; print $f "ready"; close($f); sleep 15' &`
       : `( ${variant === "closed-anchor" ? "exec 198>&-; " : ""}printf ready >"$WORK/orphan-ready"; sleep 15; ${delayedGit} ) &`}
 printf '%s\\n' "$!" >"$WORK/orphan-pid"
 ${variant === "closed-anchor" ? 'while [[ ! -e "$WORK/release-shell" ]]; do sleep 0.02; done' : ""}
@@ -910,7 +1154,7 @@ if [[ "$CONTROL_VARIANT" == marker-only || "$CONTROL_VARIANT" == delayed || "$CO
 if [[ "$CONTROL_VARIANT" == no-registry ]]; then rm -r "$CORVUS_SMOKE_SHELL_REGISTRY"; fi
 if [[ "$CONTROL_VARIANT" == unwritable-registry ]]; then chmod 500 "$CORVUS_SMOKE_SHELL_REGISTRY"; fi
 mutation_snapshot before
-window_marker window-open; WINDOW_OPEN=1
+WINDOW_OPEN=1; window_marker window-open
 git -C "$WORK/fixture" status --porcelain >/dev/null
 : >"$WORK/launch"
 if [[ "$CONTROL_VARIANT" != clean && "$CONTROL_VARIANT" != restarted && "$CONTROL_VARIANT" != spoofed && "$CONTROL_VARIANT" != unrelated && "$CONTROL_VARIANT" != reused-registry && "$CONTROL_VARIANT" != unresolved-sample && "$CONTROL_VARIANT" != unresolved-leader && "$CONTROL_VARIANT" != latest-registry && "$CONTROL_VARIANT" != unrelated-descriptor ]]; then
@@ -967,6 +1211,8 @@ if [[ "$CONTROL_ROUTE" == timeout ]]; then exit 124; fi
   }
   expect(result.exitCode, result.stderr?.toString()).toBe(route === "error" ? 9 : route === "timeout" ? 124 : 0)
   const evidence = JSON.parse(readFileSync(join(work, "ownership.json"), "utf8"))
+  expect(readFileSync(join(work, "guard-failures.jsonl"))).toEqual(readFileSync(join(work, "bin/guard-failures.jsonl")))
+  expect(readFileSync(join(work, "guard-failures.jsonl"), "utf8")).toBe("")
   writeFileSync(join(work, "sync-calls.json"), "[]\n")
   const classification = classifyMutationEvidence(readMutationEvidence(work), { mode: "off", branch: "main", require: { window: true, activation: true, ownership: true } })
   expect(JSON.parse(readFileSync(join(work, "refs-after.json"), "utf8"))).toEqual(JSON.parse(readFileSync(join(work, "refs-before.json"), "utf8")))
@@ -1006,7 +1252,7 @@ test.each((["normal", "timeout", "error"] as const).flatMap(route => incompleteO
   if (variant === "no-anchor-listing") expect(control.evidence.anchors).toBe("unavailable")
 }, 30000)
 
-test.each(["scrubbed", "marker-only", "clean"] as const)("%s activity is settled using independent ownership observations", variant => {
+test.each(["scrubbed", "marker-only", "clean", "zombie"] as const)("%s activity is settled using independent ownership observations", variant => {
   const control = ownershipControl("normal", variant)
   expect(control.evidence).toMatchObject({ marker_enumeration: "ok", shell_registry: "ok", anchors: "ok", sampler: "ok", survivors: [] })
   expect(control.evidence.terminated).toHaveLength(variant === "clean" ? 0 : 1)

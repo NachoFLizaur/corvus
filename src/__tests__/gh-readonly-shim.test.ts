@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { createPrExecutor, type PrExecResult, type PrInput } from "../review-pr"
@@ -155,7 +155,7 @@ test("writer preflight resolves wildcard fallbacks and fails closed without the 
   directories.push(directory)
   const agents = join(directory, "agents.json"), install = join(directory, "install/node_modules/corvus-ai")
   const harness = readFileSync(resolve(import.meta.dirname, "../../scripts/smoke-review.sh"), "utf8")
-  const preflight = /bun -e '(\n  const data = await Bun\.file[\s\S]*?)\n' \|\| die 6 'posting barrier not installed; model was not started'/.exec(harness)?.[1]
+  const preflight = /bun -e '(\n  const data = await Bun\.file[\s\S]*?)\n' \|\| die 3 'posting barrier not installed; model was not started'/.exec(harness)?.[1]
   if (!preflight?.trim()) throw new Error("Writer preflight snippet not found")
   const env = { ...process.env, SMOKE_AGENT: "auto", SMOKE_AGENT_ID: "corvus-review-auto", SMOKE_WORK: directory, SMOKE_ROOT: resolve(import.meta.dirname, "../..") }
   type Action = "allow" | "deny" | "ask"
@@ -164,9 +164,10 @@ test("writer preflight resolves wildcard fallbacks and fails closed without the 
     ["global wildcard fallback", [rule("*", "*", "allow"), rule("question", "*", "deny")], "allow"],
     ["last global wildcard", [rule("*", "*", "allow"), rule("*", "*", "deny")], "deny"],
     ["task wildcard fallback", [rule("*", "*", "deny"), rule("task", "*", "allow"), rule("read", "pr-comment-writer", "deny")], "allow"],
-    ["last task wildcard", [rule("task", "*", "allow"), rule("task", "*", "deny"), rule("*", "*", "allow")], "deny"],
-    ["explicit deny overrides wildcards", [rule("task", "pr-comment-writer", "deny"), rule("task", "*", "allow"), rule("*", "*", "allow")], "deny"],
-    ["last explicit writer rule", [rule("task", "pr-comment-writer", "deny"), rule("task", "pr-comment-writer", "allow"), rule("task", "*", "deny"), rule("*", "*", "deny")], "allow"],
+    ["global re-allow follows task wildcard", [rule("task", "*", "allow"), rule("task", "*", "deny"), rule("*", "*", "allow")], "allow"],
+    ["wildcards re-allow an explicit deny", [rule("task", "pr-comment-writer", "deny"), rule("task", "*", "allow"), rule("*", "*", "allow")], "allow"],
+    ["wildcard deny follows explicit writer rules", [rule("task", "pr-comment-writer", "deny"), rule("task", "pr-comment-writer", "allow"), rule("task", "*", "deny"), rule("*", "*", "deny")], "deny"],
+    ["writer wildcard re-allow", [rule("task", "pr-comment-writer", "deny"), rule("task", "pr-comment-*", "allow")], "allow"],
     ["explicit ask does not fall through", [rule("*", "*", "allow"), rule("task", "pr-comment-writer", "ask")], "ask"],
     ["unrelated rules", [rule("task", "researcher", "allow"), rule("read", "pr-comment-writer", "allow")], undefined],
     ["missing rules", undefined, undefined],
@@ -389,6 +390,35 @@ test("config overlay serves the exact raw GET and leaves other reads and write d
     ...writes.map(argv => ({ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", argv })),
   ])
   expect(readFileSync(forwarded, "utf8").trim().split("\n")).toHaveLength(reads.length + 1)
+})
+
+test.each(["missing", "unreadable"] as const)("config overlay %s failure is audited before rejection without forwarding", kind => {
+  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-config-failure-"))
+  directories.push(directory)
+  const real = join(directory, "real-gh"), audit = join(directory, "audit"), forwarded = join(directory, "forwarded")
+  const overlay = join(directory, "review-config-overlay.yaml"), base = "b".repeat(40)
+  if (kind === "unreadable") {
+    writeFileSync(overlay, "state_sync: false\n")
+    chmodSync(overlay, 0o000)
+  }
+  writeFileSync(real, '#!/bin/bash\nprintf "forwarded\\n" >>"$SMOKE_FORWARDED"\n')
+  chmodSync(real, 0o700)
+  const argv = ["api", "--method", "GET", `repos/o/r/contents/.opencode/review-config.yaml?ref=${base}`, "-H", "Accept: application/vnd.github.raw+json"]
+  try {
+    const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...argv], {
+      env: { ...process.env, CORVUS_SMOKE_REAL_GH: real, CORVUS_SMOKE_GH_AUDIT: audit, SMOKE_FORWARDED: forwarded,
+        CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY: overlay, CORVUS_SMOKE_REVIEW_CONFIG_REPO: "o/r", CORVUS_SMOKE_REVIEW_CONFIG_BASE: base },
+    })
+    expect(result.exitCode, result.stderr.toString()).toBe(1)
+    expect(result.stdout.toString()).toBe("")
+    expect(result.stderr.toString()).toBe("CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE\n")
+    expect(readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual([
+      { marker: "CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE", argv },
+    ])
+    expect(existsSync(forwarded)).toBe(false)
+  } finally {
+    if (kind === "unreadable") chmodSync(overlay, 0o600)
+  }
 })
 
 test.each(["url", "branch"] as const)("%s overlay preserves base config keys, creates absent config and refuses unreadable or non-mapping config", intake => {

@@ -87,8 +87,9 @@ guarantee. Raw host stores and sandboxes must remain private.
 
 `synthetic-fixtures.ts` provides explicitly synthetic audit inputs, not additional
 host observations. Its materializer loads the captured DDL/data into a fresh
-file-backed database, then adds a separate parent/child/grandchild tree. It does
-not edit the capture files and contains no assertions, checker calls or test runner.
+file-backed database. Without a tool argument, it returns after loading that
+capture; with a tool argument, it adds a separate parent/child/grandchild tree.
+It does not edit the capture files and contains no assertions, checker calls or test runner.
 
 Cases cover bookkeeping success, disclosed failure and contradiction; structured
 errors paired with CLI diagnostics; shell discipline; native patch sources and

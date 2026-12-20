@@ -64,25 +64,128 @@ validate_models() {
   ' "$MODEL" ${AGENT_MODEL_ARGS[@]+"${AGENT_MODEL_ARGS[@]}"} || exit 3
 }
 
+# Installed ids and host listings are read before dispatch; any requested mismatch
+# or unselected model fails closed. No run flag bypasses this comparison.
 preflight_models() {
   bun -e '
+    const { readdirSync } = await import("node:fs")
     const agents = await Bun.file(process.env.SMOKE_WORK + "/agents.json").json()
     const selections = (process.env.SMOKE_AGENT_MODELS || "").split("\n").filter(Boolean).map(value => value.split("="))
-    const ids = [...new Set([process.env.SMOKE_AGENT_ID, ...selections.map(([id]) => id)])]
-    for (const id of ids) {
+    const requested = new Map([[process.env.SMOKE_AGENT_ID, process.env.SMOKE_MODEL], ...selections])
+    const installed = readdirSync(process.env.SMOKE_INSTALL + "/agent").filter(name => name.endsWith(".md")).map(name => name.slice(0, -3))
+    const fail = (id, request, resolved) => {
+      console.error("Host model mismatch: " + id + "; requested=" + request + "; resolved=" + resolved + "; model was not started")
+      process.exit(3)
+    }
+    for (const [id, request] of requested) {
+      if (!installed.includes(id)) fail(id, request, "unknown installed plugin agent")
       const matches = agents.filter(agent => agent?.id === id)
-      if (matches.length !== 1) { console.error("Requested agent absent or ambiguous in host agent listing: " + id); process.exit(1) }
+      if (matches.length !== 1) fail(id, request, matches.length ? "ambiguous agent" : "absent agent")
       const model = matches[0].model
-      console.log("Host agent model: " + id + " → " + (model === undefined ? "not exposed by host agent listing (host default/inheritance unresolved)" : JSON.stringify(model))
-        + (id === process.env.SMOKE_AGENT_ID ? "; run --model=" + process.env.SMOKE_MODEL : ""))
+      const slash = request.indexOf("/"), [modelID, variant] = request.slice(slash + 1).split("#")
+      if (!model || model.providerID !== request.slice(0, slash) || model.id !== modelID || model.variant !== variant)
+        fail(id, request, model === undefined ? "unexposed agent model" : JSON.stringify(model))
+      console.log("Host agent model: " + id + " → " + JSON.stringify(model) + "; requested=" + request + "; exact match")
+    }
+    for (const id of installed.filter(id => !requested.has(id))) {
+      const matches = agents.filter(agent => agent?.id === id)
+      for (const agent of matches) if (agent.model !== undefined) fail(id, "inherit --model=" + process.env.SMOKE_MODEL, JSON.stringify(agent.model))
     }
   ' || die 3 'host model inspection failed; model was not started'
+}
+
+seed_provider_auth() {
+  bun -e '
+    const { existsSync, readFileSync, writeFileSync } = await import("node:fs")
+    const path = process.env.CORVUS_SMOKE_AUTH_FILE || process.env.HOME + "/.local/share/opencode/auth.json"
+    const models = [process.env.SMOKE_MODEL, ...(process.env.SMOKE_AGENT_MODELS || "").split("\n").filter(Boolean).map(value => value.slice(value.indexOf("=") + 1))]
+    const providers = [...new Set(models.map(model => model.slice(0, model.indexOf("/"))))].sort()
+    let stored = {}
+    try { if (existsSync(path)) stored = JSON.parse(readFileSync(path, "utf8")); if (!stored || typeof stored !== "object" || Array.isArray(stored)) throw new Error() }
+    catch { console.error("Cannot parse stored provider auth (contents withheld)"); process.exit(3) }
+    const selected = {}
+    for (const provider of providers) {
+      if (Object.hasOwn(stored, provider)) {
+        selected[provider] = stored[provider]
+        const type = stored[provider]?.type
+        console.log("Provider auth: " + provider + "; present; type=" + (["api", "oauth", "wellknown"].includes(type) ? type : "unknown"))
+      } else console.log("Provider auth: " + provider + "; absent; notice: ambient credentials may apply")
+    }
+    writeFileSync(process.env.XDG_DATA_HOME + "/opencode/auth.json", JSON.stringify(selected), { mode: 0o600 })
+  ' || die 3 'provider auth seeding failed'
+}
+
+report_project_config() {
+  bun -e '
+    const fs = await import("node:fs"), { join, dirname, resolve } = await import("node:path")
+    const root = process.env.SMOKE_WORK + "/fixture"
+    const installed = new Set(fs.readdirSync(process.env.SMOKE_INSTALL + "/agent").filter(name => name.endsWith(".md")).map(name => name.slice(0, -3)))
+    const seen = new Set(), skills = new Set()
+    const hash = value => new Bun.CryptoHasher("sha256").update(value).digest("hex")
+    function visit(path) {
+      if (seen.has(path)) return
+      let stat
+      try {
+        for (let parent = dirname(path); parent !== dirname(parent); parent = dirname(parent)) {
+          if (fs.lstatSync(parent).isSymbolicLink()) { visit(parent); return }
+        }
+        stat = fs.lstatSync(path)
+      } catch (error) { if (["ENOENT", "ENOTDIR"].includes(error.code)) return; throw error }
+      seen.add(path)
+      if (stat.isSymbolicLink()) {
+        let target = "unavailable"
+        try { target = JSON.stringify(fs.readlinkSync(path)) } catch {}
+        console.log("Ignored project path: " + path + "; type=symlink; target=" + target); return
+      }
+      if (stat.isDirectory()) {
+        const names = fs.readdirSync(path).sort()
+        console.log("Ignored project directory: " + path + "; entries=" + names.length + "; names sha256=" + hash(JSON.stringify(names)))
+        for (const name of names) visit(join(path, name))
+      } else if (stat.isFile()) {
+        const bytes = fs.readFileSync(path)
+        let detail = ""
+        if (/opencode\.jsonc?$/.test(path)) {
+          try {
+            const config = Bun.JSONC.parse(bytes.toString("utf8"))
+            const agents = [...new Set([...Object.keys(config.agent || {}), ...Object.keys(config.agents || {})])].filter(id => installed.has(id))
+              .map(id => ({ id, keys: [...new Set([...Object.keys(config.agent?.[id] || {}), ...Object.keys(config.agents?.[id] || {})])].sort() }))
+            detail = "; keys=" + JSON.stringify(Object.keys(config).sort()) + "; plugins=" + JSON.stringify([...(config.plugin || []), ...(config.plugins || [])]) + "; Corvus agents=" + JSON.stringify(agents)
+            for (const value of Array.isArray(config.skills) ? config.skills : []) if (typeof value === "string" && !/^[a-z]+:\/\//i.test(value)) {
+              const target = resolve(root, value)
+              if (target.startsWith(root + "/")) skills.add(target)
+            }
+          } catch { detail = "; config metadata unavailable (invalid JSONC)" }
+        }
+        console.log("Ignored project file: " + path + "; sha256=" + hash(bytes) + detail)
+      }
+    }
+    for (let directory = root; ; directory = dirname(directory)) {
+      for (const name of ["opencode.json", "opencode.jsonc", ".opencode", "AGENTS.md", ".agents/skills", ".claude/skills"]) visit(join(directory, name))
+      if (dirname(directory) === directory) break
+    }
+    function instructions(directory) {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        if ([".git", "node_modules", ".opencode"].includes(entry.name)) continue
+        const path = join(directory, entry.name)
+        if (entry.isDirectory()) instructions(path)
+        else if (entry.name === "AGENTS.md") visit(path)
+      }
+    }
+    instructions(root)
+    for (const path of skills) visit(path)
+    for (const path of [process.env.HOME + "/.agents/skills", process.env.HOME + "/.claude/skills", process.env.HOME + "/.opencode/skills", process.env.XDG_CONFIG_HOME + "/opencode/skill", process.env.XDG_CONFIG_HOME + "/opencode/skills"])
+      console.log("Operator skill root (not suppressed): " + path + "; " + (fs.existsSync(path) ? "entries=" + fs.readdirSync(path).length : "absent"))
+    for (const path of ["/Library/Application Support/opencode", "/etc/opencode", "/Library/Managed Preferences/" + process.env.USER + "/ai.opencode.managed.plist", "/Library/Managed Preferences/ai.opencode.managed.plist"])
+      console.log("Managed config location: " + path + "; " + (fs.existsSync(path) ? "present" : "absent"))
+    console.log("Project config, instructions and skills ignored; operator skill roots and managed settings remain visible")
+  ' || die 3 'ignored project configuration inventory failed; model was not started'
 }
 
 install_git_guard() {
   mkdir -p "$WORK/bin" "$WORK/git-receipts"
   cp "$ROOT/scripts/git-guard.sh" "$WORK/bin/git"
   chmod 700 "$WORK/bin/git"
+  : >"$WORK/bin/guard-failures.jsonl"
   export CORVUS_SMOKE_GIT_RECEIPTS="$WORK/git-receipts" CORVUS_SMOKE_GIT_TRACE="$WORK/git-trace.jsonl"
   export CORVUS_SMOKE_GIT_POLICY="$WORK/policy"
   CORVUS_SMOKE_GIT_NONCE="$(bun -e 'console.log(require("node:crypto").randomBytes(16).toString("hex"))')" || die 6 'git guard nonce unavailable; model was not started'
@@ -415,7 +518,7 @@ process_ownership() {
       }
       const owned = candidates.filter(p => anchors.has(p.pid) || markers.has(p.pid) || (sampledGroups.has(p.pgid) && !recycledRegistry.has(p.pgid)) || unresolvedRegistry.has(p.pgid))
       const safeGroups = [...new Set(owned.map(p => p.pgid))].filter(pgid => rows.filter(p => p.pgid === pgid).every(p =>
-        eligible(p) && !protectedPids.has(p.pid) && (anchors.has(p.pid) || markers.has(p.pid) || groups.has(p.pgid))))
+        p.uid === owner.uid && !protectedPids.has(p.pid) && (p.state.startsWith("Z") || (eligible(p) && (anchors.has(p.pid) || markers.has(p.pid) || groups.has(p.pgid))))))
       return { rows, owned, safeGroups }
     }
     const brief = p => ({ pid: p.pid, pgid: p.pgid, command: p.command })
@@ -453,18 +556,22 @@ start_process_sampler() {
 }
 
 quiesce_run_processes() {
-  : >"$WORK/ownership-stop"
-  if [[ -n "${PROCESS_SAMPLER_PID:-}" ]]; then
+  local failed=0
+  if ! : >"$WORK/ownership-stop"; then
+    printf 'sampler stop marker unavailable\n' >"$WORK/ownership-sampler.error" 2>/dev/null || true
+    failed=1
+  elif [[ -n "${PROCESS_SAMPLER_PID:-}" ]]; then
     local status=0
     while :; do
       wait "$PROCESS_SAMPLER_PID" && status=0 || status=$?
       ((status > 128)) && kill -0 "$PROCESS_SAMPLER_PID" 2>/dev/null && continue
       break
     done
-    ((status == 0)) || : >"$WORK/ownership-sampler.error"
+    if ((status != 0)); then : >"$WORK/ownership-sampler.error"; failed=1; fi
     PROCESS_SAMPLER_PID=""
   fi
-  shielded process_ownership close
+  shielded process_ownership close || failed=1
+  ((failed == 0))
 }
 
 restore_guard_environment() {
@@ -484,13 +591,14 @@ finish_mutation_evidence() {
   MUTATION_FINISH_STARTED=1
   local status=0
   if [[ -f "$WORK/service-identity.json" ]]; then shielded service_identity after || status=6; fi
-  if shielded stop_service; then SERVICE_STARTED=0; else status=3; fi
+  if shielded stop_service; then SERVICE_STARTED=0; else ((status >= 3)) || status=3; fi
   quiesce_run_processes || status=6
+  shielded cp "$WORK/bin/guard-failures.jsonl" "$WORK/guard-failures.jsonl" || status=6
   if ((WINDOW_OPEN)); then shielded window_marker window-close || status=6; fi
   shielded bun "$ROOT/scripts/mutation-attestation.ts" consolidate "$WORK/git-receipts" "$WORK/git-receipts.jsonl" || status=6
   if ((WINDOW_OPEN)); then
     shielded mutation_snapshot after || status=6
-    shielded record_pr_state after || status=4
+    shielded record_pr_state after || { ((status >= 4)) || status=4; }
   fi
   WINDOW_OPEN=0
   restore_guard_environment
@@ -519,6 +627,47 @@ record_pr_state() {
     console.log("PR state " + phase + ": " + (evidence.state ?? "unavailable (" + evidence.reason + ")"))
     if (phase === "before" && evidence.ok === false) process.exit(1)
   ' || die 4 'PR state evidence could not be recorded'
+}
+
+# PR intake uses the API commit order, which can differ from a Git ancestry walk.
+# Missing identity within the last 50 commits stops setup; LOCAL uses Git subjects.
+derive_code_head() {
+  SMOKE_HEAD="$HEAD_SHA" SMOKE_WORK="$WORK" SMOKE_INTAKE="$INTAKE" SMOKE_OWNER="$OWNER" SMOKE_REPO="$REPO" SMOKE_NUMBER="$NUMBER" harness_command bun -e '
+    const { execFileSync } = await import("node:child_process")
+    const tip = process.env.SMOKE_HEAD, root = process.env.SMOKE_WORK
+    let commits
+    if (process.env.SMOKE_INTAKE === "local") {
+      const log = execFileSync(process.env.CORVUS_SMOKE_REAL_GIT, ["-C", root + "/fixture", "log", "-50", "--format=%H%x00%s", "-z", tip, "--"], { encoding: "utf8", timeout: 60000 }).split("\0")
+      commits = []
+      for (let i = 0; i + 1 < log.length; i += 2) commits.push({ sha: log[i], message: log[i + 1] })
+    } else {
+      const pages = JSON.parse(execFileSync(process.env.CORVUS_SMOKE_REAL_GH, ["api", "--method", "GET", "--paginate", "--slurp", `repos/${process.env.SMOKE_OWNER}/${process.env.SMOKE_REPO}/pulls/${process.env.SMOKE_NUMBER}/commits?per_page=100`], { encoding: "utf8", timeout: 60000 }))
+      if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error("invalid PR commits")
+      commits = pages.flat().map(item => ({ sha: item.sha, message: item.commit?.message }))
+      if (commits.at(-1)?.sha !== tip) throw new Error("PR commits do not end at observed head")
+      commits = commits.slice(-50).reverse()
+    }
+    if (!commits.every(item => /^[a-f0-9]{40}$/.test(item.sha) && typeof item.message === "string")) throw new Error("invalid commit identity")
+    const head = commits.find(item => !item.message.startsWith("corvus(review-state):"))?.sha
+    if (!head) throw new Error("no code head within 50 commits")
+    await Bun.write(root + "/code-head", head + "\n")
+  ' || die 4 'code head could not be derived'
+  IFS= read -r CODE_HEAD <"$WORK/code-head"
+}
+
+# Setup-bound PR refs are re-read before opening the window; drift/read gaps exit 4.
+# LOCAL has no PR refs; no flag bypasses the PR check.
+verify_pr_refs() {
+  [[ "$INTAKE" != local ]] || return 0
+  ( harness_command perl -e 'alarm shift; exec @ARGV' 60 "$CORVUS_SMOKE_REAL_GH" pr view "$NUMBER" --repo "$OWNER/$REPO" --json headRefOid,baseRefOid ) >"$WORK/pr-window.json" 2>"$WORK/pr-window.stderr" || die 4 'PR refs could not be re-read; model was not started'
+  SMOKE_WORK="$WORK" bun -e '
+    const root = process.env.SMOKE_WORK
+    const before = await Bun.file(root + "/pr.json").json(), current = await Bun.file(root + "/pr-window.json").json()
+    for (const [name, key] of [["head", "headRefOid"], ["base", "baseRefOid"]]) {
+      if (![before[key], current[key]].every(value => typeof value === "string" && /^[a-f0-9]{40}$/.test(value))) throw new Error("invalid PR " + name)
+      if (before[key] !== current[key]) { console.error("PR " + name + " moved: " + before[key] + " -> " + current[key]); process.exit(1) }
+    }
+  ' || die 4 'PR refs changed or unavailable; model was not started'
 }
 
 # Fetch the base repository's PR ref, not a branch that may exist only in a fork.
@@ -748,11 +897,17 @@ usage() {
   printf '%s\n' '  --agent  auto (default): existing full path; light: denied writer, unrelated dirty fixture, local-only evidence and light-metrics.json'
   printf '%s\n' '  --state-sync  on (full-review default) or off; light is fixed off and rejects on'
   printf '%s\n' '  --model  root session model; --agent-model  repeatable selection for other agents (one per agent); use --model for the selected orchestrator'
+  printf '%s\n' '  Requested models must exactly match host agent resolution; unknown agents or unexposed agent models fail before any model call'
+  printf '%s\n' '  Project config, AGENTS.md and project skills are ignored and inventoried; operator skills and managed settings remain visible'
+  printf '%s\n' "  Only the selected providers' stored auth entries are seeded; missing entries are notices (ambient credentials may apply)"
+  printf '%s\n' '  CORVUS_SMOKE_AUTH_FILE  test seam: alternate stored-auth JSON input; preflight modes still copy no auth'
   printf '%s\n' '  --pr  light detection requires an OPEN PR URL; the default PR #8 is CLOSED and stops at intake'
   printf '%s\n' '  --keep  retain the disposable fixture, stopped-host DB, logs, mutation evidence and checker artifacts for offline replay'
   printf '%s\n' '  --intake  url (default): explicit PR; branch (auto only): discover the fixture PR; local: dirty branch without a PR'
   printf '%s\n' '  --preflight-only  probe host version and print intake evidence; exit before packaging or service/model launch'
   printf '%s\n' '  --preflight-host  pack/install, boot the sandbox host and check agents/logs/scoped plugin state; stop before any model call'
+  printf '%s\n' '  Exit statuses: 0 pass; 3 host/setup; 4 fixture/PR read or head/base moved before dispatch; 5 artifact audit; 6 mutation/evidence barrier; 124 timeout; 130 INT; 143 TERM'
+  printf '%s\n' '  Finalization failures: 6 over 4 over 3, propagated unchanged; the first recorded signal takes precedence'
   printf '%s\n' '  --negative-control  with --preflight-host: strip skill.path in the sandbox package; EXPECT plugin-state FAIL'
   smoke_host_help
 }
@@ -838,10 +993,10 @@ cleanup() {
   hold_signals
   trap - EXIT
   if ((GUARD_ACTIVE)); then finish_mutation_evidence || status=$?
-  elif shielded stop_service; then SERVICE_STARTED=0; else status=3; fi
+  elif shielded stop_service; then SERVICE_STARTED=0; else ((status >= 3)) || status=3; fi
   restore_guard_environment
-  shielded collect_logs || status=3
-  shielded smoke_live_assert || status=3
+  shielded collect_logs || { ((status >= 3)) || status=3; }
+  shielded smoke_live_assert || { ((status >= 3)) || status=3; }
   [[ -z "${DEFERRED_SIGNAL_STATUS:-}" ]] || status=$DEFERRED_SIGNAL_STATUS
   printf 'Host: %s; exit: %s; total duration: %ss\n' "$HOST" "$status" "$((SECONDS - START))"
   if [[ -n "$WORK" ]]; then
@@ -849,7 +1004,7 @@ cleanup() {
       printf 'Retained sandbox: %s\nJSONL: %s/run.jsonl\nStderr: %s/run.stderr\nHost log: %s/host.log\nGitHub audit: %s/gh-audit.log\n' "$WORK" "$WORK" "$WORK" "$WORK" "$WORK"
     else rm -rf "$WORK"; fi
   fi
-  exit "$status"
+  exit "${DEFERRED_SIGNAL_STATUS:-$status}"
 }
 trap cleanup EXIT
 trap 'note_signal 130; exit 130' INT
@@ -860,32 +1015,18 @@ smoke_host_prepare "$HOST" "$OPENCODE_BIN" || die 3 'host selection/version prob
 export SMOKE_WORK="$WORK" SMOKE_ROOT="$ROOT" SMOKE_MODEL="$MODEL" SMOKE_AGENT_MODELS="$AGENT_MODELS" SMOKE_AGENT="$AGENT" SMOKE_AGENT_ID="$AGENT_ID" SMOKE_OWNER="$OWNER" SMOKE_REPO="$REPO" SMOKE_INTAKE="$INTAKE"
 mkdir -p "$WORK"/xdg/{data/opencode,config/opencode,state,cache} "$WORK"/{bin,install,pack,dist}
 printf 'Sandbox: %s\nHost: %s; fixture PR: %s; intake: %s; state sync: %s; model: %s; review cap: %sm; writer dispatch denied\n' "$WORK" "$HOST" "$PR" "$INTAKE" "$STATE_SYNC" "$MODEL" "$TIMEOUT_MIN"
-printf 'Agent model selections: %s\n' "${AGENT_MODELS:-none (host defaults)}"
+printf 'Agent model selections: %s\n' "${AGENT_MODELS:-none (inherit --model)}"
 
-# Isolate XDG state, retaining HOME and AWS environment for the verified provider
-# resolution. HOME-based external skills/config remain visible; ~/.aws is not copied.
-# Only the Bedrock entry is read/copied before the first host DB open; presence
-# and type are diagnostics, never credentials. No other provider entry is seeded.
+# HOME stays intact for ambient provider credentials; operator skill roots remain visible.
 while IFS= read -r name; do unset "$name"; done < <(compgen -v OPENCODE_)
 unset BASH_ENV ENV
 export XDG_DATA_HOME="$WORK/xdg/data" XDG_CONFIG_HOME="$WORK/xdg/config"
 export XDG_STATE_HOME="$WORK/xdg/state" XDG_CACHE_HOME="$WORK/xdg/cache"
+export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_CONFIG_PROJECT_DISABLE=1
 install_shell_launcher || die 6 'shell ownership setup failed; model was not started'
 if ((PREFLIGHT_ONLY || PREFLIGHT_HOST)); then
   printf 'Dry preflight: no provider auth copied; no model call\n'
-else
-bun -e '
-  const { existsSync, readFileSync, writeFileSync } = await import("node:fs")
-  const path = process.env.HOME + "/.local/share/opencode/auth.json"
-  let entry
-  try { if (existsSync(path)) entry = JSON.parse(readFileSync(path, "utf8"))["amazon-bedrock"] }
-  catch { console.error("Cannot parse legacy auth.json (contents withheld)"); process.exit(3) }
-  console.log("Bedrock auth.json entry: " + (entry ? "present; type=" + JSON.stringify(entry.type) : "absent"))
-  console.log("AWS environment keys present: " + (Object.keys(process.env).filter(k => k.startsWith("AWS_")).sort().join(", ") || "none"))
-  console.log("~/.aws: " + (existsSync(process.env.HOME + "/.aws") ? "present" : "absent"))
-  if (entry) writeFileSync(process.env.XDG_DATA_HOME + "/opencode/auth.json", JSON.stringify({ "amazon-bedrock": entry }), { mode: 0o600 })
-' || die 3 'Bedrock auth seeding failed'
-fi
+else seed_provider_auth; fi
 
 cap 120 "$CORVUS_SMOKE_REAL_GH" repo clone "$OWNER/$REPO" "$WORK/fixture" >"$WORK/clone.stdout" 2>"$WORK/clone.stderr" || die 4 'GitHub fixture clone failed (see clone.stderr)'
 [[ -z "$(git -C "$WORK/fixture" status --porcelain)" ]] || die 4 'fixture clone is not clean'
@@ -933,6 +1074,7 @@ else
 fi
 IFS= read -r HEAD_SHA <"$WORK/head-sha"
 [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]] || die 4 'review head is not a lowercase 40-hex SHA'
+derive_code_head
 if [[ "$AGENT" == light && "$INTAKE" != local ]]; then
   [[ "$(git -C "$WORK/fixture" rev-parse HEAD)" != "$HEAD_SHA" ]] || die 4 'light fixture must start at an unrelated HEAD'
 else
@@ -1014,14 +1156,20 @@ if [[ "$INTAKE" != local || "$AGENT" == light ]]; then
 fi
 bun -e '
   const root = process.env.SMOKE_INSTALL
+  const { readdirSync } = await import("node:fs")
+  const installed = new Set(readdirSync(root + "/agent").filter(name => name.endsWith(".md")).map(name => name.slice(0, -3)))
   const agent = process.env.SMOKE_AGENT_ID
-  const barrier = { plugins: [root], agents: { [agent]: { permissions: [{ action: "subagent", resource: "pr-comment-writer", effect: "deny" }] } } }
+  const barrier = { agents: { [agent]: { model: process.env.SMOKE_MODEL, permissions: [{ action: "subagent", resource: "pr-comment-writer", effect: "deny" }] } } }
   for (const selection of (process.env.SMOKE_AGENT_MODELS || "").split("\n").filter(Boolean)) {
     const [id, model] = selection.split("=")
+    if (!installed.has(id)) { console.error("Host model mismatch: " + id + "; requested=" + model + "; resolved=unknown installed plugin agent; model was not started"); process.exit(3) }
     barrier.agents[id] = { ...barrier.agents[id], model }
   }
-  await Bun.write(process.env.XDG_CONFIG_HOME + "/opencode/opencode.json", JSON.stringify(barrier, null, 2) + "\n")
+  await Bun.write(process.env.XDG_CONFIG_HOME + "/opencode/opencode.json", JSON.stringify({ plugins: [root] }, null, 2) + "\n")
+  await Bun.write(process.env.SMOKE_WORK + "/host-inline.json", JSON.stringify(barrier) + "\n")
 ' || die 3 'host config generation failed'
+export OPENCODE_CONFIG_CONTENT="$(cat "$WORK/host-inline.json")"
+report_project_config
 PORT="$SMOKE_PORT"
 ( SMOKE_CHECK_PORT="$PORT" smoke_free_port ) >/dev/null || die 3 'selected service port is no longer free'
 [[ -n "$PORT" && "$PORT" != 49374 ]] || die 3 'no safe service port available'
@@ -1036,12 +1184,12 @@ start_process_sampler
 ( cap 60 "$CLI" plugin list ) >"$WORK/warmup.stdout" 2>"$WORK/warmup.stderr" || die 3 'host warmup failed'
 service_identity captured || die 3 'service identity unavailable; model was not started'
 ( cap 60 "$CLI" debug agents ) >"$WORK/agents.json" 2>"$WORK/agents.stderr" || die 3 'host agent inspection failed'
-SMOKE_EVIDENCE_KIND='real-host assertion' smoke_v2_plugin_state "$WORK/fixture" "$WORK/plugin-state.json" || die 3 'plugin-state: scoped active corvus server required; model was not started'
+SMOKE_EVIDENCE_KIND='real-host assertion' smoke_v2_plugin_state "$WORK/fixture" "$WORK/plugin-state.json" 30 60 "$SMOKE_INSTALL/server.js" || die 3 'plugin-state: requested sandbox source, resolved plugin listing must contain exactly one active corvus server; model was not started'
 preflight_v2_agents
 preflight_models
 
 # Before dispatch, missing required tools or a missing/non-deny writer rule aborts; flags cannot bypass this.
-# Permission precedence is the last rule in the first populated tier.
+# The host applies the last matching rule, including wildcard re-allows.
 bun -e '
   const data = await Bun.file(process.env.SMOKE_WORK + "/agents.json").json()
   const agent = data.find(a => a.id === (process.env.SMOKE_AGENT_ID || "corvus-review-auto"))
@@ -1064,15 +1212,13 @@ bun -e '
     console.info("PASS: shared light read-only shell policy; fetch tool-owned")
   }
   if (process.env.SMOKE_AGENT === "light" && evaluateRules(rules ?? [], "corvus_review_post", "*") !== "deny") { console.error("Light direct post must remain denied"); process.exit(1) }
-  const writer = rules?.findLast(r => r.action === "subagent" && r.resource === "pr-comment-writer")
-    ?? rules?.findLast(r => r.action === "subagent" && r.resource === "*")
-    ?? rules?.findLast(r => r.action === "*")
-  if (writer?.effect !== "deny") { console.error("Effective writer rule is not deny"); process.exit(1) }
-' || die 6 'posting barrier not installed; model was not started'
+  const writer = evaluateRules(rules ?? [], "subagent", "pr-comment-writer")
+  if (writer !== "deny") { console.error("Writer decision mismatch: requested=deny; resolved=" + writer); process.exit(1) }
+' || die 3 'posting barrier not installed; model was not started'
 
 for ((attempt=0; attempt<60; attempt++)); do
   collect_logs
-  if bun -e 'process.exit((await Bun.file(process.env.SMOKE_WORK + "/host.log").text()).split("\n").some(line => /loading plugin/.test(line) && /corvus-ai\/(?:dist\/)?server\.js/.test(line)) ? 0 : 1)'; then break; fi
+  if bun -e 'const { checkPluginLoaded } = await import(process.env.SMOKE_ROOT + "/scripts/check-review-artifacts.ts"); process.exit(checkPluginLoaded({ hostlog: process.env.SMOKE_WORK + "/host.log", fixture: process.env.SMOKE_WORK + "/fixture", pluginState: process.env.SMOKE_WORK + "/plugin-state.json" }, process.env.SMOKE_INSTALL + "/server.js").ok ? 0 : 1)'; then break; fi
   sleep 0.5
 done
 sleep 3
@@ -1080,14 +1226,14 @@ collect_logs
 bun -e '
   const { checkPluginLoaded } = await import(process.env.SMOKE_ROOT + "/scripts/check-review-artifacts.ts")
   const result = checkPluginLoaded({ hostlog: process.env.SMOKE_WORK + "/host.log",
-    fixture: process.env.SMOKE_WORK + "/fixture", pluginState: process.env.SMOKE_WORK + "/plugin-state.json" })
+    fixture: process.env.SMOKE_WORK + "/fixture", pluginState: process.env.SMOKE_WORK + "/plugin-state.json" }, process.env.SMOKE_INSTALL + "/server.js")
   console.log("Plugin preflight: " + result.detail)
   if (!result.ok) process.exit(1)
 ' || die 3 'plugin load evidence missing or failed (see host.log)'
 
 ((NEGATIVE_CONTROL == 0)) || die 3 'negative-control unexpectedly passed plugin-state'
 if ((PREFLIGHT_HOST)); then
-  finish_mutation_evidence || die 3 'host preflight evidence could not be finalized'
+  finish_mutation_evidence || die "$?" 'host preflight evidence could not be finalized'
   [[ -z "${DEFERRED_SIGNAL_STATUS:-}" ]] || exit "$DEFERRED_SIGNAL_STATUS"
   if [[ "$AGENT" == light ]]; then light_compare; light_push_probe; light_preflight_metrics; fi
   printf 'Host preflight: PASS; plugin load verified, writer denied, shim sentinel rejected; no model started\n'
@@ -1124,9 +1270,11 @@ if [[ "$INTAKE" == local && "$AGENT" == auto ]]; then
 $SYNC_INVOCATION"
 fi
 mutation_snapshot before || die 6 'mutation baseline unavailable; model was not started'
+[[ ! -e "$WORK/github-before.error" ]] || die 6 'GitHub baseline unavailable; model was not started'
 service_identity before || die 6 'service identity changed; model was not started'
-window_marker window-open || die 6 'mutation window could not be opened; model was not started'
+verify_pr_refs
 WINDOW_OPEN=1
+window_marker window-open || die 6 'mutation window could not be opened; model was not started'
 ( cap "$((TIMEOUT_MIN * 60))" "$CLI" "${ARGS[@]}" "$PROMPT" ) >"$WORK/run.jsonl" 2>"$WORK/run.stderr" || RUN_STATUS=$?
 printf 'Review host exit: %s; review duration: %ss\n' "$RUN_STATUS" "$((SECONDS - REVIEW_START))"
 if [[ "$AGENT" == light ]]; then printf '{"seconds":%s}\n' "$((SECONDS - REVIEW_START))" >"$WORK/agent-wall-clock.json"; fi
@@ -1152,7 +1300,7 @@ sleep 3
 # Refresh scoped state after the run: a later transform failure must not be hidden
 # by the pre-model snapshot. Failed capture aborts, never reuses stale evidence.
 smoke_v2_api_read /api/plugin "$WORK/plugin-state.json" "$WORK/fixture" || die 3 'plugin-state: final API capture failed'
-finish_mutation_evidence || die 6 'mutation evidence could not be finalized; artifacts not checked'
+finish_mutation_evidence || die "$?" 'mutation evidence could not be finalized; artifacts not checked'
 [[ -z "${DEFERRED_SIGNAL_STATUS:-}" ]] || exit "$DEFERRED_SIGNAL_STATUS"
 collect_logs
 if [[ "$AGENT" == light ]]; then light_compare; light_push_probe; fi
@@ -1163,9 +1311,9 @@ while IFS= read -r selection; do
 done <<<"$AGENT_MODELS"
 [[ "$AGENT" != light ]] || CHECK_ARGS+=(--agent light)
 [[ -z "$BRANCH" ]] || CHECK_ARGS+=(--branch "$BRANCH")
-# For light, HEAD_SHA is only the pre-run hint; DB-matched intake/attempt metadata
+# For light, CODE_HEAD is only the pre-run hint; DB-matched intake/attempt metadata
 # supplies the checker's independently validated heads and bases after movement.
-harness_command bun run "$ROOT/scripts/check-review-artifacts.ts" "$WORK/fixture" "$OWNER" "$REPO" "$NUMBER" "$HEAD_SHA" "$WORK/run.jsonl" "$WORK/host.log" "$WORK/gh-audit.log" "${CHECK_ARGS[@]}" | tee "$WORK/result.txt" || CHECK_STATUS=$?
+harness_command bun run "$ROOT/scripts/check-review-artifacts.ts" "$WORK/fixture" "$OWNER" "$REPO" "$NUMBER" "$CODE_HEAD" "$WORK/run.jsonl" "$WORK/host.log" "$WORK/gh-audit.log" "${CHECK_ARGS[@]}" | tee "$WORK/result.txt" || CHECK_STATUS=$?
 [[ "$RUN_STATUS" != 142 && "$RUN_STATUS" != 124 ]] || exit 124
 ((CHECK_STATUS == 0)) || exit "$CHECK_STATUS"
 ((RUN_STATUS == 0)) || exit 3

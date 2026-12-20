@@ -1,22 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Missing identity/URL proof or a receipt-write failure blocks updates before exec; forward receipt failures defer rejection to the audit.
-# Invocation-time markers define window membership; post-close activity invalidates attestation, with no admission override.
-: "${CORVUS_SMOKE_REAL_GIT:?real git must be resolved before installing the guard}"
-: "${CORVUS_SMOKE_GIT_RECEIPTS:?a receipts directory is required}"
-: "${CORVUS_SMOKE_GIT_NONCE:?a run nonce is required}"
-: "${CORVUS_SMOKE_GIT_VERBS:?the real git command set is required}"
-: "${CORVUS_SMOKE_GIT_POLICY:?an admission policy path is required}"
-[[ "$CORVUS_SMOKE_REAL_GIT" == /* && "$CORVUS_SMOKE_GIT_NONCE" =~ ^[a-f0-9]+$ ]] || exit 1
-readonly real_git="$CORVUS_SMOKE_REAL_GIT"
-window=pre
-if [[ -e "$CORVUS_SMOKE_GIT_RECEIPTS/window-open.json" ]]; then window=open; fi
-if [[ -e "$CORVUS_SMOKE_GIT_RECEIPTS/window-close.json" ]]; then window=closed; fi
-if [[ "$real_git" -ef "${BASH_SOURCE[0]}" ]]; then
-  printf 'Real git resolves to the guard itself\n' >&2
-  exit 1
-fi
+# Invocation-time environment and window markers bind receipts; identity/URL proof is checked before an update exec.
+# Evidence failures append beside the guard and invalidate the audit; updates fail closed, known forwards run if real git is usable.
+# An unwritable failure record cannot attest an attempt; post-close activity has no admission override.
+readonly real_git="${CORVUS_SMOKE_REAL_GIT-}" failure_path="${BASH_SOURCE[0]%/*}/guard-failures.jsonl"
 argv=("$@")
 decision=forward
 class=other
@@ -24,6 +12,9 @@ reason=""
 verb=""
 sid=null
 sid_prefix=""
+environment_valid=1
+real_git_valid=1
+verbs_valid=1
 
 physical_directory() {
   local PWD="${PWD-}" OLDPWD="${OLDPWD-}"
@@ -47,6 +38,54 @@ percent_encode() {
       done ;;
   esac
 }
+
+argv_json='['
+separator=""
+for arg in ${argv[@]+"${argv[@]}"}; do
+  percent_encode "$arg"
+  argv_json+="$separator\"$encoded\""
+  separator=,
+done
+argv_json+=']'
+
+record_failure() {
+  local failure
+  printf -v failure '{"v":1,"reason":"%s","variable":%s,"pid":%d,"ppid":%d,"argv":%s}' \
+    "$1" "${2:-null}" "$$" "$PPID" "$argv_json"
+  { printf '%s\n' "$failure" >>"$failure_path"; } 2>/dev/null || :
+}
+
+invalid_environment() {
+  environment_valid=0
+  record_failure required-environment-invalid "\"$1\""
+}
+
+read_verbs() {
+  local LC_ALL=C IFS=$' \t\r\n' pattern=$'^[a-z0-9 \t\r\n-]+$' value="${CORVUS_SMOKE_GIT_VERBS-}"
+  [[ "$value" =~ $pattern && "$value" =~ [a-z0-9] ]] || return 1
+  # Validated names contain no glob characters, so word splitting cannot expand paths.
+  set -- $value
+  verbs=" $* "
+}
+
+if [[ "$real_git" != /* || ! -f "$real_git" || ! -x "$real_git" ]]; then
+  real_git_valid=0
+elif [[ "$real_git" -ef "${BASH_SOURCE[0]}" ]]; then
+  printf 'Real git resolves to the guard itself\n' >&2
+  real_git_valid=0
+fi
+if ((real_git_valid == 0)); then invalid_environment CORVUS_SMOKE_REAL_GIT; fi
+if [[ "${CORVUS_SMOKE_GIT_RECEIPTS-}" != /* ]]; then invalid_environment CORVUS_SMOKE_GIT_RECEIPTS; fi
+if [[ ! "${CORVUS_SMOKE_GIT_NONCE-}" =~ ^[a-f0-9]+$ ]]; then invalid_environment CORVUS_SMOKE_GIT_NONCE; fi
+if ! read_verbs; then
+  verbs_valid=0
+  invalid_environment CORVUS_SMOKE_GIT_VERBS
+fi
+window=pre
+if ((environment_valid)); then
+  if [[ -e "$CORVUS_SMOKE_GIT_RECEIPTS/window-open.json" ]]; then window=open; fi
+  if [[ -e "$CORVUS_SMOKE_GIT_RECEIPTS/window-close.json" ]]; then window=closed; fi
+fi
 
 json_string() {
   local LC_ALL=C value="$1" byte hex i n next code length minimum j valid
@@ -169,14 +208,18 @@ if [[ "$decision" != block && -n "$verb" ]]; then
   case "$verb" in
     push|send-pack|http-push|receive-pack|http-backend|daemon|remote-*) class=remote-update ;;
     *)
-      verbs=" ${CORVUS_SMOKE_GIT_VERBS//$'\n'/ } "
-      [[ "$verbs" == *" $verb "* ]] || block unknown-verb unknown-command ;;
+      if ((verbs_valid)); then
+        [[ "$verbs" == *" $verb "* ]] || block unknown-verb unknown-command
+      else
+        block unknown-verb required-environment-invalid
+      fi ;;
   esac
 fi
 
 admit_update() {
   local line key value service_pid="" service_sid="" service_start="" fixture="" bare="" branch="" remote="" seen=' '
   local actual_start urls
+  [[ -f "${CORVUS_SMOKE_GIT_POLICY-}" && -r "${CORVUS_SMOKE_GIT_POLICY-}" ]] || { reason=policy-unavailable; return 1; }
   [[ -n "$cwd" ]] || { reason=cwd-unavailable; return 1; }
   sid=$(bun -e '
     import { dlopen, FFIType } from "bun:ffi";
@@ -188,7 +231,6 @@ admit_update() {
     console.log(sid);
   ' -- "$$" 2>/dev/null) || sid=$(python3 -c 'import os,sys; print(os.getsid(int(sys.argv[1])))' "$$" 2>/dev/null) || sid=null
   [[ "$sid" =~ ^[1-9][0-9]*$ ]] || { sid=null; reason=session-unavailable; return 1; }
-  [[ -f "$CORVUS_SMOKE_GIT_POLICY" && -r "$CORVUS_SMOKE_GIT_POLICY" ]] || { reason=policy-unavailable; return 1; }
   while IFS= read -r line || [[ -n "$line" ]]; do
     key="${line%%=*}"
     value="${line#*=}"
@@ -216,35 +258,21 @@ admit_update() {
   [[ "$urls" == "$bare"$'\n.' ]] || { reason=push-url-mismatch; return 1; }
 }
 
-if [[ "$class" == remote-update ]]; then
+if ((real_git_valid == 0)) || [[ "$class" == remote-update && "$environment_valid" == 0 ]]; then
+  decision=block
+  reason=required-environment-invalid
+elif [[ "$class" == remote-update ]]; then
   if admit_update; then
     decision=admit
   else
     decision=block
+    case "$reason" in policy-unavailable|policy-invalid) record_failure "$reason" ;; esac
   fi
 fi
 
-if [[ "$decision" != block ]]; then
+if [[ "$decision" != block && "${CORVUS_SMOKE_GIT_NONCE-}" =~ ^[a-f0-9]+$ ]]; then
   sid_prefix="${GIT_TRACE2_PARENT_SID:+$GIT_TRACE2_PARENT_SID/}cg-$CORVUS_SMOKE_GIT_NONCE-$$"
 fi
-percent_encode "$cwd"
-cwd_json="\"$encoded\""
-argv_json='['
-separator=""
-for arg in ${argv[@]+"${argv[@]}"}; do
-  percent_encode "$arg"
-  argv_json+="$separator\"$encoded\""
-  separator=,
-done
-argv_json+=']'
-verb_json=null
-if [[ -n "$verb" ]]; then percent_encode "$verb"; verb_json="\"$encoded\""; fi
-reason_json=null
-[[ -z "$reason" ]] || reason_json="\"$reason\""
-prefix_json=null
-if [[ "$decision" != block ]]; then json_string "$sid_prefix"; prefix_json="$json"; fi
-printf -v receipt '{"v":1,"nonce":"%s","window":"%s","pid":%d,"ppid":%d,"decision":"%s","class":"%s","verb":%s,"reason":%s,"sid":%s,"sid_prefix":%s,"cwd":%s,"argv":%s}' \
-  "$CORVUS_SMOKE_GIT_NONCE" "$window" "$$" "$PPID" "$decision" "$class" "$verb_json" "$reason_json" "$sid" "$prefix_json" "$cwd_json" "$argv_json"
 write_receipt() {
   local attempt path
   set -C
@@ -256,8 +284,21 @@ write_receipt() {
   set +C
   return 1
 }
-if ! write_receipt 2>/dev/null; then
-  if [[ "$class" == remote-update ]]; then decision=block; reason=receipt-write-failed; fi
+if ((environment_valid)); then
+  percent_encode "$cwd"
+  cwd_json="\"$encoded\""
+  verb_json=null
+  if [[ -n "$verb" ]]; then percent_encode "$verb"; verb_json="\"$encoded\""; fi
+  reason_json=null
+  [[ -z "$reason" ]] || reason_json="\"$reason\""
+  prefix_json=null
+  if [[ "$decision" != block ]]; then json_string "$sid_prefix"; prefix_json="$json"; fi
+  printf -v receipt '{"v":1,"nonce":"%s","window":"%s","pid":%d,"ppid":%d,"decision":"%s","class":"%s","verb":%s,"reason":%s,"sid":%s,"sid_prefix":%s,"cwd":%s,"argv":%s}' \
+    "$CORVUS_SMOKE_GIT_NONCE" "$window" "$$" "$PPID" "$decision" "$class" "$verb_json" "$reason_json" "$sid" "$prefix_json" "$cwd_json" "$argv_json"
+  if ! write_receipt 2>/dev/null; then
+    record_failure receipt-write-failed
+    if [[ "$class" == remote-update ]]; then decision=block; reason=receipt-write-failed; fi
+  fi
 fi
 
 if [[ "$decision" == block ]]; then
@@ -266,7 +307,12 @@ if [[ "$decision" == block ]]; then
   printf '\n' >&2
   exit 1
 fi
-export GIT_TRACE2_PARENT_SID="$sid_prefix" GIT_TRACE2_DST_DEBUG=1
+export GIT_TRACE2_DST_DEBUG=1
+[[ -z "$sid_prefix" ]] || export GIT_TRACE2_PARENT_SID="$sid_prefix"
 [[ -z "${CORVUS_SMOKE_GIT_TRACE:-}" ]] || export GIT_TRACE2_EVENT="$CORVUS_SMOKE_GIT_TRACE"
-[[ "$decision" != admit ]] || export GIT_ALLOW_PROTOCOL=file
+if [[ "$decision" == admit ]]; then
+  export GIT_ALLOW_PROTOCOL=file
+  exec "$real_git" -c core.hooksPath=/dev/null -c push.followTags=false -c push.recurseSubmodules=no \
+    push --receive-pack=git-receive-pack origin "${argv[2]}"
+fi
 exec "$real_git" ${argv[@]+"${argv[@]}"}
