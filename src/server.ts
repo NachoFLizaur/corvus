@@ -54,7 +54,7 @@ const REGISTRARS: readonly Registrar[] = [
  * reload, so every registrar must additionally be idempotent.
  */
 const plugin = {
-  id: "corvus",
+  id: "corvus" as const,
   setup: async (ctx: Plugin.Context): Promise<Plugin.Cleanup> => {
     const cleanups: Cleanup[] = []
 
@@ -78,4 +78,12 @@ const plugin = {
   },
 } satisfies Plugin.Plugin
 
-export default plugin
+interface CorvusPlugin {
+  readonly id: "corvus"
+  setup(context: unknown): Promise<() => Promise<void> | void>
+}
+
+/** OpenCode 2 plugin entry `{ id, setup }`, typed locally so consumers need no SDK. */
+const publicPlugin: CorvusPlugin = plugin
+
+export default publicPlugin

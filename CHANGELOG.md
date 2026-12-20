@@ -27,6 +27,8 @@ Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"
 - `--global` is a no-op because the installer always targets global config for installation.
 - `--migrate` validates the target config before removing manual-install files, so a parse or non-array refusal leaves them in place.
 - The build cleans `dist/` and emits only the server entry and declarations.
+- Published entry declarations are self-contained; type-checking imports of `corvus-ai` or `corvus-ai/server` needs no OpenCode SDK.
+- `npm pack` now builds first so stale `dist/` output is not shipped; `--ignore-scripts` bypasses this guard.
 - The tool-registration probe and v2 packaging smoke check OpenCode 2 only.
 
 ### Deprecated

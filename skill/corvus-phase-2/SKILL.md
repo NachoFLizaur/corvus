@@ -48,7 +48,7 @@ For a Phase 1 re-run, send its dated delta and plan path for Discovery Companion
 
 ## Phase 3.5: High Accuracy Plan Review
 
-Prefer a different model from task-planner; when both resolve to the same model, proceed with `review_mode: same-model`. Dispatch plan-reviewer:
+Carry intake's `review_mode` from `corvus-phase-0` §Plan-Review Model Check; `same-model` and `unverified` both proceed. Dispatch plan-reviewer:
 ```markdown
 **TASK**: Review the whole plan using your Output Format and Iteration Contract.
 **Repository**: <canonical user-repository root>
@@ -57,7 +57,7 @@ Prefer a different model from task-planner; when both resolve to the same model,
 **Tests**: <selected policy>
 **User Requirements (Immutable)**: <verbatim analyst section>
 **Discovery Digest**: <evidence, affected seams and consumers, risks>
-**Review Round**: <N, starting at 1>; review_mode: <cross-model | same-model> from intake
+**Review Round**: <N, starting at 1>; review_mode: <cross-model | same-model | unverified> from intake
 **Previous Review**: <none for round 1; otherwise the full previous response>
 **REVIEW HISTORY**: <[] for round 1; otherwise round-numbered defect-key sets for every prior round>
 ```
@@ -88,7 +88,7 @@ Present one bounded summary; detailed tasks stay in the plan:
 **Depth**: <selected value> — <reason>
 **Tests**: <selected policy>
 **Scope**: <phase count> phases, <task count> tasks
-**Review**: <OK or REJECT — STALLED> after <N> rounds this cycle; <review response reference>; review_mode: <cross-model | same-model>; <append "(degraded)" only for same-model>
+**Review**: <OK or REJECT — STALLED> after <N> rounds this cycle; <review response reference>; review_mode: <cross-model | same-model | unverified>; <append "(degraded)" only for same-model; for unverified append its reason in parentheses>
 **Immutable Requirements**: <bounded summary; authoritative text remains unchanged in PLAN.md>
 **Fog of War**: <material unknowns; remaining details in PLAN.md>
 ```

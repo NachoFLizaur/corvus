@@ -103,6 +103,7 @@ Host facts that bound the options:
   `Plugin.Plugin` (`src/server.ts`), because OpenCode 2 needs no OpenCode 1 `server` handler or rejection stub.
 - The bundle keeps zero runtime `@opencode/`, `@opencode-ai/` or `zod` references, because
   the OpenCode 2 SDK stays a development-only, type-only dependency and is not installed with the package.
+  Published entry declarations are self-contained for the same reason.
 - Keep the root `server.js` shim in the published files, because OpenCode 2.0.20 and 2.0.32 do not
   load a local-directory install without it.
 - Declare `"engines": { "opencode": ">=2.0.20" }` with no upper bound, because the tested

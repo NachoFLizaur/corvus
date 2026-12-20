@@ -20,6 +20,12 @@ describe("v2 entry (dist/server.js)", () => {
     expect(existsSync(resolve(DIST, "server.d.ts"))).toBe(true)
   })
 
+  test("published entry declarations have no imports or SDK references", () => {
+    const source = readFileSync(resolve(DIST, "server.d.ts"), "utf-8")
+    expect(source).not.toMatch(/@opencode(?:-ai)?\//)
+    expect(source).not.toMatch(/\bimport\b/)
+  })
+
   test("default export contains only id \"corvus\" and a setup function", async () => {
     const mod = await import(resolve(DIST, "server.js"))
     const plugin = mod.default
@@ -46,6 +52,10 @@ describe("v2 entry (dist/server.js)", () => {
 
 describe("package.json", () => {
   const pkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf-8"))
+
+  test("packing builds first and keeps build output off pack stdout", () => {
+    expect(pkg.scripts.prepack).toBe("bun run build >&2")
+  })
 
   test("files field covers required directories", () => {
     expect(pkg.files).toContain("dist")

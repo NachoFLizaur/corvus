@@ -43,8 +43,27 @@ async function withReviewTools(run: (directory: string, call: ToolCall, rawCall:
 }
 
 describe("review tool hooks", () => {
-  test("rejects payload and post execution without a workspace directory", async () => {
-    const fake = createFakeContext()
+  test.each([
+    ["no workspace", ""],
+    ["a relative workspace path", "relative/dir"],
+  ])("rejects payload and post execution with %s", async (_label, directory) => {
+    const fake = createFakeContext(directory)
+    const cleanup = await registerTools(fake.ctx)
+    try {
+      const post = fake.tools.get("corvus_review_post")!
+      const descriptor = { artifactPath: "/workspace/.corvus/reviews/pr/post-request.json", expectedSha256: "0".repeat(64), repo: { owner: "o", name: "r" }, prNumber: 1, headSha: "a".repeat(40), event: "COMMENT" }
+      expect(JSON.parse((await post.execute(descriptor, { agent: "pr-comment-writer" } as Parameters<typeof post.execute>[1])).content as string))
+        .toEqual({ outcome: "rejected", reason: "invalid-review-state-root", tool_api_calls: 0 })
+      const payload = fake.tools.get("corvus_review_payload")!
+      expect(JSON.parse((await payload.execute({ op: "measure", candidatePath: ".corvus/reviews/candidate.json" }, { agent: "corvus-review" } as Parameters<typeof payload.execute>[1])).content as string))
+        .toEqual({ ok: false, reason: "invalid-workspace-directory" })
+    } finally { await cleanup?.() }
+  })
+
+  test("rejects payload and post execution for an absent absolute workspace path", async () => {
+    const directory = "/definitely/absent/dir"
+    expect(existsSync(directory)).toBe(false)
+    const fake = createFakeContext(directory)
     const cleanup = await registerTools(fake.ctx)
     try {
       const post = fake.tools.get("corvus_review_post")!

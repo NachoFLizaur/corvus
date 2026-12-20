@@ -378,6 +378,25 @@ function mutatePermission(corpus: Corpus, path: string, mutate: (permission: Rec
 }
 
 describe("prompt structure", () => {
+  test("plan-review model status has one owner and propagates uncertainty", () => {
+    const corpus = readCorpus(), owner = "skill/corvus-phase-0/SKILL.md"
+    const check = requiredSection(corpus[owner], "Plan-Review Model Check")
+    expect(check).toContain("review_mode: cross-model | same-model | unverified")
+    const pointer = "At Phase 0 intake, run `corvus-phase-0` §Plan-Review Model Check yourself, not via code-explorer, and carry its `review_mode` through review to the Phase 3 gate summary."
+    for (const path of orchestrators) {
+      expect(corpus[path].split(pointer), path).toHaveLength(2)
+      expect(corpus[path], path).not.toContain("opencode.jsonc")
+      expect(corpus[path], path).not.toContain("WARNING: plan")
+    }
+    expect(Object.entries(corpus).filter(([, text]) => text.includes("WARNING: plan review will run"))
+      .map(([path]) => path)).toEqual([owner])
+    for (const path of ["agent/plan-reviewer.md", "skill/corvus-phase-2/SKILL.md"]) {
+      const lists = corpus[path].split("\n").filter(line => line.includes("review_mode:"))
+      expect(lists.length, path).toBeGreaterThan(0)
+      for (const line of lists) for (const value of ["cross-model", "same-model", "unverified"])
+        expect(line, path).toContain(value)
+    }
+  })
   test("delivery principle is canonical and rejects an added coverage no-post trigger", () => {
     const corpus = readCorpus(), extras = "skill/corvus-review-extras/SKILL.md"
     const principle = "Delivery is the default."

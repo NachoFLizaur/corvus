@@ -35,6 +35,7 @@
     "README.md"
   ],
   "scripts": {
+    "prepack": "bun run build >&2",
     "build": "rm -rf dist && bun build src/server.ts --outdir dist --target node && bun x tsc --emitDeclarationOnly --outDir dist",
     "typecheck": "bun x tsc --noEmit",
     "test": "bun test",

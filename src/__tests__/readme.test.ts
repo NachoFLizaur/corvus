@@ -12,10 +12,10 @@ function withoutSections(text: string, titles: string[]): string {
   const rows = text.split("\n"), headings: { title: string; level: number; row: number }[] = []
   let fence = ""
   for (const [row, text] of rows.entries()) {
-    const marker = text.match(/^(`{3,}|~{3,})/)
+    const marker = text.match(/^ {0,3}(`{3,}|~{3,})/)
     if (marker) {
-      if (!fence) fence = marker[1][0]
-      else if (marker[1][0] === fence) fence = ""
+      if (!fence) fence = marker[1]
+      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && text.trim() === marker[1]) fence = ""
       continue
     }
     if (fence) continue
@@ -32,6 +32,17 @@ function withoutSections(text: string, titles: string[]): string {
 }
 
 describe("README.md", () => {
+  test("ignores shorter, mixed and info-bearing fences when finding section boundaries", () => {
+    const fixture = [
+      "# Keep", "visible", "## Remove", "hidden", "````markdown", "```", "## Heading",
+      "````info", "## Info Heading", " `````  ", "   ~~~~text", "```", "## Tilde Heading",
+      "   ~~~", "## Short Tilde Heading", "   ~~~~info", "## Tilde Info Heading", "   ~~~~~  ",
+      "## After", "visible",
+    ].join("\n")
+    expect(withoutSections(fixture, ["Remove"])).toBe("# Keep\nvisible\n## After\nvisible")
+    expect(withoutSections(fixture, ["After"])).toBe(fixture.split("\n## After\n")[0])
+  })
+
   test("mentions corvus-ai package name", () => {
     expect(readme).toContain("corvus-ai")
   })
@@ -88,7 +99,8 @@ describe("README.md", () => {
     expect(upgrade).toContain("To remove Corvus from OpenCode 1, delete its entry from `plugin` yourself; this installer never edits that key")
     expect(upgrade).toContain("the reliable remedy is the exact 0.11.2 pin")
     expect(upgrade).toContain("2. Remove the Corvus entry from legacy `plugin` yourself; the installer never edits it")
-    expect(upgrade).toContain("3. Run `npx corvus-ai` to pin the installer version in global `plugins`")
+    const { version } = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf-8")) as { version: string }
+    expect(upgrade).toContain(`3. Run \`npx corvus-ai@${version}\` to pin that version in global \`plugins\``)
     expect(upgrade).toContain("the legacy entry loads even when it is older")
     expect(upgrade).toContain("Duplicate plugin ID: corvus")
     expect(upgrade).toContain("The error appears as `state.error` in `opencode api GET /api/plugin`")
@@ -101,11 +113,26 @@ describe("README.md", () => {
     expect(beforeInstall).toContain("OpenCode 1.18.15 and older reject a config containing `plugins`")
   })
 
+  test("pins upgrade installer commands while rejecting bare instructions", () => {
+    const current = withoutSections(readme, [
+      "Plugin Install (Recommended)", "Host Selection And Isolation", "Review Gates", "Optional Controlled Comparison",
+    ])
+    const hazard = "an unqualified `npx corvus-ai` can run an older copy installed in the current project."
+    expect(current).toContain(hazard)
+    expect(current.replace(hazard, "")).not.toMatch(/\bnpx corvus-ai(?![@\w-])/)
+  })
+
   test("uses single-host instructions outside the upgrade guide and isolated release-gate sections", () => {
     const current = withoutSections(readme, [
       "Upgrading from OpenCode 1", "Host Selection And Isolation", "Review Gates", "Optional Controlled Comparison",
     ])
     expect(current).not.toMatch(/\bboth hosts\b|\beither host\b|\bOpenCode v[12]\b|--v2/i)
+  })
+
+  test("documents provider exceptions and that user output budgets win", () => {
+    const precedence = readme.split("### Configuration Precedence\n")[1]?.split("### Customizing Models\n")[0] ?? ""
+    expect(precedence).toContain("Corvus sets no default for the `openai` provider or for GitHub Copilot models whose ID contains `gpt`")
+    expect(precedence).toContain("a budget you set always wins")
   })
 
   test("documents observed shim requirements without claiming a manual temperature effect", () => {

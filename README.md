@@ -165,7 +165,7 @@ Corvus contributes records through registration transforms, and OpenCode applies
 
 These rules apply to the OpenCode configuration Corvus is given by the host. A repository-local `.opencode/opencode.jsonc` is user-local state, not a Corvus package input or a source of plugin defaults.
 
-For Corvus agents only, the plugin preserves any hook-visible output budget in `options.maxTokens`. The hook exposes the agent ID but only a model reference, so without a visible budget it falls back to 32,000 tokens without a model-limit clamp and can replace a larger unobservable route/model generation default.
+For Corvus agents only, the plugin preserves any hook-visible output budget in `options.maxTokens`. The hook exposes the agent ID but only a model reference, so without a visible budget it falls back to 32,000 tokens without a model-limit clamp and can replace a larger unobservable route/model generation default. Corvus sets no default for the `openai` provider or for GitHub Copilot models whose ID contains `gpt`, because those backends can reject an output limit; a budget you set always wins.
 
 ### Customizing Models
 
@@ -332,7 +332,13 @@ The single plan holds immutable user requirements, acceptance criteria, decision
 
 ### Cross-model plan review (recommended)
 
-Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. With neither override set, both use the host default: Phase 0 emits one degraded warning and review proceeds. The gate summary reports `review_mode: same-model` (degraded) or `review_mode: cross-model` for distinct resolved models, without a degraded warning.
+Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. [Phase 0's model check](skill/corvus-phase-0/SKILL.md#plan-review-model-check) compares their models from OpenCode's JSON config files and reports one of:
+
+- `review_mode: cross-model` — the models differ (a `#variant` suffix alone does not count);
+- `review_mode: same-model` — the models are equal, or neither agent sets one;
+- `review_mode: unverified` — a config file cannot be read or parsed, a model value is invalid, uncertain or contains an `{env:…}` or `{file:…}` placeholder, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set, an agent file sets a model, or only one agent sets a model.
+
+`same-model` (labelled degraded) and `unverified` each print one warning line and review proceeds. System, managed, remote and integration configuration, models set by other plugins and other sources the check does not read cannot be detected.
 
 Use `agents.<name>.model` in `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`), the same file that holds `plugins`; see [Agent Overrides](#agent-overrides):
 
@@ -610,7 +616,7 @@ Without the pin, what you see depends on the OpenCode 1 version and install type
 
 1. Install OpenCode 2.0.20 or later.
 2. Remove the Corvus entry from legacy `plugin` yourself; the installer never edits it. OpenCode 2 merges that key into `plugins`. With different Corvus specs in the two keys, the legacy entry loads even when it is older, and OpenCode marks the `plugins` entry failed with `Duplicate plugin ID: corvus`. The error appears as `state.error` in `opencode api GET /api/plugin`; `opencode plugin list` only shows two Corvus rows. Identical specs are deduplicated.
-3. Run `npx corvus-ai` to pin the installer version in global `plugins`. `--v2` is accepted only as a deprecated no-op; no host flag is needed.
+3. Run `npx corvus-ai@0.12.0` to pin that version in global `plugins`; an unqualified `npx corvus-ai` can run an older copy installed in the current project. `--v2` is accepted only as a deprecated no-op; no host flag is needed.
 4. Move overrides to the native keys below and restart OpenCode. The legacy `agent` key is still normalized into `agents`; native `agents` values win on conflict.
 
 ### Config Key Renames
@@ -643,7 +649,7 @@ Permission action names also change: `bash` → `shell`, `task` → `subagent`, 
 
 ## Upgrading from 0.9 to 0.10
 
-- **Models** — Distinct `task-planner` and `plan-reviewer` models are optional and preferred. Without distinct overrides, review proceeds with a visible same-model degraded warning; see [Cross-model plan review](#cross-model-plan-review-recommended) for configuration.
+- **Models** — Distinct `task-planner` and `plan-reviewer` models are optional and preferred. Reviews in `same-model` or `unverified` mode proceed with one warning line; see [Cross-model plan review](#cross-model-plan-review-recommended) for the three outcomes and configuration.
 - **Plans** — Legacy `MASTER_PLAN.md` and task files remain read-only. Resume or follow-up runs task-planner's `AMEND_PLAN copy-forward` into a fresh `PLAN.md`, preserving requirements, history and remaining work. Its `DISCOVERY.md` companion persists discovery evidence and environment context; see [amendments](agent/task-planner.md#amend_plan) and [discovery](agent/task-planner.md#discovery-companion).
 - **Tests** — Replace the old flags using this mapping:
 

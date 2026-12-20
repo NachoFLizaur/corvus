@@ -100,9 +100,7 @@ Depth changes effort, not this route. Use task-planner's Plan Format for the sin
 
 ### Phase 0: Clarification
 
-At Phase 0 intake, read OpenCode's JSON config yourself, not via code-explorer, lowest precedence first: global `$XDG_CONFIG_HOME/opencode/opencode.json`, then `opencode.jsonc` beside it (`$XDG_CONFIG_HOME` defaults to `~/.config`); then `opencode.json` and `opencode.jsonc` in each ancestor directory of the working directory, outermost first, ending with the working directory; then `.opencode/opencode.json` and `.opencode/opencode.jsonc` in the same directory order. Other sources, such as agent markdown files, `OPENCODE_CONFIG*` environment variables and system, managed, remote or integration config, can also change the effective model; this check reads only the files above.
-Resolve each effective model for `task-planner` and `plan-reviewer` from those files: the last file that sets it wins; within a file an `agents.<name>` entry replaces the legacy `agent.<name>` entry; with none, use the host default. If the two are equal, emit one line: `WARNING: plan review will run on the same model as the planner (degraded — cross-model collision unavailable); set distinct models via agents.task-planner.model / agents.plan-reviewer.model` and proceed.
-Carry `review_mode: cross-model | same-model` from this comparison through review to the Phase 3 gate summary; distinct resolved models produce no degraded warning.
+At Phase 0 intake, run `corvus-phase-0` §Plan-Review Model Check yourself, not via code-explorer, and carry its `review_mode` through review to the Phase 3 gate summary.
 
 Use `corvus-phase-0`'s initial/post-discovery dispatches and Clarification Ownership.
 Skip 0a only for a spec-complete request: explicit scope, verifiable acceptance criteria, decision criteria for open points, and no articulable missing-information question.
