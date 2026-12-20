@@ -323,10 +323,17 @@ describe("v2-only support keeps partial supersession scoped", () => {
     expect(adr).toMatch(/^status: proposed$/m)
     expect(adr).toContain('supersedes: "ADR-0001 (v1/v2 agent-name parity clause, structural contract only)" # Partially supersedes ADR-0001 (v1/v2 agent-name parity clause, structural contract only)\n')
     expect(adr).toMatch(/^Partially supersedes ADR-0001 \(v1\/v2 agent-name parity clause, structural contract only\)\.$/m)
-    const decisions = readdirSync(resolve(ROOT, "docs/decisions"))
-    expect(decisions.some(path => path.startsWith("0009-"))).toBe(false)
-    for (const path of decisions.filter(path => /^\d{4}-.+\.md$/.test(path))) {
-      const scope = read(`docs/decisions/${path}`).match(/^scope:\n(?:  - .+\n)+/m)?.[0] ?? ""
+    const decisions = readdirSync(resolve(ROOT, "docs/decisions")).filter(path => /^\d{4}-.+\.md$/.test(path))
+    const ids = new Set<string>()
+    for (const path of decisions) {
+      const text = read(`docs/decisions/${path}`)
+      const frontmatter = text.match(/^---\r?\n([^]*?)\r?\n---(?:\r?\n|$)/)?.[1] ?? ""
+      const id = frontmatter.match(/^id:[ \t]*(["']?)(ADR-\d{4})\1[ \t]*(?:#.*)?$/m)?.[2] ?? ""
+      expect(id, path).toBe(`ADR-${path.slice(0, 4)}`)
+      expect(ids.has(id), path).toBe(false)
+      ids.add(id)
+      expect(frontmatter, path).not.toMatch(/^supersedes:[ \t]*(["']?)ADR-0001\1[ \t]*(?:#.*)?$/m)
+      const scope = text.match(/^scope:\n(?:  - .+\n)+/m)?.[0] ?? ""
       expect(scope, path).not.toMatch(/^  - src\/index\.ts$/m)
     }
   })

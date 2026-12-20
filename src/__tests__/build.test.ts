@@ -24,6 +24,7 @@ describe("v2 entry (dist/server.js)", () => {
     const source = readFileSync(resolve(DIST, "server.d.ts"), "utf-8")
     expect(source).not.toMatch(/@opencode(?:-ai)?\//)
     expect(source).not.toMatch(/\bimport\b/)
+    expect(source).toContain("setup(context: object)")
   })
 
   test("default export contains only id \"corvus\" and a setup function", async () => {
@@ -52,6 +53,10 @@ describe("v2 entry (dist/server.js)", () => {
 
 describe("package.json", () => {
   const pkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf-8"))
+
+  test("build cleans dist before emitting the server entry", () => {
+    expect(pkg.scripts.build).toMatch(/^rm -rf dist && bun build src\/server\.ts --outdir dist --target node && /)
+  })
 
   test("packing builds first and keeps build output off pack stdout", () => {
     expect(pkg.scripts.prepack).toBe("bun run build >&2")

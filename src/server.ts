@@ -79,10 +79,10 @@ const plugin = {
 } satisfies Plugin.Plugin
 
 // Mirror every member added to `plugin` here; it is the published type of the default export.
-// Method syntax keeps `setup(context: unknown)` assignable from the SDK-typed handler.
+// Method syntax keeps `setup(context: object)` assignable from the SDK-typed handler.
 interface CorvusPlugin {
   readonly id: "corvus"
-  setup(context: unknown): Promise<() => Promise<void> | void>
+  setup(context: object): Promise<() => Promise<void> | void>
 }
 
 /** OpenCode 2 plugin entry `{ id, setup }`, typed locally so consumers need no SDK. */

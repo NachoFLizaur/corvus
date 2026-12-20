@@ -19,7 +19,7 @@ function withoutSections(text: string, titles: string[]): string {
       continue
     }
     if (fence) continue
-    const heading = text.match(/^(#{1,6}) (.+)$/)
+    const heading = text.match(/^ {0,3}(#{1,6})(?:[ \t]+|$)(.*?)[ \t]*(?:(?<=[ \t])#+[ \t]*)?$/)
     if (heading) headings.push({ title: heading[2], level: heading[1].length, row })
   }
   const ranges = titles.map(title => {
@@ -41,6 +41,14 @@ describe("README.md", () => {
     ].join("\n")
     expect(withoutSections(fixture, ["Remove"])).toBe("# Keep\nvisible\n## After\nvisible")
     expect(withoutSections(fixture, ["After"])).toBe(fixture.split("\n## After\n")[0])
+    for (const [rows, expected] of [
+      [["# Keep", "## Remove", "hidden", "   ## After", "visible"], "# Keep\n   ## After\nvisible"],
+      [["# Keep", "## Remove ##", "hidden", "    ## Not a heading", "hidden", "## After", "visible"], "# Keep\n## After\nvisible"],
+      [["# Keep", "## Remove ## \t", "hidden", "## After", "visible"], "# Keep\n## After\nvisible"],
+      [["# Keep", "##\tRemove\t", "hidden", "## After", "visible"], "# Keep\n## After\nvisible"],
+    ] as const) {
+      expect(withoutSections(rows.join("\n"), ["Remove"])).toBe(expected)
+    }
   })
 
   test("mentions corvus-ai package name", () => {
@@ -98,13 +106,18 @@ describe("README.md", () => {
     expect(upgrade).toContain("If you already ran the installer on a config OpenCode 1 reads, remove the `plugins` key it added and keep the 0.11.2 pin")
     expect(upgrade).toContain("To remove Corvus from OpenCode 1, delete its entry from `plugin` yourself; this installer never edits that key")
     expect(upgrade).toContain("the reliable remedy is the exact 0.11.2 pin")
-    expect(upgrade).toContain("2. Remove the Corvus entry from legacy `plugin` yourself; the installer never edits it")
+    expect(upgrade).toContain("2. Remove older Corvus entries yourself, from the global config and from project configs (`opencode.json` or `opencode.jsonc`, in the project directory or its `.opencode/` directory); the installer never edits the legacy `plugin` key")
     const { version } = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf-8")) as { version: string }
     expect(upgrade).toContain(`3. Run \`npx corvus-ai@${version}\` to pin that version in global \`plugins\``)
-    expect(upgrade).toContain("the legacy entry loads even when it is older")
+    expect(upgrade).toContain("OpenCode 2 keeps the first Corvus entry it loads — global config before project config, and within one file the legacy `plugin` key before `plugins` — and marks any later, different Corvus spec failed with `Duplicate plugin ID: corvus`.")
+    expect(upgrade).toContain("A legacy entry in the same file as the pinned entry therefore loads instead of it, even when it is older; a legacy entry left in a project file fails behind a pinned global entry.")
     expect(upgrade).toContain("Duplicate plugin ID: corvus")
     expect(upgrade).toContain("The error appears as `state.error` in `opencode api GET /api/plugin`")
     expect(upgrade).toContain("`opencode plugin list` only shows two Corvus rows")
+    const troubleshooting = readme.split("## Troubleshooting\n")[1] ?? ""
+    expect(troubleshooting).toContain("A legacy entry in the same file as the pinned entry can keep an older version active; a legacy entry in a project file fails behind a pinned global entry.")
+    expect(troubleshooting).toContain("`opencode api GET /api/plugin` reports `Duplicate plugin ID: corvus` as the losing entry's `state.error`.")
+    expect(troubleshooting).toContain("Remove older Corvus entries from global and project configs per [Moving to OpenCode 2](#moving-to-opencode-2).")
     expect(readme).not.toMatch(/`Duplicate plugin ID: corvus` in `opencode plugin list`|`opencode plugin list` reports `Duplicate plugin ID: corvus`/)
     expect(readme).toContain('<a id="upgrading-from-opencode-v1"></a>\n## Upgrading from OpenCode 1\n')
     expect(upgrade).toContain("The legacy `agent` key is still normalized into `agents`; native `agents` values win on conflict")

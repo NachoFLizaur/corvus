@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
+import { evaluateRules } from "../evaluate-rules"
 import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
 import { PROTECTED_AGENTS } from "../protected-agents"
+import { toV2Permissions } from "../to-v2-permissions"
 import type { Cleanup } from "../v2/types"
 import { enforceProtected } from "../v2/enforce-protected"
 import { registerAgents } from "../v2/register-agents"
@@ -243,7 +245,11 @@ describe("enforceProtected context guard", () => {
       cleanupProtected = await enforceProtected(fake.ctx)
       for (const name of PROTECTED_AGENTS) {
         expect(fake.agents.has(name)).toBe(true)
-        expect(fake.agents.get(name)!.permissions.length).toBeGreaterThan(0)
+        const rules = fake.agents.get(name)!.permissions
+        const authored = toV2Permissions(corpus[name].permission)
+        expect(authored.length).toBeGreaterThan(0)
+        expect(rules.slice(-authored.length)).toEqual(authored)
+        expect(evaluateRules(rules, "edit", "src/file.ts")).toBe("deny")
         const context = await fake.context({ agent: name })
         expect(context.system.map(part => part.text).join("\n")).toContain(body(name))
       }

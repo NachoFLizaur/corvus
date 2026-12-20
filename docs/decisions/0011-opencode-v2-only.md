@@ -68,10 +68,12 @@ Host facts that bound the options:
   1.18.16 and later 1.x ignore it (boundary tested on 1.18.15 and 1.18.16, plus ten older
   and four newer 1.x releases). Rejection is a configuration error naming `plugins`
   as an unrecognized key; its punctuation differs by version.
-- On OpenCode 2.0.20, 2.0.32 and 2.6.5, a Corvus entry in the legacy `plugin` key wins
-  over a different spec in `plugins`, even when the legacy entry is older. The plural
-  entry is marked failed with "Duplicate plugin ID: corvus" in plugin state
-  (`opencode api GET /api/plugin`); identical specs dedupe.
+- OpenCode 2 keeps the first Corvus entry it loads: global config before project config,
+  and within one file legacy `plugin` before `plugins`; later different specs fail with
+  "Duplicate plugin ID: corvus" in plugin state (`opencode api GET /api/plugin`).
+  Same-file checks on 2.0.20, 2.0.32 and 2.6.5 kept the legacy entry active even when older;
+  cross-file checks on 2.0.20 and 2.6.5 kept a pinned global entry active and failed the
+  project legacy entry. Identical specs dedupe within and across files.
 
 ## Considered Options
 
@@ -119,8 +121,8 @@ Host facts that bound the options:
   `--v2` stays as a deprecated no-op and `--global` stays a no-op, because existing
   instructions and scripts pass them.
 - The installer never edits the legacy singular `plugin` key, because the same file may
-  still serve OpenCode 1. It warns when that key holds a Corvus entry, because on
-  OpenCode 2 that entry takes precedence and a different pinned entry then fails as a
+  still serve OpenCode 1. It warns when the config file it writes holds a legacy Corvus entry,
+  because in the same file that entry loads first and a different pinned entry then fails as a
   duplicate plugin ID.
 - Install and migration, including dry-runs, explain before writing that they write the
   OpenCode 2 `plugins` key and that OpenCode 1.18.15 and older reject a config containing
@@ -153,16 +155,16 @@ refresh. Only some of them see the engines skip message; others see a raw load e
 log entry until they pin 0.11.2. `npx corvus-ai` no longer writes project-local config.
 Running this installer on a config shared with OpenCode 1.18.15 or older can prevent
 that host from starting because it rejects `plugins`; later 1.x ignore the key
-and do not load Corvus from it. A leftover legacy `plugin` entry on OpenCode 2 can keep
-an older version active and makes a different `plugins` entry fail as a duplicate ID,
-so users must remove the legacy Corvus entry themselves and restart to activate the new pin.
+and do not load Corvus from it. A legacy `plugin` entry in the same file as a different pin
+can keep an older version active; users must remove older Corvus entries themselves and restart.
+A project legacy entry does not stop the pinned global entry, but leaves a failed duplicate row until removed.
 Programmatic importers of the package root now receive the OpenCode 2 plugin object instead of
 the OpenCode 1 function.
 
 **Neutral**: agent, command and skill authoring is unchanged, manual installs behave as
 before on OpenCode 2, and documented OpenCode 2 limitations (presence-only protected prompts,
 fallback output budget) are neither introduced nor fixed here.
-The public `setup` parameter is typed `unknown`, broader than the host context, so consumers type-check without the SDK but get no context typing.
+The public `setup` parameter is typed `object`, broader than the host context: it rejects `null` and primitives, so consumers type-check without the SDK but get no typing of the context's members.
 
 ## Verification
 

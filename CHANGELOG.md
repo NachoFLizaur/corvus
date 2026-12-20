@@ -7,14 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## 0.12.0 — Unreleased
 
-Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"plugin": ["corvus-ai@0.11.2"]` and do not run this release's installer ([Upgrading](README.md#upgrading-from-opencode-v1)). **OpenCode 2 users:** remove any Corvus entry from the legacy `plugin` key; it loads instead of the pinned `plugins` entry. Load-tested on OpenCode 2.0.20, 2.0.32 and 2.6.5 (registration checks, not model-driven sessions). Agent, command and skill formats, existing review markers and checkpoints, and protected-agent enforcement are unaffected. See [ADR-0011](docs/decisions/0011-opencode-v2-only.md).
+Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"plugin": ["corvus-ai@0.11.2"]` and do not run this release's installer ([Upgrading](README.md#upgrading-from-opencode-v1)). **OpenCode 2 users:** remove older Corvus entries from global and project configs; see the load-order rule below. Load-tested on OpenCode 2.0.20, 2.0.32 and 2.6.5 (registration checks, not model-driven sessions). Agent, command and skill formats, existing review markers and checkpoints, and protected-agent enforcement are unaffected. See [ADR-0011](docs/decisions/0011-opencode-v2-only.md).
 
 ### Breaking
 
 - OpenCode 1 support is removed. Configs still using `corvus-ai@latest` resolve 0.12.0 on a fresh install or cache refresh.
 - `corvus-ai` and `corvus-ai/server` both resolve to the single `dist/server.js` entry (`{ id: "corvus", setup }`). The OpenCode 1 function entry, `dist/index.js`, is removed; programmatic importers of the package root now receive the plugin object.
 - Flagless `npx corvus-ai` installs the pinned `corvus-ai@<installer version>` entry in the global `plugins` array; it no longer writes project-local config or detects host binaries. `--uninstall` and `--migrate` now edit only `plugins`, never the legacy `plugin` key, and use `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`) as their global config home.
-- On OpenCode 2, a Corvus entry in legacy `plugin` loads instead of a different `plugins` spec, even when older; the `plugins` entry is marked failed with `Duplicate plugin ID: corvus` in plugin state (`opencode api GET /api/plugin`). Remove the legacy entry yourself and restart; identical specs deduplicate.
+- OpenCode 2 keeps the first Corvus entry it loads: global config before project config, and within one file legacy `plugin` before `plugins`; later, different specs are marked failed with `Duplicate plugin ID: corvus` in plugin state (`opencode api GET /api/plugin`). A same-file legacy entry therefore loads instead of the pinned entry even when older, while a project legacy entry fails behind a pinned global entry. Remove older Corvus entries yourself and restart; identical specs deduplicate within and across files.
 
 ### Added
 

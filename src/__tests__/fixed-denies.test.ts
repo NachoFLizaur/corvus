@@ -135,6 +135,9 @@ describe("light fixed policy", () => {
       expect(evaluateRules(agent.permissions, "read", "private/file.ts")).toBe("deny")
       expect(evaluateRules(agent.permissions, "read", "public/file.ts")).toBe("allow")
       expect((await fake.evaluate({ agent: "pr-code-reviewer", action: "read", resources: ["public/file.ts"], effect: "allow" })).effect).toBe("allow")
+      await userConfig.dispose()
+      fake.replay()
+      expect(fake.agents.get("pr-code-reviewer")!.permissions).toContainEqual(denial)
     } finally { await userConfig.dispose(); await cleanup?.(); await registration?.() }
   })
 
@@ -155,6 +158,10 @@ describe("light fixed policy", () => {
       expect(evaluateRules(agent.permissions, "shell", "git remote")).toBe("ask")
       expect(evaluateRules(agent.permissions, "subagent", "pr-comment-writer")).toBe("deny")
       expect((await fake.evaluate({ agent: "researcher", action: "shell", resources: ["git remote"], effect: "ask" })).effect).toBe("ask")
+      await userConfig.dispose()
+      fake.replay()
+      expect(fake.agents.get("researcher")!.permissions).toContainEqual(ask)
+      expect(fake.agents.get("researcher")!.permissions).toContainEqual(denial)
     } finally { await userConfig.dispose(); await cleanup?.(); await registration?.() }
   })
 

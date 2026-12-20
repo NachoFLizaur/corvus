@@ -56,7 +56,9 @@ describe("tsconfig.json", () => {
 
 describe("project structure", () => {
   test("src/server.ts is the sole source entry", () => {
+    const pkg = readJSON("package.json")
     expect(existsSync(resolve(ROOT, "src/server.ts"))).toBe(true)
     expect(existsSync(resolve(ROOT, "src/index.ts"))).toBe(false)
+    expect(pkg.scripts.build).toContain("bun build src/server.ts --outdir dist ")
   })
 })

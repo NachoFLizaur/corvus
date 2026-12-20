@@ -48,7 +48,7 @@ For a Phase 1 re-run, send its dated delta and plan path for Discovery Companion
 
 ## Phase 3.5: High Accuracy Plan Review
 
-Carry intake's `review_mode` from `corvus-phase-0` §Plan-Review Model Check; `same-model` and `unverified` both proceed. Dispatch plan-reviewer:
+Carry intake's `review_mode` and any `unverified` reason from `corvus-phase-0` §Plan-Review Model Check; if none was carried (resume, copy-forward or partial continuation), run that check now. `same-model` and `unverified` both proceed. Dispatch plan-reviewer:
 ```markdown
 **TASK**: Review the whole plan using your Output Format and Iteration Contract.
 **Repository**: <canonical user-repository root>
@@ -57,7 +57,7 @@ Carry intake's `review_mode` from `corvus-phase-0` §Plan-Review Model Check; `s
 **Tests**: <selected policy>
 **User Requirements (Immutable)**: <verbatim analyst section>
 **Discovery Digest**: <evidence, affected seams and consumers, risks>
-**Review Round**: <N, starting at 1>; review_mode: <cross-model | same-model | unverified> from intake
+**Review Round**: <N, starting at 1>; review_mode: <cross-model | same-model | unverified> from the model check; reason: <unverified reason, or none>
 **Previous Review**: <none for round 1; otherwise the full previous response>
 **REVIEW HISTORY**: <[] for round 1; otherwise round-numbered defect-key sets for every prior round>
 ```

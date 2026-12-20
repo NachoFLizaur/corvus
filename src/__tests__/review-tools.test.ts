@@ -61,11 +61,13 @@ describe("review tool hooks", () => {
   })
 
   test("rejects payload and post execution for an absent absolute workspace path", async () => {
-    const directory = "/definitely/absent/dir"
-    expect(existsSync(directory)).toBe(false)
-    const fake = createFakeContext(directory)
-    const cleanup = await registerTools(fake.ctx)
+    const temp = realpathSync(mkdtempSync(join(tmpdir(), "corvus-tool-hooks-")))
+    const directory = join(temp, "missing")
+    let cleanup: (() => Promise<void> | void) | void = undefined
     try {
+      expect(existsSync(directory)).toBe(false)
+      const fake = createFakeContext(directory)
+      cleanup = await registerTools(fake.ctx)
       const post = fake.tools.get("corvus_review_post")!
       const descriptor = { artifactPath: "/workspace/.corvus/reviews/pr/post-request.json", expectedSha256: "0".repeat(64), repo: { owner: "o", name: "r" }, prNumber: 1, headSha: "a".repeat(40), event: "COMMENT" }
       expect(JSON.parse((await post.execute(descriptor, { agent: "pr-comment-writer" } as Parameters<typeof post.execute>[1])).content as string))
@@ -73,7 +75,10 @@ describe("review tool hooks", () => {
       const payload = fake.tools.get("corvus_review_payload")!
       expect(JSON.parse((await payload.execute({ op: "measure", candidatePath: ".corvus/reviews/candidate.json" }, { agent: "corvus-review" } as Parameters<typeof payload.execute>[1])).content as string))
         .toEqual({ ok: false, reason: "invalid-workspace-directory" })
-    } finally { await cleanup?.() }
+    } finally {
+      await cleanup?.()
+      rmSync(temp, { recursive: true, force: true })
+    }
   })
 
   test("requires verdict operation, root and config while leaving caller history optional", async () => {

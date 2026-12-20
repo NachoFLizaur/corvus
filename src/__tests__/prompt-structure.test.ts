@@ -378,10 +378,36 @@ function mutatePermission(corpus: Corpus, path: string, mutate: (permission: Rec
 }
 
 describe("prompt structure", () => {
-  test("plan-review model status has one owner and propagates uncertainty", () => {
+  test("plan-review model check pins every rule and propagates uncertainty", () => {
     const corpus = readCorpus(), owner = "skill/corvus-phase-0/SKILL.md"
     const check = requiredSection(corpus[owner], "Plan-Review Model Check")
     expect(check).toContain("review_mode: cross-model | same-model | unverified")
+    expect(sections(corpus[owner], "Plan-Review Model Check").map(lines)).toEqual([[
+      "## Plan-Review Model Check",
+      "",
+      "At Phase 0 intake, read OpenCode's JSON config yourself, not via code-explorer, lowest precedence first: global `$XDG_CONFIG_HOME/opencode/opencode.json`, then `opencode.jsonc` beside it (`$XDG_CONFIG_HOME` defaults to `~/.config`); then `opencode.json` and `opencode.jsonc` in each ancestor directory of the working directory, outermost first, ending with the working directory; then `.opencode/opencode.json` and `.opencode/opencode.jsonc` in the same directory order. Read the two global files once; skip them if the ancestor walk reaches them again.",
+      "Resolve `agents.<name>.model` for `task-planner` and `plan-reviewer`: the last file that sets one wins.",
+      "Determine completeness before comparing values. Select `unverified` with the reason when any condition below holds, even when visible values are equal:",
+      "- a file on the walk exists but cannot be read, or cannot be parsed as JSON with comments;",
+      "- either deciding agent entry is not a JSON object or has an invalid recognized-field shape, such as a non-string `description` or a numeric `model` (the host drops such an entry whole);",
+      "- either deciding `model` contains an `{env:…}` or `{file:…}` placeholder, or is not a whitespace-free string of the form `provider/model[#variant]`, with non-empty provider and model IDs and no `#` except one before a non-empty variant; split at the first `/`, allowing further `/` characters in the model ID;",
+      "- any file read has a legacy `agent.<name>` or `mode.<name>` entry that sets `model` for either agent;",
+      "- the working directory is the global config directory itself;",
+      "- `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set in the environment;",
+      "- an agent markdown file for either agent sets `model` under `agent/`, `agents/`, `mode/` or `modes/` in the global config directory or any walked `.opencode` directory;",
+      "- exactly one agent has no model in the files read while the other has one, leaving the inherited default's identity unresolved.",
+      "Treat absent optional files as normal. System, managed, remote and integration configuration, models set by other plugins and other sources this check cannot see are its limit.",
+      "Only when complete, compare `provider/model`, ignoring any `#variant` suffix; select `same-model` if neither agent has a model in the files read (both inherit the same default) or the models are equal; select `cross-model` if they differ.",
+      "Carry `review_mode: cross-model | same-model | unverified` through review to the Phase 3 gate summary.",
+      "For `same-model`, emit exactly `WARNING: plan review will run on the same model as the planner (degraded — cross-model collision unavailable); set distinct models via agents.task-planner.model / agents.plan-reviewer.model`.",
+      "For `unverified`, emit one line: `WARNING: plan-review model selection unverified (<reason>); cross-model review is not confirmed`, replacing `<reason>` with the detected reason.",
+      "Proceed for both warned outcomes without holding execution; `cross-model` emits no warning. Done when the value and any reason are carried to review and its gate summary.",
+    ]])
+    expect(check).not.toContain("replaces the legacy")
+    expect(check).not.toMatch(/alias/i)
+    const handoff = requiredSection(corpus["skill/corvus-phase-2/SKILL.md"], "Phase 3.5: High Accuracy Plan Review")
+    expect(handoff).toContain("if none was carried (resume, copy-forward or partial continuation), run that check now")
+    expect(handoff).toMatch(/^\*\*Review Round\*\*: [^\n]*review_mode: <cross-model \| same-model \| unverified>[^\n]*reason: <unverified reason, or none>$/m)
     const pointer = "At Phase 0 intake, run `corvus-phase-0` §Plan-Review Model Check yourself, not via code-explorer, and carry its `review_mode` through review to the Phase 3 gate summary."
     for (const path of orchestrators) {
       expect(corpus[path].split(pointer), path).toHaveLength(2)

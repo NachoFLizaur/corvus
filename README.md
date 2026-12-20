@@ -336,7 +336,7 @@ Assign different models to `task-planner` and `plan-reviewer` through host confi
 
 - `review_mode: cross-model` — the models differ (models that differ only in their `#variant` suffix count as the same model);
 - `review_mode: same-model` — the models are equal, or neither agent sets one;
-- `review_mode: unverified` — a config file cannot be read or parsed; a `task-planner` or `plan-reviewer` entry is malformed; a model value is not of the form `provider/model[#variant]` or contains an `{env:…}` or `{file:…}` placeholder; `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set; an agent file sets a model; or only one agent sets a model.
+- `review_mode: unverified` — a config file cannot be read or parsed; a `task-planner` or `plan-reviewer` entry is malformed; a model value is not of the form `provider/model[#variant]` or contains an `{env:…}` or `{file:…}` placeholder; a legacy `agent` or `mode` entry sets a model for either agent; OpenCode runs in its global config directory; `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set; an agent file sets a model; or only one agent sets a model.
 
 `same-model` (labelled degraded) and `unverified` each print one warning line and review proceeds. System, managed, remote and integration configuration, models set by other plugins and other sources the check does not read cannot be detected. To reach `cross-model`, set `agents.task-planner.model` and `agents.plan-reviewer.model` to distinct literal `provider/model` values in a config file the check reads, and clear the condition the warning names.
 
@@ -615,7 +615,7 @@ Without the pin, what you see depends on the OpenCode 1 version and install type
 ### Moving to OpenCode 2
 
 1. Install OpenCode 2.0.20 or later.
-2. Remove the Corvus entry from legacy `plugin` yourself; the installer never edits it. OpenCode 2 merges that key into `plugins`. With different Corvus specs in the two keys, the legacy entry loads even when it is older, and OpenCode marks the `plugins` entry failed with `Duplicate plugin ID: corvus`. The error appears as `state.error` in `opencode api GET /api/plugin`; `opencode plugin list` only shows two Corvus rows. Identical specs are deduplicated.
+2. Remove older Corvus entries yourself, from the global config and from project configs (`opencode.json` or `opencode.jsonc`, in the project directory or its `.opencode/` directory); the installer never edits the legacy `plugin` key. OpenCode 2 keeps the first Corvus entry it loads — global config before project config, and within one file the legacy `plugin` key before `plugins` — and marks any later, different Corvus spec failed with `Duplicate plugin ID: corvus`. A legacy entry in the same file as the pinned entry therefore loads instead of it, even when it is older; a legacy entry left in a project file fails behind a pinned global entry. The error appears as `state.error` in `opencode api GET /api/plugin`; `opencode plugin list` only shows two Corvus rows. Identical specs are deduplicated.
 3. Run `npx corvus-ai@0.12.0` to pin that version in global `plugins`; an unqualified `npx corvus-ai` can run an older copy installed in the current project. `--v2` is accepted only as a deprecated no-op; no host flag is needed.
 4. Move overrides to the native keys below and restart OpenCode. The legacy `agent` key is still normalized into `agents`; native `agents` values win on conflict in the same file, and a later config file overrides an earlier one.
 
@@ -826,7 +826,7 @@ Authorize both runs' costs first. Use the same immutable head/base, v2 host, mod
 
 **Plugin not loading** — Check the global `plugins` array and [host requirements](#host-requirements); package specifiers belong in an array, not a boolean map. `Plugin entrypoint not found` means an unresolved entrypoint; use the [load oracle](#deterministic-v2-gates) to distinguish resolution from a later transform failure.
 
-**Older Corvus active, or two Corvus rows in `opencode plugin list`** — A legacy Corvus entry takes precedence. `opencode api GET /api/plugin` reports `Duplicate plugin ID: corvus` as the losing entry's `state.error`; remove the legacy entry per [Moving to OpenCode 2](#moving-to-opencode-2).
+**Older Corvus active, or two Corvus rows in `opencode plugin list`** — A legacy entry in the same file as the pinned entry can keep an older version active; a legacy entry in a project file fails behind a pinned global entry. `opencode api GET /api/plugin` reports `Duplicate plugin ID: corvus` as the losing entry's `state.error`. Remove older Corvus entries from global and project configs per [Moving to OpenCode 2](#moving-to-opencode-2).
 
 **OpenCode 1 reports an unrecognized `plugins` key or does not start** — A 0.12-or-later installer wrote the OpenCode 2 `plugins` key into a config that OpenCode 1.18.15 or older also reads. Remove the `plugins` key and keep `"plugin": ["corvus-ai@0.11.2"]`; see [Upgrading from OpenCode 1](#upgrading-from-opencode-1).
 

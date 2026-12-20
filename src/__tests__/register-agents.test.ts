@@ -56,6 +56,8 @@ describe("registerAgents", () => {
     const cleanup = asCleanup(await registerAgents(fake.ctx))
     try {
       for (const name of ["pr-code-reviewer", "security-reviewer"]) {
+        expect(corpus[name]).toBeDefined()
+        expect(fake.agents.has(name)).toBe(true)
         expect(corpus[name]).not.toHaveProperty("model")
         expect(fake.agents.get(name)).not.toHaveProperty("model")
       }
