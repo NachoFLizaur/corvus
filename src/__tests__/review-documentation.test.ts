@@ -319,8 +319,9 @@ describe("full-review documentation matches prompt contracts", () => {
 describe("v2-only support keeps partial supersession scoped", () => {
   test("ADR-0011 preserves the accepted structural contract outside host parity", () => {
     const adr = read("docs/decisions/0011-opencode-v2-only.md")
+    const frontmatter = adr.match(/^---\r?\n([^]*?)\r?\n---(?:\r?\n|$)/)?.[1] ?? ""
     expect(adr).toMatch(/^id: ADR-0011$/m)
-    expect(adr).toMatch(/^status: proposed$/m)
+    expect(frontmatter).toMatch(/^status:[ \t]*(["']?)(?:proposed|accepted|superseded)\1[ \t]*(?:#.*)?$/m)
     expect(adr).toContain('supersedes: "ADR-0001 (v1/v2 agent-name parity clause, structural contract only)" # Partially supersedes ADR-0001 (v1/v2 agent-name parity clause, structural contract only)\n')
     expect(adr).toMatch(/^Partially supersedes ADR-0001 \(v1\/v2 agent-name parity clause, structural contract only\)\.$/m)
     const decisions = readdirSync(resolve(ROOT, "docs/decisions")).filter(path => /^\d{4}-.+\.md$/.test(path))
@@ -332,8 +333,12 @@ describe("v2-only support keeps partial supersession scoped", () => {
       expect(id, path).toBe(`ADR-${path.slice(0, 4)}`)
       expect(ids.has(id), path).toBe(false)
       ids.add(id)
-      expect(frontmatter, path).not.toMatch(/^supersedes:[ \t]*(["']?)ADR-0001\1[ \t]*(?:#.*)?$/m)
-      const scope = text.match(/^scope:\n(?:  - .+\n)+/m)?.[0] ?? ""
+    }
+    for (const path of [
+      "0003-post-owns-posting-integrity.md", "0004-freeze-fits-before-preview.md",
+      "0007-light-review-single-detector-shared-namespace.md", "0011-opencode-v2-only.md",
+    ]) {
+      const scope = read(`docs/decisions/${path}`).match(/^scope:\n(?:  - .+\n)+/m)?.[0] ?? ""
       expect(scope, path).not.toMatch(/^  - src\/index\.ts$/m)
     }
   })

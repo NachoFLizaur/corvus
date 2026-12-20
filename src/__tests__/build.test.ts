@@ -33,7 +33,7 @@ describe("v2 entry (dist/server.js)", () => {
     expect(typeof plugin).toBe("object")
     expect(typeof plugin.id).toBe("string")
     expect(plugin.id).toBe("corvus")
-    expect(Object.keys(plugin)).toEqual(["id", "setup"])
+    expect(Object.keys(plugin).sort()).toEqual(["id", "setup"])
     expect(typeof plugin.setup).toBe("function")
     expect("tui" in plugin).toBe(false)
   })
@@ -59,7 +59,7 @@ describe("package.json", () => {
   })
 
   test("packing builds first and keeps build output off pack stdout", () => {
-    expect(pkg.scripts.prepack).toBe("bun run build >&2")
+    expect(pkg.scripts.prepack).toBe("[ ! -f src/server.ts ] || bun run build >&2")
   })
 
   test("files field covers required directories", () => {

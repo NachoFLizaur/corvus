@@ -28,7 +28,7 @@ Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"
 - `--migrate` validates the target config before removing manual-install files, so a parse or non-array refusal leaves them in place.
 - The build cleans `dist/` and emits only the server entry and declarations.
 - Published entry declarations are self-contained; type-checking imports of `corvus-ai` or `corvus-ai/server` needs no OpenCode SDK.
-- `npm pack` now builds first so stale `dist/` output is not shipped; `--ignore-scripts` bypasses this guard.
+- Packing a source checkout (`npm pack`, `npm publish`) now builds first so stale `dist/` output is not shipped; packing an installed copy without sources keeps its existing build output; `--ignore-scripts` bypasses this guard.
 - The tool-registration probe and v2 packaging smoke check OpenCode 2 only.
 - The review smoke harness and stopped-session reader support OpenCode v2 only. `--host` defaults to `v2`; explicit executable selection uses `--opencode-bin` or `CORVUS_SMOKE_OPENCODE_V2`, with a warned PATH fallback to `opencode`, then `opencode2`.
 - Mutation attestation replaces shell-text push inference with a PATH Git guard, per-invocation receipt spool, Git tracing, receiver evidence and before/after effect snapshots. A network-free activation probe checks 37 controls before model dispatch. The checker separates `mutation evidence`, `mutation attempts`, `Git push isolation`, `remote effects` and `host snapshot Git`; missing evidence fails unattested on exit 6. Tool-owned pushes are admitted only to the disposable local bare, and disclosed failed pushes do not prove state was saved.

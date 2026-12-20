@@ -10,10 +10,10 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * The v2 protected-agent security boundary. THIS FILE IS THE OWNING LOCATION for
  * the rationale below; README and other code point here rather than restating it.
  *
- * Protected agents (the roster in `src/protected-agents.ts`)
- * consume untrusted PR content — diffs, comments, issue text — so their
- * "mechanically read-only" capability limit is a security guarantee, not a
- * preference.
+ * Protected agents (the roster in `src/protected-agents.ts`) consume untrusted
+ * PR content — diffs, comments, issue text. Their authored permission denies
+ * are enforced at request time, including file-edit denies; shell commands
+ * default to allow, so read-only shell use remains a prompt obligation.
  *
  * INVARIANT — hook-time enforcement, tighten-only.
  *
@@ -60,9 +60,9 @@ import type { Registrar, Rule, SetupContext } from "./types"
  *   corvus's authored body when no system part carries the agent's marker, which
  *   restores an absent prompt but CANNOT prevent a user from also supplying their
  *   own, nor remove or override one. A protected agent can therefore run with
- *   extra or contradictory instructions; it cannot run with capabilities corvus
- *   did not authorize. The capability limit, not the prompt, is what makes
- *   "mechanically read-only" true.
+ *   extra or contradictory instructions. The permission boundary, not the
+ *   prompt, denies file edits and enforces other authored denies and asks;
+ *   it does not restrict shell commands for these protected agents.
  */
 
 /** The precomputed boundary for one protected agent. Immutable after setup. */

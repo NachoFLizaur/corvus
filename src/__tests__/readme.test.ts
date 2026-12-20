@@ -10,16 +10,32 @@ const normalize = (text: string) => text.replace(/<!--[^]*?-->/g, "").replace(/[
 
 function withoutSections(text: string, titles: string[]): string {
   const rows = text.split("\n"), headings: { title: string; level: number; row: number }[] = []
-  let fence = ""
+  let fence = "", comment = false
   for (const [row, text] of rows.entries()) {
-    const marker = text.match(/^ {0,3}(`{3,}|~{3,})/)
-    if (marker) {
-      if (!fence) fence = marker[1]
-      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && text.trim() === marker[1]) fence = ""
+    if (fence) {
+      const marker = text.match(/^ {0,3}(`{3,}|~{3,})/)
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && text.trim() === marker[1]) fence = ""
       continue
     }
+    let visible = "", cursor = 0
+    while (cursor < text.length) {
+      if (comment) {
+        const end = text.indexOf("-->", cursor)
+        if (end < 0) break
+        comment = false
+        cursor = end + 3
+      } else {
+        const start = text.indexOf("<!--", cursor)
+        visible += text.slice(cursor, start < 0 ? text.length : start)
+        const marker = visible.match(/^ {0,3}(`{3,}|~{3,})/)
+        if (marker) { fence = marker[1]; break }
+        if (start < 0) break
+        comment = true
+        cursor = start + 4
+      }
+    }
     if (fence) continue
-    const heading = text.match(/^ {0,3}(#{1,6})(?:[ \t]+|$)(.*?)[ \t]*(?:(?<=[ \t])#+[ \t]*)?$/)
+    const heading = visible.match(/^ {0,3}(#{1,6})(?:[ \t]+|$)(.*?)[ \t]*(?:(?<=[ \t])#+[ \t]*)?$/)
     if (heading) headings.push({ title: heading[2], level: heading[1].length, row })
   }
   const ranges = titles.map(title => {
@@ -46,6 +62,12 @@ describe("README.md", () => {
       [["# Keep", "## Remove ##", "hidden", "    ## Not a heading", "hidden", "## After", "visible"], "# Keep\n## After\nvisible"],
       [["# Keep", "## Remove ## \t", "hidden", "## After", "visible"], "# Keep\n## After\nvisible"],
       [["# Keep", "##\tRemove\t", "hidden", "## After", "visible"], "# Keep\n## After\nvisible"],
+      [["# Keep", "<!-- ## Remove -->", "visible", "## Remove <!-- note -->", "hidden", "## After", "visible"], "# Keep\n<!-- ## Remove -->\nvisible\n## After\nvisible"],
+      [["# Keep", "<!--", "## Remove", "-->", "visible", "## Remove", "hidden", "## After", "visible"], "# Keep\n<!--\n## Remove\n-->\nvisible\n## After\nvisible"],
+      [["# Keep", "<!--", "```", "## Remove", "-->", "visible", "## Remove", "hidden", "## After", "visible"], "# Keep\n<!--\n```\n## Remove\n-->\nvisible\n## After\nvisible"],
+      [["# Keep", "```", "<!--", "```", "visible", "## Remove <!-- note -->", "hidden", "## After", "visible"], "# Keep\n```\n<!--\n```\nvisible\n## After\nvisible"],
+      [["# Keep", "before <!-- first", "## Remove", "--> after <!-- second -->", "visible", "## Remove", "hidden", "## After", "visible"], "# Keep\nbefore <!-- first\n## Remove\n--> after <!-- second -->\nvisible\n## After\nvisible"],
+      [["# Keep", "<!-- ## Remove -->", "visible", "## Remove", "hidden", "<!-- note -->## After", "visible"], "# Keep\n<!-- ## Remove -->\nvisible\n<!-- note -->## After\nvisible"],
     ] as const) {
       expect(withoutSections(rows.join("\n"), ["Remove"])).toBe(expected)
     }

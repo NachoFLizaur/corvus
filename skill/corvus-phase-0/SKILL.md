@@ -15,10 +15,10 @@ Resolve `agents.<name>.model` for `task-planner` and `plan-reviewer`: the last f
 Determine completeness before comparing values. Select `unverified` with the reason when any condition below holds, even when visible values are equal:
 - a file on the walk exists but cannot be read, or cannot be parsed as JSON with comments;
 - either deciding agent entry is not a JSON object or has an invalid recognized-field shape, such as a non-string `description` or a numeric `model` (the host drops such an entry whole);
-- either deciding `model` contains an `{env:…}` or `{file:…}` placeholder, or is not a whitespace-free string of the form `provider/model[#variant]`, with non-empty provider and model IDs and no `#` except one before a non-empty variant; split at the first `/`, allowing further `/` characters in the model ID;
-- any file read has a legacy `agent.<name>` or `mode.<name>` entry that sets `model` for either agent;
+- the `agents` object of any file read contains an `{env:…}` or `{file:…}` placeholder, or either deciding `model` is not a whitespace-free string of the form `provider/model[#variant]`, with non-empty provider and model IDs and no `#` except one before a non-empty variant; split at the first `/`, allowing further `/` characters in the model ID;
+- any file read has, for either agent, a legacy `agent.<name>` or `mode.<name>` entry that sets `model`, or a `disabled` or legacy `disable` setting in a native or legacy entry, even without `model`;
 - the working directory is the global config directory itself;
-- `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set in the environment;
+- an `OPENCODE_CONFIG*` variable, `OPENCODE_DISABLE_PROJECT_CONFIG` or `OPENCODE_FLAGS` is set in the environment;
 - an agent markdown file for either agent sets `model` under `agent/`, `agents/`, `mode/` or `modes/` in the global config directory or any walked `.opencode` directory;
 - exactly one agent has no model in the files read while the other has one, leaving the inherited default's identity unresolved.
 Treat absent optional files as normal. System, managed, remote and integration configuration, models set by other plugins and other sources this check cannot see are its limit.
