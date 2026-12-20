@@ -38,7 +38,6 @@
     "typecheck": "bun x tsc --noEmit",
     "test": "bun test",
     "smoke:review": "bash scripts/smoke-review.sh",
-    "smoke:writer": "bash scripts/smoke-writer.sh",
     "prepublishOnly": "bun run build"
   },
   "keywords": [

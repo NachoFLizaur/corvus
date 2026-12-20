@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Shared smoke-host boundary; sourced by the three harnesses (Bash 3.2 compatible).
-# --opencode-bin takes precedence over CORVUS_SMOKE_OPENCODE_V1/V2. Explicit
+# Shared smoke-host boundary; sourced by the smoke harnesses (Bash 3.2 compatible).
+# --opencode-bin takes precedence over CORVUS_SMOKE_OPENCODE_V2. Explicit
 # values must be absolute; only an unset value permits a warned PATH fallback.
 
 smoke_host_help() {
   printf '%s\n' \
-    '  --opencode-bin ABS  host executable; overrides CORVUS_SMOKE_OPENCODE_V1/V2' \
-    '                      unset: warned PATH lookup of opencode/opencode2' \
+    '  --opencode-bin ABS  host executable; overrides CORVUS_SMOKE_OPENCODE_V2' \
+    '                      unset: warned PATH lookup of opencode, then opencode2' \
     '  CORVUS_SMOKE_TMP_ROOT  temporary parent (default: ${TMPDIR:-/tmp}/opencode)' \
     '  Every run reports host realpath/version and before/after SHA-256 digests.' \
     '  Digests cover ~/.config/opencode, ~/.opencode/opencode.json(c), inherited XDG config, global CLI installs' \
@@ -142,17 +142,13 @@ smoke_free_port() {
 # no flag bypasses the check, and PATH is never prepended with the host's bin dir.
 # Caller must install its EXIT cleanup (including smoke_live_assert) before entry.
 smoke_host_prepare() {
-  local host="$1" explicit="${2:-}" fallback name
-  [[ "$host" == v1 || "$host" == v2 ]] || { smoke_error 'expected --host v1|v2'; return 1; }
+  local host="$1" explicit="${2:-}" name
+  [[ "$host" == v2 ]] || { smoke_error 'only OpenCode v2 is supported; use --host v2'; return 1; }
   for name in bun perl; do command -v "$name" >/dev/null || { smoke_error "missing executable: $name"; return 1; }; done
-  if [[ "$host" == v2 ]]; then
-    explicit="${explicit:-${CORVUS_SMOKE_OPENCODE_V2:-}}"; fallback=opencode2
-  else
-    explicit="${explicit:-${CORVUS_SMOKE_OPENCODE_V1:-}}"; fallback=opencode
-  fi
+  explicit="${explicit:-${CORVUS_SMOKE_OPENCODE_V2:-}}"
   if [[ -z "$explicit" ]]; then
-    smoke_row "WARNING: no explicit $host executable; falling back to PATH lookup of $fallback" >&2
-    explicit="$(command -v "$fallback")" || { smoke_error "$fallback not found"; return 1; }
+    smoke_row "WARNING: no explicit $host executable; falling back to PATH lookup of opencode, then opencode2" >&2
+    explicit="$(command -v opencode || command -v opencode2)" || { smoke_error 'opencode and opencode2 not found'; return 1; }
   fi
   [[ "$explicit" == /* && -f "$explicit" && -x "$explicit" ]] || { smoke_error 'host executable must be an executable absolute file path'; return 1; }
   CLI="$(SMOKE_BIN="$explicit" bun -e 'console.log(require("node:fs").realpathSync(process.env.SMOKE_BIN))')" || return 1

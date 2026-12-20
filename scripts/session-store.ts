@@ -2,9 +2,10 @@ import { existsSync } from "node:fs"
 import { Database } from "bun:sqlite"
 
 type RecordValue = Record<string, unknown>
-export type StoredSession = { id: string; agent: string; parentID: string; parts: RecordValue[] }
+export type StoredModel = { providerID: string; modelID: string; variant?: string }
+export type StoredSession = { id: string; agent: string; parentID: string; parts: RecordValue[]; models: { messageID: string; model?: StoredModel }[] }
 export type SessionStoreResult =
-  | { available: true; schema: "v1" | "v2"; parent: StoredSession; descendants: StoredSession[] }
+  | { available: true; schema: "v2"; parent: StoredSession; descendants: StoredSession[] }
   | { available: false; reason: string }
 
 function record(value: unknown): RecordValue {
@@ -13,9 +14,14 @@ function record(value: unknown): RecordValue {
 }
 const text = (value: unknown) => typeof value === "string" ? value : ""
 
-/** Stable 2.0.20 CLI projection (upstream 84c9be9, tui/mini/tool.ts): shell
- * exposes only its first text block; read unwraps page/directory envelopes.
- * Other tools join text blocks with newlines. Keep raw content in state too. */
+function storedModel(value: unknown): StoredModel | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const model = value as RecordValue
+  if (![model.providerID, model.id].every(item => typeof item === "string" && item.length > 0 && !/[\s\x00-\x1f\x7f=#]/.test(item))
+    || text(model.providerID).includes("/") || model.variant !== undefined && (typeof model.variant !== "string" || !model.variant || /[\s\x00-\x1f\x7f=#]/.test(model.variant))) return undefined
+  return { providerID: text(model.providerID), modelID: text(model.id), ...(typeof model.variant === "string" ? { variant: model.variant } : {}) }
+}
+
 function outputText(name: string, content: unknown): string {
   if (!Array.isArray(content)) throw new Error("missing stored tool content")
   const blocks = content.map(record)
@@ -47,15 +53,8 @@ function validatePart(part: RecordValue, sessionID: string): RecordValue {
   return { ...part, sessionID }
 }
 
-/** Stopped-host DB oracle, opened read-only before scoring, never a live store.
- * Prefer the complete v2 table pair. V1 also has session_message, so that table
- * alone is not a v2 signal. A lone session_v2 is ambiguous/incomplete and cannot
- * fall back to stale v1 data. V1 reads session/part, not message. Read parent and
- * (when requested) its complete descendant tree atomically;
- * missing schema/session/parts, malformed rows or cycles return unavailable, not
- * an empty success. Wrappers throw that reason into bookkeeping disclosure and
- * hard-row failure paths. No host flag or disclosure disables the reader guard.
- * This is a storage projection, not an event generator: no step_finish is invented. */
+/** Read stopped-host v2 evidence atomically and read-only before scoring; missing/invalid evidence returns unavailable, never empty success.
+ * Hard audits fail and bookkeeping requires disclosure; no host/disclosure bypass or invented CLI events. */
 export function readSessionStore(dbPath: string | undefined, parentID: string, includeDescendants = true): SessionStoreResult {
   let db: Database | undefined
   try {
@@ -64,47 +63,40 @@ export function readSessionStore(dbPath: string | undefined, parentID: string, i
     const connection = db
     return connection.transaction((): SessionStoreResult => {
       const tables = new Set((connection.query("select name from sqlite_master where type = 'table'").all() as { name: string }[]).map(row => row.name))
-      const v2 = tables.has("session_v2") && tables.has("session_message")
-      if (!v2 && (tables.has("session_v2") || !tables.has("session") || !tables.has("part"))) {
+      if (!tables.has("session_v2") || !tables.has("session_message")) {
         throw new Error("unknown/incomplete session storage schema")
       }
-      const table = v2 ? "session_v2" : "session"
       type SessionRow = { id: string; agent: string | null; parent_id: string | null }
       const readSession = (row: SessionRow): StoredSession => {
         if (!text(row.id)) throw new Error("invalid stored session")
-        let parts: RecordValue[]
-        if (v2) {
-          const messages = connection.query("select id, type, data from session_message where session_id = ? order by seq, id").all(row.id) as { id: string; type: string; data: string }[]
-          parts = messages.flatMap(message => {
-            const data = record(JSON.parse(message.data))
-            if (!text(message.type)) throw new Error("invalid stored message type")
-            if (message.type !== "assistant") return []
-            if (!Array.isArray(data.content)) throw new Error("invalid assistant content")
-            return data.content.map(value => {
-              const item = record(value)
-              if (!["text", "reasoning", "tool"].includes(text(item.type))) throw new Error("invalid assistant content type")
-              if (item.type !== "tool") return validatePart({ ...item, messageID: message.id }, row.id)
-              if (!text(item.id) || !text(item.name)) throw new Error("invalid v2 tool identity")
-              const state = record(item.state)
-              // Failed CLI tool_use events omit output, even when storage retains
-              // partial content. Keep the raw structured error and partial content.
-              const projected = { ...state, ...(state.status === "completed" ? { output: outputText(text(item.name), state.content) } : {}) }
-              return validatePart({ ...item, tool: item.name, callID: item.id, messageID: message.id, state: projected }, row.id)
-            })
+        const messages = connection.query("select id, type, data from session_message where session_id = ? order by seq, id").all(row.id) as { id: string; type: string; data: string }[]
+        const models: StoredSession["models"] = []
+        const parts = messages.flatMap(message => {
+          const data = record(JSON.parse(message.data))
+          if (!text(message.type)) throw new Error("invalid stored message type")
+          if (message.type !== "assistant") return []
+          models.push({ messageID: message.id, model: storedModel(data.model) })
+          if (!Array.isArray(data.content)) throw new Error("invalid assistant content")
+          return data.content.map(value => {
+            const item = record(value)
+            if (!["text", "reasoning", "tool"].includes(text(item.type))) throw new Error("invalid assistant content type")
+            if (item.type !== "tool") return validatePart({ ...item, messageID: message.id }, row.id)
+            if (!text(item.id) || !text(item.name)) throw new Error("invalid v2 tool identity")
+            const state = record(item.state)
+            // Failed CLI tool_use events omit output, even when storage retains partial content.
+            const projected = { ...state, ...(state.status === "completed" ? { output: outputText(text(item.name), state.content) } : {}) }
+            return validatePart({ ...item, tool: item.name, callID: item.id, messageID: message.id, state: projected }, row.id)
           })
-        } else {
-          const rows = connection.query("select data from part where session_id = ? order by time_created, id").all(row.id) as { data: string }[]
-          parts = rows.map(part => validatePart(record(JSON.parse(part.data)), row.id))
-        }
+        })
         if (!parts.length) throw new Error(`missing session parts: ${row.id}`)
-        return { id: row.id, agent: text(row.agent), parentID: text(row.parent_id), parts }
+        return { id: row.id, agent: text(row.agent), parentID: text(row.parent_id), parts, models }
       }
-      const root = connection.query(`select id, agent, parent_id from ${table} where id = ?`).get(parentID) as SessionRow | null
+      const root = connection.query("select id, agent, parent_id from session_v2 where id = ?").get(parentID) as SessionRow | null
       if (!root) throw new Error(`missing parent session: ${parentID}`)
       const parent = readSession(root), descendants: StoredSession[] = [], seen = new Set([parentID])
       const pending = [parentID]
       while (includeDescendants && pending.length) {
-        const rows = connection.query(`select id, agent, parent_id from ${table} where parent_id = ? order by time_created, id`).all(pending.shift()!) as SessionRow[]
+        const rows = connection.query("select id, agent, parent_id from session_v2 where parent_id = ? order by time_created, id").all(pending.shift()!) as SessionRow[]
         for (const row of rows) {
           if (seen.has(row.id)) throw new Error("cyclic child session tree")
           seen.add(row.id)
@@ -112,7 +104,7 @@ export function readSessionStore(dbPath: string | undefined, parentID: string, i
           pending.push(row.id)
         }
       }
-      return { available: true, schema: v2 ? "v2" : "v1", parent, descendants }
+      return { available: true, schema: "v2", parent, descendants }
     })()
   } catch (error) {
     return { available: false, reason: `unavailable session evidence: ${String(error)}` }

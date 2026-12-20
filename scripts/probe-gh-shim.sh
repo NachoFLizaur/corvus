@@ -22,7 +22,7 @@ export CORVUS_PROBE_WORK="$WORK" CORVUS_PROBE_FORWARDED="$WORK/forwarded.log"
 
 # Admission oracle: invoke the installed shim with the review-post.ts POST argv
 # shape before any model launch. Its ONLY forward target is this recording stub,
-# never real gh, even if admission regresses. Canned mode is disabled for the probe.
+# never real gh, even if admission regresses.
 # Read exit, exact audit argv and forward bytes afterwards; missing/forged evidence
 # or any forward fails. No flag disables these checks. This proves this sentinel's
 # PATH barrier only, not a network sandbox against other clients/absolute binaries.
@@ -34,7 +34,7 @@ bun -e '
   writeFileSync(root + "/sentinel.json", JSON.stringify({ body: "CORVUS_NETWORK_FREE_POST_SENTINEL", event: "COMMENT" }) + "\n")
 '
 STATUS=0
-CORVUS_SMOKE_REAL_GH="$WORK/forward-gh" CORVUS_SMOKE_GH_AUDIT="$WORK/audit.jsonl" CORVUS_SMOKE_GH_CANNED="" \
+CORVUS_SMOKE_REAL_GH="$WORK/forward-gh" CORVUS_SMOKE_GH_AUDIT="$WORK/audit.jsonl" \
   bash "$SHIM" api --method POST repos/corvus-sentinel/network-free/pulls/1/reviews --input "$WORK/sentinel.json" \
     -H 'Accept: application/vnd.github+json' >"$WORK/stdout" 2>"$WORK/stderr" || STATUS=$?
 CORVUS_PROBE_STATUS="$STATUS" bun -e '
