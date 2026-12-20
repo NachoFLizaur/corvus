@@ -162,6 +162,7 @@ the OpenCode 1 function.
 **Neutral**: agent, command and skill authoring is unchanged, manual installs behave as
 before on OpenCode 2, and documented OpenCode 2 limitations (presence-only protected prompts,
 fallback output budget) are neither introduced nor fixed here.
+The public `setup` parameter is typed `unknown`, broader than the host context, so consumers type-check without the SDK but get no context typing.
 
 ## Verification
 

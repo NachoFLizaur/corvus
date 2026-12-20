@@ -334,11 +334,11 @@ The single plan holds immutable user requirements, acceptance criteria, decision
 
 Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. [Phase 0's model check](skill/corvus-phase-0/SKILL.md#plan-review-model-check) compares their models from OpenCode's JSON config files and reports one of:
 
-- `review_mode: cross-model` — the models differ (a `#variant` suffix alone does not count);
+- `review_mode: cross-model` — the models differ (models that differ only in their `#variant` suffix count as the same model);
 - `review_mode: same-model` — the models are equal, or neither agent sets one;
-- `review_mode: unverified` — a config file cannot be read or parsed, a model value is invalid, uncertain or contains an `{env:…}` or `{file:…}` placeholder, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set, an agent file sets a model, or only one agent sets a model.
+- `review_mode: unverified` — a config file cannot be read or parsed; a `task-planner` or `plan-reviewer` entry is malformed; a model value is not of the form `provider/model[#variant]` or contains an `{env:…}` or `{file:…}` placeholder; `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set; an agent file sets a model; or only one agent sets a model.
 
-`same-model` (labelled degraded) and `unverified` each print one warning line and review proceeds. System, managed, remote and integration configuration, models set by other plugins and other sources the check does not read cannot be detected.
+`same-model` (labelled degraded) and `unverified` each print one warning line and review proceeds. System, managed, remote and integration configuration, models set by other plugins and other sources the check does not read cannot be detected. To reach `cross-model`, set `agents.task-planner.model` and `agents.plan-reviewer.model` to distinct literal `provider/model` values in a config file the check reads, and clear the condition the warning names.
 
 Use `agents.<name>.model` in `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`), the same file that holds `plugins`; see [Agent Overrides](#agent-overrides):
 
@@ -617,7 +617,7 @@ Without the pin, what you see depends on the OpenCode 1 version and install type
 1. Install OpenCode 2.0.20 or later.
 2. Remove the Corvus entry from legacy `plugin` yourself; the installer never edits it. OpenCode 2 merges that key into `plugins`. With different Corvus specs in the two keys, the legacy entry loads even when it is older, and OpenCode marks the `plugins` entry failed with `Duplicate plugin ID: corvus`. The error appears as `state.error` in `opencode api GET /api/plugin`; `opencode plugin list` only shows two Corvus rows. Identical specs are deduplicated.
 3. Run `npx corvus-ai@0.12.0` to pin that version in global `plugins`; an unqualified `npx corvus-ai` can run an older copy installed in the current project. `--v2` is accepted only as a deprecated no-op; no host flag is needed.
-4. Move overrides to the native keys below and restart OpenCode. The legacy `agent` key is still normalized into `agents`; native `agents` values win on conflict.
+4. Move overrides to the native keys below and restart OpenCode. The legacy `agent` key is still normalized into `agents`; native `agents` values win on conflict in the same file, and a later config file overrides an earlier one.
 
 ### Config Key Renames
 

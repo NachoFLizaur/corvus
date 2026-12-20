@@ -14,7 +14,8 @@ At Phase 0 intake, read OpenCode's JSON config yourself, not via code-explorer, 
 Resolve models for `task-planner` and `plan-reviewer`: the last file that sets a model wins; within a file an `agents.<name>` entry replaces the legacy `agent.<name>` entry.
 Determine completeness before comparing values. Select `unverified` with the reason when any condition below holds, even when visible values are equal:
 - a file on the walk exists but cannot be read, or cannot be parsed as JSON with comments;
-- either deciding model entry is not a plain `provider/model` string with an optional `#variant` suffix the host accepts, contains an `{env:…}` or `{file:…}` placeholder, or has uncertain host acceptance;
+- either deciding agent entry is not a JSON object or has an invalid recognized-field shape, such as a non-string `description` or a numeric `model` (the host drops such an entry whole);
+- either deciding `model` contains an `{env:…}` or `{file:…}` placeholder, or is not a whitespace-free string of the form `provider/model[#variant]`, with non-empty provider and model IDs and no `#` except one before a non-empty variant; split at the first `/`, allowing further `/` characters in the model ID;
 - `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is set in the environment;
 - an agent markdown file for either agent sets `model` under `agent/`, `agents/`, `mode/` or `modes/` in the global config directory or any walked `.opencode` directory;
 - exactly one agent has no model in the files read while the other has one, leaving the inherited default's identity unresolved.
