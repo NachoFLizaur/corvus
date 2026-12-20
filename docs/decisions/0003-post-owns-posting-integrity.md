@@ -64,7 +64,7 @@ payload adapter already prefixes relative paths with the host directory before c
 - Unregister `corvus_review_verify` and drop the `verify` entry from the payload
   executor factory, because a tool without an owning procedure is a regrowth surface. The shared
   library `verify()` stays exported: `post` uses it, and the offline smoke gate row `built verify()`
-  keeps calling it against artifact bytes (`scripts/check-review-artifacts.ts:1070-1079`).
+  keeps calling it against artifact bytes (`scripts/check-review-artifacts.ts`).
 - `post` keeps verifying the same descriptor before GET and before every POST, because "one owner"
   means one enforcement point, not one read; the remaining TOCTOU is disclosed in its docblock.
 - `post` resolves a relative `artifactPath` against the host session directory captured at

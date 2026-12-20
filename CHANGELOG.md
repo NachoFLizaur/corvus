@@ -30,6 +30,13 @@ Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"
 - Published entry declarations are self-contained; type-checking imports of `corvus-ai` or `corvus-ai/server` needs no OpenCode SDK.
 - `npm pack` now builds first so stale `dist/` output is not shipped; `--ignore-scripts` bypasses this guard.
 - The tool-registration probe and v2 packaging smoke check OpenCode 2 only.
+- The review smoke harness and stopped-session reader support OpenCode v2 only. `--host` defaults to `v2`; explicit executable selection uses `--opencode-bin` or `CORVUS_SMOKE_OPENCODE_V2`, with a warned PATH fallback to `opencode`, then `opencode2`.
+- Mutation attestation replaces shell-text push inference with a PATH Git guard, per-invocation receipt spool, Git tracing, receiver evidence and before/after effect snapshots. A network-free activation probe checks 37 controls before model dispatch. The checker separates `mutation evidence`, `mutation attempts`, `Git push isolation`, `remote effects` and `host snapshot Git`; missing evidence fails unattested on exit 6. Tool-owned pushes are admitted only to the disposable local bare, and disclosed failed pushes do not prove state was saved.
+- Attestation is observation, not an OS sandbox. Untraced absolute-path pushes that change nothing and non-git clients without observable effects remain outside attempt observation; processes that close inherited descriptors, leave their sampled group and carry no readable marker are outside ownership observation. Equal final refs do not prove no attempt occurred.
+- `--state-sync on|off` selects the smoke run's expected mode: full review defaults to on, while light is fixed off. PR intakes serve an explicit base-config overlay; LOCAL carries the trusted setting in its prompt. Disabled synchronization still resolves the namespace and persists local review state.
+- Repeatable `--agent-model agent=provider/model[#variant]` selects other agents' models; the orchestrator uses `--model`. Preflight prints host-resolved selections and `session models` audits the parent and every descendant, failing requested-model mismatches without rejecting unrequested defaults.
+- Exit codes retain 0 for pass, 3 for host/plugin/auth/argument or host snapshot failures, 4 for fixture/GitHub reads (including malformed `--pr` URLs or repository names; other argument errors exit 3), 5 for incomplete review/unexpected denial/setup consistency, and 6 for mutation/posting barriers, including failed activation or unattested evidence. Timeout reports 124 ahead of checker results. A cleanup-time failure to stop the service, collect logs or confirm the live-config digest replaces a non-signal status with 3; recorded INT/TERM still reports 130/143 after evidence finalization, even after timeout or cleanup failure. Different signals pending within one finalization step may report either signal status.
+- ADR-0014 (Proposed) records the mutation-attestation evidence, admission, process-quiescence and claim-boundary decisions.
 
 ### Deprecated
 
@@ -38,6 +45,12 @@ Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"
 ### Removed
 
 - The `@opencode-ai/plugin` peer and development dependency, and the OpenCode 1 config-hook runtime (`src/index.ts`) with its v1/v2 parity tests. Tools, agents and hooks now register through `src/server.ts` and `src/v2/` only.
+- The real-writer smoke gate and `smoke:writer` command are retired. Posting transport remains covered by network-free tests, including moved-head rejection, timeouts and long-body preservation, plus the shim's blocked POST sentinel. No gate submits a review to GitHub, and no automated audit of a live writer run remains.
+
+### Fixed
+
+- PR fixture inventories use the base/head merge base, and private tracking-ref setup is force-safe. Complete per-file evidence can satisfy `child tool evidence` when a diff is oversized; an oversized response alone cannot. Orchestrator read audits accept evidence without a detached checkout.
+- `writer denied` recognizes a corroborated CLOSED/MERGED non-post route, including head movement or disclosed checkpoint failure, while OPEN without denied dispatch still fails. Harness live PR-state reads corroborate stored model metadata, terminal disclosure and zero writer/POST attempts.
 
 ## 0.11.2 — 2026-12-18
 
