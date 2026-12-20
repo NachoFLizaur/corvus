@@ -15,8 +15,9 @@ describe("package.json", () => {
 
   test("has correct exports", () => {
     expect(pkg.exports["."]).toEqual({
-      import: "./dist/index.js",
-      types: "./dist/index.d.ts",
+      types: "./dist/server.d.ts",
+      import: "./dist/server.js",
+      default: "./dist/server.js",
     })
   })
 
@@ -36,8 +37,8 @@ describe("package.json", () => {
     expect(pkg.dependencies["js-yaml"]).toBeDefined()
   })
 
-  test("has opencode-plugin peer dependency", () => {
-    expect(pkg.peerDependencies["@opencode-ai/plugin"]).toBeDefined()
+  test("has no peer dependencies", () => {
+    expect(pkg.peerDependencies).toBeUndefined()
   })
 })
 
@@ -54,7 +55,8 @@ describe("tsconfig.json", () => {
 })
 
 describe("project structure", () => {
-  test("src/index.ts exists", () => {
-    expect(existsSync(resolve(ROOT, "src/index.ts"))).toBe(true)
+  test("src/server.ts is the sole source entry", () => {
+    expect(existsSync(resolve(ROOT, "src/server.ts"))).toBe(true)
+    expect(existsSync(resolve(ROOT, "src/index.ts"))).toBe(false)
   })
 })

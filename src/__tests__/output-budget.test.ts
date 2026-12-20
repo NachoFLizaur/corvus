@@ -1,11 +1,7 @@
-import type { Hooks, PluginInput } from "@opencode-ai/plugin"
 import { describe, expect, test } from "bun:test"
-import plugin from "../index"
 import { hostOmitsOutputLimit, resolveOutputBudget } from "../output-budget"
 import { registerHooks } from "../v2/register-hooks"
-import { createFakeContext, FAKE_DIRECTORY } from "./fake-context"
-
-type ChatParamsHook = NonNullable<Hooks["chat.params"]>
+import { createFakeContext } from "./fake-context"
 
 describe("hostOmitsOutputLimit", () => {
   test.each([
@@ -31,36 +27,6 @@ describe("resolveOutputBudget", () => {
     ["preserves a lower defined budget", 1_000, 128_000, undefined],
   ] as const)("%s", (_name, current, modelLimit, expected) => {
     expect(resolveOutputBudget({ current, modelLimit })).toBe(expected)
-  })
-})
-
-describe("v1 chat.params output budget", () => {
-  test.each([
-    ["preserves a seeded Corvus budget", "corvus-review-auto", "fake", "fake-model", 64_000, 64_000],
-    ["defaults an unset Corvus budget", "corvus-review-auto", "fake", "fake-model", undefined, 32_000],
-    ["leaves a non-Corvus agent untouched", "custom-agent", "fake", "fake-model", undefined, undefined],
-    ["preserves OpenAI's omitted budget", "corvus-review-auto", "openai", "gpt-5", undefined, undefined],
-    ["preserves Copilot GPT's omitted budget", "corvus-review-auto", "github-copilot", "gpt-5", undefined, undefined],
-    ["defaults an unset Copilot Claude budget", "corvus-review-auto", "github-copilot", "claude-sonnet-4", undefined, 32_000],
-  ] as const)("%s", async (_name, agent, providerID, modelID, current, expected) => {
-    const hooks = await plugin({ directory: FAKE_DIRECTORY } as PluginInput)
-    const hook = hooks["chat.params"]!
-    const input = {
-      agent,
-      model: { providerID, api: { id: modelID }, limit: { output: 128_000 } },
-    } as Parameters<ChatParamsHook>[0]
-    const output: Parameters<ChatParamsHook>[1] = {
-      temperature: 0.5,
-      topP: 0.9,
-      topK: 40,
-      maxOutputTokens: current,
-      options: { custom: true },
-    }
-    const before = structuredClone(output)
-
-    await hook(input, output)
-
-    expect(output).toEqual({ ...before, maxOutputTokens: expected })
   })
 })
 

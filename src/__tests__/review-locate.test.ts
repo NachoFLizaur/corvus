@@ -4,7 +4,6 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import plugin from "../index"
 import { canonicalize } from "../review-payload"
 import { createPostExecutor } from "../review-post"
 import { createWorktreeExecutor, type WorktreeExec } from "../review-worktree"
@@ -108,20 +107,14 @@ describe("tool-side GitHub repository location", () => {
   })
 })
 
-describe("both-host located roots and state routing", () => {
-  test.each(["v1", "v2"] as const)("%s posts absolute located light artifacts only after locate; all state tools reject unlocated/redirected roots", async host => {
+describe("located roots and state routing", () => {
+  test("posts absolute located light artifacts only after locate; all state tools reject unlocated/redirected roots", async () => {
     const f = fixture(), beforePath = process.env.PATH
     let cleanup: (() => void | Promise<void>) | void = undefined
     try {
       const fake = createFakeContext(f.workspace)
-      let call: (name: string, args: unknown, agent?: string) => Promise<Record<string, unknown>>
-      if (host === "v1") {
-        const hooks = await plugin({ directory: f.workspace } as Parameters<typeof plugin>[0])
-        call = async (name, args, agent = light) => JSON.parse(await hooks.tool![name].execute(args as never, { agent } as never) as string)
-      } else {
-        cleanup = await registerTools(fake.ctx)
-        call = async (name, args, agent = light) => JSON.parse((await fake.tools.get(name)!.execute(args, { agent } as never)).content as string)
-      }
+      cleanup = await registerTools(fake.ctx)
+      const call = async (name: string, args: unknown, agent = light): Promise<Record<string, unknown>> => JSON.parse((await fake.tools.get(name)!.execute(args, { agent } as never)).content as string)
       // A PATH-owned transport double logs every call and never forwards to gh.
       const bin = join(f.parent, "bin"), gh = join(bin, "gh"), url = "https://github.com/example/project/pull/42#pullrequestreview-123"
       mkdirSync(bin)
@@ -207,21 +200,14 @@ describe("both-host located roots and state routing", () => {
       await cleanup?.(); f.dispose()
     }
   })
-  test.each(["v1", "v2"] as const)("%s reads verified roots, rejects mutations/outside/worktree Git, routes lock/candidate", async host => {
+  test("reads verified roots, rejects mutations/outside/worktree Git, routes lock/candidate", async () => {
     const f = fixture()
     let cleanup: (() => void | Promise<void>) | void = undefined
     try {
-      const fake = createFakeContext(f.workspace), hooks = await plugin({ directory: f.workspace } as Parameters<typeof plugin>[0])
-      let call: (name: string, args: unknown) => Promise<string>, shell: (command: string, workdir?: string) => Promise<unknown>
-      if (host === "v1") {
-        await hooks["chat.params"]!({ sessionID: "ses_locate", agent: light } as Parameters<NonNullable<typeof hooks["chat.params"]>>[0], { maxOutputTokens: 1 } as Parameters<NonNullable<typeof hooks["chat.params"]>>[1])
-        call = async (name, args) => hooks.tool![name].execute(args as never, { agent: light } as never) as Promise<string>
-        shell = (command, workdir) => hooks["tool.execute.before"]!({ tool: "bash", sessionID: "ses_locate", callID: "call" }, { args: { command, workdir } })
-      } else {
-        await registerTools(fake.ctx); cleanup = await enforceProtected(fake.ctx)
-        call = async (name, args) => (await fake.tools.get(name)!.execute(args, { agent: light } as never)).content as string
-        shell = (command, workdir) => fake.beforeTool({ tool: "shell", agent: light as Parameters<typeof fake.beforeTool>[0]["agent"], input: { command, workdir } })
-      }
+      const fake = createFakeContext(f.workspace)
+      await registerTools(fake.ctx); cleanup = await enforceProtected(fake.ctx)
+      const call = async (name: string, args: unknown): Promise<string> => (await fake.tools.get(name)!.execute(args, { agent: light } as never)).content as string
+      const shell = (command: string, workdir?: string) => fake.beforeTool({ tool: "shell", agent: light as Parameters<typeof fake.beforeTool>[0]["agent"], input: { command, workdir } })
       await expect(shell("ls", f.repo)).rejects.toThrow("fixed-deny")
       expect(JSON.parse(await call("corvus_review_worktree", { op: "locate", ...identity }))).toMatchObject({ ok: true, repo_root: f.repo })
       const tool = createWorktreeExecutor({ cwd: f.workspace, exec: (argv, opts) => argv.includes("fetch") ? Promise.resolve({ code: 0, stdout: Buffer.alloc(0), stderr: "" }) : realExec(argv, opts) })

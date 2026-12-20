@@ -13,9 +13,7 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * Protected agents (the roster in `src/protected-agents.ts`)
  * consume untrusted PR content — diffs, comments, issue text — so their
  * "mechanically read-only" capability limit is a security guarantee, not a
- * preference. Under v1 corvus enforced it by deep-replacing `permission` and
- * `prompt` in the merged config, making them unoverridable
- * (`src/index.ts:53-84`).
+ * preference.
  *
  * INVARIANT — hook-time enforcement, tighten-only.
  *
@@ -55,20 +53,16 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * no flag, environment switch, or config key that turns it off, and no code path
  * that skips it for a protected agent.
  *
- * ACCEPTED DEMOTION (Requirement 5, risk R1) — prompt immutability is GONE. v2 has
- * no `config` hook and no draft field the user cannot overwrite afterwards, so the
- * v1 guarantee splits in two with different strengths:
+ * Prompt protection guarantees presence, not immutability:
  *
- * - `permission` → FULLY enforced, and in fact more strongly than in v1: the
- *   boundary now holds at request time regardless of what the draft says.
+ * - `permission` → enforced at request time regardless of what the draft says.
  * - `prompt` → PRESENCE-ONLY via `session.hook("context")`. The hook re-appends
  *   corvus's authored body when no system part carries the agent's marker, which
  *   restores an absent prompt but CANNOT prevent a user from also supplying their
  *   own, nor remove or override one. A protected agent can therefore run with
  *   extra or contradictory instructions; it cannot run with capabilities corvus
  *   did not authorize. The capability limit, not the prompt, is what makes
- *   "mechanically read-only" true. Per Requirement 5 this gap is accepted and
- *   documented (task 14), not raised upstream as part of this work.
+ *   "mechanically read-only" true.
  */
 
 /** The precomputed boundary for one protected agent. Immutable after setup. */

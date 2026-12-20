@@ -5,7 +5,6 @@ date: 2026-09-15
 scope:
   - src/review-post.ts
   - src/review-payload.ts
-  - src/index.ts
   - src/v2/register-tools.ts
   - agent/pr-comment-writer.md
   - agent/corvus-review.md
@@ -14,19 +13,20 @@ scope:
   - skill/corvus-review-r5/SKILL.md
   - skill/corvus-review-extras/*.md
   - scripts/check-review-artifacts.ts
-  - scripts/check-writer-run.ts
   - scripts/smoke-*.sh
   - scripts/probe-tools.ts
 ---
 
 # ADR-0003: `corvus_review_post` is the sole posting-integrity owner
 
+Host scope: since [ADR-0011](0011-opencode-v2-only.md), Corvus supports OpenCode 2 only; host references below mean OpenCode 2.
+
 ## Context and Problem
 
 Artifact verification is mandated at four workflow locations and executed by two owners:
 
-- A standalone tool `corvus_review_verify` is registered on both hosts (`src/index.ts:138-149`,
-  `src/v2/register-tools.ts:51-69`) and required before dispatch by R5
+- A standalone tool `corvus_review_verify` was registered
+  (`src/v2/register-tools.ts`) and required before dispatch by R5
   (`skill/corvus-review-r5/SKILL.md:31,46`), before POST by the writer
   (`agent/pr-comment-writer.md:37,41,61`), and after every re-freeze
   (`skill/corvus-review-r4/SKILL.md:35`, `skill/corvus-review-r5/SKILL.md:76`).
@@ -61,7 +61,7 @@ payload adapter already prefixes relative paths with the host directory before c
 
 ## Decision
 
-- Unregister `corvus_review_verify` from both hosts and drop the `verify` entry from the payload
+- Unregister `corvus_review_verify` and drop the `verify` entry from the payload
   executor factory, because a tool without an owning procedure is a regrowth surface. The shared
   library `verify()` stays exported: `post` uses it, and the offline smoke gate row `built verify()`
   keeps calling it against artifact bytes (`scripts/check-review-artifacts.ts:1070-1079`).
@@ -97,9 +97,9 @@ rules are untouched.
 
 ## Verification
 
-- Tool inventory tests list exactly eight tools on both hosts (seven after this retirement; ADR-0007 adds the light-only worktree tool).
+- Tool inventory tests list exactly eight tools (seven after this retirement; ADR-0007 adds the light-only worktree tool).
 - Retirement scope is the **operative surface**: host registrations, the payload executor factory,
-  workflow mandates and preflights (agents, skills, smoke shells, probe, writer-run checker) and
+  workflow mandates and preflights (agents, skills, smoke shells, probe) and
   current user documentation (README, skill-set doc, CHANGELOG "Unreleased"). Within that scope
   `corvus_review_verify` does not appear. Explicitly allowed: historical discussion in this ADR
   and prior CHANGELOG releases, and negative tests that prove the literal is unknown to a host,

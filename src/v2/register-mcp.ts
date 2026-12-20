@@ -6,10 +6,8 @@ import type { Registrar, SetupContext } from "./types"
  *
  * INVARIANT — never overwrite user MCP config.
  *
- * Oracle: the draft itself. `draft.get("web-research")` is the v2 analogue of the
- * v1 `Object.prototype.hasOwnProperty.call(config.mcp, "web-research")` guard
- * (`src/index.ts`), and it is a trustworthy oracle here only because of host
- * ordering: `ConfigMcpPlugin` sits in the host's `pre` list
+ * Oracle: `draft.get("web-research")`, read after user configuration.
+ * `ConfigMcpPlugin` sits in the host's `pre` list
  * (`core/src/plugin/internal.ts:239`), so the user's own `mcp.servers` entries are
  * ALREADY in the draft by the time a package plugin's transform runs. Unlike
  * agents and skills — where user config runs `post` and wins by overwriting —
@@ -35,11 +33,9 @@ import type { Registrar, SetupContext } from "./types"
  * but can never silently redirect or re-enable a server the user configured
  * deliberately. The one user intent the guard cannot see is a `false` override,
  * which the host models as a REMOVAL rather than an entry, so `get` reports
- * nothing; in the reference host `set` short-circuits on that set
- * (`core/src/mcp/index.ts:693-696`), which makes the write a no-op. That is
- * defense in depth, not something this registrar relies on — the reference
- * checkout is older than the pinned beta SDK (risk R3), and the guard above stands
- * on the `pre`-ordering fact alone.
+ * nothing, so the guard attempts registration. Host `set` ignores removed names
+ * (`core/src/mcp/index.ts:693-696`), making the write a no-op: defense in depth.
+ * The guard itself relies only on `pre` ordering.
  *
  * What disables this control: a user entry named `web-research` disables the
  * default registration, which is precisely its purpose. There is no flag, cache,
@@ -47,12 +43,8 @@ import type { Registrar, SetupContext } from "./types"
  * cleanup, which disposes the transform (plugin unload, or `server.ts` unwinding a
  * failed `setup()`).
  *
- * ABSENT KEY, deliberately: no `disabled` is emitted. v1 wrote `enabled: true`,
- * but v2's `Mcp.LocalConfig` has no `enabled` field at all
- * (`@opencode-ai/schema/dist/mcp.d.ts`); the host's own v1 migration maps
- * `enabled` to `disabled = enabled === undefined ? undefined : !enabled`
- * (`core/src/v1/config/migrate.ts:196`), so the faithful translation of
- * `enabled: true` is the key being absent, not `disabled: false`.
+ * Omit the optional `disabled` key to register an enabled local server
+ * (`@opencode/schema/dist/mcp.d.ts`, `Mcp.LocalConfig`).
  */
 
 /** The `MCPEditor` the host hands to a `ctx.mcp.transform` callback. */
@@ -63,14 +55,7 @@ type Registration = Awaited<ReturnType<SetupContext["mcp"]["transform"]>>
 
 const SERVER_NAME = "web-research"
 
-/**
- * Mirrors the v1 entry's command array verbatim, INCLUDING the exact version pin.
- * `src/index.ts` owns that pin today; the two entries ship from one package and
- * must not offer different tool versions to v1 and v2 hosts, so this literal
- * tracks it. A single shared constant would remove the duplication, but the v1
- * entry's behavior is frozen (Requirement 2) and it is not in this task's file
- * manifest.
- */
+// Owns the default web-research-mcp@0.1.0 version pin.
 const COMMAND: readonly string[] = ["npx", "-y", "web-research-mcp@0.1.0"]
 
 export const registerMcp: Registrar = async (ctx) => {

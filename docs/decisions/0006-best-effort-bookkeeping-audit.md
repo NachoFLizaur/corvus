@@ -4,7 +4,6 @@ status: proposed
 date: 2026-09-15
 scope:
   - scripts/check-review-artifacts.ts
-  - scripts/check-writer-run.ts
   - src/__tests__/check-review-artifacts.test.ts
   - skill/corvus-review-extras/state.md
   - skill/corvus-review-r3/SKILL.md

@@ -31,10 +31,8 @@ const err = (msg) => process.stderr.write(`${RED}[error]${RESET} ${msg}\n`);
 // ---------------------------------------------------------------------------
 const PLUGIN_ENTRY = 'corvus-ai@latest';
 
-// OpenCode v2 resolves each entry of the plural "plugins" array as its own npm
-// specifier, so the v2 entry is pinned to the version of the package running this
-// installer (`npx corvus-ai --v2` pins that package's version). This keeps the
-// installed plugin aligned with the installer, rather than a moving dist-tag.
+// Pin the "plugins" entry to this installer's version so they stay aligned,
+// rather than following a moving dist-tag.
 const OWN_VERSION = readOwnVersion();
 const V2_PLUGIN_ENTRY = OWN_VERSION ? `corvus-ai@${OWN_VERSION}` : PLUGIN_ENTRY;
 
@@ -86,9 +84,6 @@ let force = false;
 let uninstallMode = false;
 let migrate = false;
 let dryRun = false;
-let v2Flag = false;
-// Resolved once in main(): true when the OpenCode v2 config layout is the target.
-let v2Mode = false;
 
 const args = process.argv.slice(2);
 
@@ -98,7 +93,6 @@ for (const arg of args) {
       globalInstall = true;
       break;
     case '--v2':
-      v2Flag = true;
       break;
     case '--force':
       force = true;
@@ -139,71 +133,27 @@ function printHelp() {
 ${BOLD}Usage:${RESET} npx corvus-ai [options]
 
 ${BOLD}Options:${RESET}
-  ${BOLD}(no flags)${RESET}     Add corvus-ai to the plugin array in .opencode/opencode.json
-  ${BOLD}--v2${RESET}           Install for OpenCode v2: add corvus-ai to the "plugins" array in
-                 $XDG_CONFIG_HOME/opencode/opencode.json (default ~/.config/opencode).
-                 Offered automatically when only an "opencode2" binary is on your PATH.
-                 Pass --v2 explicitly: binary names do not establish host versions.
-                 Hosts >=2.0.4 need corvus-ai 0.10.1 or later
-                 (boundary per PR #12's decode across published @opencode/schema 2.0.x).
-                 Verified on OpenCode 2.0.20;
-                 see README "OpenCode v2" for release availability.
-  ${BOLD}--global${RESET}       Target ~/.config/opencode/opencode.json instead of local
-                 (implied by --v2, which always targets the global v2 config)
-  ${BOLD}--uninstall${RESET}    Remove corvus-ai from all discovered config files and clean up cached packages
-  ${BOLD}--migrate${RESET}      Remove manual corvus files from ~/.config/opencode/ and add plugin
+  ${BOLD}(no flags)${RESET}     Install for OpenCode 2 (2.0.20 or later): pin corvus-ai to this
+                 installer's version in the global "plugins" array under
+                 $XDG_CONFIG_HOME/opencode (default ~/.config/opencode).
+  ${BOLD}--v2${RESET}           Deprecated no-op; OpenCode 2 is the only supported host
+  ${BOLD}--global${RESET}       No-op; the installer always targets the global config
+  ${BOLD}--uninstall${RESET}    Remove corvus-ai from discovered "plugins" arrays and clean up cached packages
+  ${BOLD}--migrate${RESET}      Remove manual corvus files from the global config dir and add plugin
   ${BOLD}--force${RESET}        Skip confirmation prompts
   ${BOLD}--dry-run${RESET}      Preview changes without modifying anything
   ${BOLD}--help, -h${RESET}     Show this help message
 
 ${BOLD}Examples:${RESET}
-  npx corvus-ai                       Install plugin locally
-  npx corvus-ai --global              Install plugin globally
-  npx corvus-ai --v2                  Install plugin for OpenCode v2
-  npx corvus-ai --v2 --uninstall      Remove plugin from the v2 config
+  npx corvus-ai                       Install plugin globally for OpenCode 2
   npx corvus-ai --migrate             Migrate from manual files to plugin
   npx corvus-ai --uninstall           Remove plugin entry
   npx corvus-ai --dry-run             Preview what would change
+
+This installer writes the OpenCode 2 "plugins" key into the global config.
+OpenCode 1 users: 1.18.15 and older reject a config containing "plugins"; later 1.x ignore it.
+Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1; remove the "plugins" key if the installer added it.
 `);
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Determine the target config path.
- * Checks for existing files in OpenCode's discovery order,
- * and creates opencode.jsonc in .opencode/ (local) or ~/.config/opencode/ (global).
- * In v2 mode the target is always the XDG-resolved global v2 config.
- */
-function getTargetPath() {
-  if (v2Mode) return getV2TargetPath();
-
-  if (globalInstall) {
-    const dir = path.join(os.homedir(), '.config', 'opencode');
-    // Check existing files in OpenCode's load order
-    for (const file of ['opencode.jsonc', 'opencode.json', 'config.json']) {
-      const p = path.join(dir, file);
-      if (fs.existsSync(p)) return p;
-    }
-    // Default: create opencode.jsonc in global config dir
-    return path.join(dir, 'opencode.jsonc');
-  }
-
-  const cwd = process.cwd();
-  // Check project root first (OpenCode's findUp checks these)
-  for (const file of ['opencode.jsonc', 'opencode.json']) {
-    const p = path.join(cwd, file);
-    if (fs.existsSync(p)) return p;
-  }
-  // Then .opencode/ directory
-  for (const file of ['opencode.jsonc', 'opencode.json']) {
-    const p = path.join(cwd, '.opencode', file);
-    if (fs.existsSync(p)) return p;
-  }
-  // Default: create opencode.jsonc in .opencode/
-  return path.join(cwd, '.opencode', 'opencode.jsonc');
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +163,7 @@ function getTargetPath() {
 /** Config files OpenCode v2 reads (the legacy `config.json` name is v1-only). */
 const V2_CONFIG_FILES = ['opencode.jsonc', 'opencode.json'];
 
-/** True when the config dir comes from an explicit XDG_CONFIG_HOME (the `oc2` alias case). */
+/** True when the config dir comes from an explicit XDG_CONFIG_HOME. */
 function hasCustomXdgConfigHome() {
   const xdg = process.env.XDG_CONFIG_HOME;
   return typeof xdg === 'string' && xdg.trim().length > 0;
@@ -248,62 +198,7 @@ function getV2TargetPath() {
   return path.join(dir, 'opencode.json');
 }
 
-/** True when `name` resolves to an executable file on PATH. */
-function isOnPath(name) {
-  const candidates =
-    process.platform === 'win32' ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`, name] : [name];
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    for (const candidate of candidates) {
-      const p = path.join(dir, candidate);
-      try {
-        if (!fs.statSync(p).isFile()) continue;
-        if (process.platform === 'win32') return true;
-        fs.accessSync(p, fs.constants.X_OK);
-        return true;
-      } catch {}
-    }
-  }
-  return false;
-}
-
-/** Confirmation defaulting to yes; auto-accepts when non-interactive or --force. */
-async function confirmDefaultYes(message) {
-  if (force || !process.stdin.isTTY) return true;
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const answer = await rl.question(`  ${message} [Y/n] `);
-  rl.close();
-  return !/^n(o)?$/i.test(answer.trim());
-}
-
-/**
- * Decide whether to use the v2 config layout.
- * `--v2` is explicit. Without it, only opencode2 present and no opencode offers
- * v2 — when both names exist the v1 layout stays the default. This is name-only
- * detection: a stable v2 install can expose BOTH names, so use the explicit flag.
- */
-async function resolveV2Mode() {
-  if (v2Flag) return true;
-  if (!isOnPath('opencode2')) return false;
-
-  process.stdout.write('\n');
-  if (isOnPath('opencode')) {
-    info('Detected both "opencode" and "opencode2" on your PATH (versions not probed).');
-    info('Using the v1 config layout (singular "plugin" key).');
-    info('For OpenCode v2 instead, re-run with: npx corvus-ai --v2');
-    info('See README "OpenCode v2" for release availability and host compatibility.');
-    return false;
-  }
-
-  info('Detected "opencode2" on your PATH and no "opencode" binary (versions not probed).');
-  info(`v2 config: ${getV2TargetPath()}`);
-  if (await confirmDefaultYes('Install for OpenCode v2?')) return true;
-
-  info('Continuing with the OpenCode v1 config layout (singular "plugin" key).');
-  return false;
-}
-
-/** Render a `"plugins": [...]` key using the same shape the v1 writer produces. */
+/** Render a `"plugins": [...]` key with one entry per line. */
 function renderPluginsArray(entries) {
   if (entries.length === 0) return '"plugins": []';
   const formatted = entries.map((e) => JSON.stringify(e)).join(',\n    ');
@@ -317,7 +212,7 @@ function readPluginsArray(data, filePath) {
   if (data.plugins === undefined) return [];
   if (!Array.isArray(data.plugins)) {
     err(`"plugins" in ${filePath} is not an array.`);
-    err('OpenCode v2 expects "plugins": ["corvus-ai@1.2.3"]. Fix the key manually, then re-run.');
+    err('OpenCode 2 expects "plugins": ["corvus-ai@1.2.3"]. Fix the key manually, then re-run.');
     process.exit(1);
   }
   return data.plugins;
@@ -448,22 +343,27 @@ function infoV2Plan(plan, filePath) {
   }
 }
 
-/**
- * Report a singular v1 `plugin` key without ever modifying it (requirement: the
- * installer must not migrate it). OpenCode v2 concatenates the legacy key onto
- * `plugins` (core/src/config/normalize.ts), so a corvus entry in both keys lands
- * twice in the resolved plugin list.
- */
-function noteV1PluginKey(data, filePath, hint) {
-  if (!('plugin' in data)) return;
+/** Report the untouched legacy key; false selects guidance after plural Corvus removal. */
+function noteV1PluginKey(data, filePath, hasPluralCorvus = true) {
+  if (!('plugin' in data)) return null;
   const entries = Array.isArray(data.plugin) ? data.plugin : [];
   const idx = findPluginEntry(entries);
-  warn(`${filePath} also has a v1 "plugin" key — left untouched.`);
-  info('OpenCode v2 merges the legacy "plugin" key into "plugins" on load.');
-  if (idx !== -1) {
-    warn(`It lists "${entries[idx]}", which v2 folds into its resolved "plugins" list as well.`);
-    info(`${hint} The installer never edits the "plugin" key.`);
+  if (idx === -1) {
+    info(`${filePath} has a legacy "plugin" key — left untouched. The installer never edits that key.`);
+    return null;
   }
+  const entry = entries[idx];
+  warn(`${filePath} ${hasPluralCorvus ? 'also' : 'still'} lists "${entry}" under the legacy "plugin" key. The installer never edits that key.`);
+  if (!hasPluralCorvus) {
+    info('On OpenCode 2, that entry still loads Corvus; remove it to finish uninstalling. OpenCode 1 users can leave it only as the exact pin corvus-ai@0.11.2.');
+  } else if (entry === V2_PLUGIN_ENTRY) {
+    info(`OpenCode 2 loads "${entry}" once; identical specs in both keys are deduplicated.`);
+    info('You can remove it from "plugin" to keep one source.');
+  } else {
+    warn(`On OpenCode 2, "${entry}" loads instead of "${V2_PLUGIN_ENTRY}", even when the legacy entry is older; the "plugins" entry is marked failed ("Duplicate plugin ID: corvus").`);
+    info('For OpenCode 2, remove it from "plugin" yourself, then restart opencode.');
+  }
+  return entry;
 }
 
 /**
@@ -509,15 +409,6 @@ function findConfigsWithCorvus(key, globalDir, globalFiles) {
 
   // Deduplicate (in case global dir was already visited during walk-up)
   return [...new Set(found)];
-}
-
-/** v1 discovery: the singular `plugin` key, including the legacy `config.json` name. */
-function findAllConfigsWithCorvus() {
-  return findConfigsWithCorvus('plugin', path.join(os.homedir(), '.config', 'opencode'), [
-    'opencode.jsonc',
-    'opencode.json',
-    'config.json',
-  ]);
 }
 
 /** v2 discovery: the plural `plugins` key, rooted at the XDG-resolved config dir. */
@@ -599,60 +490,6 @@ function writeNewConfig(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n');
-}
-
-/**
- * Add a plugin entry to a config file, preserving comments and formatting.
- * For new files, writes clean JSON. For existing files, does targeted edits.
- */
-function addPluginEntry(filePath, raw, entry) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-
-  // New file — write clean JSON
-  if (raw === null) {
-    fs.writeFileSync(filePath, JSON.stringify({ plugin: [entry] }, null, 2) + '\n');
-    return;
-  }
-
-  // Existing file with plugin array — insert into it
-  const pluginArrayRegex = /"plugin"\s*:\s*\[([\s\S]*?)\]/;
-  const match = raw.match(pluginArrayRegex);
-
-  if (match) {
-    // Parse existing entries from the stripped version to rebuild cleanly
-    const stripped = stripJsonComments(raw);
-    const data = JSON.parse(stripped);
-    const plugins = data.plugin || [];
-    plugins.push(entry);
-    const formatted = plugins.map((p) => `"${p}"`).join(',\n    ');
-    const newContent = raw.replace(pluginArrayRegex, `"plugin": [\n    ${formatted}\n  ]`);
-    fs.writeFileSync(filePath, newContent);
-    return;
-  }
-
-  // Existing file without plugin array — insert after opening {
-  const newContent = raw.replace(/(\{)/, `$1\n  "plugin": ["${entry}"],`);
-  fs.writeFileSync(filePath, newContent);
-}
-
-/**
- * Remove a plugin entry from a config file, preserving comments and formatting.
- */
-function removePluginEntry(filePath, raw, plugins) {
-  if (plugins.length === 0) {
-    // Remove entire plugin key — match the array with its current contents
-    const pluginKeyRegex = /\s*"plugin"\s*:\s*\[[\s\S]*?\]\s*,?/;
-    const newContent = raw.replace(pluginKeyRegex, '');
-    fs.writeFileSync(filePath, newContent);
-    return;
-  }
-
-  // Rebuild plugin array with remaining entries
-  const pluginArrayRegex = /"plugin"\s*:\s*\[([\s\S]*?)\]/;
-  const formatted = plugins.map((p) => `"${p}"`).join(',\n    ');
-  const newContent = raw.replace(pluginArrayRegex, `"plugin": [\n    ${formatted}\n  ]`);
-  fs.writeFileSync(filePath, newContent);
 }
 
 /**
@@ -740,61 +577,13 @@ async function confirm(message) {
 }
 
 // ---------------------------------------------------------------------------
-// Install flow
-// ---------------------------------------------------------------------------
-async function install() {
-  if (v2Mode) return installV2();
-
-  const targetPath = getTargetPath();
-  const targetLabel = globalInstall ? 'global' : 'local';
-
-  process.stdout.write(`\n${BOLD}  Corvus AI ${DIM}— Plugin Installer${RESET}\n`);
-  process.stdout.write(`  Target: ${BOLD}${targetPath}${RESET} ${DIM}(${targetLabel})${RESET}\n\n`);
-
-  const { data, raw, existed } = readConfig(targetPath);
-
-  // Check if already installed
-  if (Array.isArray(data.plugin) && findPluginEntry(data.plugin) !== -1) {
-    ok(`corvus-ai is already in the plugin array.`);
-    info('Nothing to do.');
-    process.stdout.write('\n');
-    process.exit(0);
-  }
-
-  // Show what will happen
-  if (!existed) {
-    info(`File does not exist. Will create: ${targetPath}`);
-  }
-  info(`Will add "${PLUGIN_ENTRY}" to the plugin array.`);
-
-  if (dryRun) {
-    process.stdout.write('\n');
-    info('Dry run complete. No files were changed.');
-    process.stdout.write('\n');
-    process.exit(0);
-  }
-
-  // Add plugin entry (preserves comments in existing files)
-  addPluginEntry(targetPath, raw, PLUGIN_ENTRY);
-
-  process.stdout.write('\n');
-  process.stdout.write(`${GREEN}${BOLD}  Plugin installed!${RESET}\n\n`);
-  process.stdout.write(`  Added "${BOLD}${PLUGIN_ENTRY}${RESET}" to ${BOLD}${targetPath}${RESET}\n`);
-  process.stdout.write(`\n${BOLD}  Next steps:${RESET}\n`);
-  process.stdout.write(`  1. Run ${BOLD}opencode${RESET} in your project directory.\n`);
-  process.stdout.write(`  2. Corvus agents, commands, and skills are now available.\n`);
-  process.stdout.write(`  3. Start with ${BOLD}@corvus${RESET} for multi-agent orchestration.\n`);
-  process.stdout.write(`\n  Docs: https://github.com/NachoFLizaur/corvus\n\n`);
-}
-
-// ---------------------------------------------------------------------------
 // Install flow (OpenCode v2)
 // ---------------------------------------------------------------------------
 
 /** Header shared by the v2 flows: target file and where the config dir came from. */
 function printV2Header(title, targetPath) {
-  process.stdout.write(`\n${BOLD}  Corvus AI ${DIM}— ${title} (OpenCode v2)${RESET}\n`);
-  process.stdout.write(`  Target: ${BOLD}${targetPath}${RESET} ${DIM}(global v2)${RESET}\n`);
+  process.stdout.write(`\n${BOLD}  Corvus AI ${DIM}— ${title} (OpenCode 2)${RESET}\n`);
+  process.stdout.write(`  Target: ${BOLD}${targetPath}${RESET} ${DIM}(global)${RESET}\n`);
   if (hasCustomXdgConfigHome()) {
     process.stdout.write(
       `  Config dir from ${BOLD}$XDG_CONFIG_HOME${RESET}=${BOLD}${process.env.XDG_CONFIG_HOME.trim()}${RESET}\n`
@@ -803,35 +592,56 @@ function printV2Header(title, targetPath) {
   process.stdout.write('\n');
 }
 
-/** Closing tip for users whose v2 host runs with a custom config dir (e.g. an `oc2` alias). */
+/** Match the installer's config directory to OpenCode's XDG_CONFIG_HOME. */
 function printV2XdgTip() {
   if (hasCustomXdgConfigHome()) return;
   process.stdout.write(
-    `\n${DIM}  Launching v2 with a custom config dir (e.g. an "oc2" alias)? Target it with:${RESET}\n`
+    `\n${DIM}  Run OpenCode with a custom XDG_CONFIG_HOME? Re-run with the same value:${RESET}\n`
   );
   process.stdout.write(
-    `    ${BOLD}XDG_CONFIG_HOME="$HOME/.config/opencode2" npx corvus-ai --v2${RESET}\n`
+    `    ${BOLD}XDG_CONFIG_HOME=<dir> npx corvus-ai${RESET}\n`
   );
 }
 
+function printV2CompatibilityNotice(targetPath) {
+  info(`This installer writes the OpenCode 2 "plugins" key into ${targetPath}.`);
+  warn('OpenCode 1 users: 1.18.15 and older reject a config containing "plugins"; later 1.x ignore it.');
+  warn('Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1; remove the "plugins" key if the installer added it.');
+}
+
+function printV2NextSteps(legacyEntry, targetPath) {
+  process.stdout.write(`\n${BOLD}  Next steps:${RESET}\n`);
+  if (legacyEntry && legacyEntry !== V2_PLUGIN_ENTRY) {
+    process.stdout.write(`  1. Remove "${legacyEntry}" from the legacy "plugin" key in ${targetPath} for OpenCode 2.\n`);
+    process.stdout.write(`  2. Restart ${BOLD}opencode${RESET} to load "${V2_PLUGIN_ENTRY}".\n`);
+  } else {
+    process.stdout.write(`  1. Restart ${BOLD}opencode${RESET} to load the plugin.\n`);
+    process.stdout.write(`  2. Start with ${BOLD}@corvus${RESET} for multi-agent orchestration.\n`);
+  }
+}
+
 async function installV2() {
-  const targetPath = getTargetPath();
+  const targetPath = getV2TargetPath();
   printV2Header('Plugin Installer', targetPath);
 
   const { data, raw, existed } = readConfig(targetPath);
   const existing = readPluginsArray(data, targetPath);
   const corvus = existing.filter(isCorvusEntry);
+  const upToDate = corvus.length === 1 && corvus[0] === V2_PLUGIN_ENTRY;
 
-  // Status: report the plural key, plus the singular v1 key when both are present
+  if (!upToDate) printV2CompatibilityNotice(targetPath);
+  const legacyEntry = noteV1PluginKey(data, targetPath);
+
   if (existing.length > 0) {
     info(`Current "plugins": ${existing.map((e) => JSON.stringify(e)).join(', ')}`);
   }
-  noteV1PluginKey(data, targetPath, 'Remove it once you no longer run OpenCode v1.');
 
   // Already pinned to this exact version, and no duplicate corvus entries
-  if (corvus.length === 1 && corvus[0] === V2_PLUGIN_ENTRY) {
+  if (upToDate) {
     ok(`"${V2_PLUGIN_ENTRY}" is already in the plugins array.`);
-    info('Nothing to do.');
+    info(legacyEntry && legacyEntry !== V2_PLUGIN_ENTRY
+      ? 'Nothing to write; remove the legacy entry above for OpenCode 2.'
+      : 'Nothing to do.');
     process.stdout.write('\n');
     process.exit(0);
   }
@@ -859,7 +669,10 @@ async function installV2() {
   writePluginsArray(targetPath, raw, data, entries);
 
   process.stdout.write('\n');
-  process.stdout.write(`${GREEN}${BOLD}  Plugin installed for OpenCode v2!${RESET}\n\n`);
+  const result = legacyEntry && legacyEntry !== V2_PLUGIN_ENTRY
+    ? 'Plugin entry saved; legacy entry still loads on OpenCode 2.'
+    : 'Plugin installed for OpenCode 2!';
+  process.stdout.write(`${GREEN}${BOLD}  ${result}${RESET}\n\n`);
   process.stdout.write(`  Config: ${BOLD}${targetPath}${RESET}\n`);
   if (corvus.length === 0) {
     process.stdout.write(
@@ -870,10 +683,7 @@ async function installV2() {
       `  Updated: ${corvus.map((e) => `"${e}"`).join(', ')} → ${BOLD}"${V2_PLUGIN_ENTRY}"${RESET} in the ${BOLD}"plugins"${RESET} array\n`
     );
   }
-  process.stdout.write(`\n${BOLD}  Next steps:${RESET}\n`);
-  process.stdout.write(`  1. Restart ${BOLD}opencode2${RESET} to load the plugin.\n`);
-  process.stdout.write(`  2. Corvus agents, commands, and skills are now available.\n`);
-  process.stdout.write(`  3. Start with ${BOLD}@corvus${RESET} for multi-agent orchestration.\n`);
+  printV2NextSteps(legacyEntry, targetPath);
   printV2XdgTip();
   process.stdout.write(`\n  Docs: https://github.com/NachoFLizaur/corvus\n\n`);
 }
@@ -882,18 +692,16 @@ async function installV2() {
 // Uninstall flow
 // ---------------------------------------------------------------------------
 async function uninstall() {
-  const label = v2Mode ? 'Plugin Uninstaller (OpenCode v2)' : 'Plugin Uninstaller';
+  const label = 'Plugin Uninstaller (OpenCode 2)';
   process.stdout.write(`\n${BOLD}  Corvus AI ${DIM}— ${label}${RESET}\n\n`);
 
   // Find all config files that reference corvus-ai
-  const configFiles = v2Mode ? findAllConfigsWithCorvusV2() : findAllConfigsWithCorvus();
+  const configFiles = findAllConfigsWithCorvusV2();
+  let removedFromPlugins = false;
+  let hasLegacyCorvus = false;
 
   if (configFiles.length === 0) {
-    warn(
-      v2Mode
-        ? 'corvus-ai was not found in any OpenCode v2 "plugins" array.'
-        : 'corvus-ai was not found in any OpenCode config file.'
-    );
+    warn('corvus-ai was not found in any "plugins" array.');
     info('Searched project configs (walking up from cwd), .opencode/ directories, and global config.');
     process.stdout.write('\n');
   } else {
@@ -905,9 +713,9 @@ async function uninstall() {
   }
 
   // Preview cleanup targets
-  const cacheDir = v2Mode ? path.join(getXdgCacheHome(), 'opencode') : path.join(os.homedir(), '.cache', 'opencode');
+  const cacheDir = path.join(getXdgCacheHome(), 'opencode');
   const localDir = path.join(process.cwd(), '.opencode');
-  const globalDir = v2Mode ? getV2ConfigDir() : path.join(os.homedir(), '.config', 'opencode');
+  const globalDir = getV2ConfigDir();
   const cleanupDirs = [cacheDir, localDir, globalDir];
 
   if (dryRun) {
@@ -954,37 +762,24 @@ async function uninstall() {
     for (const filePath of configFiles) {
       const { data, raw } = readConfig(filePath);
 
-      if (v2Mode) {
-        // v2: only corvus entries in the plural "plugins" array; the singular v1
-        // "plugin" key is reported but never modified.
-        const existing = readPluginsArray(data, filePath);
-        const removed = existing.filter(isCorvusEntry);
-        if (removed.length === 0) continue;
-        const remaining = existing.filter((e) => !isCorvusEntry(e));
-        removeFromPluginsArray(filePath, raw, remaining);
-        ok(`Removed ${removed.map((e) => `"${e}"`).join(', ')} from ${filePath}`);
-        noteV1PluginKey(data, filePath, 'Remove it from "plugin" yourself to fully drop corvus.');
-        continue;
-      }
-
-      const idx = findPluginEntry(data.plugin);
-      if (idx === -1) continue;
-      const entry = data.plugin[idx];
-      const remaining = data.plugin.filter((_, i) => i !== idx);
-      removePluginEntry(filePath, raw, remaining);
-      ok(`Removed "${entry}" from ${filePath}`);
+      const existing = readPluginsArray(data, filePath);
+      const removed = existing.filter(isCorvusEntry);
+      if (removed.length === 0) continue;
+      const remaining = existing.filter((e) => !isCorvusEntry(e));
+      removeFromPluginsArray(filePath, raw, remaining);
+      removedFromPlugins = true;
+      ok(`Removed ${removed.map((e) => `"${e}"`).join(', ')} from ${filePath}`);
+      if (noteV1PluginKey(data, filePath, false)) hasLegacyCorvus = true;
     }
   }
 
-  // v2: point out corvus entries left in a singular "plugin" key we never edit
-  if (v2Mode) {
-    const v1Leftovers = findAllConfigsWithCorvusV2('plugin').filter(
-      (f) => !configFiles.includes(f)
-    );
-    for (const filePath of v1Leftovers) {
-      warn(`corvus-ai is still listed under the v1 "plugin" key in ${filePath}.`);
-      info('The installer never edits that key — remove the entry manually if you want it gone.');
-    }
+  // Point out corvus entries left in a singular "plugin" key we never edit
+  const v1Leftovers = findAllConfigsWithCorvusV2('plugin').filter(
+    (f) => !configFiles.includes(f)
+  );
+  for (const filePath of v1Leftovers) {
+    const { data } = readConfig(filePath);
+    if (noteV1PluginKey(data, filePath, false)) hasLegacyCorvus = true;
   }
 
   // --- Clean up cached/installed packages ---
@@ -1016,21 +811,26 @@ async function uninstall() {
   }
 
   process.stdout.write('\n');
-  process.stdout.write(`${GREEN}${BOLD}  Plugin removed!${RESET}\n\n`);
+  let result = 'Plugin removed!';
+  if (!removedFromPlugins && allActions.length === 0) {
+    result = 'Nothing to remove from "plugins" or managed packages.';
+  } else if (hasLegacyCorvus) {
+    result = removedFromPlugins
+      ? 'Corvus removed from "plugins"; a legacy "plugin" entry still loads it on OpenCode 2 (see above).'
+      : 'Managed packages cleaned; a legacy "plugin" entry still loads Corvus on OpenCode 2 (see above).';
+  }
+  process.stdout.write(`${GREEN}${BOLD}  ${result}${RESET}\n\n`);
 }
 
 // ---------------------------------------------------------------------------
 // Migrate flow
 // ---------------------------------------------------------------------------
 async function migrateFlow() {
-  const targetPath = getTargetPath();
-  const targetLabel = v2Mode ? 'global v2' : globalInstall ? 'global' : 'local';
-  // In v2 mode a manual install lives under the XDG-resolved v2 config dir
-  const configDir = v2Mode ? getV2ConfigDir() : path.join(os.homedir(), '.config', 'opencode');
-  const configDirLabel = v2Mode ? configDir : '~/.config/opencode/';
+  const targetPath = getV2TargetPath();
+  const configDir = getV2ConfigDir();
 
-  process.stdout.write(`\n${BOLD}  Corvus AI ${DIM}— Migration Tool${v2Mode ? ' (OpenCode v2)' : ''}${RESET}\n`);
-  process.stdout.write(`  Plugin target: ${BOLD}${targetPath}${RESET} ${DIM}(${targetLabel})${RESET}\n`);
+  process.stdout.write(`\n${BOLD}  Corvus AI ${DIM}— Migration Tool (OpenCode 2)${RESET}\n`);
+  process.stdout.write(`  Plugin target: ${BOLD}${targetPath}${RESET} ${DIM}(global)${RESET}\n`);
   process.stdout.write(`  Cleanup target: ${BOLD}${configDir}${RESET}\n\n`);
 
   // --- Scan for manual corvus files ---
@@ -1068,10 +868,24 @@ async function migrateFlow() {
   }
 
   const totalItems = filesToRemove.length + dirsToRemove.length;
+  const { data: previewData } = readConfig(targetPath);
+  const previewPlan = planV2Entry(previewData, targetPath);
+
+  if (totalItems > 0 || !previewPlan.upToDate) printV2CompatibilityNotice(targetPath);
+  let legacyEntry = noteV1PluginKey(previewData, targetPath);
+
+  if (totalItems === 0 && previewPlan.upToDate) {
+    ok(`"${V2_PLUGIN_ENTRY}" is already in the plugins array.`);
+    info(legacyEntry && legacyEntry !== V2_PLUGIN_ENTRY
+      ? 'Nothing to write; remove the legacy entry above for OpenCode 2.'
+      : 'Nothing to do.');
+    process.stdout.write('\n');
+    process.exit(0);
+  }
+  infoV2Plan(previewPlan, targetPath);
 
   if (totalItems === 0) {
-    info(`No manual corvus files found in ${configDirLabel}`);
-    info('Proceeding with plugin installation...');
+    info(`No manual corvus files found in ${configDir}`);
     process.stdout.write('\n');
   } else {
     // Display what will be removed
@@ -1090,16 +904,6 @@ async function migrateFlow() {
     process.stdout.write(`\n  ${BOLD}Total:${RESET} ${totalItems} item(s) to remove\n\n`);
 
     if (dryRun) {
-      // Also show what the install step would do
-      const { data } = readConfig(targetPath);
-      if (v2Mode) {
-        infoV2Plan(planV2Entry(data, targetPath), targetPath);
-        noteV1PluginKey(data, targetPath, 'Remove it once you no longer run OpenCode v1.');
-      } else if (Array.isArray(data.plugin) && findPluginEntry(data.plugin) !== -1) {
-        info(`Plugin "corvus-ai" is already in ${targetPath}`);
-      } else {
-        info(`Would add "${PLUGIN_ENTRY}" to ${targetPath}`);
-      }
       process.stdout.write('\n');
       info('Dry run complete. No files were changed.');
       process.stdout.write('\n');
@@ -1144,70 +948,61 @@ async function migrateFlow() {
 
   // --- Now do the install step ---
   process.stdout.write('\n');
-  info('Adding plugin entry...');
 
-  const { data, raw, existed } = readConfig(targetPath);
+  const { data, raw } = readConfig(targetPath);
 
-  if (v2Mode) {
-    const plan = planV2Entry(data, targetPath);
-    noteV1PluginKey(data, targetPath, 'Remove it once you no longer run OpenCode v1.');
+  const plan = planV2Entry(data, targetPath);
+  const legacyEntries = Array.isArray(data.plugin) ? data.plugin : [];
+  legacyEntry = legacyEntries[findPluginEntry(legacyEntries)] ?? null;
 
-    // Only reachable in a dry run when there was nothing to remove above; the v2 path
-    // must not write in that case (the v1 path keeps its existing behavior here).
-    if (dryRun) {
-      infoV2Plan(plan, targetPath);
-      process.stdout.write('\n');
-      info('Dry run complete. No files were changed.');
-      process.stdout.write('\n');
-      process.exit(0);
-    }
+  // A dry run with no manual files reaches the install step.
+  if (dryRun) {
+    process.stdout.write('\n');
+    info('Dry run complete. No files were changed.');
+    process.stdout.write('\n');
+    process.exit(0);
+  }
 
-    if (plan.upToDate) {
-      ok(`"${V2_PLUGIN_ENTRY}" is already in the plugins array.`);
-    } else {
-      writePluginsArray(targetPath, raw, data, withSingleCorvusEntry(plan.existing, V2_PLUGIN_ENTRY));
-      if (plan.corvus.length > 0) {
-        ok(
-          `Replaced ${plan.corvus.map((e) => `"${e}"`).join(', ')} with "${V2_PLUGIN_ENTRY}" in ${targetPath}`
-        );
-      } else {
-        ok(`Added "${V2_PLUGIN_ENTRY}" to the plugins array in ${targetPath}`);
-      }
-    }
-  } else if (Array.isArray(data.plugin) && findPluginEntry(data.plugin) !== -1) {
-    ok(`corvus-ai is already in the plugin array.`);
+  if (plan.upToDate) {
+    ok(`"${V2_PLUGIN_ENTRY}" is already in the plugins array.`);
   } else {
-    addPluginEntry(targetPath, raw, PLUGIN_ENTRY);
-    ok(`Added "${PLUGIN_ENTRY}" to ${targetPath}`);
+    writePluginsArray(targetPath, raw, data, withSingleCorvusEntry(plan.existing, V2_PLUGIN_ENTRY));
+    if (plan.corvus.length > 0) {
+      ok(
+        `Replaced ${plan.corvus.map((e) => `"${e}"`).join(', ')} with "${V2_PLUGIN_ENTRY}" in ${targetPath}`
+      );
+    } else {
+      ok(`Added "${V2_PLUGIN_ENTRY}" to the plugins array in ${targetPath}`);
+    }
   }
 
   process.stdout.write('\n');
-  process.stdout.write(`${GREEN}${BOLD}  Migration complete!${RESET}\n\n`);
+  const result = legacyEntry && legacyEntry !== V2_PLUGIN_ENTRY
+    ? 'Migration complete; legacy entry still loads on OpenCode 2.'
+    : 'Migration complete!';
+  process.stdout.write(`${GREEN}${BOLD}  ${result}${RESET}\n\n`);
   if (totalItems > 0) {
     process.stdout.write(`  Manual files removed: ${BOLD}${totalItems}${RESET}\n`);
   }
   process.stdout.write(`  Plugin config:        ${BOLD}${targetPath}${RESET}\n`);
-  process.stdout.write(`\n${BOLD}  Next steps:${RESET}\n`);
-  process.stdout.write(`  1. Restart ${BOLD}${v2Mode ? 'opencode2' : 'opencode'}${RESET} to pick up the plugin.\n`);
-  process.stdout.write(`  2. All corvus agents, commands, and skills are now loaded via the plugin.\n`);
-  if (v2Mode) printV2XdgTip();
+  printV2NextSteps(legacyEntry, targetPath);
+  printV2XdgTip();
   process.stdout.write(`\n  Docs: https://github.com/NachoFLizaur/corvus\n\n`);
 }
 
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
-v2Mode = await resolveV2Mode();
-
-if (v2Mode) {
-  if (globalInstall) {
-    info('--v2 always targets the global v2 config, so --global is implied (no-op).');
-  }
-  if (!OWN_VERSION) {
-    warn(
-      `Could not read this package's version; using "${V2_PLUGIN_ENTRY}". Pin an explicit version in "plugins" if v2 support is missing.`
-    );
-  }
+if (args.includes('--v2')) {
+  info('--v2 is deprecated and no longer needed; OpenCode 2 is the only supported host (no-op).');
+}
+if (globalInstall) {
+  info('The installer always targets the global OpenCode 2 config, so --global is implied (no-op).');
+}
+if (!OWN_VERSION) {
+  warn(
+    `Could not read this package's version; using "${V2_PLUGIN_ENTRY}". A moving tag can change the installed version on a later resolution; pin an explicit version in "plugins" to keep it fixed.`
+  );
 }
 
 if (uninstallMode) {
@@ -1215,5 +1010,5 @@ if (uninstallMode) {
 } else if (migrate) {
   await migrateFlow();
 } else {
-  await install();
+  await installV2();
 }

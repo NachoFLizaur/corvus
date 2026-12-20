@@ -45,7 +45,7 @@ const sha = (value: unknown): value is string => typeof value === "string" && va
 const fail = (reason: string): never => { throw new VerdictError(reason) }
 const mapping = (value: unknown): RecordValue => record(value) ? value : fail("invalid-document")
 
-/** Shared read-only preflight runs before either host fetches history and again
+/** Read-only preflight runs before the host fetches history and again
  * before compute reads it. Invocation identity, optional legacy identity and
  * contained directories plus numeric caps are the oracles. Any invalid input
  * rejects without API calls or writes; neither LOCAL nor forceDelta bypasses it.
@@ -259,7 +259,7 @@ export function compute(input: VerdictInput, opts: VerdictOptions): VerdictResul
 }
 
 /**
- * Both hosts call this path after their host-identity fence. Validated invocation
+ * The host calls this path after its host-identity fence. Validated invocation
  * identity (or the legacy namespace), never caller history, selects reviews().
  * Capture host cwd/exec options before calls; containment and identity are checked
  * before fetching, and the complete result is read before any verdict mutation.

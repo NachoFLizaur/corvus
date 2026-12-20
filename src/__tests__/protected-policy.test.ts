@@ -4,6 +4,7 @@ import { agentDir } from "../paths"
 import { PROTECTED_AGENTS } from "../protected-agents"
 import type { Cleanup } from "../v2/types"
 import { enforceProtected } from "../v2/enforce-protected"
+import { registerAgents } from "../v2/register-agents"
 import { createFakeContext } from "./fake-context"
 
 /**
@@ -234,6 +235,24 @@ describe("enforceProtected permission boundary", () => {
 })
 
 describe("enforceProtected context guard", () => {
+  test("registers every protected agent with permissions and supplies its packaged prompt body", async () => {
+    const fake = createFakeContext()
+    const cleanupAgents = await registerAgents(fake.ctx)
+    let cleanupProtected: Cleanup | void = undefined
+    try {
+      cleanupProtected = await enforceProtected(fake.ctx)
+      for (const name of PROTECTED_AGENTS) {
+        expect(fake.agents.has(name)).toBe(true)
+        expect(fake.agents.get(name)!.permissions.length).toBeGreaterThan(0)
+        const context = await fake.context({ agent: name })
+        expect(context.system.map(part => part.text).join("\n")).toContain(body(name))
+      }
+    } finally {
+      await cleanupProtected?.()
+      await cleanupAgents?.()
+    }
+  })
+
   test("appends the authored body when no system part carries the marker", async () => {
     const fake = createFakeContext()
     await enforceProtected(fake.ctx)

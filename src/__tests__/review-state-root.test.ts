@@ -3,7 +3,6 @@ import { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import plugin from "../index"
 import { reviewStateDirectory, reviewStorageDirectory } from "../review-state-root"
 import { createSyncExecutor, pull, push, resolve } from "../review-sync"
 import { registerTools } from "../v2/register-tools"
@@ -84,19 +83,13 @@ describe("durable main-worktree review state", () => {
     } finally { f.dispose() }
   })
 
-  test.each(["v1", "v2"] as const)("%s keeps full state after disposable-tree removal, without redirecting LOCAL evidence or light state", async host => {
+  test("keeps full state after disposable-tree removal, without redirecting LOCAL evidence or light state", async () => {
     const f = fixture()
     let cleanup: (() => void | Promise<void>) | void = undefined
     try {
       const fake = createFakeContext(f.linked)
-      let call: (name: string, args: unknown, agent?: string) => Promise<Record<string, unknown>>
-      if (host === "v1") {
-        const hooks = await plugin({ directory: f.linked } as Parameters<typeof plugin>[0])
-        call = async (name, args, agent = "corvus-review") => JSON.parse(await hooks.tool![name].execute(args as never, { agent } as never) as string)
-      } else {
-        cleanup = await registerTools(fake.ctx)
-        call = async (name, args, agent = "corvus-review") => JSON.parse((await fake.tools.get(name)!.execute(args, { agent } as never)).content as string)
-      }
+      cleanup = await registerTools(fake.ctx)
+      const call = async (name: string, args: unknown, agent = "corvus-review"): Promise<Record<string, unknown>> => JSON.parse((await fake.tools.get(name)!.execute(args, { agent } as never)).content as string)
       const code = f.head, beforeHead = f.git(f.main, "rev-parse", "HEAD"), beforeIndex = fs.readFileSync(join(f.main, ".git/index"))
       expect(await call("corvus_review_sync", { op: "resolve", pr, changed_files: [] })).toMatchObject({ ok: true, root, state_directory: f.main })
       expect(await call("corvus_review_lock", { op: "acquire", reviewRoot: root, runId: "full" })).toMatchObject({ ok: true, path: join(f.main, root, "lock.yaml") })

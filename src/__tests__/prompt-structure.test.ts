@@ -1,10 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { posix, resolve } from "node:path"
 import { evaluateRules } from "../evaluate-rules"
-import v1Plugin from "../index"
 import { parseFrontmatter } from "../parse-frontmatter"
-import { root, skillDir } from "../paths"
+import { root } from "../paths"
 import v2Plugin from "../server"
 import { toV2Permissions } from "../to-v2-permissions"
 import { createFakeContext } from "./fake-context"
@@ -506,29 +505,25 @@ describe("prompt structure", () => {
       }
     }
   })
-  test("both source host entries retain the exact identities", async () => {
-    const hooks = await v1Plugin({} as Parameters<typeof v1Plugin>[0])
-    if (!hooks.config) throw new Error("Missing v1 config hook")
-    const config: Parameters<NonNullable<typeof hooks.config>>[0] & { skills: { paths: string[] } } = { skills: { paths: [] } }
-    await hooks.config(config)
+  test("v2 registration retains authored identities and permission rules (ADR-0011)", async () => {
     const fake = createFakeContext(), cleanup = await v2Plugin.setup(fake.ctx)
     try {
-      expect(config.skills.paths).toEqual([skillDir])
-      const v1 = { agent: Object.keys(config.agent ?? {}), command: Object.keys(config.command ?? {}), skill: readdirSync(config.skills.paths[0]).filter(name => existsSync(resolve(config.skills.paths[0], name, "SKILL.md"))) }
       const v2 = { agent: [...fake.agents.keys()], command: [...fake.commands.keys()], skill: [...fake.skills.keys()] }
       for (const kind of ["agent", "command", "skill"] as const) {
-        expect(sameNames(v1[kind], identities[kind])).toBe(true)
         expect(sameNames(v2[kind], identities[kind])).toBe(true)
       }
       for (const name of identities.agent) {
-        const v1Rules = toV2Permissions(config.agent![name]!.permission)
         const v2Rules = fake.agents.get(name)!.permissions
-        if (detectors.includes(`agent/${name}.md`)) for (const rules of [v1Rules, v2Rules]) {
-          expect(evaluateRules(rules, "read", ".corvus/reviews/x/review-input.json")).toBe("allow")
+        const authored = toV2Permissions(parseFrontmatter(readFileSync(resolve(root, `agent/${name}.md`), "utf8")).frontmatter.permission)
+        const start = v2Rules.findLastIndex(rule => rule.action === "*" && rule.resource === "*")
+        expect(authored.length).toBeGreaterThan(0)
+        expect(start).toBeGreaterThanOrEqual(0)
+        expect(v2Rules.slice(start, start + authored.length)).toEqual(authored)
+        if (detectors.includes(`agent/${name}.md`)) {
+          expect(evaluateRules(v2Rules, "read", ".corvus/reviews/x/review-input.json")).toBe("allow")
         }
         for (const tool of reviewTools) {
           const expected = name === "corvus-review-light" && !LIGHT_TOOLS.includes(tool) ? "deny" : "allow"
-          expect(evaluateRules(v1Rules, tool, "*")).toBe(expected)
           expect(evaluateRules(v2Rules, tool, "*")).toBe(expected)
         }
       }

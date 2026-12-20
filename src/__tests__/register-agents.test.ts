@@ -2,7 +2,6 @@ import { describe, expect, mock, spyOn, test } from "bun:test"
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import plugin from "../index"
 import { loadAgents } from "../load-agents"
 import { agentDir, commandDir, root, skillDir } from "../paths"
 import { toV2Permissions } from "../to-v2-permissions"
@@ -52,30 +51,15 @@ const withCorpus = async (files: Record<string, string>, body: () => Promise<voi
 }
 
 describe("registerAgents", () => {
-  test("full-review identities have no package model default on either host", async () => {
-    const hooks = await plugin({ directory: process.cwd() } as Parameters<typeof plugin>[0])
-    const v1: Parameters<NonNullable<typeof hooks.config>>[0] = {}
-    await hooks.config!(v1)
+  test("full-review identities have no package model default", async () => {
     const fake = createFakeContext()
     const cleanup = asCleanup(await registerAgents(fake.ctx))
     try {
       for (const name of ["pr-code-reviewer", "security-reviewer"]) {
         expect(corpus[name]).not.toHaveProperty("model")
-        expect(v1.agent?.[name]).not.toHaveProperty("model")
         expect(fake.agents.get(name)).not.toHaveProperty("model")
       }
     } finally { await cleanup() }
-  })
-
-  test.each(["pr-code-reviewer", "security-reviewer"])("v1 preserves the user's model for %s across config replay", async name => {
-    const hooks = await plugin({ directory: process.cwd() } as Parameters<typeof plugin>[0])
-    const model = "user-provider/user-review-model#high"
-    const config: Parameters<NonNullable<typeof hooks.config>>[0] = { agent: { [name]: { model } } }
-    await hooks.config!(config)
-    await hooks.config!(config)
-    expect(config.agent?.[name]?.model).toBe(model)
-    expect(config.agent?.[name]?.permission?.edit).toBe("deny")
-    expect(config.agent?.[name]?.permission?.write).toBe("deny")
   })
 
   test.each(["pr-code-reviewer", "security-reviewer"])("v2 preserves the user's model for %s after host user-last ordering and replay", async name => {
@@ -102,40 +86,37 @@ describe("registerAgents", () => {
     } finally { await cleanup() }
   })
 
-  test("registers default-allow and scoped default-deny reference access on both hosts, including replay", async () => {
-    const hooks = await plugin({ directory: process.cwd() } as Parameters<typeof plugin>[0])
-    const v1: Parameters<NonNullable<typeof hooks.config>>[0] = {}
-    await hooks.config!(v1)
-    const beforeReplay = structuredClone(v1.agent)
-    await hooks.config!(v1)
-    expect(v1.agent).toEqual(beforeReplay)
+  test("registers default-allow and scoped default-deny reference access, including replay", async () => {
     const fake = createFakeContext()
     await registerAgents(fake.ctx)
+    const beforeReplay = snapshot(fake.agents)
     fake.replay()
+    expect(snapshot(fake.agents)).toEqual(beforeReplay)
     const canonicalRoot = realpathSync(root).replaceAll("\\", "/")
     const pattern = `${canonicalRoot}/*`
     for (const name of Object.keys(corpus)) {
-      for (const rules of [toV2Permissions(v1.agent?.[name]?.permission), fake.agents.get(name)!.permissions]) {
-        const grants = rules.filter(rule => rule.action === "external_directory" && rule.resource === pattern)
-        expect(grants).toHaveLength(corpus[name].permission?.skill === "allow" ? 1 : 0)
-        if (grants.length) expect(rules.at(-1)).toEqual(grants[0])
-        for (const reference of ["corvus-review-extras/schemas.md", "corvus-phase-4/reference/dispatch-templates.md"]) {
-          const path = `${canonicalRoot}/skill/${reference}`
-          expect(evaluateRules(rules, "read", path)).toBe("allow")
-          for (const resource of [path, `${dirname(path)}/*`]) {
-            expect(evaluateRules(rules, "external_directory", resource)).toBe("allow")
-            if (corpus[name].permission?.["*"] === "deny") {
-              const withoutGrant = rules.filter(rule => !grants.includes(rule))
-              expect(evaluateRules(withoutGrant, "external_directory", resource)).toBe("deny")
-              expect(evaluateRules([...grants, ...withoutGrant], "external_directory", resource)).toBe("deny")
-            }
+      const rules = fake.agents.get(name)!.permissions
+      const authored = toV2Permissions(corpus[name].permission)
+      expect(rules.slice(-authored.length)).toEqual(authored)
+      const grants = rules.filter(rule => rule.action === "external_directory" && rule.resource === pattern)
+      expect(grants).toHaveLength(corpus[name].permission?.skill === "allow" ? 1 : 0)
+      if (grants.length) expect(rules.at(-1)).toEqual(grants[0])
+      for (const reference of ["corvus-review-extras/schemas.md", "corvus-phase-4/reference/dispatch-templates.md"]) {
+        const path = `${canonicalRoot}/skill/${reference}`
+        expect(evaluateRules(rules, "read", path)).toBe("allow")
+        for (const resource of [path, `${dirname(path)}/*`]) {
+          expect(evaluateRules(rules, "external_directory", resource)).toBe("allow")
+          if (corpus[name].permission?.["*"] === "deny") {
+            const withoutGrant = rules.filter(rule => !grants.includes(rule))
+            expect(evaluateRules(withoutGrant, "external_directory", resource)).toBe("deny")
+            expect(evaluateRules([...grants, ...withoutGrant], "external_directory", resource)).toBe("deny")
           }
         }
-        if (corpus[name].permission?.["*"] === "deny") {
-          const unrelated = `${canonicalRoot}-unrelated/private.md`
-          for (const resource of [unrelated, `${dirname(unrelated)}/*`])
-            expect(evaluateRules(rules, "external_directory", resource)).toBe("deny")
-        }
+      }
+      if (corpus[name].permission?.["*"] === "deny") {
+        const unrelated = `${canonicalRoot}-unrelated/private.md`
+        for (const resource of [unrelated, `${dirname(unrelated)}/*`])
+          expect(evaluateRules(rules, "external_directory", resource)).toBe("deny")
       }
     }
   })

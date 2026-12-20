@@ -25,14 +25,14 @@
 #   --refs               evaluate sibling reference reads from registered agent
 #                        maps with the local host matcher, AND probe all eight review
 #                        tools (including payload/preview and post rejection) on
-#                        both hosts via `scripts/probe-tools.ts` (included in
+#                        v2 via `scripts/probe-tools.ts` (included in
 #                        --full). The v2 protocol has no tool listing
 #                        (`command.list`/`skill.list`/`mcp.list` exist; no tool group)
 #                        and `opencode2 debug` covers only agents/config/paths, so
-#                        the probe drives the BUILT `dist/server.js` setup() and the
-#                        `dist/index.js` v1 hook function with the registration
-#                        tests' host double, then runs over-budget measure → fitted
-#                        freeze → preview → wrong-digest post rejection without network.
+#                        the probe drives the BUILT `dist/server.js` setup() with
+#                        the registration tests' host double, then runs over-budget
+#                        measure → fitted freeze → preview → wrong-digest post
+#                        rejection without network.
 #   --tarball            npm-specifier resolution EMULATION. Does NOT boot the
 #                        host: for an npm specifier the host runs ITS OWN
 #                        registry install and resolves the entry against that
@@ -124,7 +124,7 @@ Usage: bash scripts/smoke-v2.sh [--full] [--refs] [--tarball | --registry <spec>
                       (agents, commands, skills, default MCP server, and refs;
                       accepted but INERT with --tarball)
   --refs              probe sibling reference reads and all eight review tools on
-                      both hosts (also INERT with --tarball)
+                      v2 (also INERT with --tarball)
   --tarball           npm-specifier resolution emulation (no host boot)
   --registry <spec>   POST-PUBLISH ONLY real-host load of an npm specifier
   --host v2           required host major (default v2; this gate is v2-only)
@@ -247,7 +247,7 @@ make_workspace() {
 require_built_dist() {
   local missing=0
   local file
-  for file in dist/index.js dist/server.js server.js; do
+  for file in dist/server.js server.js; do
     [[ -f "$REPO_ROOT/$file" ]] || {
       log "missing: $REPO_ROOT/$file"
       missing=1
@@ -675,18 +675,18 @@ assert_reference_readability() {
     die "reference-readability probe failed"
 }
 
-# All eight review tools on both hosts. No host listing exists for plugin tools (see
+# All eight review tools on v2. No host listing exists for plugin tools (see
 # the --refs note in the header), so the oracle is the loaded install root's own
-# built bundles driven through the registration tests' host double, plus a
+# built server bundle driven through the registration tests' host double, plus a
 # functional measure → fitted freeze → preview → wrong-digest post rejection in a
 # throwaway workspace; the post leg must report zero tool API calls.
 assert_review_tools() {
   local SMOKE_EVIDENCE_KIND='fake/local probe'
-  section "--refs: review tools on both hosts (dist/server.js setup + dist/index.js hooks)"
+  section "--refs: review tools on v2 (dist/server.js setup)"
   local installed_root
   installed_root="$(loaded_install_root)" || die "could not determine the loaded install root"
-  [[ -f "$installed_root/dist/server.js" && -f "$installed_root/dist/index.js" ]] ||
-    die "loaded install root $installed_root lacks dist/server.js or dist/index.js"
+  [[ -f "$installed_root/dist/server.js" ]] ||
+    die "loaded install root $installed_root lacks dist/server.js"
   run_capped "$CAP_SECS" bun run "$REPO_ROOT/scripts/probe-tools.ts" "$installed_root" 2>&1 | smoke_rows ||
     die "review-tool probe failed"
 }
@@ -737,6 +737,8 @@ run_tarball_mode() {
 
   section "identity + resolution + module shape assertions"
   cat >"$WORK/tarball-assert.mjs" <<'ASSERT'
+import { readdirSync } from "node:fs"
+
 const [, , projectDir, repoRoot, packageName] = process.argv
 
 let failures = 0
@@ -774,12 +776,13 @@ check(
   await Bun.file(`${installedDir}/server.js`).exists(),
   `installed root shim ${installedDir}/server.js exists`,
 )
+check(!readdirSync(`${installedDir}/dist`).includes("index.js"), "installed dist has no index.js entry")
 
 // RESOLUTION — byte-faithful to the host's
 // Bun.resolveSync([name, sub].join("/"), installedDir) for sub in ["server", ""].
 const resolutions = [
   { subpath: "server", expected: `${installedDir}/dist/server.js` },
-  { subpath: "", expected: `${installedDir}/dist/index.js` },
+  { subpath: "", expected: `${installedDir}/dist/server.js` },
 ]
 const resolved = {}
 for (const { subpath, expected } of resolutions) {
@@ -795,18 +798,14 @@ for (const { subpath, expected } of resolutions) {
   check(actual === expected, `Bun.resolveSync("${specifier}") === ${expected} (got ${actual})`)
 }
 
-// MODULE SHAPE — the v2 host decodes `default` as an OBJECT { id, setup };
-// the v1 root entry must stay a FUNCTION.
-if (resolved.server) {
-  const mod = await import(resolved.server)
+// MODULE SHAPE — both package specifiers expose the v2 { id, setup } object.
+for (const [subpath, path] of Object.entries(resolved)) {
+  const label = subpath || "root"
+  const mod = await import(path)
   const def = mod.default
-  check(typeof def === "object" && def !== null, `server default export is an object (got ${typeof def})`)
-  check(typeof def?.id === "string", `server default.id is a string (${JSON.stringify(def?.id)})`)
-  check(typeof def?.setup === "function", `server default.setup is a function (got ${typeof def?.setup})`)
-}
-if (resolved[""]) {
-  const mod = await import(resolved[""])
-  check(typeof mod.default === "function", `index default export is a function (got ${typeof mod.default})`)
+  check(typeof def === "object" && def !== null, `${label} default export is an object (got ${typeof def})`)
+  check(typeof def?.id === "string", `${label} default.id is a string (${JSON.stringify(def?.id)})`)
+  check(typeof def?.setup === "function", `${label} default.setup is a function (got ${typeof def?.setup})`)
 }
 
 if (failures > 0) {

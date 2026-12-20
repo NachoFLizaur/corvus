@@ -8,6 +8,29 @@ const fullReviewModels = readme.split("#### Full Review Models\n")[1]?.split("##
 const modelExamples = [...fullReviewModels.matchAll(/```json\n([^]*?)\n```/g)].map(match => JSON.parse(match[1]))
 const normalize = (text: string) => text.replace(/<!--[^]*?-->/g, "").replace(/[`*]/g, "").replace(/\s+/g, " ").trim()
 
+function withoutSections(text: string, titles: string[]): string {
+  const rows = text.split("\n"), headings: { title: string; level: number; row: number }[] = []
+  let fence = ""
+  for (const [row, text] of rows.entries()) {
+    const marker = text.match(/^(`{3,}|~{3,})/)
+    if (marker) {
+      if (!fence) fence = marker[1][0]
+      else if (marker[1][0] === fence) fence = ""
+      continue
+    }
+    if (fence) continue
+    const heading = text.match(/^(#{1,6}) (.+)$/)
+    if (heading) headings.push({ title: heading[2], level: heading[1].length, row })
+  }
+  const ranges = titles.map(title => {
+    const start = headings.find(heading => heading.title === title)
+    if (!start) throw new Error(`Missing README section: ${title}`)
+    const end = headings.find(heading => heading.row > start.row && heading.level <= start.level)
+    return { start: start.row, end: end?.row ?? rows.length }
+  })
+  return rows.filter((_, row) => !ranges.some(range => row >= range.start && row < range.end)).join("\n")
+}
+
 describe("README.md", () => {
   test("mentions corvus-ai package name", () => {
     expect(readme).toContain("corvus-ai")
@@ -40,26 +63,89 @@ describe("README.md", () => {
     expect(readme).toMatch(/bun (install|test|run build)/i)
   })
 
-  test("recommends Terra xhigh for both full-review identities on v1 and v2 without a package default", () => {
+  test("states the supported floor, SDK types and tested load-level hosts separately", () => {
+    const requirements = readme.split("### Host Requirements\n")[1]?.split("### Plugin Install (Recommended)\n")[0] ?? ""
+    expect(requirements).toContain("Corvus supports OpenCode 2 only, starting with 0.12.0")
+    expect(requirements).toContain("**Supported floor:** OpenCode **2.0.20**")
+    expect(requirements).toContain("**SDK types version:** `@opencode/plugin` **2.0.20**, a development-only dependency")
+    expect(requirements).toContain("**Tested hosts:** OpenCode **2.0.20, 2.0.32 and 2.6.5**")
+    expect(requirements).toContain("as npm-spec and local-directory installs")
+    expect(requirements).toContain("packaged-plugin load-level registration checks")
+    expect(requirements).toContain("not model-driven sessions")
+    expect(requirements).toContain("other 2.x versions were not tested")
+    expect(requirements).toContain('"engines": { "opencode": ">=2.0.20" }')
+    expect(requirements).toContain("OpenCode 2 ignores this field")
+  })
+
+  test("leads OpenCode 1 upgrade guidance with the exact pin and explains config rejection and duplicate IDs", () => {
+    const upgrade = readme.split("## Upgrading from OpenCode 1\n")[1]?.split("## Upgrading from 0.9 to 0.10\n")[0] ?? ""
+    expect(upgrade.trimStart()).toMatch(/^Keep `"plugin": \["corvus-ai@0\.11\.2"\]`/)
+    expect(upgrade).toContain("an unpinned OpenCode 1 config resolves 0.12 or a later release on a fresh install or cache refresh")
+    expect(upgrade).toContain("OpenCode 1.18.15 and older reject a config containing `plugins`")
+    expect(upgrade).toContain("OpenCode 1.18.16 and later 1.x ignore it")
+    expect(upgrade).toContain("a configuration error that names `plugins` as an unrecognized key")
+    expect(upgrade).toContain("If you already ran the installer on a config OpenCode 1 reads, remove the `plugins` key it added and keep the 0.11.2 pin")
+    expect(upgrade).toContain("To remove Corvus from OpenCode 1, delete its entry from `plugin` yourself; this installer never edits that key")
+    expect(upgrade).toContain("the reliable remedy is the exact 0.11.2 pin")
+    expect(upgrade).toContain("2. Remove the Corvus entry from legacy `plugin` yourself; the installer never edits it")
+    expect(upgrade).toContain("3. Run `npx corvus-ai` to pin the installer version in global `plugins`")
+    expect(upgrade).toContain("the legacy entry loads even when it is older")
+    expect(upgrade).toContain("Duplicate plugin ID: corvus")
+    expect(upgrade).toContain("The error appears as `state.error` in `opencode api GET /api/plugin`")
+    expect(upgrade).toContain("`opencode plugin list` only shows two Corvus rows")
+    expect(readme).not.toMatch(/`Duplicate plugin ID: corvus` in `opencode plugin list`|`opencode plugin list` reports `Duplicate plugin ID: corvus`/)
+    expect(readme).toContain('<a id="upgrading-from-opencode-v1"></a>\n## Upgrading from OpenCode 1\n')
+    expect(upgrade).toContain("The legacy `agent` key is still normalized into `agents`; native `agents` values win on conflict")
+    const beforeInstall = readme.split("### Plugin Install (Recommended)\n")[1]?.split("```bash\n")[0] ?? ""
+    expect(beforeInstall).toContain("OpenCode 1 users: do not run this installer")
+    expect(beforeInstall).toContain("OpenCode 1.18.15 and older reject a config containing `plugins`")
+  })
+
+  test("uses single-host instructions outside the upgrade guide and isolated release-gate sections", () => {
+    const current = withoutSections(readme, [
+      "Upgrading from OpenCode 1", "Host Selection And Isolation", "Review Gates", "Optional Controlled Comparison",
+    ])
+    expect(current).not.toMatch(/\bboth hosts\b|\beither host\b|\bOpenCode v[12]\b|--v2/i)
+  })
+
+  test("documents observed shim requirements without claiming a manual temperature effect", () => {
+    expect(readme).toContain("The shipped root `server.js` shim is required for local-directory installs on OpenCode 2.0.20 and 2.0.32; 2.6.5 also loads a local directory without it")
+    expect(readme).toContain("npm-spec installs loaded on all three tested hosts")
+    expect(readme).not.toMatch(/temperature`? has no effect/i)
+  })
+
+  test("keeps model overrides separate from plugin installation", () => {
+    const customModels = readme.split("### Customizing Models\n")[1]?.split("#### Full Review Models\n")[0] ?? ""
+    const example = JSON.parse(customModels.match(/```json\n([^]*?)\n```/)?.[1] ?? "{}")
+    expect(example).toEqual({
+      agents: {
+        corvus: { model: "anthropic/claude-opus-4" },
+        "code-implementer": { model: "anthropic/claude-sonnet-4" },
+        "code-explorer": { model: "anthropic/claude-haiku-4" },
+      },
+    })
+  })
+
+  test("recommends Terra xhigh for both full-review identities with native model keys and no package default", () => {
     const terra = "amazon-bedrock/global.openai.gpt-6.1-terra#xhigh"
     const overrides = { "pr-code-reviewer": { model: terra }, "security-reviewer": { model: terra } }
-    expect(modelExamples).toHaveLength(3)
-    expect(modelExamples[0]).toEqual({ $schema: "https://opencode.ai/config.json", agent: overrides })
-    expect(modelExamples[1]).toEqual({ $schema: "https://opencode.ai/config.json", agents: overrides })
+    expect(modelExamples).toHaveLength(2)
+    expect(modelExamples[0]).toEqual({ $schema: "https://opencode.ai/config.json", agents: overrides })
+    expect(modelExamples.every(example => "agents" in example && !("agent" in example))).toBe(true)
     expect(fullReviewModels).toContain("Terra xhigh")
-    expect(fullReviewModels).toContain("agent.<name>.model")
+    expect(fullReviewModels).not.toContain("agent.<name>.model")
     expect(fullReviewModels).toContain("agents.<name>.model")
-    expect(fullReviewModels).toContain("not a package default: your model wins on both hosts")
+    expect(fullReviewModels).toContain("not a package default: your model wins.")
     expect(fullReviewModels).toContain("Both the plain and v3 passes of an identity use its configured model")
     expect(fullReviewModels).toContain("dispatches set no model override")
   })
 
   test("documents regional astra for Spec and independent security in both passes", () => {
-    expect(modelExamples[2]).toEqual({
+    expect(modelExamples[1]).toEqual({
       $schema: "https://opencode.ai/config.json",
       agents: { "security-reviewer": { model: "amazon-bedrock/openai.gpt-6.2-astra#high" } },
     })
-    expect(fullReviewModels).toContain("Use `agent` instead of `agents` on v1")
+    expect(fullReviewModels).toContain("change only `security-reviewer` under `agents`")
     expect(fullReviewModels).toContain("also changes independent security analysis, not just requirement checks, in both passes")
     expect(fullReviewModels).toContain("regional, so `AWS_REGION` must be set in OpenCode's environment")
     expect(fullReviewModels).toContain("AWS_REGION=us-east-1")
