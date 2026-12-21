@@ -3,13 +3,12 @@
  *
  * v2 commands are FUNCTIONS, not templates: the host hands a plugin
  * `execute(input)` and expects prompt text back (`ctx.session.prompt`). So the
- * template semantics v1 got for free from the host must be ported. This module
- * is that port, kept pure — `runShell` is a PARAMETER, there is no `ctx` import
- * and no process spawning here, so the four expansion behaviors are testable
+ * plugin must expand its templates. Expansion stays pure — `runShell` is a
+ * PARAMETER, with no `ctx` import or process spawning here. The behaviors are testable
  * without a host and without touching a real shell. `register-commands.ts` owns
  * the real runner.
  *
- * Ported behaviors, applied in the host's order
+ * Expansion behaviors, applied in the host's order
  * (`core/src/config/plugin/command.ts:150-202`):
  *   1. `$1..$N` positional substitution, where the HIGHEST-numbered placeholder
  *      absorbs every remaining argument (`:161-169`).
@@ -62,12 +61,8 @@
  * `git-commit.md:25,28,36` and `readme.md:22,32,35,96`. These exit zero in a git
  * worktree and are the interpolations the commands are designed around, so the
  * whole packaged corpus is expandable under the strict-fail contract above.
- * Historically four further sites matched — two carrying unresolved `<...>`
- * placeholders and two prose false positives where a breaking-change `` `!` ``
- * marker abutted a closing backtick — and task 14 converted or reworded all four
- * out of the corpus; `__tests__/frontmatter-contract.test.ts` now pins the count
- * of seven and asserts each site is a real command rather than a placeholder or
- * captured prose.
+ * `__tests__/frontmatter-contract.test.ts` pins seven real commands, rejecting
+ * placeholders and captured prose.
  * Nothing in this module or in registration executes any of them — expansion
  * happens only per `execute` invocation.
  */

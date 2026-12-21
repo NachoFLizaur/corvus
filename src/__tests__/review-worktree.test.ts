@@ -4,9 +4,7 @@ import { createHash } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import plugin from "../index"
 import { evaluateRules } from "../evaluate-rules"
-import { toV2Permissions } from "../to-v2-permissions"
 import { createWorktreeExecutor as actualExecutor, type WorktreeExec, type WorktreeInput, type WorktreeOptions } from "../review-worktree"
 import { registerAgents } from "../v2/register-agents"
 import { registerTools } from "../v2/register-tools"
@@ -291,32 +289,20 @@ describe("tool-owned review worktree", () => {
   })
 })
 
-describe("worktree both-host boundary", () => {
-  test.each(["v1", "v2"] as const)("%s exposes eight tools, light-only lifecycle and ask-free protected detector reads", async host => {
+describe("worktree host boundary", () => {
+  test("exposes eight tools, light-only lifecycle and ask-free protected detector reads", async () => {
     const f = fixture()
     let cleanup: (() => Promise<void> | void) | void = undefined
     try {
       const fake = createFakeContext(f.repo)
-      let call: (args: unknown, agent?: string) => Promise<string>
-      let permissions: ReturnType<typeof toV2Permissions>
-      if (host === "v1") {
-        const hooks = await plugin({ directory: f.repo } as Parameters<typeof plugin>[0])
-        expect(Object.keys(hooks.tool!)).toHaveLength(8)
-        const tool = hooks.tool!.corvus_review_worktree
-        call = async (args, agent) => await tool.execute(args as Parameters<typeof tool.execute>[0], { agent } as Parameters<typeof tool.execute>[1]) as string
-        const config = { agent: { "pr-light-reviewer": { permission: { external_directory: "ask" } } } }
-        await hooks.config!(config as Parameters<NonNullable<typeof hooks.config>>[0])
-        permissions = toV2Permissions(config.agent["pr-light-reviewer"].permission)
-      } else {
-        cleanup = await registerTools(fake.ctx)
-        await registerAgents(fake.ctx)
-        expect(fake.tools.size).toBe(8)
-        const tool = fake.tools.get("corvus_review_worktree")!
-        call = async (args, agent) => (await tool.execute(args, { agent } as Parameters<typeof tool.execute>[1])).content as string
-        // The real v2 host baseline asks for external directories before Corvus
-        // rules are appended. Wildcard allow must supersede that baseline.
-        permissions = [{ action: "external_directory", resource: "*", effect: "ask" }, ...fake.agents.get("pr-light-reviewer")!.permissions]
-      }
+      cleanup = await registerTools(fake.ctx)
+      await registerAgents(fake.ctx)
+      expect(fake.tools.size).toBe(8)
+      const tool = fake.tools.get("corvus_review_worktree")!
+      const call = async (args: unknown, agent?: string): Promise<string> => (await tool.execute(args, { agent } as Parameters<typeof tool.execute>[1])).content as string
+      // The real v2 host baseline asks for external directories before Corvus
+      // rules are appended. Wildcard allow must supersede that baseline.
+      const permissions = [{ action: "external_directory", resource: "*", effect: "ask" as const }, ...fake.agents.get("pr-light-reviewer")!.permissions]
       for (const caller of ["corvus-review", "corvus-review-auto", "pr-light-reviewer", "pr-comment-writer", "unknown", undefined])
         expect(JSON.parse(await call(f.input, caller))).toEqual({ ok: false, reason: "caller-not-allowed" })
       const located = JSON.parse(await call({ op: "locate", owner: "example", name: "project", pr: 42 }, light))

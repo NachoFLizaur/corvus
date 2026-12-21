@@ -312,12 +312,12 @@ export async function post(input: PostInput, opts: PostOptions): Promise<Transpo
  * select a canonical located repo's .corvus for an absolute light artifact before
  * post verifies it. Unlocated paths retain session containment and reject before
  * any API call; custom library roots keep their existing verification semantics.
- * Both hosts receive JSON transport results; invalid context rejects before I/O.
+ * The host receives JSON transport results; invalid context rejects before I/O.
  * No input overrides the root or directory.
  *
  * The caller oracle is host ctx.agent, forwarded separately on each invocation
  * before artifact I/O or transport. Only pr-comment-writer passes; missing or
- * other identities reject with zero tool_api_calls for both hosts. No tool
+ * other identities reject with zero tool_api_calls. No tool
  * argument or option disables this check.
  */
 export function createPostExecutor(reviewStateRoot: string, directory?: string): (input: unknown, caller?: unknown) => Promise<string> {

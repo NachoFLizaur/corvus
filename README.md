@@ -20,9 +20,10 @@ Structured planning. Delegated execution. Quality gates at every boundary.
 - [What Corvus Does](#what-corvus-does)
   - [Usage](#usage)
 - [Installation](#installation)
+  - [Host Requirements](#host-requirements)
   - [Plugin Install (Recommended)](#plugin-install-recommended)
   - [Manual Install](#manual-install)
-  - [OpenCode v2](#opencode-v2)
+  - [Agent Overrides](#agent-overrides)
   - [Configuration Precedence](#configuration-precedence)
   - [Customizing Models](#customizing-models)
 - [What's Included](#whats-included)
@@ -32,6 +33,7 @@ Structured planning. Delegated execution. Quality gates at every boundary.
 - [How Corvus Works](#how-corvus-works)
   - [What Corvus commits to your repo](#what-corvus-commits-to-your-repo)
 - [Corvus PR Review](#corvus-pr-review)
+- [Upgrading from OpenCode 1](#upgrading-from-opencode-1)
 - [Upgrading from 0.9 to 0.10](#upgrading-from-09-to-010)
 - [Project Structure](#project-structure)
 - [Development](#development)
@@ -79,19 +81,35 @@ Need something quick? Talk to `@corvus` directly, it'll know which specialists t
 
 ## Installation
 
+<a id="opencode-v2"></a>
+
+### Host Requirements
+
+Corvus supports OpenCode 2 only, starting with 0.12.0; OpenCode 1 users stay on [0.11.2](#upgrading-from-opencode-1).
+
+- **Supported floor:** OpenCode **2.0.20**.
+- **SDK types version:** `@opencode/plugin` **2.0.20**, a development-only dependency. There is no runtime or peer SDK dependency, and the built bundle has no runtime SDK import.
+- **Tested hosts:** OpenCode **2.0.20, 2.0.32 and 2.6.5**, as npm-spec and local-directory installs, passed packaged-plugin load-level registration checks (plugin active; 18 agents, 4 commands, 19 skills, 8 review tools, 1 MCP server) with tool and reference probes. These are load checks, not model-driven sessions; other 2.x versions were not tested.
+
+The package declares `"engines": { "opencode": ">=2.0.20" }`. OpenCode 2 ignores this field; it is not a universal compatibility guard. OpenCode 1 handling is version- and install-dependent; see [Upgrading from OpenCode 1](#upgrading-from-opencode-1).
+
 ### Plugin Install (Recommended)
+
+**OpenCode 1 users: do not run this installer.** Keep the exact [0.11.2 pin](#upgrading-from-opencode-1). It writes the OpenCode 2 `plugins` key into the global config directory OpenCode 1 also reads; OpenCode 1.18.15 and older reject a config containing `plugins`, and later 1.x ignore it.
 
 ```bash
 npx corvus-ai
-# or for a global install
-npx corvus-ai --global
 ```
 
-This adds `corvus-ai@latest` to your OpenCode plugin config. All agents, commands, and skills are loaded automatically. Corvus contributes defaults only, and your own settings stay authoritative on both hosts — on OpenCode v1 Corvus merges your agent and command configuration last, and on OpenCode v2 host ordering guarantees it, so Corvus performs no merge at all. See [Configuration Precedence](#configuration-precedence) for the per-host details and [OpenCode v2](#opencode-v2) for v2 installs.
+The installer pins `corvus-ai@<installer version>` in the global `plugins` array under `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`). It edits an existing `opencode.jsonc` or `opencode.json`, or creates `opencode.json` if neither exists; it never writes a project-local config. All agents, commands, skills, review tools and the default `web-research` MCP server load automatically. Your settings remain authoritative within the [protected boundaries](#protected-agents); see [Configuration Precedence](#configuration-precedence).
+
+Edits are textual, preserve comments and unrelated settings, and are refused if the result would not parse. The installer never edits the legacy singular `plugin` key; remove any Corvus entry there yourself when [upgrading](#upgrading-from-opencode-1). Quit and restart OpenCode after changing the config.
+
+Use `XDG_CONFIG_HOME=… npx corvus-ai` to target a custom config directory. `--global` is a no-op: installation is always global. `--dry-run` previews without writes; `--migrate` removes manual Corvus files and installs the plugin, validating that the config parses and its `plugins` key is an array before removing anything; `--uninstall` removes Corvus from `plugins` arrays (never the legacy `plugin` key) and cleans cached packages; `--force` skips confirmation prompts. See `npx corvus-ai --help` for details.
 
 ### Manual Install
 
-Clone the repo and symlink the three product directories into your OpenCode config. Use this form only when the destination directories do not already exist; otherwise inspect and merge individual entries so existing configuration is not replaced.
+Clone the repo and symlink the three product directories into your OpenCode config (the commands use the default `~/.config/opencode`; adjust for your `XDG_CONFIG_HOME`). Use this form only when the destination directories do not already exist; otherwise inspect and merge individual entries so existing configuration is not replaced.
 
 ```bash
 git clone https://github.com/NachoFLizaur/corvus.git
@@ -112,123 +130,51 @@ cp -r skill/ ~/.config/opencode/skill/
 
 Manual installs expose agent frontmatter directly to OpenCode, so the native singular `permission` field is required. Corvus's plugin loader still accepts legacy `permissions` metadata when `permission` is absent, but that read-compatibility path is not the canonical format and should not be used for new or manually installed agents.
 
-These instructions target OpenCode v1's config layout. On OpenCode v2, use the plugin procedure and compatibility notes under [OpenCode v2](#opencode-v2).
+OpenCode 2 discovers these directories (singular or plural names) and automatically translates this corpus's agent frontmatter; the [upstream migration guide](https://opencode.ai/v2/docs/migrate-v1) calls that format deprecated but still translated. A manual install supplies prompts only: no review tools, protected-agent enforcement, light fixed-deny boundary or default MCP server.
 
-### OpenCode v2
+<a id="agent-overrides-under-v2"></a>
 
-Corvus ships one package with two entry points: `dist/index.js` remains the legacy OpenCode v1 function entry, while `dist/server.js` serves both OpenCode 1.18.30+ and OpenCode v2 through the `corvus-ai/server` subpath. The shared entry exports `{ id, server, setup }`: v1 invokes the legacy hook function through `server`, and v2 invokes `setup`. Both register the same 18 agents, 4 commands, 19 skills, and the default `web-research` MCP server.
+### Agent Overrides
 
-**Release availability:** Corvus 0.10.0 loads on OpenCode v2 ≤2.0.3, but its missing skill `path` causes the host to disable it on v2 ≥2.0.4 (boundary per [PR #12](https://github.com/NachoFLizaur/corvus/pull/12)'s schema decode across published `@opencode/schema` 2.0.x). Use **0.10.1 or later** on those hosts; see the [0.10.1 changelog](CHANGELOG.md#0101--2026-09-30). 0.10.1 has been verified on OpenCode **2.0.20** and **1.18.33**; see [Release Gates](#release-gates) for the checks and remaining limitations.
-
-Install with the CLI. Pass `--v2` explicitly: installer autodetection checks binary names, not versions, so a stable v2 executable named `opencode` is not recognized as v2. The CLI writes the plural `plugins` key into the existing `opencode.jsonc` or `opencode.json` under `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`), creating `opencode.json` if neither exists:
-
-```bash
-npx corvus-ai@latest --v2
-```
-
-No beta tag is needed. The CLI pins the config entry to its own package version, so check that the written entry is 0.10.1 or later before using a v2 host ≥2.0.4.
-
-Or add the entry by hand:
-
-```json
-{
-  "plugins": ["corvus-ai"]
-}
-```
-
-An existing v1 `plugin` entry is never rewritten for you: keep the singular key for a v1 host and the plural key for v2. Quit and restart OpenCode after changing the config.
-
-#### Config Key Renames
-
-v2 renamed the configuration keys Corvus interacts with. When you move a machine to v2, rename them in your own config too:
-
-| v1 | v2 | Notes |
-|----|----|-------|
-| `plugin: []` | `plugins: []` | The host still auto-migrates the singular key |
-| `agent: {}` | `agents: {}` | Same record shape, renamed key |
-| `command: {}` | `commands: {}` | Same record shape, renamed key |
-| `skills.paths: []` | `skills: []` | A flat array of skill directories |
-| `mcp.<name>` | `mcp.servers.<name>` | Server records moved one level down |
-| `permission: {}` | `permissions: []` | Per-agent rules became an ordered list |
-
-#### Agent Overrides Under v2
-
-Agent fields were renamed with the rest of the v2 schema. Under `agents.<name>`:
-
-| v1 field | v2 field | Notes |
-|----------|----------|-------|
-| `prompt` | `system` | The instruction body |
-| `temperature` | `request.body.temperature` | `request.body` also carries other provider body parameters |
-| `permission: {action: effect}` | `permissions: [{action, resource, effect}]` | Ordered rules; the LAST matching rule wins |
-| `maxSteps` | `steps` | |
-| `disable` | `disabled` | |
-| `model` | `model` | Unchanged — still `"provider/model"` |
-
-Permission action names moved to the v2 tool names: `bash` → `shell`, `task` → `subagent`, and both `write` and `patch` → `edit`. Rules you write are appended after Corvus's, and because the last matching rule wins, yours decide — except for the protected-agent and light fixed-deny boundaries described under [Protected Agents Under v2](#protected-agents-under-v2). Six actions in Corvus's own corpus have no v2 tool (`list`, `todowrite`, `todoread`, `codesearch`, `lsp`, `doom_loop`); their rules are translated unchanged and are harmless, because `action` is a free-form string.
+Use native fields under `agents.<name>`: `model`, `system`, `request.body.temperature`, `steps`, `disabled`, and `permissions: [{action, resource, effect}]`. Rules you write are appended after Corvus's, and the last matching rule wins except for the [protected-agent and light fixed-deny boundaries](#protected-agents). Six actions in Corvus's own corpus have no native tool (`list`, `todowrite`, `todoread`, `codesearch`, `lsp`, `doom_loop`); their rules are translated unchanged and are harmless, because `action` is a free-form string. See the [rename tables](#config-key-renames) when migrating existing overrides.
 
 #### Skill Name Collisions
 
 Corvus registers skills as records keyed by id, so three packaged ids that lack the `corvus-` prefix can collide with a skill of your own: `deep-research`, `frontend-design`, and `web-search`. Your definition wins by host ordering — user skills load after package plugins — and no configuration is needed. Corvus keeps the plain names rather than renaming them, so a collision replaces the packaged skill instead of shadowing it under a second name.
 
-#### Protected Agents Under v2
+<a id="protected-agents-under-v2"></a>
 
-All agents default to `permission: { "*": "allow" }`. `pr-context-gatherer`, `pr-comment-writer`, `pr-code-reviewer`, `pr-light-reviewer`, and `security-reviewer` deny `edit`/`write`; `corvus-auto`, `corvus-review-auto`, and `corvus-review-light` deny `question`; `corvus` and `corvus-auto` retain their destructive-bash denies. The four protected agents (`pr-code-reviewer`, `pr-light-reviewer`, `security-reviewer`, and `pr-comment-writer`) retain these v2 guarantees:
+#### Protected Agents
+
+All agents default to `permission: { "*": "allow" }`. `pr-context-gatherer`, `pr-comment-writer`, `pr-code-reviewer`, `pr-light-reviewer`, and `security-reviewer` deny `edit`/`write`; `corvus-auto`, `corvus-review-auto`, and `corvus-review-light` deny `question`; `corvus` and `corvus-auto` retain their destructive-bash denies. The four protected agents (`pr-code-reviewer`, `pr-light-reviewer`, `security-reviewer`, and `pr-comment-writer`) have these guarantees:
 
 - **Edit/write boundary — enforced.** Corvus registers a `permission.hook("evaluate")` that re-applies the authored rules at request time from its own packaged files. The hook can only tighten: the host resolves its own rules first and Corvus never writes `allow`, so a denial cannot be widened by any configuration. Denials name the boundary — for example, `corvus: pr-code-reviewer is mechanically read-only; edit is denied by the plugin's security boundary.` (illustrative wording; the message itself lives with the code).
-- **Prompt immutability — demoted to a presence-only guarantee.** v2 has no configuration hook and no agent field that stays out of reach afterwards, so Corvus can no longer guarantee that a protected agent runs its authored prompt unchanged. A `session.hook("context")` re-appends the authored body when no system part carries it, which restores an absent prompt but cannot remove or override instructions supplied elsewhere. Shell permissions now default-allow: read-only review and tool-only posting are prompt obligations, not a shell sandbox. Existing PR/verdict/sync caller checks run inside the tool adapters, independently of frontmatter.
+- **Prompt presence, not immutability.** A `session.hook("context")` re-appends the authored body when no system part carries it, which restores an absent prompt but cannot remove or override instructions supplied elsewhere. Shell permissions default-allow: read-only review and tool-only posting are prompt obligations, not a shell sandbox. Existing PR/verdict/sync caller checks run inside the tool adapters, independently of frontmatter.
 
-`corvus-review-light` defaults to denying tools, with packaged exceptions for review tools, skill/read/grep/glob, read-only shell and two-child dispatch. Code Mode `execute`, web tools, edits, questions and todos stay denied. Shell accepts read-only Git/utility commands from the session directory, its Git top-level, tool-located repo roots or owned worktrees; in owned worktrees Git is limited to `rev-parse HEAD` (utilities such as `rg`, `cat`, `ls` are allowed). `git status --porcelain` requires a located repo. Composition, redirection, expansion, mutation and shell fetch remain denied. Only `corvus_review_worktree` locates repositories, fetches PR objects and mutates sibling trees. Both hosts enforce the shared fixed policy, preserving extra user denials and model choices. See [ADR-0007](docs/decisions/0007-light-review-single-detector-shared-namespace.md).
+`corvus-review-light` defaults to denying tools, with packaged exceptions for review tools, skill/read/grep/glob, read-only shell and two-child dispatch. Code Mode `execute`, web tools, edits, questions and todos stay denied. Shell accepts read-only Git/utility commands from the session directory, its Git top-level, tool-located repo roots or owned worktrees; in owned worktrees Git is limited to `rev-parse HEAD` (utilities such as `rg`, `cat`, `ls` are allowed). `git status --porcelain` requires a located repo. Composition, redirection, expansion, mutation and shell fetch remain denied. Only `corvus_review_worktree` locates repositories, fetches PR objects and mutates sibling trees. The plugin enforces the shared fixed policy, preserving extra user denials and model choices. See [ADR-0007](docs/decisions/0007-light-review-single-detector-shared-namespace.md).
 
 `src/v2/enforce-protected.ts` and `src/fixed-denies.ts` own the rationale and fail directions; this section summarizes them rather than restating the enforcement rules.
 
 ### Configuration Precedence
 
-Your configuration wins on both hosts, by different mechanisms.
+Corvus contributes records through registration transforms, and OpenCode applies your agent, command, and skill configuration afterwards:
 
-**OpenCode v1** — Corvus is handed the resolved config in a plugin hook and merges yours over its defaults:
-
-- **Agents and commands are user-last**: Corvus defaults are loaded first, then the pre-existing user record is recursively merged over them. Nested user values win; user arrays, scalars, and `null` replace defaults; user-only and unknown native fields remain available. An `undefined` user value is treated as absent.
-- **MCP collisions are preserved exactly**: if the user configuration already has its own `mcp["web-research"]` property, Corvus does not merge, replace, or mutate that value. Only when the property is absent does Corvus add the local default with `command: ["npx", "-y", "web-research-mcp@0.1.0"]`.
-- **Skill registration is idempotent**: the resolved absolute Corvus skill directory is appended to `skills.paths` only when that exact path is not already present. Existing entries and their order are preserved.
-
-**OpenCode v2** — there is no configuration hook. Corvus contributes records through registration transforms, and the host applies your agent, command, and skill configuration afterwards:
-
-- **Agents and commands are user-last by host ordering**: Corvus upserts each agent (assigning only the fields its prompt files declare) and registers each command as a function. Your `agents` and `commands` entries are applied after package plugins, so your permission rules are appended after Corvus's, where last-match-wins normally makes them decisive. Corvus runs no merge of its own — see [Protected Agents Under v2](#protected-agents-under-v2) for the boundaries re-applied at request time.
+- **Agents and commands are user-last by host ordering**: Corvus upserts each agent (assigning only the fields its prompt files declare) and registers each command as a function. Your `agents` and `commands` entries are applied after package plugins, so your permission rules are appended after Corvus's, where last-match-wins normally makes them decisive. Corvus runs no merge of its own — see [Protected Agents](#protected-agents) for the boundaries re-applied at request time.
 - **Skills are keyed records**: a skill of yours sharing an id replaces the packaged one, again by host ordering.
 - **MCP collisions are preserved exactly**: the `web-research` default is added only when `mcp.servers["web-research"]` is absent. A present entry is left exactly as it is, even when it is disabled or points elsewhere.
 
 These rules apply to the OpenCode configuration Corvus is given by the host. A repository-local `.opencode/opencode.jsonc` is user-local state, not a Corvus package input or a source of plugin defaults.
 
-For Corvus agents only, the plugin preserves any hook-visible output budget (normally already seeded on v1), otherwise sets the smaller of the model output limit and 32,000 tokens. On v2 it reads and writes `options.maxTokens`; the hook exposes the agent ID but only a model reference, so it falls back to 32,000 without a model-limit clamp and can replace a larger unobservable route/model generation default.
+For Corvus agents only, the plugin preserves any hook-visible output budget in `options.maxTokens`. The hook exposes the agent ID but only a model reference, so without a visible budget it falls back to 32,000 tokens without a model-limit clamp and can replace a larger unobservable route/model generation default. Corvus sets no default for the `openai` provider or for GitHub Copilot models whose ID contains `gpt`, because those backends can reject an output limit; a budget you set always wins.
 
 ### Customizing Models
 
 Corvus agents work with whichever model you've set up as default in opencode, but you can assign specific models per agent in your OpenCode config if you wish to.
 
-On OpenCode v1:
+Use `agents.<name>.model` in your OpenCode config:
 
 ```json
 {
-  "plugin": ["corvus-ai"],
-  "agent": {
-    "corvus": {
-      "model": "anthropic/claude-opus-4"
-    },
-    "code-implementer": {
-      "model": "anthropic/claude-sonnet-4"
-    },
-    "code-explorer": {
-      "model": "anthropic/claude-haiku-4"
-    }
-  }
-}
-```
-
-The same overrides on OpenCode v2, with the plural keys:
-
-```json
-{
-  "plugins": ["corvus-ai"],
   "agents": {
     "corvus": {
       "model": "anthropic/claude-opus-4"
@@ -243,25 +189,13 @@ The same overrides on OpenCode v2, with the plural keys:
 }
 ```
 
-Agent fields can be overridden this way — `model`, `permission`/`permissions`, `temperature` (`request.body.temperature` on v2), and so on — subject to the [protected and fixed-deny boundaries](#protected-agents-under-v2). Your config is the last layer to be applied, while omitted Corvus defaults remain available. The v1 and v2 field names differ: see [Agent Overrides Under v2](#agent-overrides-under-v2).
+Your config is the last layer to be applied, while omitted Corvus defaults remain available. Other native fields follow the same [override rules and protected boundaries](#agent-overrides).
 
 #### Full Review Models
 
-For full review, we recommend Terra xhigh for both `pr-code-reviewer` and `security-reviewer`. This is a recommendation, not a package default: your model wins on both hosts. Both the plain and v3 passes of an identity use its configured model (v3 = module/contract passes); dispatches set no model override.
+For full review, we recommend Terra xhigh for both `pr-code-reviewer` and `security-reviewer`. This is a recommendation, not a package default: your model wins. Both the plain and v3 passes of an identity use its configured model (v3 = module/contract passes); dispatches set no model override.
 
-Merge this fragment into your OpenCode v1 config (`agent.<name>.model`):
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "agent": {
-    "pr-code-reviewer": { "model": "amazon-bedrock/global.openai.gpt-6.1-terra#xhigh" },
-    "security-reviewer": { "model": "amazon-bedrock/global.openai.gpt-6.1-terra#xhigh" }
-  }
-}
-```
-
-On OpenCode v2, use `agents.<name>.model`:
+Merge this fragment into your OpenCode config using `agents.<name>.model`:
 
 ```json
 {
@@ -273,7 +207,7 @@ On OpenCode v2, use `agents.<name>.model`:
 }
 ```
 
-To try astra for requirement checks, change only `security-reviewer`. For example, on v2:
+To try astra for requirement checks, change only `security-reviewer` under `agents`:
 
 ```json
 {
@@ -284,11 +218,11 @@ To try astra for requirement checks, change only `security-reviewer`. For exampl
 }
 ```
 
-Use `agent` instead of `agents` on v1. This also changes independent security analysis, not just requirement checks, in both passes. This astra model is regional, so `AWS_REGION` must be set in OpenCode's environment, for example `AWS_REGION=us-east-1`.
+This also changes independent security analysis, not just requirement checks, in both passes. This astra model is regional, so `AWS_REGION` must be set in OpenCode's environment, for example `AWS_REGION=us-east-1`.
 
 #### Light Review Models
 
-For light reviews, point `corvus-review-light` and `pr-light-reviewer` at a fast model you trust using `agent.<name>.model` on v1 or `agents.<name>.model` on v2 in your per-user OpenCode config. Model choice is not packaged prompt frontmatter: Corvus's loader drops an agent frontmatter `model` key. For example, merge this v2 fragment with your existing settings, replacing the placeholder with an installed model ID:
+For light reviews, point `corvus-review-light` and `pr-light-reviewer` at a fast model you trust using `agents.<name>.model` in your per-user OpenCode config. Model choice is not packaged prompt frontmatter: Corvus's loader drops an agent frontmatter `model` key. For example, merge this fragment with your existing settings, replacing the placeholder with an installed model ID:
 
 ```json
 {
@@ -398,15 +332,15 @@ The single plan holds immutable user requirements, acceptance criteria, decision
 
 ### Cross-model plan review (recommended)
 
-Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. With neither override set, both use the host default: Phase 0 emits one degraded warning and review proceeds. The gate summary reports `review_mode: same-model` (degraded) or `review_mode: cross-model` for distinct resolved models, without a degraded warning.
+Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. [Phase 0's model check](skill/corvus-phase-0/SKILL.md#plan-review-model-check) compares their models from OpenCode's JSON config files and reports one of:
 
-On v1, merge these per-agent overrides into `opencode.json`:
+- `review_mode: cross-model` — the models differ (models that differ only in their `#variant` suffix count as the same model);
+- `review_mode: same-model` — the models are equal, or neither agent sets one;
+- `review_mode: unverified` — a config file cannot be read or parsed; a `task-planner` or `plan-reviewer` entry is malformed; the `agents` object contains an `{env:…}` or `{file:…}` placeholder anywhere, or a model value is not of the form `provider/model[#variant]`; a legacy `agent` or `mode` entry sets a model for either agent, or a native or legacy entry has a `disabled` or `disable` setting for either agent; OpenCode runs in its global config directory; an `OPENCODE_CONFIG*` variable, `OPENCODE_DISABLE_PROJECT_CONFIG` or `OPENCODE_FLAGS` is set; an agent file sets a model; or only one agent sets a model.
 
-```json
-{"agent":{"task-planner":{"model":"<provider/model-a>"},"plan-reviewer":{"model":"<provider/model-b>"}}}
-```
+`same-model` (labelled degraded) and `unverified` each print one warning line and review proceeds. System, managed, remote and integration configuration, models set by other plugins and other sources the check does not read cannot be detected. To reach `cross-model`, set `agents.task-planner.model` and `agents.plan-reviewer.model` to distinct literal `provider/model` values in a config file the check reads, and clear the condition the warning names.
 
-On v2, use the plural `agents` key in `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`), the same file that holds `plugins`; see [Agent Overrides Under v2](#agent-overrides-under-v2):
+Use `agents.<name>.model` in `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`), the same file that holds `plugins`; see [Agent Overrides](#agent-overrides):
 
 ```json
 {"agents":{"task-planner":{"model":"<provider/model-a>"},"plan-reviewer":{"model":"<provider/model-b>"}}}
@@ -502,7 +436,7 @@ Light review is not a full security audit or a quality-parity promise. Use full 
 
 ### Verdict History
 
-On both hosts, `corvus_review_verdict` fetches complete PR review history itself instead of trusting a model-relayed copy. Its result records `history_source: fetched | local | unavailable` and a `history_diagnostic` on fetch failure. Caller-supplied `priorReviews` is optional and is not substituted for a failed fetch. LOCAL uses empty history without a PR fetch. Full review always records the source and any diagnostic in metadata; Review limits shows the history-source line only when the source is not `fetched`, including unavailable or unknown history, and retains earlier fetch diagnostics. Unavailable history refuses delta and selects a fresh full review, unless trusted invocation input supplies `force_delta` (the tool argument is `forceDelta`). The override never makes unavailable history verified.
+`corvus_review_verdict` fetches complete PR review history itself instead of trusting a model-relayed copy. Its result records `history_source: fetched | local | unavailable` and a `history_diagnostic` on fetch failure. Caller-supplied `priorReviews` is optional and is not substituted for a failed fetch. LOCAL uses empty history without a PR fetch. Full review always records the source and any diagnostic in metadata; Review limits shows the history-source line only when the source is not `fetched`, including unavailable or unknown history, and retains earlier fetch diagnostics. Unavailable history refuses delta and selects a fresh full review, unless trusted invocation input supplies `force_delta` (the tool argument is `forceDelta`). The override never makes unavailable history verified.
 
 This is a shared bug fix that also affects light review's history-only round computation. Light's detection prompts are unchanged; light still reviews the current change set, not a persisted delta.
 
@@ -631,7 +565,7 @@ The plugin exposes [eight review tools](docs/CORVUS-REVIEW-SKILL-SET.md#posting-
 
 The writer preflights only `corvus_review_pr` and `corvus_review_post`, then follows descriptor validation → controls/head/anchor reads → marker lookup → post → result mapping. Writer PR reads are limited to `head`/`diff`/`files`/`reviews`. Post resolves workspace-relative artifact paths against the host session directory, not the process cwd; absolute paths still work, with traversal/outside-root/symlink escapes rejected. `artifact-verify-failed:*` maps to writer `not_posted` / `verify: <diagnostic>` and [R4 artifact repair](skill/corvus-review-r4/SKILL.md#artifact-repair): re-stage → measure → freeze → preview → re-authorize. There is no standalone verification call or one-shot re-freeze ritual.
 
-On the full path, checkpoint, verdict, metadata and sync calls stay in place as best-effort bookkeeping, never posting prerequisites. Checkpoint failure retains in-memory synthesis for delivery. The [bookkeeping audit](docs/CORVUS-REVIEW-SKILL-SET.md#bookkeeping-and-audit-evidence) accepts consistent evidence or disclosed unavailability, fails undisclosed failures and forged success distinctly, and accepts explicitly labelled synthesis counts when verdict counts are unavailable. Disclosure requires a final assistant note naming the operation and its diagnostic (or explicitly saying no diagnostic exists), including when failure metadata itself could not be written.
+On the full path, checkpoint, verdict, metadata and sync calls stay in place as best-effort bookkeeping, never posting prerequisites. Checkpoint failure retains in-memory synthesis for delivery. The [bookkeeping audit](docs/CORVUS-REVIEW-SKILL-SET.md#bookkeeping-and-audit-evidence) judges structured production, failure records and artifact/database consistency; final-summary observations are informational. Disclosure requires a final assistant note naming the operation and its diagnostic (or explicitly saying no diagnostic exists), including when failure metadata itself could not be written.
 
 Document save/finalize warnings come from the verdict's document validator without unit-plan or invocation-identity checks, including `invalid-coverage`; they remain advisory. R3 owns the head verdict and one checkpoint-repair attempt: finalize warnings trigger repair before compute, qualifying verdict errors trigger it afterward, and changed bytes are established by finalize's SHA-256. A failed warning-triggered repair still reaches the first compute over current on-disk bytes; only a second compute requires changed bytes. R4 reuses the result unless the document changed; bytes with a recorded result are not recomputed. Metadata sets `verdict_file` only after successful compute. Terminal failures use [R5's literal operation templates](skill/corvus-review-r5/SKILL.md#complete-locally-or-remotely), including `Head verdict failed: "<exact diagnostic>"` for head failures.
 
@@ -665,9 +599,57 @@ Review rounds distinguish document counts from the `converged` verdict and human
 
 ---
 
+<a id="upgrading-from-opencode-v1"></a>
+## Upgrading from OpenCode 1
+
+Keep `"plugin": ["corvus-ai@0.11.2"]` if you remain on OpenCode 1: Corvus 0.12 and later do not support it, so do not run their installer. To switch hosts, follow [Moving to OpenCode 2](#moving-to-opencode-2).
+
+The 0.11.x installer wrote `corvus-ai@latest`, so an unpinned OpenCode 1 config resolves 0.12 or a later release on a fresh install or cache refresh. Replace that moving spec with the exact pin above.
+
+This installer writes `plugins` into the same global config directory OpenCode 1 reads. OpenCode 1.18.15 and older reject a config containing `plugins` with a configuration error that names `plugins` as an unrecognized key, until that key is removed; OpenCode 1.18.16 and later 1.x ignore it.
+
+If you already ran the installer on a config OpenCode 1 reads, remove the `plugins` key it added and keep the 0.11.2 pin. To remove Corvus from OpenCode 1, delete its entry from `plugin` yourself; this installer never edits that key.
+
+Without the pin, what you see depends on the OpenCode 1 version and install type: 1.18.33 and 1.19.6 report `Plugin corvus-ai@… skipped: Plugin requires opencode >=2.0.20 but running <version>` for npm installs and keep starting; local-path or file installs fail with a load error written only to the log, and 1.3.0 reports a raw load error. Not every OpenCode 1 user sees a message: the reliable remedy is the exact 0.11.2 pin.
+
+### Moving to OpenCode 2
+
+1. Install OpenCode 2.0.20 or later.
+2. Remove older Corvus entries yourself, from the global config and from project configs (`opencode.json` or `opencode.jsonc`, in the project directory or its `.opencode/` directory); the installer never edits the legacy `plugin` key. OpenCode 2 keeps the first Corvus entry it loads — global config before project config, and within one file the legacy `plugin` key before `plugins` — and marks any later, different Corvus spec failed with `Duplicate plugin ID: corvus`. A legacy entry in the same file as the pinned entry therefore loads instead of it, even when it is older; a legacy entry left in a project file fails behind a pinned global entry. The error appears as `state.error` in `opencode api GET /api/plugin`; `opencode plugin list` only shows two Corvus rows. Identical specs are deduplicated.
+3. Run `npx corvus-ai@0.12.0` to pin that version in global `plugins`; an unqualified `npx corvus-ai` can run an older copy installed in the current project. `--v2` is accepted only as a deprecated no-op; no host flag is needed.
+4. Move overrides to the native keys below and restart OpenCode. The legacy `agent` key is still normalized into `agents`; native `agents` values win on conflict in the same file, and a later config file overrides an earlier one.
+
+### Config Key Renames
+
+| v1 | v2 | Notes |
+|----|----|-------|
+| `plugin: []` | `plugins: []` | Remove the legacy Corvus entry; the installer writes the pinned one |
+| `agent: {}` | `agents: {}` | Same record shape, renamed key |
+| `command: {}` | `commands: {}` | Same record shape, renamed key |
+| `skills.paths: []` | `skills: []` | A flat array of skill directories |
+| `mcp.<name>` | `mcp.servers.<name>` | Server records moved one level down |
+| `permission: {}` | `permissions: []` | Per-agent rules became an ordered list |
+
+### Agent Field Renames
+
+Under `agents.<name>`:
+
+| v1 field | v2 field | Notes |
+|----------|----------|-------|
+| `prompt` | `system` | The instruction body |
+| `temperature` | `request.body.temperature` | `request.body` also carries other provider body parameters |
+| `permission: {action: effect}` | `permissions: [{action, resource, effect}]` | Ordered rules; the LAST matching rule wins |
+| `maxSteps` | `steps` | |
+| `disable` | `disabled` | |
+| `model` | `model` | Unchanged — still `"provider/model"` |
+
+Permission action names also change: `bash` → `shell`, `task` → `subagent`, and both `write` and `patch` → `edit`. See [Agent Overrides](#agent-overrides) for precedence and protected boundaries.
+
+---
+
 ## Upgrading from 0.9 to 0.10
 
-- **Models** — Distinct `task-planner` and `plan-reviewer` models are optional and preferred. Without distinct overrides, review proceeds with a visible same-model degraded warning; see [Cross-model plan review](#cross-model-plan-review-recommended) for both hosts' configuration.
+- **Models** — Distinct `task-planner` and `plan-reviewer` models are optional and preferred. Reviews in `same-model` or `unverified` mode proceed with one warning line; see [Cross-model plan review](#cross-model-plan-review-recommended) for the three outcomes and configuration.
 - **Plans** — Legacy `MASTER_PLAN.md` and task files remain read-only. Resume or follow-up runs task-planner's `AMEND_PLAN copy-forward` into a fresh `PLAN.md`, preserving requirements, history and remaining work. Its `DISCOVERY.md` companion persists discovery evidence and environment context; see [amendments](agent/task-planner.md#amend_plan) and [discovery](agent/task-planner.md#discovery-companion).
 - **Tests** — Replace the old flags using this mapping:
 
@@ -727,7 +709,7 @@ See [AGENTS.md](./AGENTS.md) for delegation instructions and [docs/CORVUS-STATE-
 
 ## Development
 
-The published package keeps optional `@opencode-ai/plugin` peer compatibility broad (`*`). Contributor installs pin two development SDKs: `@opencode-ai/plugin@1.18.3` for v1 and stable `@opencode/plugin@2.0.20` for v2. The v2 SDK is a dev-only, type-only dependency, not a runtime import. These type baselines are distinct from the verified host versions listed under [OpenCode v2](#opencode-v2).
+`bun run build` cleans `dist/` first and emits only `dist/server.js` plus declarations. The package root and `corvus-ai/server` both resolve to this entry, whose default export is `{ id: "corvus", setup }`; there is no `dist/index.js`. The shipped root `server.js` shim is required for local-directory installs on OpenCode 2.0.20 and 2.0.32; 2.6.5 also loads a local directory without it. npm-spec installs loaded on all three tested hosts. The SDK is development-only; see [Host Requirements](#host-requirements) for its types version and the separately tested hosts.
 
 ```bash
 # Install dependencies
@@ -756,25 +738,24 @@ Smoke runs ignore project OpenCode config, repository `AGENTS.md` instructions a
 
 #### Deterministic V2 Gates
 
-After building, run the modes used for stable-host verification below. Replace the example absolute paths with your installed binaries; keep the same selectors for the review gates.
+After building, run these load-only gates; they make no model calls. Replace the example absolute path with your installed `opencode` binary.
 
 ```bash
 export CORVUS_SMOKE_TMP_ROOT=/abs/corvus-smoke
-export CORVUS_SMOKE_OPENCODE_V2=/abs/oc2-2.0.20/node_modules/.bin/opencode2
-export CORVUS_SMOKE_OPENCODE_V1=/abs/v1/opencode
+export CORVUS_SMOKE_OPENCODE_V2=/abs/opencode-2.0.20/node_modules/.bin/opencode
 
-bash scripts/smoke-v2.sh --full --host v2 --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
-bash scripts/smoke-v2.sh --refs --host v2 --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
-bash scripts/smoke-v2.sh --tarball --host v2 --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
-bash scripts/smoke-v2.sh --negative-control --host v2 --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
+bash scripts/smoke-v2.sh --full --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
+bash scripts/smoke-v2.sh --refs --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
+bash scripts/smoke-v2.sh --tarball --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
+bash scripts/smoke-v2.sh --negative-control --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
 ```
 
-- Default mode boots the real v2 host with the local-directory plugin. `--full` also asserts all 18 agents, 4 commands, 19 skills with absolute `path`s, and the default MCP server. Skill records retain both `location` and `path`; see [0.10.1](CHANGELOG.md#0101--2026-09-30) for contributor credit.
-- `--refs` checks host-registered permission maps through the local matcher and probes all eight review tools through built bundles and fake host contexts; `--full` includes these probes. Their `fake/local probe` labels distinguish them from real-host registration assertions and model execution.
-- `--tarball` packs and installs the working tree for npm-specifier resolution emulation; it does not boot a host, and `--full` / `--refs` are inert in that mode. `--registry <spec>` is a post-publish real-host check only, never evidence for unpublished local changes.
+- Default mode boots OpenCode 2 with the local-directory plugin. `--full` also asserts all 18 agents, 4 commands, 19 skills with absolute `path`s, and the default MCP server. Skill records retain both `location` and `path`.
+- `--refs` checks host-registered permission maps through the local matcher and probes all eight review tools on OpenCode 2 (`dist/server.js` setup); `--full` includes these probes. Their `fake/local probe` labels distinguish them from real-host registration assertions and model execution. `scripts/probe-tools.ts` reports `review tools registered on v2 (setup; …)`.
+- `--tarball` packs and installs the working tree for npm-specifier resolution emulation: no `dist/index.js` ships, both `corvus-ai` and `corvus-ai/server` resolve to `dist/server.js`, and the default export is an object with `id` and callable `setup`. It does not boot a host, and `--full` / `--refs` are inert in that mode. `--registry <spec>` is a post-publish real-host check only, never evidence for unpublished local changes.
 - `--negative-control` strips skill `path` in a temporary copy. Expect exit 1 at the named plugin-state assertion, not a passing gate; the repaired source remains untouched.
 
-The v2 load oracle requires exactly one Corvus server with `state.status == "active"` and `features.server == true` from `GET /api/plugin`, scoped with `x-opencode-directory`. It also requires the log veto: reject `failed to load plugin` or `disabled plugin after transform failure`. An API snapshot can read `active` before a lazy transform fails, so the log check is mandatory, not redundant. The deterministic gate checks state around registration/probes and settles logs afterwards; review preflight checks before model dispatch and audits again after the run. Missing/failed state fails the gate. See `scripts/host.sh`, `scripts/smoke-v2.sh` and `scripts/check-review-artifacts.ts` for the owning guards.
+The OpenCode 2 load oracle requires exactly one Corvus server with `state.status == "active"` and `features.server == true` from `GET /api/plugin`, scoped with `x-opencode-directory`. It also requires the log veto: reject `failed to load plugin` or `disabled plugin after transform failure`. An API snapshot can read `active` before a lazy transform fails, so the log check is mandatory, not redundant. The deterministic gate checks state around registration/probes and settles logs afterwards; review preflight checks before model dispatch and audits again after the run. Missing/failed state fails the gate. See `scripts/host.sh`, `scripts/smoke-v2.sh` and `scripts/check-review-artifacts.ts` for the owning guards.
 
 #### Review Gates
 
@@ -837,13 +818,17 @@ Authorize both runs' costs first. Use the same immutable head/base, v2 host, mod
 
 - Treat `.opencode/opencode.jsonc` in a checkout as developer-local OpenCode state. Do not overwrite, copy into the package, commit, or use it as an implicit product input when developing Corvus.
 - Product inputs are the checked-in `agent/`, `command/`, and `skill/` prompts plus the plugin source. Manual-install experiments should copy or link only those prompt directories after inspecting the destination.
-- Keep local OpenCode configuration changes explicit and separate from source changes. Your configuration is applied last on both hosts, so local hardening does not need to be copied into Corvus defaults.
+- Keep local OpenCode configuration changes explicit and separate from source changes. Your configuration is applied last, so local hardening does not need to be copied into Corvus defaults.
 
 ---
 
 ## Troubleshooting
 
-**Plugin not loading** — Check the config entry: v1 reads `"plugin": ["corvus-ai"]`; for v2's plural key, config path and release compatibility, see [OpenCode v2](#opencode-v2). Both expect an array of package specifiers, not a boolean map. Stable v2 logs `Plugin entrypoint not found` for an unresolved entrypoint; use the [load oracle](#deterministic-v2-gates) to distinguish resolution from a later transform failure.
+**Plugin not loading** — Check the global `plugins` array and [host requirements](#host-requirements); package specifiers belong in an array, not a boolean map. `Plugin entrypoint not found` means an unresolved entrypoint; use the [load oracle](#deterministic-v2-gates) to distinguish resolution from a later transform failure.
+
+**Older Corvus active, or two Corvus rows in `opencode plugin list`** — A legacy entry in the same file as the pinned entry can keep an older version active; a legacy entry in a project file fails behind a pinned global entry. `opencode api GET /api/plugin` reports `Duplicate plugin ID: corvus` as the losing entry's `state.error`. Remove older Corvus entries from global and project configs per [Moving to OpenCode 2](#moving-to-opencode-2).
+
+**OpenCode 1 reports an unrecognized `plugins` key or does not start** — A 0.12-or-later installer wrote the OpenCode 2 `plugins` key into a config that OpenCode 1.18.15 or older also reads. Remove the `plugins` key and keep `"plugin": ["corvus-ai@0.11.2"]`; see [Upgrading from OpenCode 1](#upgrading-from-opencode-1).
 
 **Agents not appearing** — Make sure `bun install` or `npm install` completed successfully. The package must be present in `node_modules` with its `agent/`, `command/`, and `skill/` directories.
 

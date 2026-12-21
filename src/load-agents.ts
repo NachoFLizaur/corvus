@@ -28,15 +28,15 @@ interface AgentConfig {
  * Returns a Record<string, AgentConfig> keyed by agent name (filename without .md).
  *
  * Install-root grant invariant: the oracle is authored `skill: allow` and the
- * realpath of this package, read before either host receives an agent. Move the
+ * realpath of this package, read before the host receives an agent. Move the
  * external-directory map after every authored action, and its root rule after
- * every authored resource: both hosts use last-match-wins, and v2 translation
+ * every authored resource: the host uses last-match-wins, and v2 translation
  * preserves insertion order. Other permissions and user overrides stay intact.
  * Missing/non-allow skill permission (including protected agents' deny) disables
- * injection. Unresolvable or unrepresentable roots abort loading on both hosts,
- * never widen a literal path: their matchers expand both `*` and `?`, normalize
- * backslashes, and offer no literal wildcard escape. Regex punctuation is already
- * escaped by the hosts; POSIX literal backslashes cannot be represented safely.
+ * injection. Unresolvable or unrepresentable roots abort loading,
+ * never widen a literal path: the host matcher expands both `*` and `?`, normalizes
+ * backslashes, and offers no literal wildcard escape. Regex punctuation is already
+ * escaped by the host; POSIX literal backslashes cannot be represented safely.
  */
 export function loadAgents(agentDir: string, installRoot = root): Record<string, AgentConfig> {
   const agents: Record<string, AgentConfig> = {}

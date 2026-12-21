@@ -100,9 +100,7 @@ Depth changes effort, not this route. Use task-planner's Plan Format for the sin
 
 ### Phase 0: Clarification
 
-At Phase 0 intake, read host config yourself, not via code-explorer: v1 `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/`) and project `.opencode/opencode.json` or `.opencode/opencode.jsonc`; v2 uses the same layout under its config home.
-Resolve effective `agent.task-planner.model` / `agent.plan-reviewer.model` (v2: `agents.<name>.model`), with project overrides taking precedence and absent overrides using the host default. If equal, emit one line: `WARNING: plan review will run on the same model as the planner (degraded — cross-model collision unavailable); set distinct models via <host override>`; substitute the host's per-agent keys and proceed.
-Carry `review_mode: cross-model | same-model` from this comparison through review to the Phase 3 gate summary; distinct resolved models produce no degraded warning.
+At Phase 0 intake, run `corvus-phase-0` §Plan-Review Model Check yourself, not via code-explorer, and carry its `review_mode` through review to the Phase 3 gate summary.
 
 Use `corvus-phase-0`'s initial/post-discovery dispatches and Clarification Ownership.
 Skip 0a only for a spec-complete request: explicit scope, verifiable acceptance criteria, decision criteria for open points, and no articulable missing-information question.

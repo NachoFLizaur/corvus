@@ -11,7 +11,7 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * INVARIANT — snapshot at setup, replay-safe mutation.
  *
  * Oracle: the packaged `agent/*.md` corpus, read ONCE per `setup()` through the
- * shared v1 loader (`load-agents.ts`) and translated by the pure `toV2Agent`.
+ * corpus loader (`load-agents.ts`) and translated by the pure `toV2Agent`.
  * Nothing in the draft is an input — corvus never reads back what it or the user
  * wrote — so the registration is a function of the packaged files alone.
  *
@@ -38,13 +38,8 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * security boundary (`enforce-protected.ts`), so the HOST gets no corvus at all
  * rather than a corpus missing a read-only reviewer. Any other agent degrades
  * per-file: `console.error` and skip, so one bad file costs one agent instead of
- * all sixteen. DEVIATION from the task's per-file isolation, disclosed: a
- * frontmatter PARSE failure (missing delimiters, invalid YAML) still aborts the
- * whole load, because that throw lives in the shared `loadAgents`
- * (`load-agents.ts:52-54`) which the v1 entry also calls — giving the v2 path
- * per-file parse isolation means changing v1 behavior, which Requirement 2
- * freezes. The direction is fail-CLOSED (no plugin, never a silent partial
- * corpus), so the boundary is not weakened.
+ * the whole corpus. A frontmatter PARSE failure (missing delimiters, invalid YAML)
+ * aborts the whole load in `loadAgents`: no plugin, never a silent partial corpus.
  *
  * What disables this control: nothing at runtime — no flag, cache, or
  * environment switch, and an empty corpus degrades to a transform that contributes
@@ -52,11 +47,9 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * registration so the host stops replaying this transform (plugin unload, or
  * `server.ts` unwinding a failed `setup()`).
  *
- * User-wins is NOT implemented here and must never be re-added: host user-config
- * plugins run in `post`, AFTER package plugins, and already overwrite agent fields
- * and append their own rules (`core/src/config/plugin/agent.ts:99-117`). The v1
- * merge (`src/index.ts:33-51`) exists only because the v1 `config` hook had no
- * such ordering; porting it would make corvus win over the user.
+ * User configuration wins through host ordering: user-config plugins run in
+ * `post`, AFTER package plugins, and overwrite agent fields
+ * and append their own rules (`core/src/config/plugin/agent.ts:99-117`).
  */
 
 /** The `AgentEditor` the host hands to a `ctx.agent.transform` callback. */

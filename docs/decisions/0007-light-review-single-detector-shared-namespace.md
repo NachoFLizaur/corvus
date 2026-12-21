@@ -18,7 +18,6 @@ scope:
   - src/review-sync.ts
   - src/review-persist.ts
   - src/review-payload.ts
-  - src/index.ts
   - src/v2/register-tools.ts
   - src/v2/enforce-protected.ts
   - agent/pr-comment-writer.md
@@ -36,11 +35,13 @@ scope:
 
 # ADR-0007: Light Review Uses Concurrent Axis Briefs, a Tool-Owned Sibling Worktree and Local-Only Shared-Namespace Artifacts
 
+Host scope: since [ADR-0011](0011-opencode-v2-only.md), Corvus supports OpenCode 2 only; host references below mean OpenCode 2.
+
 ## Context and Problem
 
 `@corvus-review` rounds measured 27–74 min (avg ~43, ~69 orchestrator turns, ~$54) on a
 multi-contributor repository, where competing reviews land and the contributor pushes
-fixes before the Corvus review posts (task DISCOVERY.md, Findings §Baseline). The critical
+fixes before the Corvus review posts (maintainer measurement). The critical
 path is model generation in serialized phases: R1 gatherer/researcher (~7 min), the
 orchestrator building `review-input.json` (3–18 min), `pr-code-reviewer` (~11.5 min avg,
 `skill/corvus-review-r2/SKILL.md:26,32`), and orchestrator-only R3 synthesis with ~44 staged
@@ -58,12 +59,12 @@ R2 uses two parallel axis children (`skill/corvus-review-r2/SKILL.md`, Axis and 
 The adaptive-scope follow-up delegated scope judgment to the detector rather than fixed
 file/changed-line thresholds. The subsequent 0.11.0-beta.0 run on PR #15 recorded 35
 orchestrator turns, 43 calls, 8m15s orchestrator elapsed and approximately $2.04 total cost
-(task `corvus-review-light-v2/DISCOVERY.md`, Measured bad run). Its output lacked a Corvus
+(measured bad run). Its output lacked a Corvus
 opening/clear axis separation, copied verbose evidence and summary fields, and widened an
-inline anchor before relocation (same source, R1–R7). A 514,396-byte diff exceeded the
+inline anchor before relocation. A 514,396-byte diff exceeded the
 512,000-byte transport limit; the whole-file-list fallback spilled before anchor verification.
 The user asked for clearer, shorter reviews, subagents and a PR-head worktree next to the
-repository, cleaned up afterward (task `corvus-review-light-v2/PLAN.md`, Intent/VQ1–VQ11).
+repository, cleaned up afterward.
 
 The detector still owns untrusted analysis; the orchestrator owns trusted axis/head controls
 and validates reports (`agent/pr-light-reviewer.md`, Trust and Capability Boundary/Report
@@ -95,9 +96,9 @@ context/treeEntries/populate/worktree).
   snapshots, stages and commits the whole selected root except `.staging`
   (`src/review-sync.ts:97-108,188-203`), so a later or overlapping full review would still
   commit files a light run left behind.
-- **Protect the light primary like the detectors** — rejected because protection replaces
-  the whole permission object (`src/index.ts:59-93`), discarding user-supplied extra denials
-  such as the harness's writer-dispatch deny.
+- **Replace the light primary's whole permission object** — rejected because replacement
+  discards user-supplied extra denials such as the harness's writer-dispatch deny;
+  `src/v2/enforce-protected.ts` instead enforces a tighten-only boundary at request time.
 - **Separate or self-ignoring light root** — rejected because the writer path check, sync
   root, verdict identity and v2 marker pattern accept only `pr<N>|local-<slug>`
   (`agent/pr-comment-writer.md:39`, `src/review-sync.ts:24`, `src/review-pr.ts:269`), a
@@ -132,7 +133,7 @@ context/treeEntries/populate/worktree).
   rendering contract are the chosen improvement, with extra child cost explicitly accepted.
 - **Exactly two same-identity axis briefs with detector-led omission** — replaced after the
   beta.1 PR #15 run reviewed 31 of 58 files on Standards and omitted tests/checker/docs
-  (trusted follow-up dispatch, 2026-11-01). Size-driven sampling did not meet the user's
+  (measured on 2026-11-01). Size-driven sampling did not meet the user's
   coverage expectation; that observation does not establish quality parity or a benchmark.
 - **Adaptive cohesive file shards, all axes in one foreground batch** — chosen because it
   scales coverage through parallel context rather than dropping reviewable files, while
@@ -158,7 +159,7 @@ context/treeEntries/populate/worktree).
   marker text from another reviewer cannot establish Corvus lineage. Cleanup remains mandatory.
 - Light defaults to denying all tools with authored exceptions for required review tools,
   skill/reference reads, restricted shell and the two children, because direct Code Mode,
-  web or mutation tools otherwise bypass the orchestration boundary. Both hosts keep the
+  web or mutation tools otherwise bypass the orchestration boundary. OpenCode 2 keeps the
   packaged capability ceiling tighten-only, preserving user restrictions/model choices.
   Shell workdir must realpath to the session, its Git top-level, a tool-located repo
   or run-owned worktree, because a workspace can contain the reviewed clone. The
@@ -170,11 +171,10 @@ context/treeEntries/populate/worktree).
   external concurrent directory replacement remains a realpath TOCTOU residual.
   The light checker accepts sourced review-body IDs as well as thread-comment IDs and
   parses only trusted brief controls, because feedback text is not a control oracle.
-- Literal shell expansions are rejected by a shared fixed-policy predicate on both hosts,
-  with a v1 pre-execution hook supplementing wildcard maps because those maps cannot express
-  literal `*`/`?` denials. Only an entire exact cat-file command may retain `^{commit}`.
-  v1 user asks tighten only authored allows (map asks conservatively prompt for all of that
-  action's allows), because preserving ask must never turn an existing deny into ask/allow.
+- Literal shell expansions are rejected by the shared fixed-policy predicate during OpenCode 2
+  request-time permission evaluation and the `tool.execute.before` hook, because wildcard maps
+  cannot express literal `*`/`?` denials. Only an entire exact cat-file command may retain `^{commit}`.
+  Host denies and asks are never relaxed (`src/v2/enforce-protected.ts`, `src/fixed-denies.ts`).
 
 - All foreground `pr-light-reviewer` shards of both axes run in one batch per attempt,
   because distinct trusted briefs separate context without weakening the protected identity.
@@ -196,7 +196,7 @@ context/treeEntries/populate/worktree).
   line from tool-verified `anchors` results' `diff_anchor` (`diff-` + sha256(path)) and exact RIGHT coordinates;
   relocation replaces its index with the unchanged compact body finding, because the body must
   expose every finding without duplicating inline detail. LOCAL has no links. Light acquisition
-  rejects `force: true` on both hosts and uses default-deny shell and child-dispatch allowlists, because
+  rejects `force: true` on OpenCode 2 and uses default-deny shell and child-dispatch allowlists, because
   held-lock ownership and the no-delivery authority boundary must survive config overrides
   (`src/review-lock.ts`, `agent/corvus-review-light.md`, `src/__tests__/fixtures/review-light.ts`).
 - Each shard has no fixed file/changed-line/shard maxima, review time limit or supplementary-read
@@ -220,7 +220,7 @@ context/treeEntries/populate/worktree).
   No matching repo/remote skips creation with a disclosed GitHub API /
   available-object fallback (`agent/corvus-review-light.md`; light skill, step 4).
   Only `corvus_review_worktree`, callable by the light identity
-  on both hosts, owns locate/fetch/create/remove. It derives the canonical sibling path from the
+  on OpenCode 2, owns locate/fetch/create/remove. It derives the canonical sibling path from the
   tool-located repo_root, validated PR/code_head/runId (`runid6` = SHA-256(runId) prefix); the skill uses the returned
   path verbatim, never a PR-selected cwd. Raw-blob population avoids hooks/filter execution,
   disables fsmonitor, selects only the new worktree index, validates tree paths, stores symlinks
@@ -257,7 +257,7 @@ context/treeEntries/populate/worktree).
   APPROVE is unchanged (`src/review-persist.ts`, rejectLightApproval; `src/review-payload.ts`,
   freeze; `src/review-post.ts`, readArtifact).
   Fixed edit/write/patch denies, caller-routed `.light` persistence/freeze and
-  packaged shell/child-dispatch allowlists enforced on both hosts close direct-tool,
+  packaged shell/child-dispatch allowlists enforced on OpenCode 2 close direct-tool,
   shell-write and alternate-child full-class artifact authoring because user allows
   cannot widen those capabilities, while additional user denials still hold.
   The marker leads directly into the literal Corvus opening: PR identity, action/head/statistics
@@ -295,7 +295,7 @@ context/treeEntries/populate/worktree).
 - The light identity may call `corvus_review_sync` only for `resolve` (pull/push rejected by
   the tool), its persist calls are limited to candidate operations, and its fixed
   `question`, edit/write/patch and Git-mutation denies are re-applied tighten-only at
-  both host boundaries, because these
+  the OpenCode 2 host boundary, because these
   guarantees must survive repository config and user permission overrides while preserving
   the user's additional denials and model choice.
 - Light runs share the root's lock and the standard v2 marker and write no `<code_head>/`
@@ -351,7 +351,7 @@ are reused; strategy and coverage accounts keep detector scope inspectable.
 three attempts still bound head churn. Host overlap and any runtime/cost improvement remain
 unmeasured for this revision. Worktree population costs disk/time and needs a writable parent;
 creation failures fall back with gaps, while cleanup failures must expose the exact path and
-manual remedy. The tool/caller/permission surface spans both hosts; removal preflights cannot
+manual remedy. The tool/caller/permission surface spans OpenCode 2; removal preflights cannot
 prevent external concurrent directory replacement. Protected identity/fixed-deny/storage
 complexity remains, and light posts still advance rounds without checkpoints. Artifacts may
 appear untracked. Once `.light/` exists, shared lock bytes/deletions remain sync-excluded even
@@ -374,7 +374,7 @@ large-PR semantics. The 21-turn read-through target includes the mandatory skill
   index links, relocation replacement, unwidened placements and no duplicated inline detail.
 - Worktree tests cover canonical/relative/symlinked root spelling, raw-blob population,
   hooks/filter/symlink neutralization, owned-only removal, non-owned tree preservation and main
-  HEAD/index/file bytes. Caller tests allow the tool only to light on both adapters.
+  HEAD/index/file bytes. Caller tests allow the tool only to light on the OpenCode 2 adapter.
 - Checker/harness fixtures cover create→dispatch→remove→release ordering on posted, failed,
   terminal, drift, ownership-loss and refusal routes, plus no creation for LOCAL/intake terminal/
   held lock, cleanup-failure disclosure and registration/sibling-directory leak snapshots.

@@ -1,18 +1,19 @@
 {
   "name": "corvus-ai",
-  "version": "0.11.2",
+  "version": "0.12.0",
   "description": "Corvus AI agent suite for OpenCode — multi-agent orchestration with specialized agents, commands, and skills",
   "type": "module",
-  "main": "dist/index.js",
-  "module": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "main": "dist/server.js",
+  "module": "dist/server.js",
+  "types": "dist/server.d.ts",
   "bin": {
     "corvus-ai": "bin/cli.mjs"
   },
   "exports": {
     ".": {
-      "import": "./dist/index.js",
-      "types": "./dist/index.d.ts"
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js",
+      "default": "./dist/server.js"
     },
     "./server": {
       "types": "./dist/server.d.ts",
@@ -34,7 +35,8 @@
     "README.md"
   ],
   "scripts": {
-    "build": "bun build src/index.ts src/server.ts --outdir dist --target node && bun x tsc --emitDeclarationOnly --outDir dist",
+    "prepack": "[ ! -f src/server.ts ] || bun run build >&2",
+    "build": "rm -rf dist && bun build src/server.ts --outdir dist --target node && bun x tsc --emitDeclarationOnly --outDir dist",
     "typecheck": "bun x tsc --noEmit",
     "test": "bun test",
     "smoke:review": "bash scripts/smoke-review.sh",
@@ -54,16 +56,10 @@
     "url": "git+https://github.com/NachoFLizaur/corvus.git"
   },
   "homepage": "https://github.com/NachoFLizaur/corvus",
-  "peerDependencies": {
-    "@opencode-ai/plugin": "*"
-  },
-  "peerDependenciesMeta": {
-    "@opencode-ai/plugin": {
-      "optional": true
-    }
+  "engines": {
+    "opencode": ">=2.0.20"
   },
   "devDependencies": {
-    "@opencode-ai/plugin": "1.18.3",
     "@opencode/plugin": "2.0.20",
     "@types/bun": "latest",
     "@types/js-yaml": "^4.0.9",

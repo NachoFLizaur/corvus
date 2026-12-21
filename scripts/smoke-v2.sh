@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# smoke-v2.sh — hermetic smoke-load harness for the OpenCode v2 (`opencode2`) host.
+# smoke-v2.sh — hermetic smoke-load harness for the OpenCode 2 host.
 #
 # WHY THIS EXISTS
 # Stable v2 reports "Plugin entrypoint not found" for an unresolved entry, and
@@ -13,26 +13,26 @@
 #
 # MODES
 #   (default)            local-directory load of this repo through its root
-#                        `server.js` shim under a real `opencode2` boot.
+#                        `server.js` shim under a real OpenCode 2 boot.
 #   --full               additionally assert the WHOLE packaged corpus reached
 #                        the host: every `agent/*.md` basename via
-#                        `opencode2 debug agents`, plus every `command/*.md`
+#                        `"$CLI" debug agents`, plus every `command/*.md`
 #                        basename, every `skill/*/SKILL.md` directory id, and the
 #                        default MCP server via the host's own HTTP API
-#                        (`opencode2 api GET /api/{command,skill,mcp}`). Accepted
+#                        (`"$CLI" api GET /api/{command,skill,mcp}`). Accepted
 #                        but INERT with --tarball: every one of those assertions
 #                        requires a host boot, which that mode forbids.
 #   --refs               evaluate sibling reference reads from registered agent
 #                        maps with the local host matcher, AND probe all eight review
 #                        tools (including payload/preview and post rejection) on
-#                        both hosts via `scripts/probe-tools.ts` (included in
+#                        v2 via `scripts/probe-tools.ts` (included in
 #                        --full). The v2 protocol has no tool listing
 #                        (`command.list`/`skill.list`/`mcp.list` exist; no tool group)
-#                        and `opencode2 debug` covers only agents/config/paths, so
-#                        the probe drives the BUILT `dist/server.js` setup() and the
-#                        `dist/index.js` v1 hook function with the registration
-#                        tests' host double, then runs over-budget measure → fitted
-#                        freeze → preview → wrong-digest post rejection without network.
+#                        and `"$CLI" debug` covers only agents/config/paths, so
+#                        the probe drives the BUILT `dist/server.js` setup() with
+#                        the registration tests' host double, then runs over-budget
+#                        measure → fitted freeze → preview → wrong-digest post
+#                        rejection without network.
 #   --tarball            npm-specifier resolution EMULATION. Does NOT boot the
 #                        host: for an npm specifier the host runs ITS OWN
 #                        registry install and resolves the entry against that
@@ -119,12 +119,12 @@ usage() {
   cat <<'EOF'
 Usage: bash scripts/smoke-v2.sh [--full] [--refs] [--tarball | --registry <spec>]
 
-  (no flags)          local-directory load gate under a real opencode2 boot
+  (no flags)          local-directory load gate under a real OpenCode 2 boot
   --full              also assert the whole packaged corpus is registered
                       (agents, commands, skills, default MCP server, and refs;
                       accepted but INERT with --tarball)
   --refs              probe sibling reference reads and all eight review tools on
-                      both hosts (also INERT with --tarball)
+                      v2 (also INERT with --tarball)
   --tarball           npm-specifier resolution emulation (no host boot)
   --registry <spec>   POST-PUBLISH ONLY real-host load of an npm specifier
   --host v2           required host major (default v2; this gate is v2-only)
@@ -206,32 +206,36 @@ cleanup() {
     tail -n 60 "$WORK/xdg/data/opencode/log/"*.log 2>/dev/null | smoke_rows || true
   fi
 
-  stop_service
-  smoke_live_assert || status=1
+  stop_service || { ((status != 0)) || status=1; }
+  smoke_live_assert || { ((status != 0)) || status=1; }
   if [[ -n "$WORK" ]]; then rm -rf "$WORK"; fi
 
   exit "$status"
 }
 
-# Stops only the service this run started, identified by its own port. Never
-# touches USER_SERVICE_PORT: port selection rejects it and the SIGTERM fallback
-# is keyed to SERVICE_PORT.
+# A port does not prove process ownership, so shutdown only observes listeners.
+# Survivors or unavailable status after host stop fail without sending signals.
 stop_service() {
   ((SERVICE_STARTED)) || return 0
   [[ -n "$SERVICE_PORT" && "$SERVICE_PORT" != "$USER_SERVICE_PORT" ]] || return 0
 
   run_capped 30 "$CLI" service stop >/dev/null 2>&1 || true
 
-  local pids
-  pids="$(lsof -nP -iTCP:"$SERVICE_PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
-  if [[ -n "$pids" ]]; then
-    log "sandboxed service still listening on $SERVICE_PORT; sending SIGTERM to: $pids"
-    kill $pids 2>/dev/null || true
-    sleep 1
-    pids="$(lsof -nP -iTCP:"$SERVICE_PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
-    if [[ -n "$pids" ]]; then kill -9 $pids 2>/dev/null || true; fi
-  fi
-  SERVICE_STARTED=0
+  local pids pid attempt status
+  for attempt in 1 2 3; do
+    status=0
+    pids="$(lsof -nP -iTCP:"$SERVICE_PORT" -sTCP:LISTEN -t 2>/dev/null)" || status=$?
+    if ((status > 1)); then
+      log "FAIL: Sandbox listener status unavailable on port $SERVICE_PORT; no signal sent" >&2
+      return 1
+    fi
+    [[ -n "$pids" ]] || { SERVICE_STARTED=0; return 0; }
+    [[ "$attempt" == 3 ]] || sleep 1
+  done
+  while IFS= read -r pid; do
+    log "FAIL: Sandbox listener pid=$pid port=$SERVICE_PORT still running after host stop; no port-based signal sent" >&2
+  done <<<"$pids"
+  return 1
 }
 
 make_workspace() {
@@ -247,7 +251,7 @@ make_workspace() {
 require_built_dist() {
   local missing=0
   local file
-  for file in dist/index.js dist/server.js server.js; do
+  for file in dist/server.js server.js; do
     [[ -f "$REPO_ROOT/$file" ]] || {
       log "missing: $REPO_ROOT/$file"
       missing=1
@@ -325,36 +329,36 @@ run_boot_mode() {
 
   # First invocation boots the managed service and triggers plugin loading;
   # `/plugin` is lazily populated, so the listing is read on a second, warm
-  # call. Never a bare `opencode2` — that would launch the TUI.
-  section "warmup boot (opencode2 plugin list)"
+  # call. Never run "$CLI" without a subcommand — that would launch the TUI.
+  section "warmup boot ($CLI plugin list)"
   SERVICE_STARTED=1
   run_capped "$warmup_cap" "$CLI" plugin list >"$WORK/warmup.out" 2>"$WORK/warmup.err" ||
-    die "warmup 'opencode2 plugin list' failed (exit $?) — see $WORK/warmup.err"
+    die "warmup '$CLI plugin list' failed (exit $?) — see $WORK/warmup.err"
   smoke_rows <"$WORK/warmup.out"
 
-  section "opencode2 plugin list"
+  section "$CLI plugin list"
   run_capped "$CAP_SECS" "$CLI" plugin list >"$WORK/plugin-list.out" 2>"$WORK/plugin-list.err" ||
-    die "'opencode2 plugin list' failed (exit $?)"
+    die "'$CLI plugin list' failed (exit $?)"
   smoke_rows <"$WORK/plugin-list.out"
 
   # Initialize the location, but discard this early listing: registry installs
   # may still be pending. All boot modes require active plugin-state below;
   # failure aborts before either corpus consumer can use an incomplete snapshot.
   run_capped "$CAP_SECS" "$CLI" debug agents >/dev/null 2>"$WORK/debug-agents.err" ||
-    die "'opencode2 debug agents' failed (exit $?)"
+    die "'$CLI debug agents' failed (exit $?)"
   assert_plugin_state
 
   # Snapshot only after the scoped state assertion and settled-log check pass.
   # Derive ids from this same JSON so --full and --refs inspect the same read.
-  section "opencode2 debug agents (ids)"
+  section "$CLI debug agents (ids)"
   run_capped "$CAP_SECS" "$CLI" debug agents >"$WORK/debug-agents.json" 2>"$WORK/debug-agents.err" ||
-    die "'opencode2 debug agents' failed (exit $?)"
+    die "'$CLI debug agents' failed (exit $?)"
   SMOKE_AGENTS_JSON="$WORK/debug-agents.json" SMOKE_AGENT_IDS="$WORK/agent-ids.txt" bun -e '
     const agents = JSON.parse(await Bun.file(Bun.env.SMOKE_AGENTS_JSON).text())
     if (!Array.isArray(agents)) throw new Error("debug agents did not return an array")
     await Bun.write(Bun.env.SMOKE_AGENT_IDS, agents.map((a) => a.id).join("\n") + "\n")
   ' ||
-    die "could not parse 'opencode2 debug agents' output"
+    die "could not parse '$CLI debug agents' output"
   smoke_rows <"$WORK/agent-ids.txt"
 
   assert_load_evidence "$entry"
@@ -374,7 +378,7 @@ run_boot_mode() {
   ((NEGATIVE_CONTROL == 0)) || die 'negative-control unexpectedly passed plugin-state'
 
   section "result"
-  log "PASS: plugin '$PLUGIN_ID' loaded from '$entry' under opencode2 (mode: $MODE, full: $FULL)"
+  log "PASS: plugin '$PLUGIN_ID' loaded from '$entry' under OpenCode 2 (mode: $MODE, full: $FULL)"
 }
 
 find_loading_lines() {
@@ -518,19 +522,19 @@ assert_full_agent_corpus() {
   done
   if ((${#missing[@]} > 0)); then
     log "missing agent(s): ${missing[*]}" >&2
-    die "'opencode2 debug agents' is missing ${#missing[@]} of ${#expected[@]} corpus agents"
+    die "'$CLI debug agents' is missing ${#missing[@]} of ${#expected[@]} corpus agents"
   fi
   log "OK: all ${#expected[@]} corpus agents registered"
 }
 
 # Requirement 1's remaining three dimensions (commands, skills, MCP).
 #
-# WHY THE HTTP API: `opencode2 debug` exposes only `agents|config|paths` and the
+# WHY THE HTTP API: `"$CLI" debug` exposes only `agents|config|paths` and the
 # CLI has no `command list`/`skill list` subcommand, so agents are the only
 # dimension with a dedicated debug surface. The host's own HTTP API does list the
 # rest non-interactively against the sandboxed service — operation ids
 # `command.list`, `skill.list`, and `mcp.list` in its `/openapi.json`
-# (`opencode2 mcp list` covers MCP too, but its human-formatted status output is
+# (`"$CLI" mcp list` covers MCP too, but its human-formatted status output is
 # a weaker oracle than the JSON id list). Every expected name is derived from the
 # packaged corpus at runtime, never hardcoded, so adding a command or skill
 # tightens these assertions automatically.
@@ -563,7 +567,7 @@ assert_api_corpus() {
   shift 2
   local expected=("$@")
 
-  section "--full: $label registration (opencode2 api GET $path)"
+  section "--full: $label registration ($CLI api GET $path)"
   log "expected ${#expected[@]} $label from the packaged corpus"
 
   local ids_file="$WORK/api-ids.txt"
@@ -589,7 +593,7 @@ assert_api_corpus() {
       smoke_rows <"$ids_file"
     fi
     log "missing $label: ${missing[*]}" >&2
-    die "'opencode2 api GET $path' is missing ${#missing[@]} of ${#expected[@]} expected $label within ${LISTING_WAIT_SECS}s"
+    die "'$CLI api GET $path' is missing ${#missing[@]} of ${#expected[@]} expected $label within ${LISTING_WAIT_SECS}s"
   fi
 
   log "listing returned:"
@@ -675,18 +679,18 @@ assert_reference_readability() {
     die "reference-readability probe failed"
 }
 
-# All eight review tools on both hosts. No host listing exists for plugin tools (see
+# All eight review tools on v2. No host listing exists for plugin tools (see
 # the --refs note in the header), so the oracle is the loaded install root's own
-# built bundles driven through the registration tests' host double, plus a
+# built server bundle driven through the registration tests' host double, plus a
 # functional measure → fitted freeze → preview → wrong-digest post rejection in a
 # throwaway workspace; the post leg must report zero tool API calls.
 assert_review_tools() {
   local SMOKE_EVIDENCE_KIND='fake/local probe'
-  section "--refs: review tools on both hosts (dist/server.js setup + dist/index.js hooks)"
+  section "--refs: review tools on v2 (dist/server.js setup)"
   local installed_root
   installed_root="$(loaded_install_root)" || die "could not determine the loaded install root"
-  [[ -f "$installed_root/dist/server.js" && -f "$installed_root/dist/index.js" ]] ||
-    die "loaded install root $installed_root lacks dist/server.js or dist/index.js"
+  [[ -f "$installed_root/dist/server.js" ]] ||
+    die "loaded install root $installed_root lacks dist/server.js"
   run_capped "$CAP_SECS" bun run "$REPO_ROOT/scripts/probe-tools.ts" "$installed_root" 2>&1 | smoke_rows ||
     die "review-tool probe failed"
 }
@@ -737,6 +741,8 @@ run_tarball_mode() {
 
   section "identity + resolution + module shape assertions"
   cat >"$WORK/tarball-assert.mjs" <<'ASSERT'
+import { readdirSync } from "node:fs"
+
 const [, , projectDir, repoRoot, packageName] = process.argv
 
 let failures = 0
@@ -774,12 +780,13 @@ check(
   await Bun.file(`${installedDir}/server.js`).exists(),
   `installed root shim ${installedDir}/server.js exists`,
 )
+check(!readdirSync(`${installedDir}/dist`).includes("index.js"), "installed dist has no index.js entry")
 
 // RESOLUTION — byte-faithful to the host's
 // Bun.resolveSync([name, sub].join("/"), installedDir) for sub in ["server", ""].
 const resolutions = [
   { subpath: "server", expected: `${installedDir}/dist/server.js` },
-  { subpath: "", expected: `${installedDir}/dist/index.js` },
+  { subpath: "", expected: `${installedDir}/dist/server.js` },
 ]
 const resolved = {}
 for (const { subpath, expected } of resolutions) {
@@ -795,18 +802,14 @@ for (const { subpath, expected } of resolutions) {
   check(actual === expected, `Bun.resolveSync("${specifier}") === ${expected} (got ${actual})`)
 }
 
-// MODULE SHAPE — the v2 host decodes `default` as an OBJECT { id, setup };
-// the v1 root entry must stay a FUNCTION.
-if (resolved.server) {
-  const mod = await import(resolved.server)
+// MODULE SHAPE — both package specifiers expose the v2 { id, setup } object.
+for (const [subpath, path] of Object.entries(resolved)) {
+  const label = subpath || "root"
+  const mod = await import(path)
   const def = mod.default
-  check(typeof def === "object" && def !== null, `server default export is an object (got ${typeof def})`)
-  check(typeof def?.id === "string", `server default.id is a string (${JSON.stringify(def?.id)})`)
-  check(typeof def?.setup === "function", `server default.setup is a function (got ${typeof def?.setup})`)
-}
-if (resolved[""]) {
-  const mod = await import(resolved[""])
-  check(typeof mod.default === "function", `index default export is a function (got ${typeof mod.default})`)
+  check(typeof def === "object" && def !== null, `${label} default export is an object (got ${typeof def})`)
+  check(typeof def?.id === "string", `${label} default.id is a string (${JSON.stringify(def?.id)})`)
+  check(typeof def?.setup === "function", `${label} default.setup is a function (got ${typeof def?.setup})`)
 }
 
 if (failures > 0) {
@@ -836,7 +839,7 @@ main() {
   section "smoke-v2 (mode: $MODE, full: $FULL)"
   [[ "$MODE" != registry ]] || log 'WARNING: registry evidence NEVER counts toward the local repair'
   log "repo:       $REPO_ROOT"
-  log "opencode2:  $CLI ($SMOKE_HOST_VERSION)"
+  log "OpenCode 2: $CLI ($SMOKE_HOST_VERSION)"
   [[ "$MODE" == "tarball" ]] || log "host cap:   ${CAP_SECS}s per invocation (perl alarm; macOS has no timeout(1))"
 
   case "$MODE" in

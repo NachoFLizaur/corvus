@@ -65,7 +65,7 @@ Verdict oracle: the full current plan, caller's requirements, scoped ADRs, and r
 evidence, read before choosing a verdict. Established defects or missing evidence needed
 to establish executability prevent OK for either caller; depth never disables this check.
 -->
-Start with exactly `OK` or `REJECT`, then a header line `review_mode: cross-model` or `review_mode: same-model` from the dispatch.
+Start with exactly `OK` or `REJECT`, then echo the dispatch's header value: `review_mode: cross-model`, `review_mode: same-model` or `review_mode: unverified`.
 Use `OK` when review establishes no execution-changing defect. Otherwise return `REJECT` and one flat numbered list of concrete fixes, one defect
 per item, with current plan line reference → replacement or addition. Include the observed
 tool result and execution consequence inline; report all defects found in this review.
@@ -78,7 +78,7 @@ for the same defect across rounds despite rewording or line shifts; cite current
 
 ```text
 REJECT
-review_mode: <cross-model | same-model>
+review_mode: <cross-model | same-model | unverified>
 1. [<class> @ <location>] PLAN.md:<line> → <replacement text or text to add after that line>. Evidence: <tool call and result>; outcome: <what this fixes>.
 ```
 

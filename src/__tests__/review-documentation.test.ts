@@ -16,8 +16,8 @@ const r2 = "skill/corvus-review-r2/SKILL.md", r3 = "skill/corvus-review-r3/SKILL
  * not prove model execution. No mode disables these checks or mutates the corpus. */
 describe("full-review documentation matches prompt contracts", () => {
   test("0.11.2 records the numbered-unit, diagnostics, staging and durable-worktree patch", () => {
-    expect(read("CHANGELOG.md").match(/^## (.+)$/m)?.[1]).toBe("0.11.2 — 2026-12-18")
-    expect(JSON.parse(read("package.json")).version).toBe("0.11.2")
+    expect(read("CHANGELOG.md").match(/^## (.+)$/m)?.[1]).toMatch(/^0\.12\.0 — /)
+    expect(JSON.parse(read("package.json")).version).toBe("0.12.0")
     const entry = releaseEntry("0.11.2")
     expect(entry).toContain("### Fixed")
     for (const phrase of ["`bNNN`", "`xNNN`", "`iNNN`", "`invalid-field`", "retries once", "`none-attempted`", "main working tree", "LOCAL evidence", "light keeps its located-repo storage"]) expect(entry).toContain(phrase)
@@ -312,6 +312,34 @@ describe("full-review documentation matches prompt contracts", () => {
     for (const name of ["cross-dimension merging", "producer consumer proof", "sharing after filters before budgets", "cross-axis primary and context", "primary-axis counts and shared headlines", "local aliases only", "aliases preserve suppression", "presentation-only ADR-0010"]) {
       expect(detection).toContain(`\`${name}\``)
       expect(read("src/__tests__/review-dual-pass-contract.test.ts")).toContain(`name: "${name}"`)
+    }
+  })
+})
+
+describe("v2-only support keeps partial supersession scoped", () => {
+  test("ADR-0011 preserves the accepted structural contract outside host parity", () => {
+    const adr = read("docs/decisions/0011-opencode-v2-only.md")
+    const frontmatter = adr.match(/^---\r?\n([^]*?)\r?\n---(?:\r?\n|$)/)?.[1] ?? ""
+    expect(adr).toMatch(/^id: ADR-0011$/m)
+    expect(frontmatter).toMatch(/^status:[ \t]*(["']?)(?:proposed|accepted|superseded)\1[ \t]*(?:#.*)?$/m)
+    expect(adr).toContain('supersedes: "ADR-0001 (v1/v2 agent-name parity clause, structural contract only)" # Partially supersedes ADR-0001 (v1/v2 agent-name parity clause, structural contract only)\n')
+    expect(adr).toMatch(/^Partially supersedes ADR-0001 \(v1\/v2 agent-name parity clause, structural contract only\)\.$/m)
+    const decisions = readdirSync(resolve(ROOT, "docs/decisions")).filter(path => /^\d{4}-.+\.md$/.test(path))
+    const ids = new Set<string>()
+    for (const path of decisions) {
+      const text = read(`docs/decisions/${path}`)
+      const frontmatter = text.match(/^---\r?\n([^]*?)\r?\n---(?:\r?\n|$)/)?.[1] ?? ""
+      const id = frontmatter.match(/^id:[ \t]*(["']?)(ADR-\d{4})\1[ \t]*(?:#.*)?$/m)?.[2] ?? ""
+      expect(id, path).toBe(`ADR-${path.slice(0, 4)}`)
+      expect(ids.has(id), path).toBe(false)
+      ids.add(id)
+    }
+    for (const path of [
+      "0003-post-owns-posting-integrity.md", "0004-freeze-fits-before-preview.md",
+      "0007-light-review-single-detector-shared-namespace.md", "0011-opencode-v2-only.md",
+    ]) {
+      const scope = read(`docs/decisions/${path}`).match(/^scope:\n(?:  - .+\n)+/m)?.[0] ?? ""
+      expect(scope, path).not.toMatch(/^  - src\/index\.ts$/m)
     }
   })
 })

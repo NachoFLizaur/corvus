@@ -5,6 +5,56 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.12.0 — Unreleased
+
+Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"plugin": ["corvus-ai@0.11.2"]` and do not run this release's installer ([Upgrading](README.md#upgrading-from-opencode-v1)). **OpenCode 2 users:** remove older Corvus entries from global and project configs; see the load-order rule below. Load-tested on OpenCode 2.0.20, 2.0.32 and 2.6.5 (registration checks, not model-driven sessions). Agent, command and skill formats, existing review markers and checkpoints, and protected-agent enforcement are unaffected. See [ADR-0011](docs/decisions/0011-opencode-v2-only.md).
+
+### Breaking
+
+- OpenCode 1 support is removed. Configs still using `corvus-ai@latest` resolve 0.12.0 on a fresh install or cache refresh.
+- `corvus-ai` and `corvus-ai/server` both resolve to the single `dist/server.js` entry (`{ id: "corvus", setup }`). The OpenCode 1 function entry, `dist/index.js`, is removed; programmatic importers of the package root now receive the plugin object.
+- Flagless `npx corvus-ai` installs the pinned `corvus-ai@<installer version>` entry in the global `plugins` array; it no longer writes project-local config or detects host binaries. `--uninstall` and `--migrate` now edit only `plugins`, never the legacy `plugin` key, and use `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`) as their global config home.
+- OpenCode 2 keeps the first Corvus entry it loads: global config before project config, and within one file legacy `plugin` before `plugins`; later, different specs are marked failed with `Duplicate plugin ID: corvus` in plugin state (`opencode api GET /api/plugin`). A same-file legacy entry therefore loads instead of the pinned entry even when older, while a project legacy entry fails behind a pinned global entry. Remove older Corvus entries yourself and restart; identical specs deduplicate within and across files.
+
+### Added
+
+- `"engines": { "opencode": ">=2.0.20" }`: OpenCode 1.18.33 and 1.19.6 skip an npm-spec install with the published error `Plugin corvus-ai@0.12.0 skipped: Plugin requires opencode >=2.0.20 but running <version>` and keep starting. File/local-path installs fail with a log-only load error, and OpenCode 1.3.0 reports a raw load error. OpenCode 2 ignores the field; not every OpenCode 1 user sees a skip message.
+- Before writing, install and migrate (including dry-runs) explain that the installer writes the OpenCode 2 `plugins` key. OpenCode 1.18.15 and older reject a config containing it; later 1.x ignore it. The notice tells OpenCode 1 users to keep `corvus-ai@0.11.2` in `plugin` and remove the `plugins` key if a run added it.
+- Install and uninstall results now distinguish a saved or removed `plugins` entry from a legacy Corvus entry that still loads on OpenCode 2; uninstall also reports when there is nothing to remove.
+
+### Changed
+
+- `--global` is a no-op because the installer always targets global config for installation.
+- `--migrate` validates the target config before removing manual-install files, so a parse or non-array refusal leaves them in place.
+- The build cleans `dist/` and emits only the server entry and declarations.
+- Published entry declarations are self-contained; type-checking imports of `corvus-ai` or `corvus-ai/server` needs no OpenCode SDK.
+- Packing a source checkout (`npm pack`, `npm publish`) now builds first so stale `dist/` output is not shipped; packing an installed copy without sources keeps its existing build output; `--ignore-scripts` bypasses this guard.
+- The tool-registration probe and v2 packaging smoke check OpenCode 2 only.
+- The review smoke harness and stopped-session reader support OpenCode v2 only. `--host` defaults to `v2`; explicit executable selection uses `--opencode-bin` or `CORVUS_SMOKE_OPENCODE_V2`, with a warned PATH fallback to `opencode2`, then `opencode`. The first existing name is selected without retry after a version mismatch.
+- Mutation attestation replaces shell-text push inference with a PATH Git guard, unique per-invocation receipt spool, independent guard-failure record, Git tracing, receiver evidence and effect snapshots. Required-stream presence contracts fail unavailable evidence as unattested on exit 6. Tool-owned pushes are admitted only to the disposable local bare with pinned file-only exec. Attribution uses time bounds, never order; failed attempts require observed outcomes and do not prove persistence. Fresh evidence binds to an independently persisted nonce; explicit historical replay names its nonce/legacy-forward-identity exclusions and is refused when a nonce exists.
+- Receipts retain argument order/count with sensitive spans replaced by `<redacted>` and indexed. Guard diagnostics and shim audits redact before writing; public checker output uses a closed projection of fixed categories, counts and validated identifiers, with display redaction as defence in depth, instead of model commands, GitHub/Git argv or arbitrary provider/tool/authentication-log text. Qualified key names ending in `key` are sensitive by default; printable exceptions stay closed. Forwarded Git output and Git-written traces remain unfiltered; raw retained evidence stays private.
+- The GitHub shim records read/write/credential block classes; credential-output denials fail `GitHub barrier` with exit 6 on every route. It refuses clone/browser calls, keeps plain `auth status` available and removes `GH_DEBUG`/`DEBUG` before forwarding while retaining authentication variables.
+- Checker verdicts and routes use structured evidence only. `PASS`, `FAIL` and non-failing `INFO` appear in the table and `SMOKE_RESULT` with separate totals. Summary misstatements remain informational; mutations and posts stay structurally audited. Bookkeeping distinguishes not-produced input/document work, unrecorded failures and recorded unavailability; `structured contradiction` is reported only when one structured record contradicts another.
+- `--state-sync on|off` selects the smoke run's expected mode: full review defaults to on, while light is fixed off. PR intakes require DB-matched owner/repository/base-bound config and the overlay receipt before the first pull/push; LOCAL requires its trusted setting in the stored user prompt. Disabled synchronization still resolves the namespace and persists local review state.
+- Smoke runs ignore and inventory project OpenCode config, repository instructions and project skills. Inline selections pin the orchestrator to `--model` and apply repeatable `--agent-model agent=provider/model[#variant]` choices. Preflight rejects exact provider/model/variant mismatches, unknown or unexposed requested agents, unselected Corvus agents with own models, writer re-allows and foreign or duplicate Corvus plugins before a model call. Stored auth is seeded only for selected providers; HOME, operator skills and managed settings remain visible. Ignoring repository instructions reduces session fidelity. Provider-catalog availability is not a prerequisite; `session models` checks actual parent/descendant use and discloses identified unrequested gaps.
+- Exit codes are 0 for pass, 3 for host/plugin/auth/argument, service-stop or host-snapshot failure, 4 for fixture/GitHub reads or pre-dispatch head/base movement, 5 for incomplete review/audit inconsistency, and 6 for guard/shim/hook/launcher setup or mutation/posting/evidence/ownership barriers. The checker prioritizes failing-row codes 6, 3, 4, 5. Finalization preserves 6 over 4 over 3 and cleanup preserves higher failures; timeout otherwise reports 124 ahead of checker status. Recorded INT/TERM takes precedence as 130/143; different signals pending in one finalization step may report either.
+- ADR-0014 (Proposed) records the observation boundary, including deliberate same-user tampering, redaction residuals, non-atomic filesystem checks, whole-second process identities, untested Linux branches and the opening-obligation stand-in rather than verified real-marker interruption. Attestation is not an OS sandbox, and equal final refs do not prove no attempt occurred.
+
+### Deprecated
+
+- `--v2` remains accepted as a no-op with a deprecation notice.
+
+### Removed
+
+- The `@opencode-ai/plugin` peer and development dependency, and the OpenCode 1 config-hook runtime (`src/index.ts`) with its v1/v2 parity tests. Tools, agents and hooks now register through `src/server.ts` and `src/v2/` only.
+- The real-writer smoke gate and `smoke:writer` command are retired. Posting transport remains covered by network-free tests, including moved-head rejection, timeouts and long-body preservation, plus the shim's blocked POST sentinel. No gate submits a review to GitHub, and no automated audit of a live writer run remains.
+
+### Fixed
+
+- PR fixture inventories use the base/head merge base, private tracking-ref setup is force-safe, and snapshot base refs are encoded. `child tool evidence` reports produced, model-visible inline, later-read-recovered and covered counts, the descendant union and per-session counts. Complete patches from diff and per-file results together must cover the inventory; patches need complete hunks and matching totals, and zero-text records need explicit visible no-patch labels. Relocation alone is not model-visible evidence. Code identity and state-commit counts use the separate code head and pre-run bare tip.
+- `writer denied` recognizes corroborated terminal non-post and harness-denied zero-dispatch routes from tool/policy/effect evidence, independent of summary wording. A denied writer dispatch after terminal metadata fails. Every retained frozen artifact requires its digest, a successful same-digest preview and offline built verification on every route; `artifact authorization` checks recorded bound authority before writer/post attempts and reports INFO when none occurred.
+- After service startup, driver shutdown uses live proof for every harness-delivered signal, never a port-only kill. The sandbox service is stopped or reported running by pid/port; unhealthy ownership fails host preflight. Fixture-content writes refuse symlinked leaves/checked parents with exit 4. Setup calls explicitly preserve failure statuses, receiver prepared-append failure aborts ref updates, and path-type test faults avoid privilege assumptions. The harness declares its observation tools and capability-based test skips.
+
 ## 0.11.2 — 2026-12-18
 
 ### Fixed

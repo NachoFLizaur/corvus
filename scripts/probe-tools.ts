@@ -2,27 +2,26 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { z } from "zod"
 import { createFakeContext } from "../src/__tests__/fake-context"
 
 /**
- * Review-tool registration and function probe for BOTH hosts, against the BUILT
- * bundles of an install root (default: this repo).
+ * Review-tool registration and function probe for v2, against the BUILT
+ * server bundle of an install root (default: this repo).
  *
  * WHY NOT THE HOST API: the v2 protocol lists commands, skills, MCP servers and
  * plugins (`command.list`, `skill.list`, `mcp.list`, `plugin.list`)
  * but has no tool group, and `opencode2 debug` exposes only agents/config/paths.
  * There is no non-interactive host oracle for "which tools did a plugin add", so
  * this probe instantiates `dist/server.js`'s `setup()` with the same host double
- * the registration tests use, and `dist/index.js`'s v1 hook function, then
- * asserts the complete eight-tool inventory on both hosts. Every assertion throws;
- * no flag bypasses inventory, schema, caller or functional checks.
+ * the registration tests use, then asserts the complete eight-tool inventory.
+ * Every assertion throws; no flag bypasses inventory, schema, caller or
+ * functional checks.
  *
  * FUNCTIONAL LEG: in a throwaway workspace the probe writes a valid candidate
  * under `.corvus/reviews/probe/`, then drives measure → freeze → preview through
  * registered executors for both in-budget and over-budget candidates. The latter
  * must fit, then a wrong-digest post must reject with zero tool API calls. A PATH
- * gh sentinel is installed before either host is probed: any exec is recorded and
+ * gh sentinel is installed before v2 is probed: any exec is recorded and
  * blocked without forwarding. Its empty audit independently attests to no gh exec,
  * even if a broken post tool reports zero. The sentinel is not a general network sandbox.
  */
@@ -59,10 +58,10 @@ const parse = (value: unknown): Record<string, unknown> => {
 type Call = (name: ToolName, args: Record<string, unknown>, caller?: string) => Promise<Record<string, unknown>>
 
 /**
- * The built tools' registered JSON schemas (v1 after Zod conversion) are the
- * oracle, checked before each host's functional probe writes candidate files.
+ * The built tools' registered JSON schemas are the oracle, checked before the
+ * v2 functional probe writes candidate files.
  * A missing object schema, root combinator or mismatched operation contract aborts
- * the gate for either host. Post is a closed descriptor with no op; payload carries
+ * the gate. Post is a closed descriptor with no op; payload carries
  * measure/freeze/preview fields. Other nested schemas are not restricted here.
  * No flag disables this check.
  */
@@ -230,21 +229,6 @@ export async function probeTools(installRoot: string): Promise<string[]> {
     await functionalProbe("v2", workspace, callV2)
     await cleanup()
     check(fake.registrations.every(r => r.disposed), "v2: cleanup disposed every registration")
-
-    // v1 host: dist/index.js default hook function → hooks.tool
-    const { default: legacy } = await import(resolve(root, "dist/index.js"))
-    check(typeof legacy === "function", "dist/index.js default export is a function")
-    const hooks = await legacy({ directory: workspace, worktree: workspace })
-    check(Object.keys(hooks.tool ?? {}).sort().join(",") === TOOLS.join(","), `v1: hooks.tool: ${Object.keys(hooks.tool ?? {}).join(", ")}`)
-    for (const name of TOOLS) {
-      const tool = hooks.tool[name]
-      check(typeof tool.execute === "function" && tool.args && typeof tool.args === "object", `v1: ${name} has execute and zod args`)
-      checkToolSchema("v1", name, z.toJSONSchema(z.object(tool.args)))
-    }
-    rmSync(join(workspace, ".corvus"), { recursive: true, force: true })
-    const callV1: Call = async (name, args, agent = CONTRACTS[name].caller) => parse(await hooks.tool[name].execute(args, { agent }))
-    await checkCallers("v1", callV1)
-    await functionalProbe("v1", workspace, callV1)
   } finally {
     if (previousPath === undefined) delete process.env.PATH
     else process.env.PATH = previousPath
@@ -258,5 +242,5 @@ export async function probeTools(installRoot: string): Promise<string[]> {
 if (import.meta.main) {
   const installRoot = process.argv[2] ?? resolve(import.meta.dirname, "..")
   for (const message of await probeTools(installRoot)) console.log(message)
-  console.log(`PASS: review tools registered on both hosts (v2 setup + v1 hooks; ${TOOLS.join(", ")}) from ${installRoot}`)
+  console.log(`PASS: review tools registered on v2 (setup; ${TOOLS.join(", ")}) from ${installRoot}`)
 }

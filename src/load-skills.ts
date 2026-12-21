@@ -54,15 +54,12 @@ export interface SkillRecord {
  * terminator — the body starts at the end of this match.
  *
  * DELIBERATE DUPLICATION of the grammar in `parse-frontmatter.ts`. That module
- * returns `body.trim()`, which is what the v1 agent and command loaders want and
- * what `src/index.ts` has always shipped; the host keeps a skill body VERBATIM
+ * returns `body.trim()` for agent and command bodies; skills keep bodies VERBATIM
  * (`gray-matter` strips one `\r` and one `\n` after the closing `---` and nothing
  * else — `gray-matter/index.js:112-122` — and `skill-file.ts:56` passes that
  * straight through). Every corpus file ends with a newline, so trimming would
- * make `content` differ from the host's derivation on all 18 records. Widening
- * `parseFrontmatter` is not an option here: it is outside this task's file
- * manifest, and its `.trim()` is load-bearing for `load-agents.ts` /
- * `load-commands.ts`.
+ * make `content` differ from the host's derivation. Keep `parseFrontmatter`'s
+ * `.trim()` for `load-agents.ts` / `load-commands.ts`.
  *
  * The duplication is safe because the two grammars are only ever used together:
  * `parseFrontmatter` owns the YAML parse and its error messages, and a prefix

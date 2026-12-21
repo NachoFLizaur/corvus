@@ -5,7 +5,6 @@ date: 2026-09-15
 scope:
   - src/review-payload.ts
   - src/review-persist.ts
-  - src/index.ts
   - src/v2/register-tools.ts
   - skill/corvus-review-r3/SKILL.md
   - skill/corvus-review-r4/SKILL.md
@@ -16,6 +15,8 @@ scope:
 ---
 
 # ADR-0004: Freeze fits an over-budget candidate mechanically and precedes preview
+
+Host scope: since [ADR-0011](0011-opencode-v2-only.md), Corvus supports OpenCode 2 only; host references below mean OpenCode 2.
 
 ## Context and Problem
 
@@ -129,7 +130,7 @@ sections fits while retaining the two selected headlines.
   with scalar anchors and reconstructed paths intact and writes the same canonical candidate file
   the single-call op writes. Staging is independent of the document checkpoint; over-budget content
   is accepted because freeze fits. Single-call `write_candidate` remains for in-bound candidates.
-  Both host schema descriptions name the per-string protocol within their existing description
+  The OpenCode 2 schema description names the per-string protocol within its existing description
   length. Exists because of context (a).
 
 ### Workflow
@@ -163,7 +164,7 @@ canonical serialization on every stage; an oversized body reaches freeze through
 shortened notices/headlines carry a truncation mark; the artifact digest no longer equals R3's
 measured candidate digest when fitting occurs, so the "sha256 matching R3's measured candidate
 digest" contract is replaced by "sha256 of the artifact freeze wrote"; the payload tool now has one
-op that returns review text (`preview`), and both hosts carry a larger persist schema.
+op that returns review text (`preview`), and OpenCode 2 carries a larger persist schema.
 
 **Neutral**: `measure` semantics and boundary tests (`src/__tests__/review-payload.test.ts:209-259`)
 are unchanged; anchor relocation is a presentation revision, not fitting, though it now passes

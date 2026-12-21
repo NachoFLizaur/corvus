@@ -10,15 +10,12 @@ import type { Rule } from "./v2/types"
 
 type PlainObject = Record<string, unknown>
 type Corpus = ReturnType<typeof loadAgents>
-type FixedPermission = Readonly<Record<string, "allow" | "deny" | Readonly<Record<string, "allow" | "deny">>>>
 
 /** Identities with a fixed capability policy, not whole-object protection. */
 export const FIXED_DENY_AGENTS = ["corvus-review-light"] as const
 
 export interface FixedDenyPolicy {
-  /** v1 fixed denies and closed bash/task maps in packaged insertion order. */
-  readonly permission: FixedPermission
-  /** The same boundary translated onto v2 action names. */
+  /** Capability boundary in v2 action names. */
   readonly rules: readonly Rule[]
 }
 
@@ -29,23 +26,15 @@ function isPlainObject(value: unknown): value is PlainObject {
 }
 
 /**
- * Fixed-deny boundary oracle: the packaged frontmatter, never merged user config.
- * Both hosts read it through loadAgents before mutation (v1 config merge result;
- * v2 hook registration). Only identity membership is maintained here; every deny
- * pattern is derived from the authored block, so host enforcement cannot drift.
- * Missing/invalid default-deny, question/edit/write/patch or closed bash/task maps aborts
- * loading, fail-closed; write/patch translate to edit on v2.
- * v1 rebuilds every action from authored policy plus user denies/asks, discarding
- * user allows. v2 requires an authored allow for every action/resource and never
- * relaxes a host deny/ask. Metacharacter denies
- * follow allows on v1 and are checked independently on v2. Both hosts may scan
- * compounds into several resources: each component must satisfy this boundary;
- * it cannot reject separators already removed by the host scanner. The v1
- * pre-execution hook also checks literal expansions, which wildcard maps cannot
- * express (notably literal * and ?); v2 checks the same command predicate here.
- * User model choice is preserved; unknown tools remain denied.
- * There is no config bypass: removal of the plugin disables the v1 boundary on
- * subsequent config loads and v2 teardown disposes the enforcing hook.
+ * Fixed-deny oracle: packaged frontmatter, read before v2 hook registration,
+ * never merged user config. Every pattern is derived from the authored block.
+ * Missing/invalid default-deny, question/edit/write/patch or closed bash/task maps
+ * abort loading, fail-closed; write/patch translate to edit.
+ * Every action/resource needs an authored allow; host denies/asks are never relaxed.
+ * Metacharacter denies are checked independently. Host scanners may split compounds,
+ * so each resource must satisfy the boundary; removed separators are invisible.
+ * The command predicate also rejects literal expansions that wildcard maps cannot express.
+ * Unknown tools remain denied. No config bypass; teardown disposes the enforcing hooks.
  */
 export function buildFixedDenyPolicies(corpus: Corpus = loadAgents(agentDir)): ReadonlyMap<string, FixedDenyPolicy> {
   return new Map(FIXED_DENY_AGENTS.map((agent): [string, FixedDenyPolicy] => {
@@ -70,7 +59,6 @@ export function buildFixedDenyPolicies(corpus: Corpus = loadAgents(agentDir)): R
     if (!rules.some((rule) => rule.action === "shell"))
       throw new Error(`corvus: refusing to load without the fixed-deny boundary for "${agent}" — no bash denies`)
     const policy: FixedDenyPolicy = {
-      permission: Object.freeze(permission),
       rules: Object.freeze(rules.map((rule) => Object.freeze(rule))),
     }
     indexes.set(policy, buildIndex(policy.rules))
@@ -145,19 +133,19 @@ export function createLightShellWorkdirGuard(sessionDirectory: unknown): (workdi
   }
 }
 
-/** Literal command-text oracle, checked before either host executes a light shell
+/** Literal command-text oracle, checked before v2 executes a light shell
  * request. Only an entire exact cat-file shape with a lowercase SHA may contain
  * the ^{commit} suffix; remove that one literal before rejecting expansions.
- * Quotes do not disable rejection: shell state/globbing semantics differ across
- * hosts, so no other brace/caret/glob/substitution form is permitted. Unknown
- * command shapes still fail through the closed allowlist; no config bypass. */
+ * Quotes do not disable rejection: no other brace/caret/glob/substitution form
+ * is permitted. Unknown command shapes fail through the closed allowlist;
+ * no config bypass. */
 export function hasLightShellExpansion(command: string): boolean {
   const exactCommit = /^git cat-file -e (?:[a-f0-9]{40}\^\{commit\}|'[a-f0-9]{40}\^\{commit\}'|"[a-f0-9]{40}\^\{commit\}")$/.test(command)
   const remaining = exactCommit ? command.replace("^{commit}", "") : command
   return /[{}()*?\[\]!^\\~;&|<>`$\n\r\t]/.test(remaining) || /(?:^|\s)["']?=/.test(remaining)
 }
 
-/** Closed command grammar, read by both hosts/checker before execution. Tokens
+/** Closed command grammar, read by v2 hooks and the checker before execution. Tokens
  * are literal (balanced whole-token quotes only); command writers, helper/pager
  * options and find's output/actions reject even under an authored wildcard allow.
  * Unknown verbs/options with execution/output semantics fail toward deny. This
@@ -186,67 +174,4 @@ export function isLightReadOnlyShell(command: string): boolean {
   if (verb === "find" && tokens.some(token => /^-(?:exec(?:dir)?|delete|ok(?:dir)?|fprint.*|fls)$/.test(token))) return false
   if (verb === "rg" && tokens.some(token => /^--(?:pre(?:-glob)?|search-zip|hostname-bin)(?:=|$)/.test(token) || token === "-z")) return false
   return true
-}
-
-/**
- * Rebuild the default-deny action map from packaged exceptions; discard user
- * allows, retain user denies/asks on authorized capabilities. Resource denials
- * are appended LAST (delete first to move an existing key), so user wildcard
- * denials close the whole action without disturbing the authored exceptions.
- * Read raw overrides before the general merge: otherwise the authored wildcard
- * deny is indistinguishable from a user wildcard denial. On config-hook replay,
- * a map carrying every authored key already has that fallback; it is not an extra
- * wildcard denial. An extra wildcard denial is emitted last and stays last on
- * replay. User allows never expand authority. Scalar asks replace only authored
- * allows with asks. Map asks conservatively ask all authored allows for that
- * action: glob intersections cannot be represented exactly by v1's maps; this
- * may add prompts but never turns the fallback/explicit denies into asks.
- * Read the packaged policy before constructing a new result; never mutate either
- * input. Other agents retain their original object references and effective rules.
- */
-export function enforceFixedDenies(corpus: Corpus, merged: PlainObject, overrides: PlainObject = merged): PlainObject {
-  let result = merged
-  for (const [name, policy] of buildFixedDenyPolicies(corpus)) {
-    const existing = result[name]
-    const agent = isPlainObject(existing) ? existing : corpus[name]
-    const permission: PlainObject = { "*": "deny" }
-    const override = isPlainObject(overrides[name]) ? overrides[name].permission : undefined
-    const replay = isPlainObject(override) && Object.keys(policy.permission).every(key => key in override)
-      && Object.keys(override)[0] === "*" && override["*"] === "deny"
-    const global = isPlainObject(override) ? replay ? undefined : override["*"] : override
-    for (const [action, denied] of Object.entries(policy.permission)) {
-      if (action === "*") continue
-      const user = isPlainObject(override) ? override[action] : override
-      const globallyClosed = global === "deny"
-      const globallyAsked = global === "ask"
-      if (denied === "deny") permission[action] = denied
-      else if (denied === "allow") {
-        const entries = isPlainObject(user) ? Object.entries(user) : []
-        const asked = globallyAsked || user === "ask" || entries.some(([, effect]) => effect === "ask")
-        const resources: PlainObject = { "*": globallyClosed || user === "deny" ? "deny" : asked ? "ask" : "allow" }
-        if (!globallyClosed && user !== "deny") for (const [pattern, effect] of entries) if (effect === "deny") resources[pattern] = "deny"
-        permission[action] = entries.length ? resources : resources["*"]
-      }
-      else {
-        const resources: PlainObject = { ...denied }
-        const userEntries = isPlainObject(user) ? Object.entries(user) : user === "deny" || user === "ask" ? [["*", user]] : []
-        if (globallyAsked || userEntries.some(([, effect]) => effect === "ask"))
-          for (const pattern of Object.keys(resources)) if (resources[pattern] === "allow") resources[pattern] = "ask"
-        const hasFallback = isPlainObject(user) && Object.keys(denied).every(key => key in user)
-          && Object.keys(user)[0] === "*" && user["*"] === "deny"
-        const entries = userEntries.filter(([pattern, effect]) => effect === "deny"
-          && !(pattern === "*" && hasFallback) && !(pattern !== "*" && denied[pattern] === "deny"))
-        for (const [pattern, effect] of entries) {
-          delete resources[pattern]
-          resources[pattern] = effect
-        }
-        if (globallyClosed) { delete resources["*"]; resources["*"] = "deny" }
-        permission[action] = resources
-      }
-    }
-    if (isPlainObject(override)) for (const [action, effect] of Object.entries(override))
-      if (!(action in permission) && effect === "deny") permission[action] = "deny"
-    result = { ...result, [name]: { ...agent, permission } }
-  }
-  return result
 }

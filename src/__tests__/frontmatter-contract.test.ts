@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { evaluateRules } from "../evaluate-rules"
-import v1Plugin from "../index"
 import { loadAgents } from "../load-agents"
 import { loadCommands } from "../load-commands"
 import { loadSkills } from "../load-skills"
@@ -10,6 +9,7 @@ import { parseFrontmatter } from "../parse-frontmatter"
 import { agentDir, commandDir, root, skillDir } from "../paths"
 import { PROTECTED_AGENTS } from "../protected-agents"
 import { toV2Permissions } from "../to-v2-permissions"
+import { registerAgents } from "../v2/register-agents"
 import { registerCommands } from "../v2/register-commands"
 import type { SetupContext } from "../v2/types"
 import { createFakeContext, type CommandInvocation } from "./fake-context"
@@ -70,10 +70,9 @@ const AGENT_MODES: readonly string[] = ["primary", "subagent"]
 const COLOR = /^#[0-9a-fA-F]{6}$/
 
 /**
- * The only three command fields either host reads. `subtask` is deliberately
- * absent (v2 commands always run in the invoking session, so it is dropped with a
- * warning), and so are `mode`/`temperature`, which are not command fields on
- * EITHER host.
+ * The only three command fields Corvus registers. `subtask` is accepted but
+ * dropped with a warning because Corvus commands run in the invoking session.
+ * `mode`/`temperature` are not command fields.
  *
  * This is the SOLE enforcement point for that: the registrar never sees an
  * unknown key, because `load-commands.ts` copies only the fields it knows, so no
@@ -378,9 +377,6 @@ describe("protected agent coverage", () => {
   test("every protected agent ships, and leaf reviewers deny edit/write but default-allow shell", () => {
     const agents = loadAgents(agentDir)
 
-    // A protected name with no corpus file is the worst failure mode available:
-    // v1's deep-replace and v2's `enforceProtected` both key off this list, so a
-    // renamed file turns a security boundary into a no-op for that agent.
     const missing = PROTECTED_AGENTS.filter(
       (name) => !existsSync(resolve(agentDir, `${name}.md`)) || agents[name] === undefined,
     )
@@ -406,28 +402,31 @@ describe("protected agent coverage", () => {
   })
 })
 
-/** Packaged permissions and v1 config are read before comparison; drift fails unconditionally without mutation or a bypass. */
-test("only workflow orchestrators and light retain their distinct ordered bash denies through the loader and v1 hook", async () => {
-  const hooks = await v1Plugin({} as Parameters<typeof v1Plugin>[0])
-  if (!hooks.config) throw new Error("Missing v1 config hook")
-  const config: Parameters<NonNullable<typeof hooks.config>>[0] = {}
-  await hooks.config(config)
+/** Packaged permissions and v2 registration are read before comparison; drift fails unconditionally without mutation or a bypass. */
+test("only workflow orchestrators and light retain their distinct ordered bash denies through v2 registration", async () => {
+  const fake = createFakeContext()
+  const cleanup = await registerAgents(fake.ctx)
   const loaded = loadAgents(agentDir)
-  for (const name of Object.keys(loaded)) {
-    const raw = readFileSync(resolve(agentDir, `${name}.md`), "utf8")
-    const permission = parseFrontmatter(raw).frontmatter.permission
-    if (!isRecord(permission)) throw new Error(`Missing permission: ${name}`)
-    for (const bash of [permission.bash, loaded[name].permission?.bash, config.agent?.[name]?.permission?.bash]) {
-      if (!["corvus", "corvus-auto", "corvus-review-light"].includes(name)) {
-        expect(bash, name).toBeUndefined()
-        continue
+  try {
+    for (const name of Object.keys(loaded)) {
+      const raw = readFileSync(resolve(agentDir, `${name}.md`), "utf8")
+      const permission = parseFrontmatter(raw).frontmatter.permission
+      if (!isRecord(permission)) throw new Error(`Missing permission: ${name}`)
+      for (const bash of [permission.bash, loaded[name].permission?.bash]) {
+        if (!["corvus", "corvus-auto", "corvus-review-light"].includes(name)) {
+          expect(bash, name).toBeUndefined()
+          continue
+        }
+        if (!isRecord(bash)) throw new Error(`Missing bash map: ${name}`)
+        const denies = name === "corvus-review-light" ? LIGHT_BASH_DENIES : DESTRUCTIVE_BASH
+        expect(Object.entries(bash), name).toEqual(name === "corvus-review-light" ? Object.entries(LIGHT_BASH_MAP)
+          : [["*", "allow"], ...denies.map((pattern): [string, string] => [pattern, "deny"])])
       }
-      if (!isRecord(bash)) throw new Error(`Missing bash map: ${name}`)
-      const denies = name === "corvus-review-light" ? LIGHT_BASH_DENIES : DESTRUCTIVE_BASH
-      expect(Object.entries(bash), name).toEqual(name === "corvus-review-light" ? Object.entries(LIGHT_BASH_MAP)
-        : [["*", "allow"], ...denies.map((pattern): [string, string] => [pattern, "deny"])])
+      const hostRules = fake.agents.get(name)!.permissions.filter(rule => rule.action === "shell")
+      const entries = name === "corvus-review-light" ? Object.entries(LIGHT_BASH_MAP)
+        : ["corvus", "corvus-auto"].includes(name) ? [["*", "allow"], ...DESTRUCTIVE_BASH.map(pattern => [pattern, "deny"])] : []
+      expect(hostRules.map(rule => [rule.resource, rule.effect]), name).toEqual(entries)
+      expect(hostRules, name).toHaveLength(name === "corvus-review-light" ? Object.keys(LIGHT_BASH_MAP).length : ["corvus", "corvus-auto"].includes(name) ? 11 : 0)
     }
-    const hostRules = toV2Permissions(config.agent?.[name]?.permission).filter(rule => rule.action === "shell")
-    expect(hostRules, name).toHaveLength(name === "corvus-review-light" ? Object.keys(LIGHT_BASH_MAP).length : ["corvus", "corvus-auto"].includes(name) ? 11 : 0)
-  }
+  } finally { await cleanup?.() }
 })

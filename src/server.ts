@@ -1,4 +1,3 @@
-import type { PluginModule } from "@opencode-ai/plugin"
 import type { Plugin } from "@opencode/plugin"
 import { enforceProtected } from "./v2/enforce-protected"
 import { registerAgents } from "./v2/register-agents"
@@ -14,7 +13,7 @@ import type { Cleanup, Registrar } from "./v2/types"
  *
  * No registrar consumes another's output. In particular `enforceProtected` does
  * NOT read the draft `registerAgents` populates: it re-reads the packaged
- * `agent/*.md` corpus itself (`v2/enforce-protected.ts:134`), deliberately, since
+ * `agent/*.md` corpus itself (`v2/enforce-protected.ts`), deliberately, since
  * a policy oracle taken from the user-writable draft could already carry a
  * widened policy. Agents therefore need not precede it for correctness. Commands,
  * skills, tools, hooks, and MCP are likewise independent of everything else. The order below is
@@ -32,17 +31,10 @@ const REGISTRARS: readonly Registrar[] = [
 ]
 
 /**
- * Corvus AI plugin — shared OpenCode v1/v2 entry (built to `dist/server.js`).
- *
- * OpenCode 1.18.30+ resolves `exports["./server"]` before `main` and requires
- * a callable `server` on a default object with `id`. The v2 host requires
- * `{ id, setup }`; each loader ignores the other handler. `server` reuses the
- * legacy hook function through a runtime import of the sibling `index.js`;
- * v2 `setup` does not load it. `dist/index.js` remains the root function entry.
- * SDK imports here are TYPE-ONLY. A value import (for
- * example `Plugin.define`, which is an identity function) would turn the v2
- * SDK into a runtime dependency and break v1 hosts that do not ship it, so
- * `dist/server.js` must contain zero runtime `@opencode/` or `@opencode-ai/` imports.
+ * OpenCode v2 entry `{ id, setup }`, built to `dist/server.js` for the package root and `./server`.
+ * SDK imports stay type-only: `@opencode/plugin` is dev-only, not a runtime or peer dependency.
+ * The bundle must have zero runtime `@opencode/` or `@opencode-ai/` imports,
+ * so the host need not supply the SDK to load it.
  *
  * INVARIANT — all-or-nothing registration.
  * `setup` runs `REGISTRARS` in the fixed order declared above and collects the
@@ -62,12 +54,7 @@ const REGISTRARS: readonly Registrar[] = [
  * reload, so every registrar must additionally be idempotent.
  */
 const plugin = {
-  id: "corvus",
-  server: async (...args: Parameters<PluginModule["server"]>) => {
-    const { default: legacyPlugin }: { default: PluginModule["server"] } =
-      await import(new URL("./index.js", import.meta.url).href)
-    return legacyPlugin(...args)
-  },
+  id: "corvus" as const,
   setup: async (ctx: Plugin.Context): Promise<Plugin.Cleanup> => {
     const cleanups: Cleanup[] = []
 
@@ -89,6 +76,16 @@ const plugin = {
 
     return unwind
   },
-} satisfies Plugin.Plugin & PluginModule
+} satisfies Plugin.Plugin
 
-export default plugin
+// Mirror every member added to `plugin` here; it is the published type of the default export.
+// Method syntax keeps `setup(context: object)` assignable from the SDK-typed handler.
+interface CorvusPlugin {
+  readonly id: "corvus"
+  setup(context: object): Promise<() => Promise<void> | void>
+}
+
+/** OpenCode 2 plugin entry `{ id, setup }`, typed locally so consumers need no SDK. */
+const publicPlugin: CorvusPlugin = plugin
+
+export default publicPlugin

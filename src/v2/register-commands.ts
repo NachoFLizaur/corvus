@@ -9,8 +9,7 @@ import type { Registrar, SetupContext } from "./types"
  * Registers the packaged corvus commands as host command FUNCTIONS via
  * `ctx.command.transform`.
  *
- * v1 handed the host a template string and the host expanded it. v2 has no such
- * hook: `CommandEditor.add` takes `{name, description?, execute}` and the plugin
+ * `CommandEditor.add` takes `{name, description?, execute}` and the plugin
  * owns everything between the user typing `/git-commit` and prompt text reaching
  * the session. This registrar is that bridge, mirroring the host's own
  * template→function adapter (`core/src/config/plugin/command.ts:60-100`):
@@ -19,7 +18,7 @@ import type { Registrar, SetupContext } from "./types"
  * INVARIANT — snapshot at setup, expand per invocation.
  *
  * Oracle: the packaged `command/*.md` corpus, read ONCE per `setup()` through the
- * shared v1 loader (`load-commands.ts`), plus `ctx.location.directory` captured
+ * corpus loader (`load-commands.ts`), plus `ctx.location.directory` captured
  * at the same moment. The draft is never an input — corvus never reads back what
  * it or the user wrote — so which commands exist is a function of the packaged
  * files alone.
@@ -38,10 +37,7 @@ import type { Registrar, SetupContext } from "./types"
  * is a `Map` keyed by name and `add` does `draft.set(definition.name, …)`
  * (`core/src/command.ts:57-61`), so a replay overwrites corvus's four entries
  * with themselves. Unlike agent `permissions`, there is no accumulating array
- * here and no de-duplication code is needed. (NOTE for the phase test task: the
- * `src/__tests__/fake-context.ts` command recorder is an ARRAY, so a
- * replay-idempotency assertion against the fake needs Map-by-name semantics to
- * mirror the host.)
+ * here and no de-duplication code is needed.
  *
  * Fail direction per consumer: registration fails CLOSED and invocation fails
  * VISIBLY. A corpus that will not parse throws out of `loadCommands`, aborting
@@ -59,17 +55,14 @@ import type { Registrar, SetupContext } from "./types"
  * the host stops replaying the transform (plugin unload, or `server.ts` unwinding
  * a failed `setup()`).
  *
- * PREMISE CORRECTION (installed d.ts is authoritative over the planning notes):
- * the plan specified backing `runShell` with `ctx.shell`. It cannot be done.
  * `ShellDomain` is `{ hook: Hooks<ShellHooks> }` — a `create.before` INTERCEPTOR
  * for shells the host is already spawning, with no command runner
- * (`@opencode/plugin@2.0.20`, `dist/promise/shell.d.ts:9-14`); the same is true
- * in the reference checkout, and no other domain on `Plugin.Context` exposes one. The host's own
+ * (`@opencode/plugin@2.0.20`, `dist/promise/shell.d.ts:9-14`). The host's own
  * adapter reaches for `AppProcess`/`ShellSelect`, which are core-internal
  * services a plugin cannot obtain. So corvus spawns the shell itself through
  * `node:child_process`, which also keeps `dist/server.js` free of runtime
- * `@opencode-ai` imports. Bun APIs are avoided for the same portability reason
- * `paths.ts` avoids `import.meta.dir`: the bundle targets Node.
+ * `@opencode/` SDK imports: the SDK is development-only. Bun APIs are avoided
+ * because the bundle targets Node, as in `paths.ts`.
  */
 
 /** The `CommandEditor` the host hands to a `ctx.command.transform` callback. */
@@ -106,11 +99,8 @@ interface PreparedCommand {
  */
 function prepareCorpus(corpus: ReturnType<typeof loadCommands>): PreparedCommand[] {
   return Object.entries(corpus).map(([name, config]) => {
-    // `subtask` asked v1 to run the command in a fresh child session. v2 has no
-    // equivalent on `CommandDefinition`, and `execute` is handed the invoking
-    // `sessionID`, so the field is dropped rather than silently reinterpreted as
-    // "run inline" — 0/4 commands set it today, so this is a guard for future
-    // corpus edits.
+    // `CommandDefinition` has no `subtask`; `execute` receives the invoking
+    // `sessionID`, so warn and drop the unsupported field.
     if (config.subtask !== undefined)
       console.warn(
         `corvus: ignoring unsupported "subtask" on command "${name}" — v2 commands always run in the invoking session`,

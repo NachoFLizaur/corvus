@@ -6,10 +6,8 @@ import type { Registrar, SetupContext } from "./types"
  * Registers the packaged corvus skill corpus into the host's skill draft via
  * `ctx.skill.transform`.
  *
- * v1 could only push a directory onto `config.skills.paths` (`src/index.ts`) and
- * let the host discover the files. v2 has no such key: a plugin contributes whole
- * RECORDS, so `load-skills.ts` performs the derivation the host would otherwise
- * have done itself.
+ * Plugins contribute whole skill RECORDS, so `load-skills.ts` derives them from
+ * the packaged files.
  *
  * INVARIANT — snapshot at setup, replay-safe registration.
  *
