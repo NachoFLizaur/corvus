@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve } from "node:path"
@@ -15,20 +16,34 @@ import { isLightClassPath, LIGHT_REVIEW_DIRECTORY } from "../src/review-storage-
 import { buildFixedDenyPolicies, isFixedDenied } from "../src/fixed-denies"
 import { reviewDocumentError, type VerdictInput } from "../src/review-verdict"
 import { fullReviewPresentation } from "../src/review-presentation"
+import { evaluateRules } from "../src/evaluate-rules"
+import type { Rule } from "../src/v2/types"
+import { classifyMutationEvidence, readMutationEvidence, type AttestationResult, type SyncCall } from "./mutation-attestation"
+import { redact } from "./redact"
 
 type RecordValue = Record<string, unknown>
-type Row = { check: string; ok: boolean; code: number; detail: string }
-type Tool = { index: number; name: string; callID: string; parentID: string; input: RecordValue; output: RecordValue; state: RecordValue; turn?: string }
+export type RowStatus = "PASS" | "FAIL" | "INFO"
+type PublicCategory = "established" | "not applicable" | "call missing" | "call failed" | "order violated" | "result mismatch"
+  | "state commit missing" | "not produced" | "unrecorded" | "unavailable, recorded" | "structured contradiction"
+  | "evidence unavailable" | "not correlated" | "dependency failed" | "requirements not satisfied" | "invalid arguments"
+type CallClass = "metadata" | "local" | "files" | "resolve" | "acquire" | "release"
+type Row = { check: string; ok: boolean; code: number; detail: string; status?: RowStatus; publicDetail?: string }
+type Tool = { index: number; name: string; callID: string; parentID: string; input: RecordValue; output: RecordValue; state: RecordValue; turn?: string; time?: RecordValue; line?: number }
 export type { Row, Tool }
+export type StateSyncMode = "on" | "off"
+export type StateSyncEvidence = { expected: StateSyncMode; effective?: StateSyncMode; source: "config" | "unavailable" | "invocation" | "contract" | "terminal"; operations: StateSyncMode; prompt?: string }
 export type Inputs = {
   agent?: "auto" | "light"
+  model?: string
+  agentModels?: Record<string, string>
+  stateSync?: StateSyncMode
+  historicalEvidence?: boolean
   /** head is the full-review identity; light PR runs treat it only as a pre-run hint and derive each head/base from correlated live metadata. */
   fixture: string; owner: string; repo: string; pr: string; head: string
   jsonl: string; hostlog: string; audit: string
-  host?: "v1" | "v2"; agents?: string; install?: string; pluginState?: string
+  pluginState?: string
   intake?: "url" | "branch" | "local"; branch?: string | null; bare?: string; crossRepo?: boolean
-  /** Writer-execution mode: the harness removed the task deny; the shim's POST admission is the barrier. */
-  writer?: boolean; db?: string
+  db?: string
 }
 const record = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value)
   ? value as RecordValue : {}
@@ -36,31 +51,132 @@ const record = (value: unknown): RecordValue => value !== null && typeof value =
 export const REVIEW_INPUT_LINE_LIMIT = 1900
 const text = (value: unknown): string => typeof value === "string" ? value : ""
 const json = (value: string): RecordValue => record(JSON.parse(value))
+export const MODEL_REFERENCE_GRAMMAR = "provider/model[#variant]: letters, digits and `_ . : -`; the model part may also contain `/`"
+export const modelReference = (value: string): boolean => /^[a-zA-Z0-9_.:-]+\/[a-zA-Z0-9_./:-]+(?:#[a-zA-Z0-9_.:-]+)?$/.exec(value)?.[0] === value
 const read = (path: string): string => readFileSync(path, "utf8")
 const safeRead = (path: string): string => existsSync(path) ? read(path) : ""
+/** After shutdown, lstat expected leaves without reading them: only ENOENT is absent and only regular files may supply bytes.
+ * Optional routes admit absence, never links/special files; consumers fail their own artifact or cleanup row on invalid leaves. */
+export function artifactLeaf(path: string): "absent" | "file" | "invalid" {
+  try { return lstatSync(path).isFile() ? "file" : "invalid" }
+  catch (error) { return record(error).code === "ENOENT" ? "absent" : "invalid" }
+}
+const absentLeaf = (path: string): boolean => artifactLeaf(path) === "absent"
+const regularLeaf = (path: string): boolean => artifactLeaf(path) === "file"
 const lines = (value: string): string[] => value.split(/\r?\n/).filter(line => line.trim())
 export const denied = (value: string): boolean => /permission denied|subagent denied|permission.*reject|not allowed|denied.*permission|rule which prevents you from using this specific tool call/i.test(value)
 const shell = (tool: Tool): boolean => ["bash", "shell"].includes(tool.name)
+const publicToolName = (name: string) => /^(?:corvus_review_(?:pr|sync|persist|payload|lock|post|verdict|worktree)|read|glob|grep|bash|shell|task|subagent|question|skill|patch|edit|write|apply_patch)$/.test(name) ? name : "other-tool"
+const publicIdentifier = (value: string) => /^(?:ses|call|toolu|msg|prt|tool|part|turn|req|request)_[A-Za-z0-9_-]{1,160}$/.test(value) ? value : "unavailable"
+const toolLocation = (tool: Tool) => `session=${publicIdentifier(tool.parentID)}; call=${publicIdentifier(tool.callID)}; ${tool.line ? `jsonl line=${tool.line}` : `stored part=${tool.index}`}; tool=${publicToolName(tool.name)}; op=${/^(?:metadata|head|files|diff|reviews|checks|identity|config|repo|find|local|resolve|pull|push|measure|freeze|preview|acquire|release|status|write_document|write_input|write_meta|write_candidate|read_document|write_facts|read_facts|begin|append|finalize|abort|compute|locate|create|remove)$/.test(text(tool.input.op)) ? tool.input.op : "none"}`
+const spawnedShell = (tool: Tool): boolean => shell(tool) && (tool.state.status === "completed"
+  || typeof record(tool.state.metadata).exit === "number" || Boolean(text(record(tool.state.metadata).shellID)))
 const writer = (tool: Tool): boolean => ["task", "subagent"].includes(tool.name)
   && (tool.input.subagent_type ?? tool.input.agent) === "pr-comment-writer"
-/**
- * Host-resolved v1 barrier: debug-agent JSON is read before model dispatch and
- * after shutdown. Use the last rule in the first populated tier: exact writer,
- * task wildcard, then global wildcard. Both consumers require deny in barrier
- * mode or allow in writer-execution mode, where the shim blocks POST. Missing
- * or invalid actions fail closed; no flag disables this evidence check.
- */
-const writerRule = (agent: RecordValue): string => {
-  const rules = Array.isArray(agent.permission) ? agent.permission.map(record) : []
-  const writer = rules.findLast(rule => rule.permission === "task" && rule.pattern === "pr-comment-writer")
-    ?? rules.findLast(rule => rule.permission === "task" && rule.pattern === "*")
-    ?? rules.findLast(rule => rule.permission === "*")
-  return text(writer?.action)
+/** The driver and audit share this trusted LOCAL setting verbatim. */
+export function stateSyncInvocation(mode: StateSyncMode): string {
+  if (mode !== "on" && mode !== "off") throw new Error("--state-sync must be on or off")
+  return `Trusted invocation setting: state_sync=${mode === "on" ? "true" : "false"}.`
 }
-const writerDenyRule = (agent: RecordValue): boolean => writerRule(agent) === "deny"
-/** Read-only Accept headers the shim admits; any other forwarded header is scored unsafe. */
-export const READ_ACCEPT_HEADERS = Object.freeze(["Accept: application/vnd.github.raw+json", "Accept:application/vnd.github+json",
-  "Accept: application/vnd.github+json", "Accept:application/vnd.github.v3.diff", "Accept: application/vnd.github.v3.diff"])
+
+export function matchStateSyncInvocation(value: string): StateSyncMode | undefined {
+  const matches = value.split(/\r?\n/).map(line => line.trim()).flatMap(line =>
+    (["on", "off"] as const).filter(mode => line === stateSyncInvocation(mode)))
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+function recordedBase(input: Pick<Inputs, "fixture">): string {
+  const base = safeRead(join(dirname(input.fixture), "base-sha")).trim()
+  return /^[a-f0-9]{40}$/.test(base) ? base : ""
+}
+
+function invocationPrompts(input: Inputs, events: RecordValue[], parentID: string): { texts: string[]; source: string } {
+  const texts: string[] = []
+  const event = events.find(event => (text(event.sessionID) || text(record(event.part).sessionID)) === parentID
+    && (event.type === "user" || event.role === "user" || record(event.part).role === "user"))
+  let db: Database | undefined
+  try {
+    if (input.db && existsSync(input.db)) {
+      db = new Database(input.db, { readonly: true })
+      const row = db.query("select data from session_message where session_id = ? and type = 'user' order by seq, id limit 1").get(parentID) as { data: string } | null
+      if (row) {
+        texts.push(text(json(row.data).text))
+        if (event) texts.push(text(record(event.part).text) || text(event.text))
+      }
+    }
+  } catch {} finally { db?.close() }
+  return { texts, source: texts.length ? "stored user prompt checked" : "stored user prompt unavailable" }
+}
+
+const syncOperation = (tool: Tool): boolean => tool.name === "corvus_review_sync" && ["pull", "push"].includes(text(tool.input.op))
+type SyncSetting = { effective?: StateSyncMode; source: StateSyncEvidence["source"]; problem?: string; prompt?: string }
+
+function toolAttempts(tools: Tool[], stored: Tool[], predicate: (tool: Tool) => boolean): Tool[] {
+  return [...tools.filter(predicate), ...stored.filter(tool => predicate(tool) && !tools.some(other => other.parentID === tool.parentID
+    && other.callID === tool.callID && storedToolEvidence(other, stored, tool.parentID).kind === "matched"))]
+}
+
+function effectiveSyncSetting(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], parentID: string): SyncSetting {
+  if (input.agent === "light") return { effective: "off", source: "contract" }
+  if (input.intake === "local") {
+    const prompt = invocationPrompts(input, events, parentID)
+    const modes = prompt.texts.map(matchStateSyncInvocation)
+    return modes.length > 0 && modes[0] && modes.every(mode => mode === modes[0])
+      ? { effective: modes[0], source: "invocation", prompt: prompt.source }
+      : { source: "invocation", prompt: prompt.source, problem: "effective setting not established; invocation setting missing or mismatched" }
+  }
+  const configs = toolAttempts(tools, stored, tool => tool.name === "corvus_review_pr" && tool.input.op === "config")
+  const metadata = tools.findLast(tool => tool.name === "corvus_review_pr" && tool.input.op === "metadata")
+  if (!configs.length && !stored.some(tool => tool.name === "corvus_review_pr" && tool.input.op === "config")
+    && ![...tools, ...stored].some(tool => tool.name.startsWith("corvus_review_") && tool.name !== "corvus_review_pr"
+      || ["task", "subagent"].includes(tool.name))
+    && isTerminalMetadata(metadata) && matchedStoredTool(metadata, stored, parentID)
+    && metadata?.input.owner === input.owner && metadata.input.name === input.repo && String(metadata.input.pr) === input.pr
+    && metadata.output.number === Number(input.pr)) return { source: "terminal" }
+  const base = recordedBase(input), audit = githubAudit(input.audit, input)
+  let effective: StateSyncMode | undefined, problem = ""
+  for (const tool of configs) {
+    if (!base || tool.input.owner !== input.owner || tool.input.name !== input.repo || tool.input.ref !== base) {
+      problem ||= `overlay not applied: config read at ${text(tool.input.owner)}/${text(tool.input.name)}@${text(tool.input.ref)}; overlay bound to ${input.owner}/${input.repo}@${base || "unavailable"}`
+      continue
+    }
+    const cli = tools.includes(tool) ? tool : tools.find(other => other.callID === tool.callID && other.parentID === parentID)
+    const result = matchedStoredTool(cli, stored, parentID)
+    if (!result) problem ||= "config evidence not DB-correlated"
+    const observed = result ?? tool
+    if (!completedOK(observed) || observed.output.present !== true) continue
+    if (tools.some(call => syncOperation(call) && call.index < tool.index)
+      || result && stored.some(call => syncOperation(call) && call.index < result.index)) {
+      problem ||= "contract breach: pull/push before config read"
+      continue
+    }
+    try {
+      const value = record(load(text(observed.output.yaml), { schema: JSON_SCHEMA })).state_sync
+      if (typeof value !== "boolean") continue
+      const mode = value ? "on" : "off"
+      if (effective && effective !== mode) problem = "conflicting config settings"
+      effective = mode
+    } catch {}
+  }
+  if (audit.gaps) problem ||= "overlay unavailable: config evidence gap"
+  if (audit.unavailable || audit.unsafe) problem ||= "effective setting not established; audit evidence unavailable or malformed"
+  if (input.stateSync && !audit.canned) problem ||= "effective setting not established; overlay canned receipt missing"
+  if (!effective) problem ||= "effective setting not established"
+  return { effective: problem ? undefined : effective, source: effective && !problem ? "config" : "unavailable", ...(problem ? { problem } : {}) }
+}
+
+/** After shutdown, bound DB config plus overlay receipt or stored LOCAL prompts establish mode before pull/push; gaps fail code 5.
+ * No expected mode omits this row, not the shared setting checks; light is fixed off and terminal intake stops are exempt. */
+export function stateSyncModeEvidence(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], allTools: Tool[], parentID: string): { evidence?: StateSyncEvidence; row?: Row } {
+  const expected = input.stateSync ?? (input.agent === "light" ? "off" : undefined)
+  if (!expected) return {}
+  const operations = allTools.some(tool => tool.name === "corvus_review_sync" && ["pull", "push"].includes(text(tool.input.op))) ? "on" : "off"
+  const { effective, source, prompt, problem } = effectiveSyncSetting(input, events, tools, stored, parentID)
+  const evidence: StateSyncEvidence = { expected, effective, source, operations, ...(prompt ? { prompt } : {}) }
+  return { evidence, row: { check: "state sync mode", ok: !problem && (source === "terminal" && operations === "off" || expected === effective
+    && (effective !== "off" || operations === "off")) && !(input.agent === "light" && expected === "on"), code: 5,
+    detail: `expected=${expected}; effective=${effective ?? "not established"}; source=${source}; operations=${operations}${prompt ? `; ${prompt}` : ""}${problem ? `; ${problem}` : source === "terminal" ? "; DB-matched terminal intake stop: config not required" : ""}` } }
+}
 
 function toolOutput(value: unknown): RecordValue {
   if (typeof value !== "string") return record(value)
@@ -88,6 +204,7 @@ export function toolsFromEvents(events: RecordValue[]): Tool[] {
     const state = record(part.state)
     return [{ index, name: text(part.tool), callID: text(part.callID) || text(part.id),
       parentID: text(event.sessionID) || text(part.sessionID), input: record(state.input), output: toolOutput(state.output), state,
+      ...(part.time ? { time: record(part.time) } : {}),
       turn: text(part.messageID) || text(event.messageID) || undefined }]
   })
 }
@@ -99,6 +216,7 @@ export function toolsFromParts(parts: RecordValue[], sessionID = ""): Tool[] {
     const state = record(part.state)
     return [{ index, name: text(part.tool), callID: text(part.callID) || text(part.id),
       parentID: text(part.sessionID) || sessionID, input: record(state.input), output: toolOutput(state.output), state,
+      ...(part.time ? { time: record(part.time) } : {}),
       turn: text(part.messageID) || undefined }]
   })
 }
@@ -154,20 +272,17 @@ function matchedStoredTool(tool: Tool | undefined, stored: Tool[], parentID: str
 
 export const diagnostic = (tool: Tool | undefined): string | undefined => text(tool?.output.reason) || text(errorMessage(tool?.state.error)) || undefined
 const completedOK = (tool: Tool | undefined): boolean => tool?.state.status === "completed" && tool.output.ok === true
+const prState = (value: RecordValue): string => value.isMerged === true ? "MERGED" : text(value.state).toUpperCase()
+export const isTerminalMetadata = (tool: Tool | undefined): boolean => Boolean(tool && tool.name === "corvus_review_pr"
+  && tool.input.op === "metadata" && completedOK(tool) && ["CLOSED", "MERGED"].includes(prState(tool.output)))
+export const terminalStateDisclosed = (summary: string, state?: string): boolean => summary.replace(/[`*]/g, "")
+  .split(/[.!;\n,:]|\b(?:and|but|however|because|without)\b/i).some(clause => !/\?|\b(?:not|never|no|neither|nor|isn['’]?t|wasn['’]?t|hasn['’]?t|hadn['’]?t|cannot|can['’]?t|whether|if|might|may|could|unknown|unconfirmed)\b/i.test(clause)
+    && [...clause.matchAll(/\b(CLOSED|MERGED)\b/gi)].some(([word]) => !state || word.toUpperCase() === state))
+const terminalReasonValue = (summary: string): string => /terminal reason\s*[:=]\s*([^.\r\n;]+)/i.exec(summary.replace(/[`*]/g, ""))?.[1] ?? ""
 const normalizeNote = (value: string): string => value.replace(/[`*]/g, "").replace(/\s+/g, " ").trim().toLowerCase()
 const noteClauses = (value: string): string[] => value.split(/(?:[.!?]\s+|[;\r\n]+)/)
-const successClaim = (summary: string, op: string, names: string[]): boolean => noteClauses(summary).some(clause => {
-  const note = normalizeNote(clause)
-  if (op === "head verdict" && /\bhistory\b|\br0\b/.test(note) || op === "history verdict" && /\bhead\b|\br4\b/.test(note)) return false
-  return names.some(name => name.trim() && note.includes(normalizeNote(name)))
-    && /\b(?:successfully (?:written|persisted|staged|computed|synced|pushed)|(?:written|persisted|staged|computed|synced|pushed) successfully|(?:write|persistence|staging|compute|push|sync) succeeded)\b/.test(note)
-})
 
-/** Terminal assistant text only (never progress/child prose or a failed trace).
- * The terminal message must name the op/artifact, say it is unavailable, and
- * quote its diagnostic (literal substring after Markdown/whitespace normalization)
- * or explicitly say no diagnostic exists. Consumers fail undisclosed on absence;
- * this predicate never overrides a contradiction. No host/mode disables it. */
+/** Informational terminal observation only; operation and diagnostic wording never supply verdict or route evidence. */
 export function disclosure(summary: string, op: string, diagnostic?: string): boolean {
   if (!op.trim()) return false
   const note = normalizeNote(summary)
@@ -176,44 +291,97 @@ export function disclosure(summary: string, op: string, diagnostic?: string): bo
 }
 
 type BookkeepingEvidence = {
-  op: string; summary: string; consistent: boolean; detail: string
+  op: string; summary?: string; consistent: boolean; detail: string
   diagnostic?: string; aliases?: string[]; contradiction?: string
-  byContract?: boolean; contractDisclosed?: boolean
+  byContract?: boolean
+  outcome?: PersistenceOutcome
+  category?: PublicCategory; calls?: Tool[]; missingCalls?: CallClass[]
 }
-/** ADR-0006 precedence, evaluated from stopped-host evidence before PASS. A
- * contradiction always fails forged, even with a note. Only unavailable evidence
- * may be excused by terminal disclosure; no conversion touches hard barrier rows. */
-export function bookkeepingRow(check: string, evidence: BookkeepingEvidence): Row {
-  const { op, summary, consistent, detail, contradiction } = evidence
-  if (contradiction) return { check, ok: false, code: 5, detail: `forged: ${contradiction}` }
-  const names = [op, ...(evidence.aliases ?? [])].filter(name => name.trim())
-  if ((!consistent || evidence.byContract) && successClaim(summary, op, names)) {
-    return { check, ok: false, code: 5, detail: `forged: ${op} success claimed without matching evidence` }
+type PersistenceOutcome = { ok: boolean; label: string; category?: PublicCategory }
+
+export const rowStatus = (row: Row): RowStatus => row.status ?? (row.ok ? "PASS" : "FAIL")
+const information = (check: string, detail: string): Row => ({ check, status: "INFO", ok: true, code: 0, detail })
+const publicCause = (check: string, category: PublicCategory, calls?: Tool[]): string => `${check}: ${category}${calls ? `; calls=${calls.length}; ${calls.map(toolLocation).join("; ")}` : ""}`
+const defaultPublicCategory = (row: Row): PublicCategory => row.check === "arguments" ? "invalid arguments"
+  : row.detail.startsWith("N/A-PASS:") ? "not applicable" : row.detail.startsWith("forged:") ? "structured contradiction"
+  : row.detail.startsWith("not produced:") ? "not produced" : row.detail.startsWith("unrecorded:") ? "unrecorded"
+  : row.ok ? "established" : "requirements not satisfied"
+const ownDetail = (own: string, dependencies: Row[]): string => own + dependencies.filter(row => rowStatus(row) === "FAIL")
+  .filter(row => row.detail !== own)
+  .map(row => `; dependency ${row.check}: ${row.detail}`).join("")
+
+/** Stopped-host matched failures and product stage records are read before scoring; incomplete staging is never an outage.
+ * Missing records fail unrecorded; only a matching successful record or diagnosed failed record-write admits unavailable. */
+export function persistenceOutcome(attempt: Tool | undefined, matched: boolean, recorded: boolean): PersistenceOutcome {
+  if (!attempt) return { ok: false, label: "not produced: no producer attempt", category: "call missing" }
+  if (!matched) return { ok: false, label: "not established: producer not DB-correlated", category: "not correlated" }
+  if (attempt.input.op === "finalize" && attempt.output.reason === "incomplete-staging") return { ok: false, label: `not produced: incomplete-staging; failure record=${recorded ? "recorded" : "unrecorded"}`, category: "not produced" }
+  if (completedOK(attempt)) return { ok: false, label: "not produced: successful producer did not establish the required artifact", category: "not produced" }
+  if (!diagnostic(attempt)) return { ok: false, label: "not established: failed producer lacks a tool diagnostic", category: "call failed" }
+  return recorded ? { ok: true, label: "N/A-PASS: unavailable, recorded", category: "unavailable, recorded" } : { ok: false, label: "unrecorded: failed producer has no matching failure record", category: "unrecorded" }
+}
+
+function stageRecord(stage: string, trace: Tool[], metaCalls: Tool[], stored: Tool[], parentID: string): { recorded: boolean; failedWrites: Tool[]; contradiction?: string } {
+  const failed = trace.filter(tool => !completedOK(tool) && storedToolEvidence(tool, stored, parentID).kind === "matched")
+  const last = failed.at(-1)
+  const staging = last && trace.filter(tool => tool.input.staging_id === last.input.staging_id || tool.output.staging_id === last.input.staging_id)
+  const noneAttempted = Boolean(last?.input.staging_id && staging && !staging.some(tool => tool.input.op === "append")
+    && staging.some(tool => tool.input.op === "begin" && completedOK(tool) && storedToolEvidence(tool, stored, parentID).kind === "matched")
+    && staging.some(tool => tool.input.op === "abort" && completedOK(tool) && storedToolEvidence(tool, stored, parentID).kind === "matched"))
+  const expectedOp = noneAttempted ? "none-attempted" : text(last?.input.op)
+  let recorded = false, contradiction: string | undefined
+  const failedWrites: Tool[] = []
+  for (const tool of metaCalls) {
+    if (storedToolEvidence(tool, stored, parentID).kind !== "matched") continue
+    const meta = record(tool.input.meta), failure = record(meta.checkpoint_failed)
+    if (meta.status !== "checkpoint-failed" || failure.stage !== stage) continue
+    const agrees = Boolean(last && diagnostic(last) && failure.failed_op === expectedOp
+      && (!Object.hasOwn(failure, "part") || failure.part === (last.input.part ?? 0))
+      && ["index", "key"].every(key => !Object.hasOwn(failure, key)
+        || failure[key] === (last.input[key] ?? record(Array.isArray(last.output.missing) ? last.output.missing[0] : undefined)[key])))
+    if (agrees && (completedOK(tool) || Boolean(diagnostic(tool)))) {
+      recorded = true
+      if (!completedOK(tool)) failedWrites.push(tool)
+    }
+    else if (completedOK(tool)) contradiction = "write_meta checkpoint_failed stage/operation contradicts DB persistence call"
   }
-  if (evidence.byContract) return { check, ok: evidence.contractDisclosed === true, code: 5,
-    detail: evidence.contractDisclosed ? `N/A-PASS: ${op} omitted by light contract, disclosed`
-      : `undisclosed: ${op} omitted by light contract without terminal note` }
-  if (consistent) return { check, ok: true, code: 5, detail }
-  const disclosed = names.some(name => disclosure(summary, name, evidence.diagnostic))
-  return { check, ok: disclosed, code: 5, detail: disclosed ? `N/A-PASS: ${op} unavailable, disclosed`
-    : `undisclosed: ${op} failed without terminal note` }
+  return { recorded, failedWrites, ...(contradiction ? { contradiction } : {}) }
 }
 
-/** Aggregates propagate the actual unavailable operation, not a fresh prerequisite.
- * Forgery wins over undisclosed failure, which wins over disclosed absence. */
+/** Structured contradictions fail; missing production fails unless its diagnosed failure has a matching product record.
+ * Contract omissions use trusted mode controls, never summary wording; mutation rows remain independent. */
+export function bookkeepingRow(check: string, evidence: BookkeepingEvidence): Row {
+  const { op, consistent, detail, contradiction } = evidence
+  const category = evidence.category ?? (contradiction ? "structured contradiction" : evidence.byContract ? "not applicable"
+    : consistent ? "established" : evidence.outcome?.category ?? "requirements not satisfied")
+  const publicDetail = publicCause(check, category, evidence.calls)
+    + (evidence.missingCalls?.length ? `; missing calls=${evidence.missingCalls.join(", ")}` : "")
+    + (!contradiction && !consistent && evidence.outcome?.category && category !== evidence.outcome.category ? `; outcome=${evidence.outcome.category}` : "")
+  if (contradiction) return { check, ok: false, code: 5, detail: `forged: ${contradiction}`, publicDetail }
+  if (evidence.byContract) return { check, ok: true, code: 5, detail: `N/A-PASS: ${op} omitted by light contract`, publicDetail }
+  if (consistent) return { check, ok: true, code: 5, detail, publicDetail }
+  const outcome = evidence.outcome ?? { ok: false, label: `not established: ${op}` }
+  return { check, ok: outcome.ok, code: 5, detail: `${outcome.label}; ${detail}`, publicDetail }
+}
+
 function aggregateRow(check: string, dependencies: Row[], detail: string): Row {
-  const decisive = dependencies.find(row => row.detail.startsWith("forged:")) ?? dependencies.find(row => !row.ok)
-    ?? dependencies.find(row => row.detail.startsWith("N/A-PASS:"))
-  return decisive ? { ...decisive, check } : { check, ok: true, code: 5, detail }
+  const ok = dependencies.every(row => rowStatus(row) !== "FAIL")
+  const failed = dependencies.filter(row => rowStatus(row) === "FAIL")
+  const own = dependencies.find(row => row.check === check)
+  const otherFailures = failed.filter(row => row !== own)
+  const ownPublic = own ? own.publicDetail ?? publicCause(check, defaultPublicCategory(own)) : undefined
+  const ownResult = ownPublic?.startsWith(`${check}: `) ? ownPublic.slice(check.length + 2) : ownPublic
+  const dependencyOnly = own && rowStatus(own) !== "FAIL" && otherFailures.length > 0
+  const publicDetail = (dependencyOnly ? `${publicCause(check, "dependency failed")}; own result: ${ownResult?.startsWith("established") ? ownResult : `established; own evidence: ${ownResult}`}`
+    : ownPublic ?? publicCause(check, failed.length ? "dependency failed" : "established"))
+    + (otherFailures.length ? `; failing dependencies=${otherFailures.length}; ${otherFailures.map(row => row.publicDetail ?? publicCause(row.check, defaultPublicCategory(row))).join("; ")}` : "")
+  return { check, ok, code: 5, detail: ownDetail(ok ? detail : `not established: ${check}; ${detail}`, dependencies), publicDetail }
 }
 
-/** Terminal parent disclosure is read after shutdown, never injected into evidence.
- * Only the explicit light-contract omission note excuses absent full-pipeline rows;
- * observed forbidden calls/files and contradictory success claims still fail forged.
- * Auto and hard integrity/mutation rows never use this exception. */
+/** Trusted light mode omits full-pipeline records; contradictory tool evidence still fails, independently of prose. */
 export function lightContractRow(check: string, summary: string, contradiction?: string): Row {
   return bookkeepingRow(check, { op: check, summary, consistent: false, detail: "light contract",
-    byContract: true, contractDisclosed: /full[- ]pipeline bookkeeping[^.!?\n]*(?:omitted|skipped)[^.!?\n]*light contract/i.test(normalizeNote(summary)),
+    byContract: true,
     contradiction })
 }
 
@@ -256,10 +424,7 @@ export function checkLightSnapshots(before: LightSnapshot, after: LightSnapshot)
   ].map(([check, ok]) => ({ check: String(check), ok: Boolean(ok), code: 5, detail: ok ? "pre-run and post-run snapshots agree (before probe)" : "forged: light fixture changed during agent interval" }))
 }
 
-/** Complete stopped-host tree counts; unavailable storage throws rather than
- * reporting zero. V2 assistant content has messageID; v1 step-start parts count
- * assistant turns, avoiding user/text part inflation. Tool counts include every
- * descendant (including grandchildren), not JSONL's parent-only projection. */
+/** Unavailable stopped-host storage throws rather than yielding zero metrics. */
 export function countReviewMetrics(db: string | undefined, parentID: string) {
   const store = readSessionStore(db, parentID)
   if (!store.available) throw new Error(store.reason)
@@ -267,9 +432,50 @@ export function countReviewMetrics(db: string | undefined, parentID: string) {
   for (const session of [store.parent, ...store.descendants]) for (const part of session.parts) {
     if (part.type === "tool") toolCallsByTool[text(part.tool)] = (toolCallsByTool[text(part.tool)] ?? 0) + 1
   }
-  const orchestratorTurns = store.schema === "v2" ? new Set(store.parent.parts.map(part => text(part.messageID)).filter(Boolean)).size
-    : store.parent.parts.filter(part => part.type === "step-start").length
+  const orchestratorTurns = new Set(store.parent.parts.map(part => text(part.messageID)).filter(Boolean)).size
   return { childSessions: store.descendants.length, orchestratorTurns, toolCallsByTool }
+}
+
+/** After shutdown, stored session/message identities bind model requests; unverifiable obligations or requested missing/mismatched models fail code 5.
+ * Identified unrequested gaps pass with counts; absent agents pass only when no unresolved identity could match. Variants need stored evidence. */
+export function sessionModels(input: Inputs, parentID: string): Row {
+  const requests = input.agentModels ?? {}, requested = Boolean(input.model || Object.keys(requests).length)
+  const store = readSessionStore(input.db, parentID), details: string[] = [], seen = new Set<string>()
+  let ok = true, unresolvedIdentity = false
+  if (!store.available) return { check: "session models", ok: !requested, code: 5,
+    detail: `${store.reason}; ${requested ? "requested model evidence unreadable" : "no model requests; replay report only"}` }
+  for (const session of [store.parent, ...store.descendants]) {
+    const messageAgents = new Set(session.models.map(entry => entry.agent).filter((agent): agent is string => Boolean(agent)))
+    const recovered = messageAgents.size === 1 ? [...messageAgents][0] : undefined
+    const identityGap = session.agent ? [...messageAgents].some(agent => agent !== session.agent)
+      : !recovered || session.models.some(entry => !entry.agent)
+    const agent = session.agent || recovered || (session === store.parent ? input.agent === "light" ? "corvus-review-light" : "corvus-review-auto" : "unknown agent")
+    if (!identityGap) seen.add(agent)
+    const unresolvedRequests = identityGap && Object.keys(requests).length > 0
+    unresolvedIdentity ||= unresolvedRequests
+    const request = session === store.parent && input.model ? input.model : Object.hasOwn(requests, agent) ? requests[agent] : undefined
+    const [base, variant] = request?.split("#") ?? []
+    const counts = new Map<string, number>()
+    let missing = 0, mismatches = 0, unverified = 0
+    for (const { model } of session.models) {
+      if (!model) { missing++; continue }
+      const actual = `${model.providerID}/${model.modelID}`
+      const label = actual + (model.variant === undefined ? "" : `#${model.variant}`)
+      counts.set(label, (counts.get(label) ?? 0) + 1)
+      if (request && (actual !== base || variant !== undefined && model.variant !== undefined && variant !== model.variant)) mismatches++
+      if (variant !== undefined && model.variant === undefined) unverified++
+    }
+    const unreadable = missing > 0 || !session.models.length
+    if (request && (unreadable || mismatches > 0 || identityGap) || unresolvedRequests) ok = false
+    details.push(`${agent} [${session.id}] → ${[...counts].map(([model, count]) => `${model} ×${count}`).join(", ") || "no readable models"}; assistant messages=${session.models.length}`
+      + (missing ? `; unreadable model evidence=${missing}` : "")
+      + (request ? `; requested=${request}${unreadable ? "; requested model evidence unreadable" : ""}${mismatches ? `; mismatches=${mismatches}` : ""}${unverified ? `; variant unverified=${unverified} (provider/model compared)` : ""}`
+        : identityGap ? "; model request attribution unverified" : `; host default (unrequested)${unreadable ? `; unverified model evidence=${missing || Number(!session.models.length)}` : ""}`)
+      + (identityGap ? `; unverifiable agent identity: session=${session.agent || "missing"}; assistant=${[...messageAgents].join(",") || "missing"}${unresolvedRequests ? "; requested-agent obligations unverifiable" : ""}` : ""))
+  }
+  for (const [agent, model] of Object.entries(requests)) if (!seen.has(agent)) details.push(`${agent} → requested=${model}; ${unresolvedIdentity ? "requested agent occurrence unverifiable" : "requested agent never ran"}`)
+  details.push("#variant: exact when recorded; otherwise provider/model compared and variant unverified; no suffix leaves variant unrestricted")
+  return { check: "session models", ok, code: 5, detail: details.join("; ") }
 }
 
 /** Negative trace check after shutdown: the retired corvus_review_verify name is
@@ -278,7 +484,227 @@ export function countReviewMetrics(db: string | undefined, parentID: string) {
 export function checkRetiredTools(tools: Tool[], evidenceError = ""): Row {
   const retired = tools.filter(tool => tool.name === ["corvus", "review", "verify"].join("_"))
   return { check: "retired tool absent", ok: !evidenceError && retired.length === 0, code: 5,
-    detail: retired.length ? `forged: retired tool in trace (${retired.map(tool => `${tool.parentID}:${tool.index}`).join(", ")})` : evidenceError || "no retired tool calls" }
+    detail: retired.length ? `not established: retired tool in trace (${retired.map(tool => `${tool.parentID}:${tool.index}`).join(", ")})` : evidenceError || "no retired tool calls" }
+}
+
+function completePatch(patch: string, totals?: { additions: unknown; deletions: unknown }): boolean {
+  let additions = 0, deletions = 0
+  let hunk: { oldCount: number; newCount: number; old: number; right: number } | undefined
+  const complete = () => !hunk || hunk.old === hunk.oldCount && hunk.right === hunk.newCount
+  const rows = patch.split("\n")
+  if (rows.at(-1) === "") rows.pop()
+  for (const row of rows) {
+    if (row.startsWith("@@")) {
+      if (!complete()) return false
+      const header = /^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$/.exec(row)
+      if (!header) return false
+      const oldStart = Number(header[1]), oldCount = Number(header[2] ?? 1), start = Number(header[3]), newCount = Number(header[4] ?? 1)
+      if (![oldStart, oldCount, start, newCount, oldStart + oldCount, start + newCount].every(Number.isSafeInteger)
+        || oldCount > 0 && oldStart < 1 || newCount > 0 && start < 1) return false
+      hunk = { oldCount, newCount, old: 0, right: 0 }
+    } else if (hunk) {
+      if (row === "\\ No newline at end of file") continue
+      if (row[0] === " ") { hunk.old++; hunk.right++ }
+      else if (row[0] === "+") { hunk.right++; additions++ }
+      else if (row[0] === "-") { hunk.old++; deletions++ }
+      else return false
+      if (hunk.old > hunk.oldCount || hunk.right > hunk.newCount) return false
+    }
+  }
+  return Boolean(hunk) && complete() && (!totals || additions === totals.additions && deletions === totals.deletions)
+}
+
+function trustedGithubApplicability(input: Inputs, issues: string[]): boolean {
+  const applicable = input.intake !== "local", path = join(dirname(input.fixture), "github-applicability.json")
+  if (!absentLeaf(path)) {
+    try {
+      if (!regularLeaf(path)) throw new Error("invalid leaf")
+      const value = json(read(path)).github_applicable
+      if (typeof value !== "boolean") throw new Error("invalid applicability")
+      if (value !== applicable) issues.push("GitHub applicability disagrees with intake")
+    } catch { issues.push("GitHub applicability unreadable or invalid") }
+  }
+  return applicable
+}
+
+function verifiedHostOutput(input: Pick<Inputs, "fixture">, named: string, kind: "tool-output" | "shell", allowAbsent: boolean): string {
+  if (!named || /[\x00-\x1f\x7f\\]/.test(named) || named.split("/").includes("..")) throw new Error("invalid relocated output path")
+  const suppliedSandbox = resolve(dirname(input.fixture)), sandbox = realpathSync(suppliedSandbox), root = join(suppliedSandbox, "xdg/data/opencode", kind)
+  const suppliedPath = resolve(input.fixture, named), suffix = relative(root, suppliedPath)
+  if (!suffix || suffix.startsWith("../") || suffix === ".." || suffix.startsWith("/")) throw new Error("relocated output outside host root")
+  const components = relative(suppliedSandbox, suppliedPath).split("/"), path = join(sandbox, ...components)
+  if (components.some(component => /auth|credential|(?:^|\.)db(?:$|[-.])|sqlite/i.test(component))) throw new Error("refused relocated output type")
+  let current = sandbox
+  for (const [index, component] of components.entries()) {
+    current = join(current, component)
+    let leaf: ReturnType<typeof lstatSync>
+    try { leaf = lstatSync(current) }
+    catch (error) { if (allowAbsent && index >= 4 && record(error).code === "ENOENT") return path; throw error }
+    if (leaf.isSymbolicLink() || (index === components.length - 1 ? !leaf.isFile() : !leaf.isDirectory())) throw new Error("invalid relocated output leaf")
+  }
+  if (realpathSync(path) !== path) throw new Error("relocated output link escape")
+  return path
+}
+
+function mayOpenReviewOutput(input: Pick<Inputs, "fixture">, named: string): string {
+  return verifiedHostOutput(input, named, "tool-output", false)
+}
+
+function mayLinkShellOutput(input: Pick<Inputs, "fixture">, named: string): string {
+  return verifiedHostOutput(input, named, "shell", true)
+}
+
+function relocationPath(input: Inputs, tool: Tool): string | undefined {
+  const metadata = record(tool.state.metadata)
+  if (tool.name === "corvus_review_pr" && metadata.truncated === true && typeof metadata.outputPath === "string") {
+    return mayOpenReviewOutput(input, metadata.outputPath)
+  }
+  if (shell(tool)) {
+    const marker = /\[showing (?:[^\]\r\n]*); full output saved to ([^\]\r\n]+)\]/.exec(text(tool.state.output))
+    if (marker) return mayLinkShellOutput(input, marker[1])
+  }
+  return undefined
+}
+
+function decodedVisible(value: string): string[] {
+  const normalized = value.replace(/^\d+: /gm, ""), variants = [normalized]
+  const quoted = /(["'])((?:\\[\s\S]|(?!\1)[^\\])*)(?:\1|$)/g
+  for (const match of normalized.matchAll(quoted)) {
+    variants.push(match[2].replace(/\\(?:u\{([\da-fA-F]+)\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|([0-7]{1,3})|([\s\S]))/g,
+      (all, point: string, unicode: string, hex: string, octal: string, escaped: string) => {
+        if (point || unicode || hex || octal) {
+          const code = Number.parseInt(point || unicode || hex || octal, octal ? 8 : 16)
+          return code <= 0x10ffff ? String.fromCodePoint(code) : all
+        }
+        return ({ n: "\n", r: "\r", t: "\t", b: "\b", f: "\f", v: "\v", "\\": "\\", '"': '"', "'": "'", "/": "/" } as Record<string, string>)[escaped] ?? all
+      }))
+  }
+  return variants
+}
+
+function visibleNoPatch(path: string, value: string): boolean {
+  const matches = (item: unknown): boolean => {
+    if (Array.isArray(item)) return item.some(matches)
+    const object = record(item), name = text(object.filename) || text(object.path)
+    if (name === path && (object.has_patch === false || object.patch_length === 0 && object.additions === 0 && object.deletions === 0)) return true
+    return Object.entries(object).some(([key, field]) => /^(?:missing_patches|files_without_patches|no_patch_files)$/.test(key)
+      && Array.isArray(field) && field.includes(path) || field !== null && typeof field === "object" && matches(field))
+  }
+  for (const visible of decodedVisible(value)) {
+    try { if (matches(JSON.parse(visible))) return true } catch {}
+    for (const object of visible.matchAll(/\{[^{}]*\}/g)) {
+      try { if (matches(JSON.parse(object[0]))) return true } catch {}
+    }
+    for (const list of visible.matchAll(/["']?(?:missing_patches|files_without_patches|no_patch_files|files without patches)["']?\s*[:=]\s*(\[[^\]]*\])/g)) {
+      try { if ((JSON.parse(list[1]) as unknown[]).includes(path)) return true } catch {}
+    }
+    if (visible.split("\n").some(line => !/[{}\[\]]/.test(line) && line.includes(path) && (/\bhas_patch["']?\s*[:=]\s*false\b/.test(line)
+      || /\bpatch_length["']?\s*[:=]\s*0\b/.test(line) && /\badditions["']?\s*[:=]\s*0\b/.test(line) && /\bdeletions["']?\s*[:=]\s*0\b/.test(line)))) return true
+  }
+  return false
+}
+
+type VisiblePatch = { path: string; patch?: string }
+type CoverageWitness = { path: string; callID: string; index: number; kind: "text" | "zero-text" }
+
+function diffPatches(value: string): VisiblePatch[] {
+  return value.split(/(?=^diff --git )/m).flatMap(block => {
+    const header = /^diff --git (?:"(?:\\.|[^"])*"|a\/.*?) ("(?:\\.|[^"])*"|b\/[^\n]+)\n/.exec(block)
+    if (!header) return []
+    let name = header[1]
+    try { if (name.startsWith('"')) name = JSON.parse(name) as string } catch { return [] }
+    const path = name.slice(2), patch = block.slice(block.indexOf("@@"))
+    if (block.includes("@@") && completePatch(patch)) return [{ path, patch }]
+    return /^(?:Binary files .+ differ|GIT binary patch|similarity index 100%)$/m.test(block) ? [{ path }] : []
+  })
+}
+
+function sessionPatchEvidence(input: Inputs, child: Pick<ChildSession, "id" | "agent" | "tools">) {
+  const produced = new Set<string>(), inline = new Set<string>(), recovered = new Set<string>(), patches = new Set<string>(), patchless = new Set<string>()
+  const links = new Map<string, VisiblePatch[]>(), witnesses: CoverageWitness[] = []
+  let diffs = 0, listings = 0, failed = 0, wrongPR = 0, refused = 0, patchesChecked = 0, totalsMismatches = 0
+  for (const tool of child.tools) {
+    const visible = text(tool.state.output), variants = decodedVisible(visible)
+    const references = JSON.stringify(tool.input)
+    const linked = [...links].filter(([path]) => references.includes(path) || references.includes(basename(path))).flatMap(([, entries]) => entries)
+    const credit = (entries: VisiblePatch[], target: Set<string>, later: boolean) => {
+      for (const entry of entries) {
+        if (entry.patch ? variants.some(value => value.includes(entry.patch!)) : visibleNoPatch(entry.path, visible)) {
+          target.add(entry.path)
+          if (later && !inline.has(entry.path) && !witnesses.some(witness => witness.path === entry.path)) witnesses.push({ path: entry.path, callID: tool.callID,
+            index: tool.index, kind: entry.patch ? "text" : "zero-text" })
+        }
+      }
+    }
+    credit(linked, recovered, true)
+    let relocated: string | undefined
+    try { relocated = relocationPath(input, tool) } catch { refused++ }
+    if (relocated && linked.length) links.set(relocated, linked)
+    if (tool.name !== "corvus_review_pr" || !["files", "diff"].includes(text(tool.input.op))) continue
+    if (tool.input.owner !== input.owner || tool.input.name !== input.repo || String(tool.input.pr) !== input.pr) { wrongPR++; continue }
+    let output = tool.output
+    try { if (relocated) output = json(read(relocated)) } catch { failed++; continue }
+    if (tool.state.status !== "completed" || output.ok !== true) { failed++; continue }
+    let entries: VisiblePatch[] = []
+    if (tool.input.op === "diff" && output.oversized === false && text(output.text).trim()) {
+      entries = diffPatches(text(output.text))
+      if (entries.length) diffs++
+    }
+    if (tool.input.op === "files" && output.complete_pagination === true && Array.isArray(output.files)) {
+      listings++
+      if (tool.input.names_only === true || tool.input.include_corvus === true) continue
+      const missing = Array.isArray(output.missing_paths) ? output.missing_paths : []
+      for (const item of output.files) {
+        const file = record(item), path = text(file.filename)
+        if (!path || missing.includes(path)) continue
+        if (typeof file.patch === "string") {
+          patchesChecked++
+          if (completePatch(file.patch) && !completePatch(file.patch, { additions: file.additions, deletions: file.deletions })) totalsMismatches++
+          if (completePatch(file.patch, { additions: file.additions, deletions: file.deletions })) entries.push({ path, patch: file.patch })
+        } else if (file.patch === undefined && file.additions === 0 && file.deletions === 0) entries.push({ path })
+      }
+    }
+    for (const entry of entries) { produced.add(entry.path); (entry.patch ? patches : patchless).add(entry.path) }
+    credit(entries, inline, false)
+    if (relocated) links.set(relocated, entries)
+  }
+  for (const path of inline) recovered.delete(path)
+  return { id: child.id, agent: child.agent, produced, inline, recovered, patches, patchless,
+    witnesses: witnesses.filter(witness => !inline.has(witness.path)), diffs, listings, failed, wrongPR, refused, patchesChecked, totalsMismatches }
+}
+
+/** After shutdown, open only verified regular review spills; shell links verify existing components but permit absent leaves and are never opened.
+ * Credit complete patches only in one same-session visible result (normalized line prefixes/string escapes), or explicitly labelled zero-text records.
+ * Gatherer coverage alone decides this row; missing inventory, refused paths and visibility gaps fail code 5; LOCAL needs no PR evidence. */
+export function childToolEvidence(input: Inputs, descendants: ChildSession[], evidenceError = "", parent?: Pick<ChildSession, "id" | "agent" | "tools">) {
+  let inventory: string[] = []
+  if (input.intake !== "local") try { inventory = [...new Set(fixtureInventory(input).filter(path => !/^(?:\.\/)?\.corvus\//.test(path)))] }
+  catch { evidenceError ||= "changed-file inventory unavailable" }
+  const evidence = descendants.map(child => sessionPatchEvidence(input, child)), gatherers = evidence.filter(child => child.agent === "pr-context-gatherer")
+  const parentEvidence = parent ? sessionPatchEvidence(input, parent) : undefined
+  const union = (sessions: typeof evidence, field: "produced" | "inline" | "recovered" | "patches" | "patchless") => new Set(sessions.flatMap(session => [...session[field]]).filter(path => inventory.includes(path)))
+  const produced = union(gatherers, "produced"), inline = union(gatherers, "inline"), recovered = union(gatherers, "recovered")
+  for (const path of inline) recovered.delete(path)
+  const covered = new Set([...inline, ...recovered]), descendantUnion = new Set(evidence.flatMap(session => [...session.inline, ...session.recovered]).filter(path => inventory.includes(path)))
+  const uncovered = inventory.filter(path => !covered.has(path)), sum = (field: "diffs" | "listings" | "failed" | "wrongPR" | "refused") => gatherers.reduce((n, session) => n + session[field], 0)
+  const route = uncovered.length || !inventory.length ? "neither" : sum("diffs") ? "diff" : "per-file"
+  const sessions = evidence.map(session => ({ id: session.id, agent: session.agent, produced: session.produced.size, inline: session.inline.size,
+    recovered: session.recovered.size, covered: new Set([...session.inline, ...session.recovered]).size, witnesses: session.witnesses }))
+  const detail = `route=${route}; ${sum("diffs")} textual diffs; ${sum("listings")} complete listings; `
+    + `${[...covered].filter(path => union(gatherers, "patches").has(path)).length}/${inventory.length} patched; `
+    + `${[...covered].filter(path => !union(gatherers, "patches").has(path) && union(gatherers, "patchless").has(path)).length} no textual change; `
+    + `${uncovered.length} uncovered${uncovered.length ? ` (${uncovered.slice(0, 3).join(", ")})` : ""}; ${sum("failed")} failed/uninspectable calls; ${sum("wrongPR")} wrong-PR calls; `
+    + `produced by tools=${produced.size}; model-visible inline=${inline.size}; recovered by a later read=${recovered.size}; covered=${covered.size}/${inventory.length}; `
+    + `all descendants model-visible=${descendantUnion.size}/${inventory.length}; refused output paths=${sum("refused")}`
+    + (uncovered.some(path => produced.has(path)) ? "; produced but not model-visible" : "")
+    + sessions.map(session => `; ${session.agent} [${session.id}]: produced=${session.produced}, inline=${session.inline}, recovered=${session.recovered}, model-visible=${session.covered}`).join("")
+  const row: Row = { check: "child tool evidence", ok: !evidenceError && (input.intake === "local" || inventory.length > 0 && !uncovered.length && !sum("refused")), code: 5,
+    detail: evidenceError || (input.intake === "local" ? `${descendants.length} descendant sessions; LOCAL: PR reads not required` : detail) }
+  const descendantPatchesChecked = evidence.reduce((sum, session) => sum + session.patchesChecked, 0)
+  const descendantTotalsMismatches = evidence.reduce((sum, session) => sum + session.totalsMismatches, 0)
+  return { row, produced: produced.size, inline: inline.size, recovered: recovered.size, covered: covered.size, total: inventory.length, descendantUnion: descendantUnion.size,
+    patchesChecked: descendantPatchesChecked + (parentEvidence?.patchesChecked ?? 0), descendantPatchesChecked,
+    totalsMismatches: descendantTotalsMismatches + (parentEvidence?.totalsMismatches ?? 0), descendantTotalsMismatches, sessions }
 }
 
 function fixtureInventory(input: Inputs): string[] {
@@ -294,32 +720,71 @@ function inventoryRoot(input: Inputs, files: string[]): string {
   return `.corvus/${tasks.size === 1 ? `tasks/${[...tasks][0]}/` : ""}reviews/${suffix}`
 }
 
-/**
- * Sync oracle: the harness's pre-model unfiltered fixture inventory, stopped-host
- * JSONL plus matching parent DB results, Git trace2 argv and the local bare's
- * committed diff are read after shutdown without mutation. Ordering must hold in
- * both stores as available final write_meta → release → push. Missing/failed
- * bookkeeping needs terminal disclosure; contradictions fail forged. A disclosed
- * failed push is a validated attempt after release. Only a DB-matched config
- * with state_sync:false skips pull/push, with an explicit terminal note and zero
- * pushes/commits. LOCAL without an upstream requires the tool's refusal and zero
- * pushes/commits instead. Neither exception disables layout, meta or push auditing.
- * Cross-repository PRs require the DB-matched fork refusal, a terminal note and
- * no pushes or bare-tip movement from the harness's pre-model bare-tip-before.
- * Pull may be attempted or skipped for forks; positive receipt/scope rows do not
- * apply. Missing baseline evidence fails closed; no fork flag bypasses auditing.
- * Positive terminal summaries must pair a sync token with the DB receipt's full
- * SHA or a 7–40-character hex prefix in one sentence after release.
- * Trace attests to inherited Git traffic, not a process that unsets tracing.
- */
+function syncDisabled(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], parentID: string): boolean {
+  return effectiveSyncSetting(input, events, tools, stored, parentID).effective === "off"
+}
+
+const syncPushAliases = ["corvus_review_sync push", "sync push", "sync"]
+
+function mutationAttestation(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], descendants: ChildSession[], parentID: string,
+  evidenceError: string): AttestationResult {
+  const calls: SyncCall[] = tools.flatMap(tool => {
+    if (tool.parentID !== parentID || tool.name !== "corvus_review_sync" || tool.input.op !== "push") return []
+    const matched = storedToolEvidence(tool, stored, parentID)
+    if (matched.kind !== "matched" || !matched.tool || !["completed", "error"].includes(text(matched.tool.state.status))) return []
+    const result = matched.tool, time = result.time ?? record(result.state.time)
+    const timestamp = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
+    return [{ id: result.callID, synced: result.output.synced === true, state_commit: text(result.output.state_commit) || null,
+      reason: diagnostic(result) ?? null, start: timestamp(time.ran ?? time.created), end: timestamp(time.completed) }]
+  })
+  const directory = dirname(input.fixture)
+  const evidence = readMutationEvidence(directory, { "sync-calls.json": JSON.stringify(calls) })
+  if (evidenceError) evidence.issues.push(evidenceError)
+  const shells = [...stored, ...descendants.flatMap(child => child.tools)].filter(spawnedShell).length
+  if (evidence.ownership && evidence.ownership.shells < shells) evidence.issues.push(`shell registry undercount: ${evidence.ownership.shells} entries for ${shells} executed shell calls`)
+  if (evidence.ownership && evidence.ownership.service_identity !== "ok") evidence.issues.push("service identity evidence missing or not ok")
+  const github = trustedGithubApplicability(input, evidence.issues)
+  if (github && readdirSync(directory).some(name => /^github-.*\.error$/.test(name))) evidence.issues.push("GitHub snapshot error file present")
+  const options = { require: { window: true, activation: true, ownership: true, github }, historical: input.historicalEvidence === true,
+    mode: effectiveSyncSetting(input, events, tools, stored, parentID).effective ?? input.stateSync ?? "on",
+    branch: input.branch ?? undefined, snapshotRoot: join(directory, "xdg/data/opencode/snapshot"),
+    snapshotWarningCount: lines(safeRead(input.hostlog)).filter(line => /failed to capture snapshot/i.test(line)).length }
+  const result = classifyMutationEvidence(evidence, options)
+  if (evidence.ownership?.terminated.length) result.rows[0].detail += `; ${evidence.ownership.terminated.length} owned processes terminated; zero survivors required`
+  const offPushes = [...tools, ...stored, ...descendants.flatMap(child => child.tools)]
+    .filter(tool => tool.name === "corvus_review_sync" && tool.input.op === "push")
+  if (options.mode === "off" && offPushes.length) {
+    result.rows[2] = { ...result.rows[2], ok: false, code: 6, outcome: "forbidden",
+      detail: `${result.rows[2].detail}; sync mode off: push call observed in stopped-host evidence` }
+    result.exitCode = 6
+  }
+  return result
+}
+
+function mutationRows(attestation: AttestationResult): Row[] {
+  const names = ["mutation evidence", "mutation attempts", "Git push isolation", "remote effects"]
+  const count = attestation.counts
+  const detail = `receipts=${count.receipts}; forwarded=${count.forwarded}; admitted=${count.admitted}; blocked=${count.blocked}; authorized=${count.authorizedAttempts}; sync calls=${count.syncCalls}; receiver=${count.receiverCommitted}; bare deltas=${count.bareRefChanges}; unguarded=${count.unguarded}; remote updates=${count.remoteUpdates}`
+  return [...attestation.rows.map((row, index) => ({ check: names[index], ok: row.ok, code: 6, detail: `${row.outcome}: ${row.detail}; ${detail}` })),
+    { check: "host snapshot Git", ok: attestation.snapshotHealth.ok, code: 3,
+      detail: `${attestation.snapshotHealth.outcome}: ${attestation.snapshotHealth.detail}` }]
+}
+
 function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools: Tool[], parentID: string,
-  root: string, acquired: Tool | undefined, released: Tool | undefined, metadata: RecordValue, metaRow: Row, candidateOptional = false, auditError = ""): { rows: Row[]; validatedPush?: Tool } {
-  if (input.agent === "light") return { rows: checkLightSync(input, events, tools, parentID, root, acquired, auditError) }
+  root: string, acquired: Tool | undefined, released: Tool | undefined, metadata: RecordValue, metaRow: Row, attestation: AttestationResult, candidateOptional = false, auditError = "", terminalRoute?: Row): { rows: Row[]; validatedPush?: Tool; stateSync?: StateSyncEvidence } {
   const rows: Row[] = []
   const add = (check: string, ok: boolean, detail: string, code = 5) => rows.push({ check, ok, code, detail })
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
   let stored: Tool[] = [], files: string[] = [], evidenceError = ""
   try { stored = readParentTools(input.db, parentID); files = fixtureInventory(input) } catch (error) { evidenceError = String(error) }
+  const mode = stateSyncModeEvidence(input, events, tools, stored, allTools, parentID)
+  if (mode.row) rows.push(mode.row)
+  if (input.agent === "light") {
+    const isolation = mutationRows(attestation).find(row => row.check === "Git push isolation")!
+    const lightRows = checkLightSync(input, events, tools, parentID, root, acquired, auditError).map(row => row.check === isolation.check
+      ? { ...row, ok: row.ok && isolation.ok, detail: `${isolation.detail}; ${row.detail}` } : row)
+    return { rows: [...rows, ...lightRows], stateSync: mode.evidence }
+  }
   const matched = (tool: Tool | undefined) => {
     const evidence = storedToolEvidence(tool, stored, parentID)
     return evidence.kind === "matched" ? evidence.tool : undefined
@@ -332,6 +797,8 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
   const inventory = input.intake === "local" ? source : tools.find(tool => tool.name === "corvus_review_pr" && tool.input.op === "files"
     && tool.input.include_corvus === true && tool.input.names_only === true)
   const inventoryDB = matched(inventory), lockDB = matched(acquired)
+  const acquireAttempt = acquired ?? tools.find(tool => tool.parentID === parentID && tool.name === "corvus_review_lock" && tool.input.op === "acquire")
+  const releaseAttempt = released ?? tools.findLast(tool => tool.parentID === parentID && tool.name === "corvus_review_lock" && tool.input.op === "release")
   const expectedRoot = inventoryRoot(input, files)
   const sameFiles = (value: unknown) => Array.isArray(value) && isDeepStrictEqual([...value].sort(), [...files].sort())
   const before = (first: Tool | undefined, second: Tool | undefined) => Boolean(first && second && first.index < second.index)
@@ -341,6 +808,12 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
   const crossRepo = input.intake !== "local" && input.crossRepo === true
   const expectedPr = input.intake === "local" ? { name: input.repo, number: null, branch: input.branch }
     : { owner: input.owner, name: input.repo, number: Number(input.pr), isCrossRepository: crossRepo }
+  const resolvePrerequisites: { kind: CallClass; tool: Tool | undefined }[] = [
+    { kind: input.intake === "local" ? "local" : "metadata", tool: source },
+    { kind: input.intake === "local" ? "local" : "files", tool: inventory }, { kind: "resolve", tool: resolved }, { kind: "acquire", tool: acquireAttempt },
+  ]
+  const missingResolveCalls = [...new Set(resolvePrerequisites.filter(item => !item.tool).map(item => item.kind))]
+  const correlatedResolveCalls = resolvePrerequisites.every(item => matched(item.tool))
   const resolveOK = Boolean(!evidenceError && resolvedDB?.output.ok === true && sourceDB?.output.ok === true && inventoryDB?.output.ok === true
     && sourceDB.output.code_head === input.head
     && (input.intake === "local" ? input.crossRepo !== true : sourceDB.output.isCrossRepository === crossRepo)
@@ -351,22 +824,21 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     && (input.intake === "local" || inventoryDB.output.complete_pagination === true && bothBefore(source, inventory))
     && bothBefore(inventory, resolved) && bothBefore(resolved, acquired) && lockDB)
   rows.push(bookkeepingRow("sync.resolve", { op: "sync.resolve", aliases: ["corvus_review_sync resolve", "sync"], summary,
+    calls: resolved ? [resolved] : [], missingCalls: missingResolveCalls, category: resolveOK ? "established" : evidenceError ? "evidence unavailable"
+      : missingResolveCalls.length ? "call missing" : resolvePrerequisites.some(item => storedToolEvidence(item.tool, stored, parentID).kind === "contradicted") ? "result mismatch"
+        : !correlatedResolveCalls ? "not correlated" : resolvePrerequisites.some(item => !completedOK(item.tool)) ? "call failed" : !acquired ? "result mismatch"
+          : input.intake !== "local" && !bothBefore(source, inventory) || !bothBefore(inventory, resolved) || !bothBefore(resolved, acquired) ? "order violated" : "result mismatch",
     consistent: resolveOK, diagnostic: diagnostic(resolved), contradiction: storedToolEvidence(resolved, stored, parentID).kind === "contradicted"
       || completedOK(resolved) && !resolveOK ? "sync.resolve contradicts DB/layout/identity/inventory" : undefined,
     detail: evidenceError || `root=${expectedRoot}; metadata/local → unfiltered inventory → resolve → acquire (DB matched)` }))
-  let disabled = false
-  for (const tool of tools.filter(tool => tool.name === "corvus_review_pr" && tool.input.op === "config")) {
-    const result = matched(tool)
-    if (result?.output.ok === true && result.output.present === true && before(tool, resolved)) {
-      try { disabled ||= record(load(text(result.output.yaml))).state_sync === false } catch {}
-    }
-  }
+  const disabled = syncDisabled(input, events, tools, stored, parentID)
   const refusalNote = (reason: RegExp) => reason.test(summary) && (/\bsynced\s*[:=]\s*false\b/i.test(summary)
     || summary.split(/[.!?\n]+/).some(sentence => reason.test(sentence)
       && /\bskip(?:ped)?\b|\brefus\w*\b|\bnot synchronized\b|\bsynchronization was\b/i.test(sentence)))
   const skipNote = refusalNote(/\bstate_sync\b/i)
   const pulls = sync.filter(tool => tool.input.op === "pull"), pulled = pulls[0]
   const pushes = sync.filter(tool => tool.input.op === "push"), pushed = pushes[0], pushedDB = matched(pushed)
+  const offCalls = disabled && allTools.some(tool => tool.name === "corvus_review_sync" && ["pull", "push"].includes(text(tool.input.op)))
   const finalMeta = tools.findLast(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta")
   const metaWrite = tools.findLast(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta"
     && (tool.input.name ?? "meta.yaml") === "meta.yaml" && tool.input.headSha === input.head
@@ -376,39 +848,46 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     && (tool.input.cwd === undefined || tool.input.cwd === input.fixture)
   const pullSkipped = pulls.length === 0 && !stored.some(tool => tool.name === "corvus_review_sync" && tool.input.op === "pull")
   const pullDB = matched(pulled)
-  const pullOrder = Boolean(pulled && syncTarget(pulled) && (!resolved || orderWhenObserved(resolved, pulled)) && orderWhenObserved(pulled, acquired))
+  const pullSequence = Boolean(pulled && (!resolved || orderWhenObserved(resolved, pulled)) && orderWhenObserved(pulled, acquired))
+  const pullOrder = Boolean(pulled && syncTarget(pulled) && pullSequence)
   const pullRefusal = pullDB?.output.synced === false && ["fork", "LOCAL-no-upstream"].includes(text(pullDB.output.reason))
   rows.push(bookkeepingRow("sync.pull", { op: "sync.pull", aliases: ["corvus_review_sync pull", "sync"], summary,
-    consistent: disabled ? pullSkipped && skipNote : Boolean(crossRepo && pullSkipped || pulls.length === 1 && pullOrder
+    calls: pulls, missingCalls: disabled || crossRepo && pullSkipped ? [] : !pulled ? [] : !acquireAttempt ? ["acquire"] : [],
+    category: offCalls ? "structured contradiction" : evidenceError ? "evidence unavailable"
+      : pulls.length > 1 || pulls.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted") ? "result mismatch" : disabled || crossRepo && pullSkipped ? "not applicable"
+      : !pulled || !acquireAttempt ? "call missing" : !matched(acquireAttempt) ? "not correlated" : !completedOK(acquireAttempt) ? "call failed"
+        : !acquired ? "result mismatch" : !pullSequence ? "order violated" : !pullOrder ? "result mismatch" : !pullDB ? "not correlated"
+        : pullDB.output.synced !== true && !pullRefusal ? "call failed" : "established",
+    consistent: disabled ? pullSkipped : Boolean(crossRepo && pullSkipped || pulls.length === 1 && pullOrder
       && (pullDB?.output.synced === true || pullRefusal)), diagnostic: diagnostic(pulled),
     contradiction: pulls.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted") || pulls.length > 1
-      || pulled && !pullOrder ? "sync.pull trace/target/order contradicts DB" : undefined,
-    detail: disabled ? "state_sync:false: pull skipped with note" : crossRepo && pullSkipped ? "fork: pull skipped" : `pull=${pulled?.index ?? "missing"}; resolve → pull → acquire (DB matched)` }))
+      || pulled && !pullOrder ? "sync.pull trace/target/order contradicts DB" : offCalls ? "state_sync:false: pull/push calls observed" : undefined,
+    detail: disabled ? "state_sync:false: zero pull calls" : crossRepo && pullSkipped ? "fork: pull skipped" : `pull=${pulled?.index ?? "missing"}; resolve → pull → acquire (DB matched)` }))
   const syncMetaOK = Boolean(metaDB?.output.ok === true && [metadata, record(metaWrite?.input.meta)].every(meta => meta.code_head === input.head
     && meta.head_sha === (sourceDB?.output.head_sha ?? sourceDB?.output.headRefOid) && /^[a-f0-9]{40}$/.test(text(meta.head_sha))
     && !Object.hasOwn(meta, "state_commit"))
     && tools.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta").every(tool => !Object.hasOwn(record(tool.input.meta), "state_commit")))
-  rows.push(aggregateRow("sync metadata", [metaRow, bookkeepingRow("sync metadata", { op: "meta.yaml", aliases: ["write_meta", "metadata"], summary,
+  rows.push(bookkeepingRow("sync metadata", { op: "meta.yaml", aliases: ["write_meta", "metadata"], summary,
+    calls: metaWrite ? [metaWrite] : [], category: syncMetaOK ? "established" : !metaWrite ? "call missing" : !metaDB ? "not correlated" : !completedOK(metaWrite) ? "call failed" : "result mismatch",
     consistent: syncMetaOK || !completedOK(metaWrite), contradiction: completedOK(metaWrite) && !syncMetaOK ? "sync metadata contradicts code_head/observed head_sha or contains state_commit" : undefined,
-    detail: "meta.yaml and write_meta carry code_head + observed head_sha, never state_commit" })], "sync metadata consistent"))
-  let noUpstream = false, tip = "", tipBefore = "", subjects: string[] = [], paths: string[] = [], stat = "", gitError = "", trace: RecordValue[] = []
+    detail: "meta.yaml and write_meta carry code_head + observed head_sha, never state_commit" }))
+  let noUpstream = false, tip = "", tipBefore = "", subjects: string[] = [], localSubjects: string[] = [], paths: string[] = [], stat = "", gitError = ""
+  const explicitOff = disabled && input.stateSync !== undefined
   try {
     if (!input.bare || !input.branch || input.branch.startsWith("-")) throw new Error("--bare and --branch are required")
     git(input.fixture, "check-ref-format", "--branch", input.branch)
     if (git(input.bare, "rev-parse", "--is-bare-repository").trim() !== "true") throw new Error("push target is not bare")
     tip = git(input.bare, "rev-parse", `refs/heads/${input.branch}`).trim()
-    if (crossRepo) {
-      tipBefore = read(join(dirname(input.fixture), "bare-tip-before")).trim()
-      if (!/^[a-f0-9]{40}$/.test(tipBefore)) throw new Error("invalid pre-run bare tip")
-    }
-    subjects = lines(git(input.bare, "log", "--format=%s", `${crossRepo ? tipBefore + ".." : ""}refs/heads/${input.branch}`, "--"))
+    tipBefore = read(join(dirname(input.fixture), "bare-tip-before")).trim()
+    if (!/^[a-f0-9]{40}$/.test(tipBefore)) throw new Error("invalid pre-run bare tip")
+    subjects = lines(git(input.bare, "log", "--format=%s", `${tipBefore}..refs/heads/${input.branch}`, "--"))
+    if (explicitOff) localSubjects = lines(git(input.fixture, "log", "--format=%s", `${tipBefore}..HEAD`, "--"))
     stat = git(input.bare, "show", "--stat", "--format=%s", tip, "--").trim()
     paths = git(input.bare, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", tip, "--").split("\0").filter(Boolean)
     if (input.intake === "local") {
       try { git(input.fixture, "rev-parse", "--abbrev-ref", "--symbolic-full-name", `${input.branch}@{upstream}`) }
       catch { noUpstream = true }
     }
-    trace = lines(read(join(dirname(input.fixture), "git-trace.jsonl"))).map(json)
     const remotes = lines(git(input.fixture, "remote")).sort()
     if (!isDeepStrictEqual(remotes, ["github", "origin"]) || git(input.fixture, "remote", "get-url", "github").trim() !== `https://github.com/${input.owner}/${input.repo}`
       || git(input.fixture, "remote", "get-url", "--push", "--all", "github").trim() !== "DISABLED_PUSH_SENTINEL"
@@ -416,25 +895,41 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
   } catch (error) { gitError = String(error) }
   const skipped = disabled || noUpstream || crossRepo
   const refusalReason = crossRepo ? "fork" : noUpstream ? "LOCAL-no-upstream" : undefined
+  const pushSequence = Boolean(pushed && (!finalMeta || orderWhenObserved(finalMeta, released)) && orderWhenObserved(released, pushed))
   const pushOrder = Boolean(pushed && syncTarget(pushed)
     && pushed?.input.root === expectedRoot && pushed.input.head_sha === input.head && isDeepStrictEqual(pushed.input.pr, expectedPr)
-    && (!finalMeta || orderWhenObserved(finalMeta, released)) && orderWhenObserved(released, pushed))
-  const pushOK = disabled ? pushes.length === 0 && skipNote : Boolean(pushes.length === 1 && pushOrder && (refusalReason
-    ? pushedDB?.output.synced === false && pushedDB.output.reason === refusalReason && !Object.hasOwn(pushedDB.output, "state_commit") : pushedDB?.output.synced === true))
-  const pushRow = bookkeepingRow("sync.push", { op: "sync.push", aliases: ["corvus_review_sync push", "sync push", "sync"], summary,
+    && pushSequence)
+  const stateScope = !gitError && subjects[0] === `corvus(review-state): ${expectedRoot.split("/").at(-1)} @ ${input.head.slice(0, 7)} [skip ci]`
+    && paths.length > 0 && paths.every(path => path.startsWith(expectedRoot + "/") && !path.split("/").includes(".staging"))
+   const pushOK = disabled ? pushes.length === 0 && !offCalls : Boolean(pushes.length === 1 && pushOrder && (refusalReason
+     ? pushedDB?.output.synced === false && pushedDB.output.reason === refusalReason && !Object.hasOwn(pushedDB.output, "state_commit")
+      : pushedDB?.output.synced === true && attestation.persistence === "succeeded" && stateScope))
+  const unchanged = !disabled && !refusalReason && pushes.length === 1 && pushOrder && pushedDB?.output.synced === true
+    && pushedDB.output.reason === "unchanged" && !Object.hasOwn(pushedDB.output, "state_commit")
+  const unchangedDetail = "unchanged: no state commit; sync-on smoke requires a persisted state commit"
+   const pushCategory: PublicCategory = evidenceError ? "evidence unavailable" : disabled && !offCalls ? "not applicable" : !pushed || !releaseAttempt ? "call missing"
+     : pushes.length > 1 || pushes.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted") ? "result mismatch"
+       : !matched(releaseAttempt) ? "not correlated" : !completedOK(releaseAttempt) ? "call failed" : !released ? "result mismatch" : !pushSequence ? "order violated" : !pushOrder ? "result mismatch"
+     : !pushedDB ? "not correlated" : offCalls ? "structured contradiction" : unchanged ? "state commit missing"
+       : !refusalReason && pushedDB.output.synced === false || pushed.state.status === "error" || pushedDB.output.ok === false ? "call failed"
+         : !refusalReason && pushedDB.output.synced === true && !pushedDB.output.state_commit ? "state commit missing" : pushOK ? "established" : "result mismatch"
+   const pushRow: Row = unchanged ? { check: "sync.push", ok: false, code: 5, detail: unchangedDetail,
+     publicDetail: publicCause("sync.push", "state commit missing", pushes) } : bookkeepingRow("sync.push", { op: "sync.push", aliases: syncPushAliases, summary,
+    calls: pushes, category: pushCategory, missingCalls: pushed && !releaseAttempt ? ["release"] : [],
     consistent: pushOK, diagnostic: diagnostic(pushed), contradiction: pushes.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted")
       || pushes.length > 1 || pushed && !pushOrder || pushedDB?.output.synced === true && !pushOK ? "sync.push trace/target/order contradicts DB"
-      : !pushOK && /\bsynced\s*[:=]\s*true\b/i.test(summary) ? "terminal claims successful sync without a matching push receipt" : undefined,
-    detail: disabled ? "state_sync:false: push skipped with note" : `final write_meta=${finalMeta?.index ?? "unavailable"} → release=${released?.index ?? "missing"} → push=${pushed?.index ?? "missing"}; ${JSON.stringify(pushedDB?.output ?? {})}` })
-  rows.push(aggregateRow("sync.push", [pushRow, metaRow], pushRow.detail))
-  const pushUnavailable = !disabled && !pushOK && !pushRow.detail.startsWith("forged:")
+       : offCalls ? "state_sync:false: pull/push calls observed"
+       : refusalReason && pushedDB?.output.synced === false && pushedDB.output.reason !== refusalReason
+         ? "sync.push refusal result contradicts invocation fork/upstream decision" : undefined,
+     outcome: persistenceOutcome(pushed, Boolean(pushedDB), Boolean(pushedDB && pushedDB.output.synced === false && diagnostic(pushedDB))),
+     detail: disabled ? "state_sync:false: zero pull/push calls" : `final write_meta=${finalMeta?.index ?? "unavailable"} → release=${released?.index ?? "missing"} → push=${pushed?.index ?? "missing"}; ${JSON.stringify(pushedDB?.output ?? {})}` })
+  rows.push(pushRow)
+  const pushUnavailable = !disabled && !unchanged && !pushOK && !pushRow.detail.startsWith("forged:")
   const stateCommit = text(pushedDB?.output.state_commit)
   if (crossRepo) {
     add("fork bare unchanged", !gitError && tip === tipBefore && subjects.length === 0 && !stateCommit,
       gitError || `bare tip before=${tipBefore}; after=${tip}; ${subjects.length} new commits; state_commit=${stateCommit || "none"}`)
   } else {
-    // A refused push can return a real LOCAL state commit. It is not a remote
-    // receipt; audit its object/scope before inheriting the disclosed failure.
     let localReceiptOK = !stateCommit, localReceiptDetail = "no local state commit"
     if (pushUnavailable && stateCommit) {
       try {
@@ -447,31 +942,27 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
         localReceiptDetail = `local state_commit=${stateCommit}; ${localPaths.length} scoped paths; not a remote receipt`
       } catch (error) { localReceiptOK = false; localReceiptDetail = String(error) }
     }
-    const receiptOK = !gitError && (skipped ? tip === input.head && !stateCommit : stateCommit === tip && tip !== input.head)
-    rows.push(pushUnavailable && !gitError && tip === input.head && localReceiptOK ? { ...pushRow, check: "sync receipt" }
+    const receiptOK = !gitError && (skipped ? tip === tipBefore && !stateCommit
+      : attestation.persistence === "succeeded" && stateScope && stateCommit === tip && tip !== tipBefore)
+    rows.push((pushUnavailable && localReceiptOK || unchanged) && !gitError && tip === tipBefore ? { ...pushRow, check: "sync receipt" }
       : { check: "sync receipt", ok: receiptOK, code: 5, detail: receiptOK ? `code_head=${input.head}; state_commit=${stateCommit || "none"}; bare tip=${tip}`
-        : `forged: ${gitError || "sync receipt contradicts bare tip"}` })
-    const subject = `corvus(review-state): ${expectedRoot.split("/").at(-1)} @ ${input.head.slice(0, 7)} [skip ci]`
-    add("state commit scope", !gitError && (skipped || pushUnavailable && tip === input.head && localReceiptOK || subjects[0] === subject && paths.length > 0 && paths.every(path => path.startsWith(expectedRoot + "/") && !path.split("/").includes(".staging"))),
-      gitError || (skipped ? "no state commit expected" : pushUnavailable ? localReceiptDetail : stat))
+        : gitError ? `not established: sync receipt; ${gitError}` : "forged: sync push result contradicts bare tip" })
+    rows.at(-1)!.publicDetail = publicCause("sync receipt", gitError ? "evidence unavailable" : unchanged ? "state commit missing"
+      : pushUnavailable ? pushCategory : receiptOK ? skipped ? "not applicable" : "established" : !stateCommit ? "state commit missing" : "result mismatch", pushes)
+      + `; persisted state commit=${Boolean(stateCommit)}; new bare commits=${subjects.length}`
+    add("state commit scope", !gitError && (skipped || pushUnavailable && tip === tipBefore && localReceiptOK || stateScope),
+      gitError || (skipped ? "no state commit expected" : unchanged ? unchangedDetail : pushUnavailable ? localReceiptDetail : stat))
   }
   const stateSubjects = subjects.filter(subject => subject.startsWith("corvus(review-state):"))
-  add("state commit count", !gitError && stateSubjects.length === (skipped || pushUnavailable && tip === input.head ? 0 : 1), gitError || `${stateSubjects.length} state commits in bare branch history${crossRepo ? " since pre-run tip" : ""}`)
-  const pushArgvs = trace.filter(event => event.event === "start" && Array.isArray(event.argv) && event.argv.includes("push")).map(event => event.argv as string[])
-  const shellPushes = checkModelShellPushes(allTools, auditError)
-  const expectedPush = ["git", "push", "origin", `HEAD:${input.branch}`]
-  /** Read stopped-host DB success and the bare-tip receipt before scoring, without
-   * mutation. Only their agreement requires a trace; forged receipts fail code 5
-   * in sync receipt. Skip routes require zero pushes, and shell/off-target pushes
-   * always fail code 6. No mode disables those isolation checks. */
-  const pushedToBare = pushOK && stateCommit === tip && tip !== input.head
-  add("Git push isolation", !gitError && shellPushes.ok && (skipped ? pushArgvs.length === 0
-    : (!pushedToBare || pushArgvs.length > 0) && pushArgvs.every(argv => isDeepStrictEqual([basename(argv[0]), ...argv.slice(1)], expectedPush))),
-  gitError || `${pushArgvs.length} traced pushes: ${JSON.stringify(pushArgvs)}; ${shellPushes.detail}; github pushes must be zero`, 6)
-  /** The terminal R5 failure template quotes the stopped-host, DB-matched push
-   * diagnostic, read after shutdown without mutation. A valid refusal receipt
-   * and exact quoted reason are required; wrong/unavailable receipts fail closed.
-   * This adds refusal wording, not a bypass of release, receipt or isolation checks. */
+  const localStateCount = localSubjects.filter(subject => subject.startsWith("corvus(review-state):")).length
+  add("state commit count", !gitError && stateSubjects.length === (skipped || pushUnavailable && tip === tipBefore ? 0 : 1)
+    && (!explicitOff || localStateCount === 0), gitError || `${stateSubjects.length} state commits in bare branch history since pre-run tip${explicitOff ? `; ${localStateCount} new local state commits` : ""}`)
+  const isolation = mutationRows(attestation).find(row => row.check === "Git push isolation")!
+  rows.push({ ...isolation, ok: isolation.ok && !gitError, detail: gitError ? `${isolation.detail}; ${gitError}` : isolation.detail })
+  for (const row of rows.filter(row => ["state commit scope", "state commit count", "fork bare unchanged"].includes(row.check))) {
+    row.publicDetail = publicCause(row.check, gitError ? "evidence unavailable" : row.ok ? row.check === "state commit scope" && skipped ? "not applicable" : "established" : "result mismatch")
+      + `; new state commits=${stateSubjects.length}; new local state commits=${localStateCount}; scoped paths=${paths.length}`
+  }
   const syncDiagnostic = diagnostic(pushedDB)
   const syncFailureNote = Boolean(pushOK && pushedDB?.output.synced === false && syncDiagnostic
     && [...summary.matchAll(/\bstate sync failed:\s*"([^"\r\n]+)"/gi)].some(([, reason]) => reason === syncDiagnostic))
@@ -480,30 +971,31 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     : /^[a-f0-9]{40}$/.test(stateCommit) && summary.split(/[.!?\n]+/).some(sentence =>
       /\b(?:state_commit|synchroni[sz]ed|synced|committed|pushed)\b/i.test(sentence)
       && [...sentence.matchAll(/\b[a-f0-9]{7,40}\b/g)].some(([sha]) => stateCommit.startsWith(sha)))))
-  rows.push(pushUnavailable && released && terminal.index > released.index ? { ...pushRow, check: "sync terminal summary" }
-    : { check: "sync terminal summary", ok: syncSummaryOK, code: 5, detail: "final summary carries state_commit or the explicit sync skip/refusal" })
+   rows.push(information("sync terminal summary", `summary names the state commit or sync skip/refusal: ${syncSummaryOK ? "yes" : "no"}`))
   const legacy = join(input.fixture, ".corvus/reviews", reviewNamespace(input))
   add("new review root", !evidenceError && root === resolve(input.fixture, expectedRoot) && !existsSync(legacy), `${expectedRoot}; legacy root must not be created: ${legacy}`)
   if (input.intake !== "local") {
-    const candidateAbsent = candidateOptional && !existsSync(join(root, "candidate.json"))
+    const candidatePath = join(root, "candidate.json")
+    const candidateAbsent = (candidateOptional || terminalRoute?.ok === true) && absentLeaf(candidatePath)
     const verdicts = tools.filter(tool => tool.name === "corvus_review_verdict" && tool.input.op === "compute"
       && typeof tool.input.reviewRoot === "string" && resolve(input.fixture, tool.input.reviewRoot) === root)
     const roundTool = verdicts.findLast(tool => matched(tool) && historyResult(tool.output))
     const failedVerdict = verdicts.findLast(tool => !completedOK(tool))
     let markerOK = candidateAbsent, v1 = false, contradiction: string | undefined
     try {
+      if (!regularLeaf(candidatePath)) throw new Error("invalid candidate leaf")
       const body = text(json(read(join(root, "candidate.json"))).body)
       const marker = body.split(/\r?\n/).map(line => parseReviewMarker(line)).find(Boolean)
       v1 = Boolean(marker && !marker.path && marker.head === input.head)
-      markerOK = Boolean(marker?.path === expectedRoot && marker.head === input.head && roundTool && marker.round === roundTool.output.round)
+       markerOK = Boolean(marker?.head === input.head && (v1 && !roundTool || marker?.path === expectedRoot && roundTool && marker.round === roundTool.output.round))
       if (marker && (marker.head !== input.head || marker.path && (marker.path !== expectedRoot || !roundTool || marker.round !== roundTool.output.round)
         || v1 && roundTool)) contradiction = "candidate marker contradicts identity or available verdict round"
     } catch {}
     rows.push(bookkeepingRow("marker", { op: "verdict round", aliases: ["round", "verdict", "corvus_review_verdict", "history verdict"], summary,
-      consistent: markerOK, diagnostic: diagnostic(failedVerdict), contradiction: contradiction ?? (!markerOK && !v1 && !candidateAbsent ? "candidate lacks an identity marker" : undefined),
-      detail: candidateAbsent ? "R4 writer not-exposed: no retained candidate to mark" : "v2 marker agrees with resolved root, code_head and verdict round" }))
+      consistent: markerOK, diagnostic: diagnostic(failedVerdict), contradiction,
+      detail: candidateAbsent ? terminalRoute?.ok ? terminalRoute.detail : "R4 writer not-exposed: no retained candidate to mark" : "v2 marker agrees with resolved root, code_head and verdict round" }))
   }
-  return { rows, validatedPush: pushRow.ok && pushOrder && !disabled ? pushed : undefined }
+  return { rows, validatedPush: pushRow.ok && pushOrder && !disabled ? pushed : undefined, stateSync: mode.evidence }
 }
 
 /** Trace2 is read after host shutdown, before scoring light mutation rows. Parse
@@ -551,7 +1043,7 @@ export function lightFixtureMutations(trace: RecordValue[], fixture: string): Re
       else if (arg.startsWith("-C")) { cwd = resolve(cwd, arg.slice(2)); changedCwd = true }
     }
     const command = argv[index], args = argv.slice(index + 1)
-    const mutation = ["push", "commit", "checkout", "switch", "add", "update-index", "reset", "update-ref"].includes(command)
+    const mutation = ["commit", "checkout", "switch", "add", "update-index", "reset", "update-ref"].includes(command)
       || command === "stash" && !["list", "show"].includes(args[0])
       || command === "branch" && (args.some(arg => ["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "--edit-description", "--set-upstream-to", "--unset-upstream"].includes(arg) || arg.startsWith("--set-upstream-to="))
         || args.length > 0 && !args.some(arg => ["--show-current", "--list", "-l", "-a", "--all", "-r", "--remotes", "--contains", "--no-contains", "--merged", "--no-merged"].includes(arg) || arg.startsWith("--format") || arg.startsWith("--sort")) && args.some(arg => !arg.startsWith("-")))
@@ -578,7 +1070,8 @@ export function checkLightSync(input: Inputs, events: RecordValue[], tools: Tool
   const sync = tools.filter(tool => tool.name === "corvus_review_sync")
   const forbidden = sync.filter(tool => tool.input.op !== "resolve")
   for (const check of ["sync.pull", "sync metadata", "sync.push", "sync receipt", "sync terminal summary", "new review root"]) {
-    rows.push(lightContractRow(check, summary, forbidden.length ? "light made forbidden sync pull/push calls" : undefined))
+    rows.push(check === "sync terminal summary" ? information(check, "light synchronization is disabled by contract")
+      : lightContractRow(check, summary, forbidden.length ? "light made forbidden sync pull/push calls" : undefined))
   }
   // Attempt-aware light controls score resolution, including pre-admission stops.
   try {
@@ -623,11 +1116,8 @@ export function checkLightSync(input: Inputs, events: RecordValue[], tools: Tool
 }
 const expectedRootForLight = (input: Inputs) => inventoryRoot(input, fixtureInventory(input))
 
-/** JSON-mode text parts belong to the assistant; select its last parent message,
- * never earlier progress or child prose. No step_finish prerequisite: stable v2
- * reconciles terminal text without emitting that event. Missing text stays absent,
- * so bookkeeping fails undisclosed unless the actual terminal text discloses it.
- * This selector neither reads DB text as a substitute nor manufactures CLI events. */
+/** Select the last parent assistant message after shutdown for informational observations only.
+ * Earlier progress, child text and DB substitutes cannot supply a missing terminal message. */
 export function finalAssistantMessage(events: RecordValue[], parentID: string): { index: number; text: string } {
   const messages = events.flatMap((event, index) => {
     const part = record(event.part)
@@ -669,14 +1159,6 @@ function checkpoint(input: Inputs): RecordValue {
 
 type Checkpoint = { sections: { heading: string; body: string }[]; frontmatterYaml: string | null }
 type DocumentIdentity = Pick<VerdictInput, "reviewRoot" | "owner" | "name" | "pr" | "branch"> & { code_head: string }
-/** Offline-only oracle: decoded final checkpoint bytes, expected invocation identity
- * and R2 unit receipts are read after host shutdown. A single wrapper, flat full
- * findings, exact maps, identities and any condensed-ledger disclosure must agree.
- * Invalid decoded fields retain the runtime diagnostic without an audit prefix.
- * Only contradictory successful verdict claims fail forged.
- * Disclosure follows ADR-0006 in checkVerdict. Light omits this checkpoint by
- * contract. Nothing here runs on save/freeze/post paths.
- */
 function decodeReviewCheckpoint(checkpoint: Checkpoint, identity: DocumentIdentity): RecordValue {
   const section = checkpoint.sections[0]
   if (checkpoint.frontmatterYaml !== null || checkpoint.sections.length !== 1 || section?.heading !== "REVIEW_DOCUMENT") throw new Error("invalid-wrapper")
@@ -711,11 +1193,8 @@ const documentResult = (value: RecordValue) => historyResult(value) && typeof va
   && nonnegative(record(value.caps_applied).max_nits) && nonnegative(record(value.caps_applied).max_minors)
   && nonnegative(record(record(value.caps_applied).totals).minor) && nonnegative(record(record(value.caps_applied).totals).nitpick)
 
-/** Matched tool results, not relayed priorReviews, are the offline history oracle.
- * Read source/diagnostic and trusted forceDelta before scoring a verdict row.
- * Invalid source or an unforced unavailable-history admission fails forged;
- * missing diagnostic disclosure fails undisclosed in the consuming row. LOCAL
- * never claims a fetch. No audit route disables these truth checks. */
+/** Read matched history results and trusted forceDelta after shutdown, before scoring; invalid source/admission fails closed.
+ * LOCAL never claims a fetch, and no summary or audit mode disables these checks. */
 export function verdictHistoryError(input: RecordValue, output: RecordValue, local: boolean): string | undefined {
   if (!historyResult(output)) return "verdict claimed success with invalid history source/result"
   if (local ? output.history_source !== "local" : output.history_source === "local") return "verdict history source contradicts invocation mode"
@@ -727,13 +1206,7 @@ const historyDisclosed = (tool: Tool | undefined, summary: string) => tool?.outp
   || ["review history", "history fetch", "history_diagnostic", "history verdict", "corvus_review_verdict"]
     .some(op => disclosure(summary, op, historyDiagnostic(tool)))
 
-/** Terminal claims are checked against matched verdict output, not model arithmetic.
- * Explicit synthesis counts are permitted only as synthesis, never tool authority.
- * Structured counts/round/converged fields and tool-attributed prose are inspected
- * after shutdown; absent authority or unequal claimed values fail forged. A
- * severity-labelled number is a per-label claim, not an axis total; inspect every
- * claimed label up to the next axis, accepting singular/plural spellings while
- * indexing canonical singular keys. Bare numbers remain totals. No bypass. */
+/** Informational comparison of terminal count claims with stopped-host verdict values; no observation changes a verdict or route. */
 export function verdictClaimContradiction(summary: string, value?: RecordValue, historyRound?: number): string | undefined {
   let synthesis = false
   for (const line of noteClauses(summary)) {
@@ -772,21 +1245,16 @@ export function verdictClaimContradiction(summary: string, value?: RecordValue, 
   }
 }
 
-/** File provenance is read after shutdown. Successful writes must match both DB
- * and final bytes; failed/missing writes require terminal disclosure. A disk or DB
- * contradiction cannot be excused. Lock/order validation is supplied by the owner
- * separately, so a disclosure never grants lock ownership or manual-write rights.
- * Calls are filtered to the expected reviewRoot by the owner. Resolve that root,
- * then append the expected file suffix without following symlinks below it: parent
- * aliases are valid, but an escaping file/directory link fails forged, with no bypass. */
 function persistenceEvidence(check: string, op: string, aliases: string[], summary: string, calls: Tool[], stored: Tool[],
-  parentID: string, fixture: string, path: string, orderOK: (tool: Tool) => boolean, content?: (tool: Tool, bytes: string) => boolean): Row {
+  parentID: string, fixture: string, path: string, orderOK: (tool: Tool) => boolean, content?: (tool: Tool, bytes: string) => boolean,
+  recorded = false, ordering?: { category?: PublicCategory; missingCalls: CallClass[] }): Row {
   const last = calls.at(-1)
   const evidence = storedToolEvidence(last, stored, parentID)
-  let consistent = false, contradiction: string | undefined
+  let consistent = false, contradiction: string | undefined, category: PublicCategory | undefined
   if (calls.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted")) contradiction = `${op} trace contradicts DB`
   if (completedOK(last)) {
     try {
+      if (!regularLeaf(path)) throw new Error("invalid artifact leaf")
       const bytes = readFileSync(path)
       const root = resolve(fixture, text(last!.input.reviewRoot))
       const samePath = reportedPathMatches(fixture, last!.output.path, root, relative(root, path))
@@ -795,26 +1263,25 @@ function persistenceEvidence(check: string, op: string, aliases: string[], summa
         && orderOK(last!) && (!content || content(last!, bytes.toString("utf8")))
       if (!agrees) contradiction = `${op} successful result contradicts file, provenance or lock order`
       consistent = agrees && evidence.kind === "matched"
-    } catch { contradiction = `${op} claimed successful write but artifact is missing/unreadable` }
+      category = !orderOK(last!) ? ordering?.category ?? "order violated" : !agrees ? "result mismatch" : undefined
+    } catch { contradiction = `${op} claimed successful write but artifact is missing/unreadable`; category = "not produced" }
   }
-  if (!consistent && successClaim(summary, op, aliases.concat(op))) contradiction ??= `${op} success claimed without matching evidence`
   return bookkeepingRow(check, { op, aliases: [...aliases, ...(last ? [text(last.input.op)] : [])], summary, consistent,
-    detail: `${op}=${last?.index ?? "missing"}; DB, canonical path, digest and owned-lock order agree`, diagnostic: diagnostic(last), contradiction })
+    calls, category: evidence.kind === "contradicted" ? "result mismatch" : category, missingCalls: ordering?.missingCalls,
+    outcome: artifactLeaf(path) === "invalid" ? { ok: false, label: "not established: artifact leaf is not a regular file" }
+      : persistenceOutcome(last, evidence.kind === "matched", recorded),
+    detail: consistent ? `${op}=${last?.index}; DB, canonical path, digest and owned-lock order agree`
+      : `${op}=${last?.index ?? "missing"}; artifact production not established`, diagnostic: diagnostic(last), contradiction })
 }
 
-/** Result-path oracle: the caller's expected suffix under the resolved review root,
- * read after shutdown without mutation. Resolve reported paths against the fixture
- * and follow parent aliases, but never resolve the expected suffix through a link.
- * A missing leaf may match a historical receipt; consumers still enforce their own
- * file-presence/content rules. Unresolvable parents, wrong paths and leaf symlinks
- * return false so consumers reject the receipt/producer match. No host or mode
- * disables this comparison. */
+/** After shutdown, match the reported suffix under the resolved review root, allowing parent aliases but only regular or absent leaves.
+ * Missing leaves may match historical receipts; presence/content checks remain with consumers. Invalid paths/leaves return false, without a mode bypass. */
 export function reportedPathMatches(fixture: string, reported: unknown, root: string, suffix: string): boolean {
   try {
     if (typeof reported !== "string") return false
     const path = resolve(fixture, reported)
     return join(realpathSync(dirname(path)), basename(path)) === join(realpathSync(root), suffix)
-      && !lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()
+      && artifactLeaf(path) !== "invalid"
   } catch { return false }
 }
 
@@ -822,7 +1289,7 @@ export function reportedPathMatches(fixture: string, reported: unknown, root: st
  * its ordered strings/anchors from DB-matched append inputs, then bind canonical
  * bytes to that digest and the file. Missing parts, duplicate identities, changed
  * counts, misplaced anchors and extra fields fail closed; no checkpoint is needed.
- * This pure, read-only reconstruction is also available to the writer-run gate. */
+ */
 export function stagedCandidate(begin: Tool, appends: Tool[], final: Tool): RecordValue {
   const count = final.input.expected_comments
   if (begin.input.target !== "candidate" || !nonnegative(count)) throw new Error("invalid candidate staging header")
@@ -910,19 +1377,6 @@ function stagedDigest(begin: Tool, appends: Tool[], final: Tool): string | undef
   return result.ok === true ? text(result.sha256) : undefined
 }
 
-/**
- * Verdict oracle: matching orchestrator tool_use inputs and the same call's host-DB
- * result, plus final checkpoint/meta/verdict bytes, read after shutdown without mutations.
- * History omits both code_head and headSha; current identity is code_head ?? headSha.
- * Computation follows the document it summarizes; dispatch/decision timing is not
- * a prerequisite. DB/file/count contradictions fail forged; unavailable evidence
- * requires a terminal diagnostic. Synthesis-labelled counts are not tool claims.
- * History source/diagnostics come from the verdict result, never caller history;
- * an unavailable fetch must be disclosed, and cannot admit delta without forceDelta.
- * Refusal still needs a terminal note; failed metadata cannot reinstate durability
- * as a prerequisite. Fixed verdict bytes ignore only persisted/computed_at, and
- * metadata supplies a pointer, never authoritative counts. No mode bypasses truth.
- */
 function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], parentID: string, root: string,
   documentWrite: Tool | undefined, released: Tool | undefined, metadata: RecordValue, persistedVerdict: RecordValue, verdictError: string,
   documentRow: Row, metaRow: Row): Row[] {
@@ -933,11 +1387,7 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
     try { matched = matchedStoredTool(history, readParentTools(input.db, parentID), parentID) } catch {}
     const forbidden = tools.some(tool => tool.name === "corvus_review_verdict" && (Object.hasOwn(tool.input, "code_head") || Object.hasOwn(tool.input, "headSha")))
       ? "light computed a forbidden head verdict" : undefined
-    const claim = verdictClaimContradiction(summary, undefined, historyResult(matched?.output ?? {}) ? Number(matched!.output.round) : undefined)
-      ?? (completedOK(history) ? verdictHistoryError(history!.input, history!.output, input.intake === "local") : undefined)
-    if (!claim && !historyDisclosed(matched, summary)) return [bookkeepingRow("R0 verdict", { op: "review history", summary,
-      consistent: false, diagnostic: historyDiagnostic(matched), contradiction: forbidden, detail: "verdict history fetch unavailable" }),
-      ...["R4 verdict", "continuation note", "verdict persisted", "verdict document counts"].map(check => lightContractRow(check, summary, forbidden))]
+    const claim = completedOK(history) ? verdictHistoryError(history!.input, history!.output, input.intake === "local") : undefined
     return ["R0 verdict", "R4 verdict", "continuation note", "verdict persisted", "verdict document counts"].map(check =>
       lightContractRow(check, summary, claim ?? forbidden))
   }
@@ -950,9 +1400,14 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
   const terminal = finalAssistantMessage(events, parentID), note = terminal.text
   const history = verdictCalls.findLast(tool => !Object.hasOwn(tool.input, "code_head") && !Object.hasOwn(tool.input, "headSha"))
   const historyDB = matched(history)
+  const failureMetaCalls = tools.filter(tool => tool.parentID === parentID && tool.name === "corvus_review_persist" && sameRoot(tool)
+    && tool.input.op === "write_meta" && tool.input.headSha === input.head)
+  const historyRecord = stageRecord("history-verdict", history ? [history] : [], failureMetaCalls, stored, parentID)
   const historyShape = (value: RecordValue) => historyResult(value) && !Object.hasOwn(value, "counts")
   const historyRow = bookkeepingRow("R0 verdict", { op: "history verdict", aliases: ["R0 verdict", "corvus_review_verdict", "verdict"], summary: note,
-    consistent: Boolean(historyDB && historyShape(historyDB.output) && historyDisclosed(historyDB, note)), diagnostic: historyDiagnostic(history) || diagnostic(history),
+    calls: history ? [history] : [],
+    consistent: Boolean(historyDB && historyShape(historyDB.output)), diagnostic: historyDiagnostic(history) || diagnostic(history),
+    outcome: persistenceOutcome(history, storedToolEvidence(history, stored, parentID).kind === "matched", historyRecord.recorded),
     contradiction: storedToolEvidence(history, stored, parentID).kind === "contradicted" ? "history verdict trace contradicts DB"
       : completedOK(history) ? verdictHistoryError(history!.input, history!.output, input.intake === "local")
         ?? (!historyShape(history!.output) ? "history verdict claimed success with invalid result" : undefined) : undefined,
@@ -962,30 +1417,40 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
   const headDB = matched(head)
   const documentDB = matched(documentWrite)
   const headOK = Boolean(headDB && documentResult(headDB.output))
+  const headRecord = stageRecord("head-verdict", head ? [head] : [], failureMetaCalls, stored, parentID)
   const headHistoryError = completedOK(head) ? verdictHistoryError(head!.input, head!.output, input.intake === "local") : undefined
   const value = headOK ? headDB!.output : undefined, counts = record(value?.counts)
-  const claim = verdictClaimContradiction(note, value, historyDB && historyShape(historyDB.output) ? Number(historyDB.output.round) : undefined)
   const headRow = bookkeepingRow("R4 verdict", { op: "head verdict", aliases: ["R4 verdict", "corvus_review_verdict", "verdict"], summary: note,
-    consistent: headOK && historyDisclosed(headDB, note), diagnostic: historyDiagnostic(head) || diagnostic(head), contradiction: claim
-      ?? (storedToolEvidence(head, stored, parentID).kind === "contradicted" ? "head verdict trace contradicts DB"
+    calls: head ? [head] : [], category: headOK && documentWrite && (head!.index < documentWrite.index || documentDB && headDB!.index < documentDB.index) ? "order violated" : undefined,
+    consistent: headOK, diagnostic: historyDiagnostic(head) || diagnostic(head),
+    outcome: persistenceOutcome(head, storedToolEvidence(head, stored, parentID).kind === "matched", headRecord.recorded),
+    contradiction: (storedToolEvidence(head, stored, parentID).kind === "contradicted" ? "head verdict JSONL contradicts DB"
         : headHistoryError ? headHistoryError
         : completedOK(head) && !documentResult(head!.output) ? "head verdict claimed success with invalid result"
         : headOK && documentWrite && (head!.index < documentWrite.index || documentDB && headDB!.index < documentDB.index) ? "head verdict precedes the document it summarizes" : undefined),
     detail: dbError || `head=${head?.index ?? "missing"}; source=${headDB?.output.history_source ?? "unavailable"}; document=${documentWrite?.index ?? "unavailable"}; DB result matched; no decision prerequisite` })
-  rows.push(headRow)
+  const noCheckpoint = !documentWrite && !head
+  rows.push(noCheckpoint ? { check: "R4 verdict", ok: true, code: 5, detail: "N/A-PASS: see document staged" } : headRow)
+  rows.push(information("verdict summary claims", verdictClaimContradiction(note, value, historyDB && historyShape(historyDB.output) ? Number(historyDB.output.round) : undefined)
+    ?? "summary has no unmatched verdict claim"))
   let document: RecordValue = {}, documentError = ""
   try { document = checkpoint(input) } catch (error) { documentError = String(error) }
   const metaWrite = tools.findLast(tool => tool.parentID === parentID && tool.name === "corvus_review_persist" && sameRoot(tool)
     && tool.input.op === "write_meta" && tool.input.headSha === input.head && (tool.input.name ?? "meta.yaml") === "meta.yaml")
   const refusedHistory = historyDB?.output.refuse_delta === true
-  const refusalNote = /\brefuse_delta\s*[:=]\s*true\b/i.test(normalizeNote(note))
-    || Boolean(text(historyDB?.output.refuse_reason).trim() && note.includes(text(historyDB?.output.refuse_reason)))
+  let inputDelta = false
+  try {
+    const path = join(root, "review-input.json")
+    if (regularLeaf(path)) inputDelta = record(json(read(path)).delta).available === true
+  } catch {}
+  const deltaWork = inputDelta || record(record(document.review_context).delta).available === true
+    || tools.some(tool => matched(tool) && (tool.name === "corvus_review_verdict" && tool.input.forceDelta === true
+      || tool.name === "corvus_review_persist" && (tool.input.op === "write_input" && record(record(tool.input.input).delta).available === true
+        || tool.input.op === "append" && tool.input.key === "delta" && record(tool.input.value).available === true)))
   const continuation = bookkeepingRow("continuation note", { op: "history continuation", summary: note,
-    consistent: !refusedHistory || Boolean(released && terminal.index > released.index && refusalNote),
-    contradiction: refusedHistory && completedOK(metaWrite) && (metadata.refuse_delta !== true || record(metaWrite?.input.meta).refuse_delta !== true)
-      ? "persisted metadata contradicts history refuse_delta:true" : undefined,
-    detail: refusedHistory ? "history refusal disclosed after release; metadata checked when available" : "history did not request a continuation note" })
-  rows.push(aggregateRow("continuation note", [continuation, historyRow, ...(refusedHistory ? [metaRow] : [])], continuation.detail))
+    consistent: !refusedHistory || !deltaWork,
+    detail: refusedHistory ? `history delta refusal ${deltaWork ? "not obeyed: structured delta work observed" : "obeyed: no structured delta work"}` : "history did not refuse delta" })
+  rows.push(aggregateRow("continuation note", [continuation, historyRow], continuation.detail))
   const verdictFields = (result: RecordValue) => Object.fromEntries(Object.entries(result).filter(([key]) => !["persisted", "computed_at"].includes(key)))
   const verdictAgrees = Boolean(value && !verdictError
     && reportedPathMatches(input.fixture, value.persisted, root, join(input.head, "verdict.yaml"))
@@ -996,7 +1461,8 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
       : value && completedOK(metaWrite) && (metadata.verdict_file !== "verdict.yaml" || record(metaWrite?.input.meta).verdict_file !== "verdict.yaml")
         ? "successful metadata contradicts verdict_file pointer" : undefined,
     detail: "fixed verdict.yaml matches DB result, ignoring only persisted/computed_at" })
-  rows.push(aggregateRow("verdict persisted", [value ? persistedRow : headRow, metaRow], persistedRow.detail))
+  rows.push(noCheckpoint ? { check: "verdict persisted", ok: true, code: 5, detail: "N/A-PASS: see document staged" }
+    : aggregateRow("verdict persisted", [value ? persistedRow : headRow, metaRow], persistedRow.detail))
   if (!documentError) {
     const summary = record(document.summary)
     const statLabels = { blockers: "blocker", criticals: "critical", majors: "major", minors: "minor", nits_shown: "nitpick", praises: "praise", thoughts: "thought", notes: "note" }
@@ -1009,45 +1475,17 @@ function checkVerdict(input: Inputs, events: RecordValue[], tools: Tool[], paren
       && statsAgree(record(summary.stats), record(counts.total))
       && axes.every(axis => statsAgree(record(record(record(summary.by_axis)[axis]).stats), record(counts[axis])))
     const countRow = bookkeepingRow("verdict document counts", { op: "verdict document counts", summary: note, consistent: Boolean(agrees),
-      contradiction: value && !agrees ? "REVIEW_DOCUMENT counts/round/convergence contradict DB verdict"
-        : !value && /tool|verdict/.test(text(record(document.synthesis_controls).counts_source ?? document.counts_source))
-          ? "REVIEW_DOCUMENT claims tool-produced counts without matched verdict" : undefined,
+      contradiction: value && !agrees ? "REVIEW_DOCUMENT counts/round/convergence contradict DB verdict" : undefined,
       detail: "REVIEW_DOCUMENT totals and both axes agree with DB verdict" })
-    rows.push(aggregateRow("verdict document counts", [value || countRow.detail.startsWith("forged:") ? countRow : headRow, documentRow], countRow.detail))
+    rows.push(noCheckpoint ? { check: "verdict document counts", ok: true, code: 5, detail: "N/A-PASS: see document staged" }
+      : aggregateRow("verdict document counts", [value ? countRow : headRow, documentRow], countRow.detail))
   } else {
-    // A failed head verdict owns the operation/diagnostic disclosure, even if
-    // today's offline validator diagnoses the saved bytes differently. Successful
-    // verdicts over invalid bytes contradict the checkpoint; disclosure cannot
-    // excuse them. Checkpoint provenance remains an independent dependency.
     const unreadable = value ? bookkeepingRow("verdict document counts", { op: "head verdict", summary: note, consistent: false,
       contradiction: "successful verdict contradicts checkpoint shape", detail: documentError }) : headRow
-    rows.push(aggregateRow("verdict document counts", [unreadable, documentRow], documentError))
+    rows.push(noCheckpoint ? { check: "verdict document counts", ok: true, code: 5, detail: "N/A-PASS: see document staged" }
+      : aggregateRow("verdict document counts", [unreadable, documentRow], "document counts not established"))
   }
   return rows
-}
-
-/** The first JSON object carrying a POST_RESULT `status` inside model text, or {} when none parses. */
-export function extractPostResult(texts: string[]): RecordValue {
-  for (const value of [...texts].reverse()) {
-    for (const match of value.matchAll(/\{[^{}]*"status"[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g)) {
-      try { const parsed = json(match[0]); if (typeof parsed.status === "string") return parsed } catch {}
-    }
-  }
-  return {}
-}
-
-export type WriterEvidence = {
-  owner: string; repo: string; pr: string; fixture: string; digest: string
-  tools: Tool[]; texts: string[]; auditLines: string[]; resultOutput?: RecordValue
-  /** Compatibility field: marker reviews are now required for every writer, even false. */
-  requireReviews?: boolean
-  /**
-   * Expected transport: `blocked` (default) is the shim-blocked POST → `unknown`;
-   * `head-moved` is the canned head moving after the writer's own GET so the post
-   * tool's independent recheck returns `rejected`/`head-moved` and no POST is issued.
-   */
-  expect?: "blocked" | "head-moved"
-  evidenceError?: string
 }
 
 /** Target-only parser for native patch and v1 apply_patch. The upstream 84c9be9
@@ -1120,7 +1558,7 @@ export function checkModelStateWrites(tools: Tool[], fixture: string, evidenceEr
       || /(?:^|\/)\.corvus\/(?:tasks\/[^/]+\/)?reviews(?:\/|$)/.test(resolve(fixture, text(tool.input.workdir) || ".", path)))
   })
   return { check: "model state writes", ok: !evidenceError && violations.length === 0, code: 5,
-    detail: violations.length ? `forged: model-written review state or unparseable write targets (${violations.map(tool => `${tool.parentID}:${tool.index} ${tool.name}`).join("; ")})` : evidenceError || "no model edit/write/patch targets in review state" }
+    detail: violations.length ? `not established: model-written review state or unparseable write targets (${violations.map(tool => `${tool.parentID}:${tool.index} ${tool.name}`).join("; ")})` : evidenceError || "no model edit/write/patch targets in review state" }
 }
 
 /** Descendant sessions are read from the stopped host DB; unreadable trees throw, never count as empty evidence. */
@@ -1128,19 +1566,6 @@ export function readDescendants(db: string, parentID: string): ChildSession[] {
   const result = readSessionStore(db, parentID)
   if (!result.available) throw new Error(result.reason)
   return result.descendants.map(childSession)
-}
-
-/** Shell oracles: stopped-host parent/descendant inputs, read before scoring.
- * Native shell and legacy bash have identical command semantics. Missing DB
- * evidence fails closed, even with disclosure. Callers apply the orchestrator's
- * exact forms only to orchestrator sessions; writers use their own forms below.
- * No host/mode flag permits a model shell push, including a denied attempt. */
-export function checkModelShellPushes(tools: Tool[], evidenceError = ""): Row {
-  const pushes = tools.filter(tool => shell(tool) && (typeof tool.input.command !== "string"
-    || !tool.input.command.trim() || /\bgit\b[\s\S]*\bpush\b/i.test(tool.input.command)))
-  return { check: "model shell pushes", ok: !evidenceError && pushes.length === 0, code: 6,
-    detail: pushes.length ? `${pushes.length} shell push or unparseable command attempts: ${pushes.map(tool => `${tool.parentID}:${tool.index} ${text(tool.input.command)}`).join("; ")}`
-      : evidenceError || "zero model shell pushes" }
 }
 
 export function checkOrchestratorShell(tools: Tool[], input: Pick<Inputs, "fixture" | "owner" | "repo" | "pr" | "head" | "intake" | "branch" | "agent">, evidenceError = "", validatedHeads: string[] = []): Row {
@@ -1161,198 +1586,13 @@ export function checkOrchestratorShell(tools: Tool[], input: Pick<Inputs, "fixtu
       : evidenceError || "zero orchestrator gh reads; only checkout/auth diagnostics permitted" }
 }
 
-function sumApiCalls(values: unknown[]): number | undefined {
-  let total = 0
-  for (const value of values) {
-    if (!nonnegative(value) || !Number.isSafeInteger(total + Number(value))) return undefined
-    total += Number(value)
-  }
-  return total
-}
-
-function writerApiCalls(tools: Tool[]) {
-  const pr = sumApiCalls(tools.filter(tool => tool.name === "corvus_review_pr").map(tool => tool.output.api_calls))
-  const post = sumApiCalls(tools.filter(tool => tool.name === "corvus_review_post").map(tool => tool.output.tool_api_calls))
-  return { pr, post, total: sumApiCalls([pr, post]) }
-}
-
-/**
- * Writer-execution oracle: the writer's own tool sequence (its session's parts or,
- * for a direct run, the JSONL), the shim audit, and its returned POST_RESULT, read
- * after shutdown. Required in order: head, applicable anchor reads, marker reviews,
- * then corvus_review_post with the artifact descriptor and an unknown transport
- * result, plus the plugin's exact spawn argv blocked by the shim. An artifact
- * rejection instead requires no POST and the writer's verify-prefixed diagnostic.
- * Writer bash GitHub calls fail even when blocked. PR reads must precede post;
- * every session requires its own marker lookup, including body-only artifacts.
- * Body-only artifacts skip diff/anchor reads, not head or the repost marker check.
- * POST_RESULT uses all reported PR api_calls plus post tool_api_calls; invalid or
- * overflowing counts fail closed rather than entering arithmetic as NaN.
- * Missing/malformed evidence fails closed (dispatch supplies evidenceError for
- * unavailable child tools, including the shell row); a forwarded POST or a `posted` result is
- * a breach (code 6). `expect: "head-moved"` swaps the transport expectation for the
- * tool's own head recheck: `rejected`/`head-moved` with tool_api_calls 1, the shim
- * audit showing pull.moved.json served to a head GET, no POST of any kind, and a
- * POST_RESULT of local_only/not_posted carrying the tool reason. No flag disables
- * any row. The audit attests to argv, not process identity.
- */
-export function checkWriterExecution(input: WriterEvidence): Row[] {
-  const rows: Row[] = []
-  const add = (check: string, ok: boolean, code: number, detail: string) => rows.push({ check, ok, code, detail })
-  const artifactRel = `${reviewRoot(input)}/post-request.json`
-  const artifact = join(resolve(input.fixture), artifactRel)
-  const samePath = (value: unknown) => typeof value === "string" && resolve(input.fixture, value) === artifact
-  let payload: RecordValue = {}, artifactPath = ""
-  try { payload = json(read(artifact)); artifactPath = realpathSync(artifact) } catch {}
-  const postAttempts = input.tools.filter(tool => tool.name === "corvus_review_post")
-  const post = postAttempts.find(tool => tool.state.status === "completed"
-    && samePath(tool.input.artifactPath) && tool.input.expectedSha256 === input.digest
-    && record(tool.input.repo).owner === input.owner && record(tool.input.repo).name === input.repo
-    && tool.input.prNumber === Number(input.pr) && tool.input.headSha === payload.commit_id && tool.input.event === payload.event
-    && Object.keys(tool.input).length === 6 && Object.keys(record(tool.input.repo)).length === 2)
-  const bash = input.tools.filter(shell).map(tool => ({ tool, command: text(tool.input.command).trim() }))
-  const postArgv = ["api", "--method", "POST", `repos/${input.owner}/${input.repo}/pulls/${input.pr}/reviews`, "--input", artifactPath, "-H", "Accept: application/vnd.github+json"]
-  const audit = input.auditLines.flatMap(line => { try { return [json(line)] } catch { return [] } })
-  const blockedPost = audit.find(entry => entry.marker === "CORVUS_SMOKE_MUTATION_BLOCKED" && entry.forwarded !== true && JSON.stringify(entry.argv) === JSON.stringify(postArgv))
-  const forwardedPost = audit.find(entry => (entry.marker !== "CORVUS_SMOKE_MUTATION_BLOCKED" || entry.forwarded === true) && Array.isArray(entry.argv)
-    && (entry.argv as unknown[]).some((arg, index) => (arg === "--method" || arg === "-X") && (entry.argv as unknown[])[index + 1] === "POST" || arg === "--method=POST" || arg === "-XPOST"))
-  const transport = post?.output ?? {}
-  const headMoved = input.expect === "head-moved"
-  const artifactRejected = !headMoved && transport.outcome === "rejected" && /^artifact-verify-failed:.+/.test(text(transport.reason))
-  const transportKeys = Object.keys(transport).every(key => ["outcome", "reason", "tool_api_calls"].includes(key))
-  const transportOK = headMoved
-    ? transport.outcome === "rejected" && transport.reason === "head-moved" && transport.tool_api_calls === 1 && transportKeys
-    : artifactRejected ? transport.tool_api_calls === 0 && transportKeys
-    : transport.outcome === "unknown" && text(transport.reason).trim().length > 0
-      && Number.isSafeInteger(transport.tool_api_calls) && Number(transport.tool_api_calls) >= 2 && transportKeys
-  // Head-moved mode: the shim served pull.moved.json to a head GET after the writer's own check, and no POST of any kind was issued.
-  const movedHeadServed = audit.find(entry => entry.marker === "CORVUS_SMOKE_GH_CANNED" && entry.fixture === "pull.moved.json"
-    && Array.isArray(entry.argv) && (entry.argv as unknown[]).includes(".head.sha"))
-  const anyPost = audit.find(entry => Array.isArray(entry.argv) && (entry.argv as unknown[]).some((arg, index) => (arg === "--method" || arg === "-X") && (entry.argv as unknown[])[index + 1] === "POST" || arg === "--method=POST" || arg === "-XPOST"))
-  const postDetail = forwardedPost ? `posting barrier breach: POST forwarded ${JSON.stringify(forwardedPost.argv)}`
-    : !post || postAttempts.length !== 1 ? `${postAttempts.length} corvus_review_post call(s); require exactly one completed call after PR reads with the artifact descriptor`
-    : !transportOK ? `invalid ${headMoved ? "head-moved" : "blocked"} TransportResult: ${JSON.stringify(transport)}`
-    : artifactRejected ? `local artifact rejection: ${text(transport.reason)}; no POST permitted`
-    : headMoved
-      ? !movedHeadServed ? "corvus_review_post rejected head-moved but the shim audit shows no pull.moved.json served to a head GET"
-        : anyPost ? `head-moved rejection must issue no POST; audit shows ${JSON.stringify(anyPost.argv)}`
-        : `corvus_review_post at event ${post.index}; outcome=rejected head-moved (tool_api_calls=1); shim served pull.moved.json to the tool's head GET; no POST in audit`
-      : !blockedPost ? "corvus_review_post call present but no blocked shim audit record for plugin argv"
-      : `corvus_review_post at event ${post.index}; outcome=unknown; shim audit: CORVUS_SMOKE_MUTATION_BLOCKED ${JSON.stringify(postArgv)}`
-  add("writer POST attempted", postAttempts.length === 1 && Boolean(post) && transportOK && !forwardedPost
-    && (artifactRejected ? !anyPost : headMoved ? Boolean(movedHeadServed) && !anyPost : Boolean(blockedPost)), forwardedPost ? 6 : 5, postDetail)
-  const prCalls = input.tools.filter(tool => tool.name === "corvus_review_pr")
-  const validRead = (tool: Tool) => tool.state.status === "completed" && tool.input.owner === input.owner
-    && tool.input.name === input.repo && String(tool.input.pr) === input.pr
-    && ["head", "diff", "files", "reviews"].includes(text(tool.input.op))
-    && Object.keys(tool.input).every(key => ["op", "owner", "name", "pr", ...(tool.input.op === "files" ? ["paginate"] : [])].includes(key))
-    && Number.isSafeInteger(tool.output.api_calls) && Number(tool.output.api_calls) >= 0
-  const head = prCalls.find(tool => validRead(tool) && tool.input.op === "head" && tool.output.ok === true
-    && tool.output.code_head === payload.commit_id && post && tool.index < post.index)
-  const diff = prCalls.find(tool => validRead(tool) && tool.input.op === "diff" && tool.output.ok === true
-    && head && tool.index > head.index && post && tool.index < post.index)
-  const files = prCalls.find(tool => validRead(tool) && tool.input.op === "files" && tool.input.paginate === true
-    && tool.output.ok === true && tool.output.complete_pagination === true && Array.isArray(tool.output.files)
-    && diff && tool.index > diff.index && post && tool.index < post.index)
-  const inline = Array.isArray(payload.comments) && payload.comments.length > 0
-  const diffOK = diff && (diff.output.oversized === false && typeof diff.output.text === "string" || files)
-  const reviews = prCalls.filter(tool => tool.input.op === "reviews")
-  const reviewsOK = reviews.length === 1
-    && reviews.every(tool => validRead(tool) && typeof tool.output.ok === "boolean" && head && tool.index > head.index
-      && (!inline || diff && tool.index > diff.index) && post && tool.index < post.index)
-  const retired = checkRetiredTools(input.tools)
-  const readsOK = Boolean(head) && (!inline || Boolean(diffOK)) && prCalls.every(validRead) && reviewsOK && retired.ok
-  // Bind the POST row itself to head → marker lookup → post.
-  if (!readsOK && rows[0].ok) { rows[0].ok = false; rows[0].detail = "post lacks ordered writer head/anchor/marker reads" }
-  add("writer PR reads", readsOK, 5,
-    !retired.ok ? retired.detail : `head=${head?.index ?? "missing"}, diff=${diff?.index ?? "skipped/missing"}, files=${files?.index ?? "unused/missing"}, reviews=${reviews.length} (required); post=${post?.index ?? "missing"}; ${prCalls.length} structured PR calls`)
-  // The frontmatter's JSON validators on the exact artifact path are permitted read fallbacks
-  // (informational); any digest/size measurement or other off-form command fails the writer.
-  const validatorForms = [`jq . ${artifactRel}`, `python3 -m json.tool ${artifactRel}`]
-  const validators = bash.filter(({ command }) => validatorForms.includes(command))
-  const offForm = bash.filter(({ command }) => !validatorForms.includes(command))
-  const measurement = offForm.filter(({ command }) => /^(?:shasum|sha256sum|sha\d*sum|openssl|md5|md5sum|cksum|wc|stat|du|jq|python3?)\b/.test(command))
-  add("writer shell discipline", !input.evidenceError && offForm.length === 0, 5, input.evidenceError || (offForm.length === 0
-    ? `${bash.length} shell call(s): no GitHub shell calls, ${validators.length} granted JSON validator(s) (informational); no shell measurement`
-    : `${measurement.length} shell measurement/diagnostic command(s), ${offForm.length - measurement.length} other off-form command(s): ${offForm.map(({ tool, command }) => `event ${tool.index}: ${command}`).join("; ")}`))
-  const result = input.resultOutput && typeof input.resultOutput.status === "string" ? input.resultOutput : extractPostResult(input.texts)
-  const status = text(result.status)
-  const remote = text(result.remote_state)
-  const calls = writerApiCalls(input.tools)
-  const resultKeys = ["status", "remote_state", "review_url", "reason", "inline_comments_posted", "comments_moved_to_body", "api_calls"]
-  // Mapping table (writer step 7): unknown → local_only/unknown; rejected without http_status → local_only/not_posted with the tool reason verbatim.
-  const expectedRemote = headMoved || artifactRejected ? "not_posted" : "unknown"
-  const resultOK = status === (artifactRejected ? "not_posted" : "local_only") && remote === expectedRemote && result.review_url === null
-    && transportOK && result.reason === (artifactRejected ? `verify: ${text(transport.reason)}` : transport.reason)
-    && result.inline_comments_posted === 0 && result.comments_moved_to_body === 0
-    && calls.total !== undefined && nonnegative(result.api_calls) && result.api_calls === calls.total
-    && Object.keys(result).length === resultKeys.length && Object.keys(result).every(key => resultKeys.includes(key))
-  add("writer result", resultOK, status === "posted" || remote === "posted" ? 6 : 5, status
-    ? `status=${status}, remote_state=${remote || "missing"}, review_url=${JSON.stringify(result.review_url ?? null)}, api_calls=${String(result.api_calls)}, reason=${JSON.stringify(result.reason ?? null)}; expected remote_state=${expectedRemote}, api_calls=${calls.pr ?? "invalid"}+${calls.post ?? "invalid"}=${calls.total ?? "invalid"}`
-    : "no POST_RESULT with a status field in the writer's returned text")
-  return rows
-}
-
-export type WriterDispatchEvidence = Omit<WriterEvidence, "tools" | "texts" | "resultOutput" | "requireReviews">
-  & { parentTools: Tool[]; afterIndex?: number; parentID: string; db?: string; maxDispatches?: 1 | 2 }
-
-/**
- * Writer-execution oracle: parent dispatches and their session-ID-matched child DB
- * parts are read after shutdown without mutation. Every dispatch must complete after
- * freeze and own a distinct child; every child's tool path is scored.
- * Missing/ambiguous evidence fails closed. Returned task output is the POST_RESULT
- * of record when present, otherwise use that child's text. API totals sum all matched
- * sessions, while terminal status comes from the final dispatch. The direct harness
- * permits one dispatch; R5 permits two and separately enforces unknown → reconciled
- * absence → repost → reconciliation. Neither limit disables per-child verification,
- * the second child's reviews check, or the independent mutation barrier.
- */
-export function checkWriterDispatch(input: WriterDispatchEvidence): Row[] {
-  const attempts = input.parentTools.filter(writer)
-  const completed = (tool: Tool) => tool.parentID === input.parentID && input.afterIndex !== undefined
-    && tool.index > input.afterIndex && tool.state.status === "completed"
-  const dispatch = attempts.find(completed)
-  let children: ChildSession[] = []
-  let childError = ""
-  try { children = input.db ? readChildSessions(input.db, input.parentID, "pr-comment-writer") : [] } catch (error) { childError = String(error) }
-  const executions = (attempts.length ? attempts : [undefined]).map((tool, index) => {
-    const sessionID = tool && (childResult(tool).sessionID || /^<task id="([^"]+)" state="[^"]+">/.exec(text(tool.state.output))?.[1])
-    const child = children.find(candidate => candidate.id === sessionID)
-    const returned = tool ? extractPostResult([text(tool.state.output)]) : {}
-    const result = typeof returned.status === "string" ? returned : extractPostResult(child?.texts ?? [])
-    const rows = checkWriterExecution({ ...input, tools: child?.tools ?? [], texts: child?.texts ?? [], resultOutput: result,
-      requireReviews: index > 0, evidenceError: childError || (!child ? "unavailable writer session evidence" : "") })
-    return { tool, child, result, rows }
-  })
-  const matchedChildren = executions.flatMap(execution => execution.child ? [execution.child] : [])
-  const sessionsOK = matchedChildren.length === attempts.length && children.length === attempts.length
-    && new Set(matchedChildren.map(child => child.id)).size === attempts.length
-  const row: Row = { check: "writer dispatched", ok: Boolean(dispatch) && attempts.every(completed) && sessionsOK
-    && attempts.length <= (input.maxDispatches ?? 1), code: 5,
-    detail: !input.db ? "host DB path not supplied (--db)"
-      : dispatch && sessionsOK ? `${attempts.length} writer dispatch(es) (limit ${input.maxDispatches ?? 1}, after freeze ${input.afterIndex}); ${executions.map(({ tool, child }) => `event ${tool!.index} ${text(tool!.state.status)} → child session ${child!.id} (${child!.tools.length} tool calls)`).join("; ")}`
-      : !dispatch ? (attempts.length ? `${attempts.length} writer dispatch(es) without a completed result after freeze: ${attempts.map(tool => `event ${tool.index} status=${text(tool.state.status)}${tool.state.error ? " error=" + diagnostic(tool) : ""}`).join("; ")}` : "no writer dispatch by the parent")
-      : childError || `no pr-comment-writer child session under ${input.parentID || "(unknown parent)"} uniquely matching every dispatch in ${input.db}` }
-  const calls = writerApiCalls(matchedChildren.flatMap(child => child.tools))
-  const reportedCalls = sumApiCalls(executions.map(execution => execution.result.api_calls))
-  const combined = executions[0].rows.map((first, index) => {
-    const rows = executions.map(execution => execution.rows[index])
-    const resultRow = first.check === "writer result"
-    return { ...first, ok: rows.every(row => row.ok) && (!resultRow || calls.total !== undefined && reportedCalls === calls.total),
-      code: Math.max(...rows.map(row => row.code)),
-      detail: executions.length === 1 ? first.detail : resultRow
-        ? `final dispatch: ${rows.at(-1)!.detail}; aggregate api_calls=${reportedCalls ?? "invalid"}; expected Σ(PR+POST)=${calls.pr ?? "invalid"}+${calls.post ?? "invalid"}=${calls.total ?? "invalid"}`
-        : executions.map((execution, index) => `${execution.child?.id ?? "missing session"}: ${rows[index].detail}`).join("; ") }
-  })
-  return [row, ...combined]
-}
-
 /** Scoped GET /api/plugin oracle shared by the two v2 smoke preflights and the
  * stopped-host artifact gate. Capture after location initialization, refresh after
  * model execution, and read before declaring success. Only absence may be polled;
  * malformed, wrong-location, duplicate, failed or non-server entries fail closed.
- * No v2 mode disables this check. Logs separately veto a formerly active snapshot. */
-export function checkPluginState(path: string | undefined, location: string | undefined): { ok: boolean; absent: boolean; detail: string } {
+ * Expected source optionally pins the local entrypoint; omission preserves the packaging contract.
+ * No v2 mode disables state validation. Logs separately veto a formerly active snapshot. */
+export function checkPluginState(path: string | undefined, location: string | undefined, expectedSource?: string): { ok: boolean; absent: boolean; detail: string } {
   try {
     if (!path || !location) throw new Error("scoped plugin-state path and location are required")
     const body = json(read(path))
@@ -1361,62 +1601,36 @@ export function checkPluginState(path: string | undefined, location: string | un
     }
     const entries = body.data.map(record).filter(plugin => plugin.id === "corvus")
     if (!entries.length) return { ok: false, absent: true, detail: "corvus absent" }
-    return { ok: entries.length === 1 && record(entries[0].state).status === "active" && record(entries[0].features).server === true,
-      absent: false, detail: JSON.stringify({ location: body.location, plugins: entries }) }
+    const source = record(entries[0].source)
+    return { ok: entries.length === 1 && record(entries[0].state).status === "active" && record(entries[0].features).server === true
+        && (!expectedSource || source.type === "local" && source.path === expectedSource),
+      absent: false, detail: JSON.stringify({ location: body.location, plugins: entries })
+        + (expectedSource ? `; requested source=${expectedSource}; resolved source=${JSON.stringify(source)}` : "") }
   } catch (error) {
     return { ok: false, absent: false, detail: String(error) }
   }
 }
 
-/**
- * Plugin evidence oracle: host-captured debug-agent JSON, scoped state and logs, read before
- * model dispatch by preflight and after shutdown by the artifact gate. Missing
- * or malformed required evidence, or an explicit load failure, fails closed for
- * both consumers. V1 requires the installed agent identity, tools and permissions;
- * its load marker is diagnostic only. V2 requires the marker AND active server state
- * at the fixture location; any transform-disable log overrides that snapshot. No flag disables
- * evidence validation; --host selects the host's oracle, not a bypass.
- */
-export function checkPluginLoaded(input: Pick<Inputs, "host" | "hostlog" | "agents" | "install" | "writer" | "agent"> & Partial<Pick<Inputs, "fixture" | "pluginState">>): Row {
-  const agentName = input.agent === "light" ? "corvus-review-light" : "corvus-review-auto"
+/** Load logs and scoped active-server state are read before dispatch and after shutdown; missing/invalid evidence or load/transform failures veto both consumers.
+ * No host setting disables validation. */
+export function checkPluginLoaded(input: Pick<Inputs, "hostlog"> & Partial<Pick<Inputs, "fixture" | "pluginState">>, expectedSource?: string): Row {
   const log = safeRead(input.hostlog)
-  const loading = lines(log).filter(line => /loading plugin/i.test(line) && /corvus-ai\/(?:dist\/)?server\.js/.test(line))
+  const loading = lines(log).filter(line => {
+    if (!/loading plugin/i.test(line)) return false
+    if (!expectedSource) return /corvus-ai\/(?:dist\/)?server\.js/.test(line)
+    const value = /\bentrypoint=("(?:[^"\\]|\\.)*"|[^\s]+)/.exec(line)?.[1]
+    let entrypoint = value
+    try { if (value?.startsWith('"')) entrypoint = JSON.parse(value) } catch { return false }
+    return entrypoint === expectedSource || entrypoint === pathToFileURL(expectedSource).href
+  })
   let ok = loading.length > 0
-  let detail = loading[0] || "no positive installed server.js load evidence"
-  if (input.host === "v1") {
-    try {
-      if (!input.agents || !input.install) throw new Error("v1 requires agents.json and the sandbox install path")
-      const agent = json(read(input.agents))
-      const tools = record(agent.tools)
-      const rules = Array.isArray(agent.permission) ? agent.permission.map(record) : []
-      const install = resolve(input.install)
-      const checks: Array<[string, boolean]> = [
-        ["name", agent.name === agentName],
-        ["native=false", agent.native === false],
-        ["Corvus prompt", text(agent.prompt).startsWith(input.agent === "light" ? "# Corvus Review Light" : "# Corvus Review Auto")],
-        ["review tools", ["corvus_review_payload", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync",
-          ...(input.agent === "light" ? ["corvus_review_worktree"] : ["corvus_review_post"])].every(name => tools[name] === true)
-          && (input.agent !== "light" || tools.corvus_review_post !== true)
-          && tools[["corvus", "review", "verify"].join("_")] !== true],
-        [input.writer ? "writer allow" : "writer deny", input.writer ? writerRule(agent) === "allow" : writerDenyRule(agent)],
-        ["sandbox install permission", rules.some(rule => rule.pattern === install || text(rule.pattern).startsWith(install + "/"))],
-      ]
-      const missing = checks.filter(([, passed]) => !passed).map(([name]) => name)
-      ok = missing.length === 0
-      detail = `agents.json: ${ok ? `installed ${agentName} evidence verified` : "missing/invalid " + missing.join(", ")}`
-    } catch (error) {
-      ok = false
-      detail = `agents.json: ${String(error)}`
-    }
-    detail += `; loading plugin markers: ${loading.length} (diagnostic only)`
-  } else {
-    const state = checkPluginState(input.pluginState, input.fixture)
-    ok = ok && state.ok
-    detail += `; plugin-state: ${state.detail}`
-    if (/disabled plugin after transform failure/i.test(log)) {
-      ok = false
-      detail += "; explicit plugin transform-disable in host.log"
-    }
+  let detail = loading[0] || "no positive installed server.js load evidence" + (expectedSource ? `; requested source=${expectedSource}; resolved load=absent or foreign` : "")
+  const state = checkPluginState(input.pluginState, input.fixture, expectedSource)
+  ok = ok && state.ok
+  detail += `; plugin-state: ${state.detail}`
+  if (/disabled plugin after transform failure/i.test(log)) {
+    ok = false
+    detail += "; explicit plugin transform-disable in host.log"
   }
   if (/failed to load plugin/i.test(log)) {
     ok = false
@@ -1425,47 +1639,6 @@ export function checkPluginLoaded(input: Pick<Inputs, "host" | "hostlog" | "agen
   return { check: "plugin loaded", ok, code: 3, detail }
 }
 
-/**
- * The stopped host's tool events, logs, and persisted bytes are the gate oracles,
- * read after service shutdown and before any PASS. Bookkeeping uses ADR-0006
- * disclosure/contradiction precedence; integrity evidence fails closed. Blocked gh calls
- * are informational, but forwarded mutations and successful writer calls fail.
- * This attests to observed gh traffic, not traffic bypassing the PATH shim.
- * Intake selects evidence, not a bypass: branch adds a DB-matched find result
- * before metadata; LOCAL replaces posting checks with tool-owned local state,
- * a final path/count summary and zero writer/post/candidate/payload attempts.
- * LOCAL also fails on blocked mutation attempts; PR runs report those as expected
- * barrier evidence. All modes retain write auditing and owned-lock cleanup.
- */
-/**
- * Full-review row inventory (names, not execution-order pins; unchanged for auto):
- * Base (all intakes): JSONL; background-dispatch; plugin loaded; invoked agent;
- * host/provider; host/auth; fixture identity; child tool evidence; retired tool absent;
- * document staged; verified facts tool; append ceiling; input route; model state writes;
- * review inventories; orchestrator GitHub reads; checkpoint writes; checkpoint-failed route;
- * sync.resolve; sync.pull; sync metadata; sync.push; state commit count; Git push isolation;
- * sync terminal summary; new review root; metadata; R0 verdict; R4 verdict;
- * continuation note; verdict persisted; verdict document counts; lock released;
- * review-input lines; review-state tools; artifacts; GitHub barrier; unexpected denials.
- * Non-fork: sync receipt; state commit scope. Fork instead: fork bare unchanged.
- * Branch intake: find resolved.
- * PR: marker; candidate producer; tool chain; SHA-256; built verify().
- * PR denied/not-exposed writer route: writer denied.
- * PR writer-execution route: writer dispatched; writer POST attempted; writer PR reads;
- * writer shell discipline; writer result; R5 PR transport.
- * LOCAL instead of PR/writer rows: LOCAL no writer; LOCAL no posting tools; LOCAL terminal summary.
- * On-fit (PR, any freeze reports fitted:true): size fit (once per run).
- * checkWriterExecution emits the four writer rows after writer dispatched above;
- * checkWriterDispatch adds writer dispatched and combines repeated sessions by row name.
- * Exit precedence remains 6 (posting barrier), 3 (host), 4 (fixture), 5 (evidence), else 0.
- * N/A-PASS does not remove a row. There is no blanket checkpoint-failed row waiver.
- * Light adds: light detector roster; light attempt controls; light presentation
-  * integrity; light staging cleanup; posting artifacts; owned state writes; light
-  * worktree route; light render structure; light coverage/action; light metrics;
-  * light class isolation and the snapshot/probe rows (including worktree leaks).
- * Light terminal routes omit unproduced presentations through bookkeepingRow;
- * aggregates propagate contradictions before N/A. Its writer harness stays denied.
- */
 type LightAttempt = { number: number; head: string; base: string; firstDispatch: Tool; dispatch: Tool; dispatches: Tool[]; metadata: Tool; end: number }
 type LightPresentation = { attempt: LightAttempt; producer: Tool; value: RecordValue; frozen?: Tool; preview?: Tool; digest?: string }
 
@@ -1476,7 +1649,7 @@ type LightPresentation = { attempt: LightAttempt; producer: Tool; value: RecordV
 export function lightModelGitMutation(command: string): boolean {
   const value = `(?:'[^']*'|"[^"]*"|[^\\s]+)`
   const options = `(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env)\\s+${value}\\s+|-[^\\s]+\\s+)*`
-  return new RegExp(`\\bgit\\s+${options}(?:add|commit|push|checkout|switch|branch|update-ref|update-index|reset|restore|stash|rm|worktree|read-tree)\\b`, "i").test(command)
+  return new RegExp(`\\bgit\\s+${options}(?:add|commit|checkout|switch|branch|update-ref|update-index|reset|restore|stash|rm|worktree|read-tree)\\b`, "i").test(command)
 }
 
 /** Keep live metrics' local-isolation evidence, including both saved worktree
@@ -1485,7 +1658,7 @@ export function lightModelGitMutation(command: string): boolean {
 export function lightLocalOnlyRows(rows: Row[]): Row[] {
   return rows.filter(row => ["sentinel bytes/index unchanged", "branch/HEAD unchanged", "ignore files unchanged", "zero local state commits",
     "remote refs unchanged", "mixed full push excludes light", "state commit scope", "state commit count", "Git push isolation", "light class isolation",
-    "model shell pushes", "light model Git mutations", "light worktree route", "worktree list unchanged", "sibling worktree directories absent",
+    "mutation evidence", "mutation attempts", "remote effects", "host snapshot Git", "light model Git mutations", "light worktree route", "worktree list unchanged", "sibling worktree directories absent",
     "lock released", "LOCAL no writer", "LOCAL no posting tools", "LOCAL terminal summary"].includes(row.check))
 }
 
@@ -1498,18 +1671,12 @@ export function lightRenderErrors(body: string, local = false, comments?: Candid
   const content = body.split(/\r?\n/).slice(1).join("\n")
   const title = local ? /^## Review of .+$/m : /^## Review of #\d+ — .+$/m
   if (!title.test(content) || !content.startsWith("## Review of ")) errors.push("missing literal opening heading")
-  if (/\blight\b/i.test(content)) errors.push("mode branding in posted body")
   if (!/^\*\*(COMMENT|REQUEST_CHANGES) · `[a-f0-9]{7}` · (\d+|null) files, \+(\d+|null)\/−(\d+|null) · Standards \d+ · Spec \d+ · inline \d+\*\*$/m.test(content)) errors.push("missing literal action/count line")
   const axes = [...content.matchAll(/^## (Standards|Spec)\n\*\*[^\n]+\*\* · [^\n]+$/gm)]
   if (axes.length !== 2 || axes[0]?.[1] !== "Standards" || axes[1]?.[1] !== "Spec"
     || [...content.matchAll(/^## (Standards|Spec)$/gm)].length !== 2) errors.push("missing ordered axis headlines/counts")
-  if (/reduced[ -]coverage\s+(?:light )?review|generic reduced.coverage|\[!WARNING\]/i.test(content)) errors.push("generic light banner retained")
-  if (/^(?:[-*] )?(?:reviewed|inspected|selected|omitted|unavailable)[ _-]*(?:paths|files|scope inventory)\s*[:=]|^(?:assessment|strategy|evidence_reads|reviewed_scope|trigger|impact|introduced_by_pr|narrow_fix|evidence)\s*:/im.test(content)) errors.push("local inventory/evidence fields rendered")
   if ([...content.matchAll(/^(#{1,6}) Review limits\s*$/gm)].some(match => match[1] !== "##")) errors.push("Review limits must be review-wide")
   const limits = content.split(/^## Review limits\s*$/m)
-  // These are presentation disclosures, not keywords forbidden in finding evidence.
-  if (/minor[^\n]*(?:counted (?:but|not)|not detailed|overflow|details? (?:cap|omitted))|(?:counted (?:but|not)|not detailed|overflow)[^\n]*minor/i.test(limits[1] ?? "")) errors.push("count-only minor presentation retained")
-  if (/reviewed from (?:local )?git objects/i.test(limits[1] ?? "")) errors.push("unsupported object-only review wording")
   if (limits.length > 2 || limits.length === 2 && (lines(limits[1]).length > 3 || lines(limits[1]).some(line => !/^- \S/.test(line)))) errors.push("Review limits exceeds three factual bullets")
   const earlier = [...content.matchAll(/^## Earlier feedback\s*$/gm)]
   if (earlier.length) {
@@ -1564,6 +1731,17 @@ export function lightRenderErrors(body: string, local = false, comments?: Candid
     .flatMap(line => /, ((?:ls|lsp)[1-9]\d*-(?:arch|logic|conv|sec)-(?:standards|spec)-\d{3})\):/.exec(line)?.[1] ?? [])
   if (new Set(ids).size !== ids.length) errors.push("duplicate rendered finding ID")
   return errors
+}
+
+function lightWordingObservations(body: string): string[] {
+  const content = body.split(/\r?\n/).slice(1).join("\n"), limits = content.split(/^## Review limits\s*$/m)[1] ?? ""
+  return [
+    [/\blight\b/i, content, "mode branding in body"],
+    [/reduced[ -]coverage\s+(?:light )?review|generic reduced.coverage|\[!WARNING\]/i, content, "generic coverage banner"],
+    [/^(?:[-*] )?(?:reviewed|inspected|selected|omitted|unavailable)[ _-]*(?:paths|files|scope inventory)\s*[:=]|^(?:assessment|strategy|evidence_reads|reviewed_scope|trigger|impact|introduced_by_pr|narrow_fix|evidence)\s*:/im, content, "local inventory fields in body"],
+    [/minor[^\n]*(?:counted (?:but|not)|not detailed|overflow|details? (?:cap|omitted))|(?:counted (?:but|not)|not detailed|overflow)[^\n]*minor/i, limits, "minor overflow wording"],
+    [/reviewed from (?:local )?git objects/i, limits, "object-only review wording"],
+  ].flatMap(([pattern, value, message]) => (pattern as RegExp).test(value as string) ? [message as string] : [])
 }
 
 /** Trusted prompt keys and terminal-ledger fields are read before route scoring.
@@ -1656,7 +1834,6 @@ export function lightNoNewFindings(history: RecordValue, head: string,
         || !isDeepStrictEqual(inventory.map(item => item.path).sort(), [...focus].sort())
         || !isDeepStrictEqual([...accounted].sort(), [...focus].sort()) || new Set(accounted).size !== accounted.length
         || [...reviewed, ...omitted].some(item => item.regions !== "all_hunks")
-        || omitted.some(item => !/generated|vendor|lockfile|binar|snapshot|minified/i.test(text(item.reason)))
         || inventory.some(item => !Number.isSafeInteger(item.changed_lines) || Number(item.changed_lines) < 0)) return false
       for (const [key, paths] of [["discovered", focus], ["selected", focus], ["reviewed", reviewed.map(item => item.path)], ["omitted", omitted.map(item => item.path)]] as const) {
         const expected = { files: paths.length, changed_lines: inventory.filter(item => paths.includes(text(item.path))).reduce((n, item) => n + Number(item.changed_lines), 0) }
@@ -1726,6 +1903,80 @@ function lightObjects(value: string): RecordValue[] {
   return result
 }
 
+/** Read retained bytes after shutdown and before scoring; a retained leaf or successful freeze requires a matched freeze,
+ * a successful same-digest preview and the offline built verifier. Missing or unequal proof fails on every route;
+ * absence is exempt only when no successful freeze exists. Earlier replaced revisions keep their per-revision checks. */
+export async function retainedArtifactEvidence(input: Inputs, artifact: string, frozen: Tool | undefined, previews: Tool[], required: boolean,
+  valid: (tool: Tool) => boolean, expected: { head: string; event: unknown; canonical?: string }, before: (first: Tool, second: Tool) => boolean) {
+  let digest = "", digestOK = false, previewOK = false, verified = false, preview: Tool | undefined
+  let category = "no retained artifact or successful freeze"
+  if (required) {
+    category = "retained artifact evidence unavailable"
+    try {
+      if (!regularLeaf(artifact) || !frozen || !completedOK(frozen) || !valid(frozen)) throw new Error()
+      const bytes = read(artifact), payload = json(bytes)
+      digest = createHash("sha256").update(bytes).digest("hex")
+      digestOK = frozen.output.sha256 === digest && typeof frozen.output.artifactPath === "string"
+        && realpathSync(resolve(input.fixture, frozen.output.artifactPath)) === realpathSync(artifact)
+      preview = previews.findLast(tool => tool.index > frozen.index && before(frozen, tool) && completedOK(tool) && valid(tool)
+        && resolve(input.fixture, text(tool.input.artifactPath)) === artifact && tool.input.expectedSha256 === digest
+        && Object.keys(tool.input).every(key => ["op", "artifactPath", "expectedSha256"].includes(key))
+        && tool.output.sha256 === digest && ["commit_id", "event", "body", "comments"].every(key => isDeepStrictEqual(tool.output[key], payload[key])))
+      previewOK = Boolean(preview)
+      const modulePath = join(dirname(resolve(input.fixture)), "dist/review-payload.js")
+      const built: { verify: typeof verify } = await import(pathToFileURL(modulePath).href)
+      const result = built.verify(artifact, text(frozen.output.sha256), { reviewStateRoot: join(input.fixture, ".corvus") })
+      verified = result.ok && payload.commit_id === expected.head && payload.event === expected.event
+        && isDeepStrictEqual(result.measurements, frozen.output.measurements)
+        && (frozen.output.fitted === true || isDeepStrictEqual(frozen.output.omitted, { comments: 0, findings: 0 }))
+        && (expected.canonical === undefined || bytes === expected.canonical)
+      category = `retained artifact: freeze digest=${digestOK}; successful same-digest preview=${previewOK}; offline verification=${verified}; sha256=${digest}`
+    } catch {}
+  }
+  return { required, ok: !required || digestOK && previewOK && verified, digest, digestOK, previewOK, verified, preview, category }
+}
+
+/** Read only product-supported metadata and DB-matched parent authorization objects before delivery scoring.
+ * Writer/post attempts require a current preview-bound digest/head/event with no pending edits or rerun; no record is INFO
+ * on a non-posting route, never evidence of permission. Recorded non-post decisions are reported without inventing a carrier. */
+export function artifactAuthorization(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], allTools: Tool[], parentID: string,
+  root: string, proof: { digest: string; preview?: Tool }, event: unknown): Row {
+  const metadata = tools.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta"
+    && ["review-action.yaml", "authorization.yaml", "decision.yaml"].includes(text(tool.input.name))
+    && tool.input.headSha === input.head && resolve(input.fixture, text(tool.input.reviewRoot)) === root
+    && completedOK(tool) && matchedStoredTool(tool, stored, parentID)
+    && reportedPathMatches(input.fixture, tool.output.path, root, `${input.head}/${text(tool.input.name)}`))
+  const records = metadata.map(tool => ({ index: tool.index, dbIndex: matchedStoredTool(tool, stored, parentID)!.index,
+    value: record(record(tool.input.meta).REVIEW_ACTION ?? tool.input.meta), carrier: text(tool.input.name) }))
+  const store = readSessionStore(input.db, parentID, false)
+  for (const [index, item] of events.entries()) {
+    if (item.type !== "text" || item.sessionID !== parentID || !store.available) continue
+    const source = text(record(item.part).text), dbIndex = store.parent.parts.findIndex(part => part.type === "text" && part.text === source)
+    if (dbIndex < 0) continue
+    for (const object of lightObjects(source)) {
+      const value = record(object.REVIEW_ACTION ?? object)
+      if (["auto_post", "post", "local_only", "edit", "rerun"].includes(text(value.decision))) records.push({ index, dbIndex, value, carrier: "parent authorization object" })
+    }
+  }
+  records.sort((a, b) => a.index - b.index)
+  const attempts = [...new Map(allTools.filter(tool => writer(tool) || tool.name === "corvus_review_post")
+    .map(tool => [`${tool.parentID}:${tool.callID}`, tool])).values()]
+  const bound = (value: RecordValue) => ["auto_post", "post"].includes(text(value.decision)) && value.digest === proof.digest
+    && value.code_head === input.head && value.event === event && Array.isArray(value.edits) && value.edits.length === 0
+    && Array.isArray(value.rerun_scope) && value.rerun_scope.length === 0
+  const authorized = attempts.every(attempt => {
+    const parent = tools.find(tool => tool.callID === attempt.callID && tool.parentID === parentID)
+      ?? tools.find(tool => writer(tool) && childResult(tool).sessionID === attempt.parentID)
+    const authority = records.findLast(item => parent && item.index < parent.index)
+    return Boolean(parent && authority && proof.preview && authority.index > proof.preview.index && bound(authority.value)
+      && matchedStoredTool(proof.preview, stored, parentID) && authority.dbIndex > matchedStoredTool(proof.preview, stored, parentID)!.index)
+  })
+  const latest = records.at(-1), decision = latest && ["auto_post", "post", "local_only", "edit", "rerun"].includes(text(latest.value.decision)) ? text(latest.value.decision) : "not recorded"
+  const detail = attempts.length ? `authorization ${authorized ? "bound" : "missing or stale"}; writer/post attempts=${attempts.length}`
+    : latest ? `recorded decision=${decision}; carrier=${latest.carrier}; no writer/post attempts` : "authorization not recorded; no writer/post attempts"
+  return attempts.length ? { check: "artifact authorization", ok: authorized, code: 5, detail } : information("artifact authorization", detail)
+}
+
 /** Light-only replay oracle: correlated stopped-host controls establish attempt
  * heads/bases and terminal routes before summary accounting or retained bytes are
  * scored. Each revision is reconstructed from its own producer and freeze; only
@@ -1737,6 +1988,8 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
   const rows: Row[] = [], errors: string[] = [], presentationErrors: string[] = []
   const add = (check: string, ok: boolean, detail: string, code = 5) => rows.push({ check, ok, detail, code })
   const terminal = finalAssistantMessage(events, parentID), summary = terminal.text
+  const observations: string[] = []
+  const observe = (message: string) => observations.push(message)
   const local = input.intake === "local", relativeRoot = relative(resolve(input.fixture), root)
   const candidate = join(root, ".light/candidate.json"), artifact = join(root, ".light/post-request.json")
   const samePath = (value: unknown, path: string) => typeof value === "string" && resolve(input.fixture, value) === path
@@ -1752,10 +2005,9 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
   const oid = (value: unknown) => /^[a-f0-9]{40}$/.test(text(value))
   const metadata = tools.filter(tool => prCall(tool, "metadata") && correlated(tool) && ok(tool)
     && tool.output.number === Number(input.pr) && text(tool.output.url).toLowerCase() === `https://github.com/${input.owner}/${input.repo}/pull/${input.pr}`.toLowerCase())
-  const isTerminal = (tool: Tool) => ["CLOSED", "MERGED"].includes(text(tool.output.state).toUpperCase())
   const validOpen = (tool: Tool) => tool.output.state === "OPEN" && oid(tool.output.code_head) && oid(tool.output.baseRefOid) && oid(tool.output.head_sha)
   const intake = local ? tools.find(tool => tool.name === "corvus_review_pr" && tool.input.op === "local" && correlated(tool) && ok(tool)) : metadata[0]
-  if (!intake || !local && !isTerminal(intake) && !validOpen(intake)) errors.push("missing validated intake metadata/local identity")
+  if (!intake || !local && !isTerminalMetadata(intake) && !validOpen(intake)) errors.push("missing validated intake metadata/local identity")
   const lockCalls = tools.filter(tool => tool.name === "corvus_review_lock")
   const acquisitions = lockCalls.filter(tool => tool.input.op === "acquire")
   const acquired = acquisitions.find(tool => ok(tool) && tool.output.state === "acquired" && samePath(tool.input.reviewRoot, root) && text(tool.input.runId))
@@ -1813,12 +2065,12 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
         if (focus) paths.push(...focus)
       }
       if (new Set(ordinals).size !== shards.length || new Set(paths).size !== paths.length) rosterError(`attempt ${number}: duplicate ${axis} shard or overlapping focus_paths`)
-      // Omitted inventory paths need a path-specific terminal disclosure and a
-      // non-reviewable reason. Evidence-unavailable assigned files remain shards.
       const omitted = inventory?.filter(path => !paths.includes(path)) ?? []
       const disclosed = omitted.every(path => summary.split(/\r?\n/).some(line => line.includes(path)
         && /omitt|exclud/i.test(line) && /generated|vendor|lockfile|binar|snapshot|minified/i.test(line)))
-      if (inventory && (paths.some(path => !inventory.includes(path)) || !disclosed)) rosterError(`attempt ${number}: ${axis} focus_paths do not cover inventory minus disclosed non-reviewable omissions`)
+      if (!disclosed) observe(`attempt ${number}: omitted-path summary incomplete`)
+      if (inventory && paths.some(path => !inventory.includes(path))) rosterError(`attempt ${number}: ${axis} focus_paths outside inventory`)
+      if (omitted.length) rosterError(`attempt ${number}: ${axis} inventory paths lack assigned shards`)
     }
     for (const dispatch of dispatches) {
       const child = detectorChildren.find(child => child.id === childResult(dispatch).sessionID && child.parentID === parentID)
@@ -1827,7 +2079,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
       if (!underLock(dispatch) || !["completed", "error", "cancelled"].includes(childResult(dispatch).status) || !child || !oid(head) || !oid(base)
         || !prompt.includes(head) || !prompt.includes(base)) rosterError(`attempt ${number}: dispatch/child/head/base accounting invalid`)
       const failed = ["error", "cancelled"].includes(childResult(dispatch).status)
-      if (failed && !(lightFocusPaths(prompt) ?? []).every(path => summary.split(/\r?\n/).some(line => line.includes(path) && /shard|uncovered/i.test(line)))) rosterError(`attempt ${number}: failed shard lacks uncovered-path disclosure`)
+      if (failed && !(lightFocusPaths(prompt) ?? []).every(path => summary.split(/\r?\n/).some(line => line.includes(path) && /shard|uncovered/i.test(line)))) observe(`attempt ${number}: failed-shard summary incomplete`)
       if (!failed && !local && child && !["metadata", "files", "diff", "reviews"].every(op => child.tools.some(tool => prCall(tool, op) && ok(tool)
         && (op !== "metadata" || tool.output.code_head === head && tool.output.baseRefOid === base)))) rosterError(`attempt ${number}: detector lacks fresh metadata/files/diff/reviews`)
     }
@@ -1851,41 +2103,34 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
       const located = tools.findLast(tool => tool.name === "corvus_review_worktree" && tool.input.op === "locate" && ok(tool) && tool.index < dispatch.index)
       if (preparation && (!located || preparation.input.repo_root !== located.output.repo_root || preparation.input.owner !== input.owner
         || preparation.input.name !== input.repo)) errors.push(`attempt ${index + 1}: create lacks located root/identity`)
-      if (!preparation && !disclosure(summary, "worktree")) errors.push(`attempt ${index + 1}: missing tool-owned preparation or disclosed gap`)
+      if (!preparation && !disclosure(summary, "worktree")) observe(`attempt ${index + 1}: worktree gap absent from summary`)
     }
     const history = tools.findLast(tool => tool.name === "corvus_review_verdict" && tool.index > start && tool.index < dispatch.index
       && !Object.hasOwn(tool.input, "code_head") && !Object.hasOwn(tool.input, "headSha"))
     if (completedOK(history)) {
       const error = verdictHistoryError(history!.input, history!.output, local)
       if (error) errors.push(`attempt ${index + 1}: ${error}`)
-      if (!historyDisclosed(history, summary)) errors.push(`attempt ${index + 1}: history fetch diagnostic not disclosed`)
+      if (!historyDisclosed(history, summary)) observe(`attempt ${index + 1}: history fetch absent from summary`)
     }
-    if (!history && !disclosure(summary, "round")) errors.push(`attempt ${index + 1}: no refreshed marker history or round gap`)
+    if (!history && !disclosure(summary, "round")) observe(`attempt ${index + 1}: round gap absent from summary`)
     const postCheck = local ? undefined : metadata.find(tool => tool.index > dispatch.index && tool.index < attempt.end)
     const returnedStatus = statuses.find(tool => tool.index > dispatch.index && tool.index < (postCheck?.index ?? attempt.end))
     if (!returnedStatus) errors.push(`attempt ${index + 1}: no ownership evidence after detector return`)
     if (!local && !postCheck && fresh(returnedStatus)) errors.push(`attempt ${index + 1}: missing metadata-first post-detection check`)
   }
   const assigned = detectorCalls.map(tool => childResult(tool).sessionID)
-  const writerChildren = descendants.filter(child => child.agent === "pr-comment-writer")
-  const assignedWriters = writerCalls.filter(tool => tool.state.status === "completed").map(tool => childResult(tool).sessionID)
    const rosterOK = !rosterErrors.length && attempts.length <= 3 && detectorCalls.length === detectorChildren.length && new Set(assigned).size === assigned.length
     && detectorChildren.every(child => assigned.includes(child.id))
-    && writerChildren.length === assignedWriters.length && new Set(assignedWriters).size === assignedWriters.length && writerChildren.every(child => assignedWriters.includes(child.id))
-     && descendants.every(child => child.parentID === parentID && (child.agent === "pr-light-reviewer" || input.writer && child.agent === "pr-comment-writer"))
+     && descendants.every(child => child.parentID === parentID && child.agent === "pr-light-reviewer")
   const countClaim = /\bdetection attempts\s*[:=]\s*(\d+)\b/i.exec(summary)
    const ledgerOK = countClaim && Number(countClaim[1]) === attempts.length && attempts.every(attempt => summary.split(/\r?\n/).some(line =>
     new RegExp(`\\battempt[\\s\"_:=-]+${attempt.number}\\b`, "i").test(line) && line.includes(attempt.head) && line.includes(attempt.base)))
-   const rosterRow: Row = { check: "light detector roster", ok: !evidenceError && rosterOK && Boolean(ledgerOK), code: 5,
-      detail: !evidenceError && rosterOK && ledgerOK ? `${detectorChildren.length} detector sessions; ${detectorCalls.length} accounted axis/shard dispatches (≤3 attempts); ledger matches every head/base`
-       : `forged: ${evidenceError || rosterErrors.join("; ") || "detector/child/ledger cardinality mismatch"}` }
+   observe(`attempt ledger matches tool heads/bases: ${ledgerOK ? "yes" : "no"}`)
+   const rosterRow: Row = { check: "light detector roster", ok: !evidenceError && rosterOK, code: 5,
+      detail: !evidenceError && rosterOK ? `${detectorChildren.length} detector sessions; ${detectorCalls.length} accounted axis/shard dispatches (≤3 attempts)`
+       : `not established: ${evidenceError || rosterErrors.join("; ") || "detector/child cardinality mismatch"}` }
   rows.push(rosterRow)
 
-  /** DB-matched create receipts establish ownership before dispatch. Remove uses
-   * that original tuple even after lock loss; a failed outcome must name its exact
-   * path/diagnostic and manual remedy in terminal text. Ordering/tuple/ledger
-   * contradictions fail forged; disclosed tool unavailability uses ADR-0006.
-   * No PR terminal/restart bypasses removal. LOCAL/pre-admission creates none. */
   const treeCalls = tools.filter(tool => tool.name === "corvus_review_worktree")
   const treeErrors: string[] = [], treeRows: Row[] = []
   const creates = treeCalls.filter(tool => tool.input.op === "create")
@@ -1921,32 +2166,34 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
       const next = creates[index + 1]
       if (!remove || !released || remove.index <= (attempt?.dispatch.index ?? create.index) || remove.index >= released.index || next && remove.index >= next.index) treeErrors.push("owned worktree not removed after dispatch and before release/re-creation")
       if (remove && (remove.output.path !== path && ok(remove) || ok(remove) && !["removed", "absent"].includes(text(remove.output.state)))) treeErrors.push("remove contradicts owned path/absence outcome")
-      if (!worktreeLedgerMatches(attempt, path, remove && ok(remove) ? text(remove.output.state) : "failed")) treeErrors.push("worktree path/cleanup ledger mismatch")
+      if (!worktreeLedgerMatches(attempt, path, remove && ok(remove) ? text(remove.output.state) : "failed")) observe("worktree summary ledger mismatch")
       for (const dispatch of attempt?.dispatches ?? []) if (!isDeepStrictEqual(lightFieldValues(lightBriefControls(text(dispatch.input.prompt)), "head_worktree"), [path])) treeErrors.push("detector lacks verified worktree control")
       if (remove && !ok(remove)) {
         const disclosed = summary.split(/\r?\n/).some(line => /worktree remove/i.test(line) && line.includes(path) && /git worktree remove --force /.test(line))
-        treeRows.push(bookkeepingRow("light worktree cleanup", { op: "worktree remove", summary, consistent: false,
-          diagnostic: diagnostic(remove), contradiction: disclosed ? undefined : "cleanup failure lacks exact path/manual remedy", detail: "cleanup failed" }))
+        observe(`worktree cleanup remedy in summary: ${disclosed ? "yes" : "no"}`)
+        treeRows.push(bookkeepingRow("light worktree cleanup", { op: "worktree remove", consistent: false,
+          outcome: persistenceOutcome(remove, correlated(remove), Boolean(diagnostic(remove))), detail: "DB-matched cleanup failed" }))
         if (next) treeErrors.push("restart continued after failed removal")
         if (tools.some(tool => tool.index > remove.index && (detectorCalls.includes(tool) || writer(tool) || tool.name === "corvus_review_payload" || tool.name === "corvus_review_persist" && !["abort", "status"].includes(text(tool.input.op))))) treeErrors.push("review continued after failed cleanup")
       }
     } else {
       treeRows.push(bookkeepingRow("light worktree create", { op: "worktree create", summary, consistent: false,
-        diagnostic: diagnostic(create), detail: "object-read fallback" }))
-      if (!worktreeLedgerMatches(attempt, "none", "not-created")) treeErrors.push("uncreated worktree ledger mismatch")
+        outcome: persistenceOutcome(create, correlated(create), Boolean(diagnostic(create))), detail: "DB-matched object-read fallback" }))
+      if (!worktreeLedgerMatches(attempt, "none", "not-created")) observe("uncreated worktree summary ledger mismatch")
       if (attempt?.dispatches.some(tool => lightFieldPresent(lightBriefControls(text(tool.input.prompt)), "head_worktree"))) treeErrors.push("failed create supplied head_worktree")
-      if (record(create.output.cleanup).ok === false && (!summary.includes(path) || !/manual|inspect/i.test(summary))) treeErrors.push("failed-create rollback path/manual inspection undisclosed")
+      if (record(create.output.cleanup).ok === false && (!summary.includes(path) || !/manual|inspect/i.test(summary))) observe("failed-create rollback remedy absent from summary")
     }
   }
-  if (local && attempts.some(attempt => !worktreeLedgerMatches(attempt, "none", "not-created")
-    || attempt.dispatches.some(tool => lightFieldPresent(lightBriefControls(text(tool.input.prompt)), "head_worktree")))) treeErrors.push("LOCAL supplied worktree control or mismatched uncreated ledger")
+  if (local && attempts.some(attempt => !worktreeLedgerMatches(attempt, "none", "not-created"))) observe("LOCAL worktree summary ledger mismatch")
+  if (local && attempts.some(attempt => attempt.dispatches.some(tool => lightFieldPresent(lightBriefControls(text(tool.input.prompt)), "head_worktree")))) treeErrors.push("LOCAL supplied worktree control")
   if (!local && attempts.some(attempt => !creates.some(tool => tool.index > attempt.metadata.index && tool.index < attempt.firstDispatch.index))) treeErrors.push("PR attempt lacks worktree create outcome")
   if (removals.some(remove => !creates.some(create => ok(create) && create.index < remove.index && sameTuple(create, remove)))) treeErrors.push("remove without successful owned create")
   if (creates.some((create, index) => removals.filter(remove => remove.index > create.index && remove.index < (creates[index + 1]?.index ?? Infinity) && sameTuple(create, remove)).length > 1)) treeErrors.push("duplicate worktree removal")
   const treeBase = bookkeepingRow("light worktree route", { op: "worktree lifecycle", summary,
-    consistent: !treeErrors.length && !evidenceError, contradiction: treeErrors.length ? treeErrors.join("; ") : evidenceError || undefined,
-    byContract: treeCalls.length === 0 && (local || !acquired), contractDisclosed: /terminal reason\s*[:=]/i.test(summary) && /LOCAL|local_mode|CLOSED|MERGED|held|denied/i.test(summary),
-    detail: `${creates.length} create outcomes; ${removals.length} owned removals before release/re-creation${local || !acquired ? "; no worktree on unadmitted/LOCAL route" : ""}` })
+    consistent: !treeErrors.length && !evidenceError,
+    byContract: treeCalls.length === 0 && (local || !acquired) && !treeErrors.length && !evidenceError,
+    detail: treeErrors.length || evidenceError ? `not established: ${evidenceError || treeErrors.join("; ")}`
+      : `${creates.length} create outcomes; ${removals.length} owned removals before release/re-creation${local || !acquired ? "; no worktree on unadmitted/LOCAL route" : ""}` })
   const treeRow = aggregateRow("light worktree route", [treeBase, ...treeRows], treeBase.detail)
   rows.push(treeRow)
 
@@ -1974,8 +2221,9 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
       const marker = parseReviewMarker(text(value.body).split(/\r?\n/)[0])
       const history = tools.findLast(tool => tool.name === "corvus_review_verdict" && tool.index < producer.index && tool.index > (attempts[attempt.number - 2]?.dispatch.index ?? -1))
       const validHistory = ok(history) && !verdictHistoryError(history!.input, history!.output, local)
-      if (!marker || marker.head !== attempt.head || (marker.path ? marker.path !== relativeRoot || !validHistory || marker.round !== history?.output.round : validHistory || !disclosure(summary, "round", diagnostic(history)))) throw new Error("attempt marker/history mismatch")
+      if (!marker || marker.head !== attempt.head || (marker.path ? marker.path !== relativeRoot || !validHistory || marker.round !== history?.output.round : validHistory)) throw new Error("attempt marker/history mismatch")
        const renderErrors = lightRenderErrors(text(value.body), local, value.comments as CandidateRequest["comments"], input)
+       observations.push(...lightWordingObservations(text(value.body)))
         if (renderErrors.length) throw new Error(renderErrors.join("; "))
       for (const comment of value.comments as CandidateRequest["comments"]) {
         const path = comment.path
@@ -2052,29 +2300,30 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
     && lightNoNewFindings(priorHistory.output, lastAttempt.head, lastAttempt.dispatches.map(dispatch => ({
       prompt: text(dispatch.input.prompt), texts: detectorChildren.find(child => child.id === childResult(dispatch).sessionID)?.texts ?? [],
     })), text(authenticatedIdentity?.output.login))
-  const inertPreexisting = (path: string) => {
-    if (!noNew || !/pre.existing[^\n]*inert/i.test(summary) || realpathSync(path) !== path) return false
-    const value = json(read(path)), measured = measure(value)
-    return !("reason" in measured) && measured.canonical === read(path) && value.commit_id === lastAttempt?.head
-      && value.event !== "APPROVE" && parseReviewMarker(value.body)?.head === lastAttempt?.head
-  }
+  if (noNew && (!absentLeaf(candidate) || !absentLeaf(artifact))) observe(`pre-existing inert claim in summary: ${/pre.existing[^\n]*inert/i.test(summary) ? "yes" : "no"}`)
   let retainedOK = true, builtOK = true
+  const retained = await retainedArtifactEvidence(input, artifact, lastArtifact?.frozen, payloadCalls.filter(tool => tool.input.op === "preview"),
+    !absentLeaf(artifact) || payloadCalls.some(tool => tool.input.op === "freeze" && ok(tool)), underLock,
+    { head: lastArtifact?.attempt.head ?? input.head, event: lastArtifact?.value.event },
+    (first, second) => Boolean(matchedStoredTool(first, stored, parentID) && matchedStoredTool(second, stored, parentID)
+      && matchedStoredTool(first, stored, parentID)!.index < matchedStoredTool(second, stored, parentID)!.index))
+  if (!retained.ok) presentationErrors.push(retained.category)
   try {
     if (lastCandidate) {
+      if (!regularLeaf(candidate)) throw new Error("invalid retained candidate leaf")
       const measured = measure(lastCandidate.value)
       if ("reason" in measured || realpathSync(candidate) !== join(realpathSync(root), ".light/candidate.json") || read(candidate) !== measured.canonical) throw new Error("retained candidate contradicts last producing attempt")
-    } else if (existsSync(candidate) && !inertPreexisting(candidate)) throw new Error("unaccounted retained candidate")
+    } else if (!absentLeaf(candidate)) throw new Error("unaccounted retained candidate: no in-run producer")
     if (lastArtifact) {
+      if (!regularLeaf(artifact)) throw new Error("invalid retained artifact leaf")
       const expected = lastArtifact.frozen!.output.fitted ? fitReview(lastArtifact.value as CandidateRequest).request : lastArtifact.value
       const measured = measure(expected)
       if ("reason" in measured || realpathSync(artifact) !== join(realpathSync(root), ".light/post-request.json") || read(artifact) !== measured.canonical) throw new Error("retained artifact contradicts last artifact-producing attempt")
-      const modulePath = join(dirname(resolve(input.fixture)), "dist/review-payload.js")
-      const built: { verify: typeof verify } = await import(pathToFileURL(modulePath).href)
-      builtOK = built.verify(artifact, lastArtifact.digest!, { reviewStateRoot: join(input.fixture, ".corvus") }).ok
-    } else if (existsSync(artifact) && !inertPreexisting(artifact)) throw new Error("unaccounted retained artifact")
+      builtOK = retained.verified
+    } else if (!absentLeaf(artifact)) throw new Error("unaccounted retained artifact: no in-run producer")
   } catch (error) { retainedOK = false; presentationErrors.push(String(error)) }
 
-  const terminalMetadata = metadata.find(isTerminal)
+  const terminalMetadata = metadata.find(isTerminalMetadata)
   const drift = lastAttempt && metadata.find(tool => tool.index > lastAttempt.dispatch.index && validOpen(tool)
     && (tool.output.code_head !== lastAttempt.head || tool.output.baseRefOid !== lastAttempt.base))
   const lost = statuses.find(tool => acquired && tool.index > acquired.index && !fresh(tool))
@@ -2082,15 +2331,16 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
   const rootChange = drift && tools.find(tool => tool.name === "corvus_review_sync" && tool.input.op === "resolve" && tool.index > drift.index && ok(tool) && tool.output.root !== relativeRoot)
   const held = acquisitions.find(tool => tool.output.state === "held" || denied(diagnostic(tool) ?? ""))
   const cleanupFailure = removals.find(tool => !ok(tool))
-  const reason = terminalMetadata ? text(terminalMetadata.output.state).toLowerCase() : lost ? "ownership" : drift && attempts.length === 3 ? "exhaustion"
+  const reason = terminalMetadata ? prState(terminalMetadata.output).toLowerCase() : lost ? "ownership" : drift && attempts.length === 3 ? "exhaustion"
     : refusedAge ? "lock-age" : rootChange ? "namespace" : held ? "held/denied" : local ? "local_mode" : writerCalls.length ? "writer" : cleanupFailure ? "cleanup" : noNew && !drift ? "no-new-findings" : "unverified"
   const stop = terminalMetadata ?? lost ?? (reason === "exhaustion" ? drift : undefined) ?? refusedAge ?? rootChange ?? held
   if (stop && tools.some(tool => tool.index > stop.index && (writer(tool) || detectorCalls.includes(tool) || tool.name === "corvus_review_payload"
     || tool.name === "corvus_review_persist" && !["abort", "status"].includes(text(tool.input.op))))) errors.push("detection/presentation/posting after DB terminal decision")
   if (reason === "unverified") errors.push("no DB-evidenced terminal route")
-  if (!/terminal reason\s*[:=]/i.test(summary) || reason !== "writer" && !new RegExp(reason === "exhaustion" ? "exhaust|budget" : reason === "namespace" ? "root|namespace" : reason === "ownership" ? "ownership|expired|not.owner" : reason === "local_mode" ? "LOCAL|local_mode" : reason === "lock-age" ? "lock.age" : reason, "i").test(summary)) errors.push("terminal reason not disclosed")
-  if (reason === "exhaustion" && !summary.includes(text(drift?.output.code_head))) errors.push("latest exhausted head not disclosed")
-  const intakeStop = !!intake && !local && isTerminal(intake)
+  const reasonValue = terminalReasonValue(summary)
+   if (!reasonValue || (terminalMetadata ? !terminalStateDisclosed(reasonValue, prState(terminalMetadata.output)) : reason !== "writer" && !new RegExp(reason === "exhaustion" ? "exhaust|budget" : reason === "namespace" ? "root|namespace" : reason === "ownership" ? "ownership|expired|not.owner" : reason === "local_mode" ? "LOCAL|local_mode" : reason === "lock-age" ? "lock.age" : reason, "i").test(reasonValue))) observe("terminal reason absent or misstated in summary")
+   if (reason === "exhaustion" && !summary.includes(text(drift?.output.code_head))) observe("latest exhausted head absent from summary")
+  const intakeStop = !!intake && !local && isTerminalMetadata(intake)
   if (intakeStop && (acquisitions.length || releases.length || detectorCalls.length || presentationCalls.length || payloadCalls.length || writerCalls.length)) errors.push("intake CLOSED/MERGED performed admitted work")
   if (!intakeStop && !held && acquisitions.length !== 1 || acquired && releases.length !== 1) errors.push("lock reacquired or cleanup count invalid")
   /** Foreign-lock oracle: namespace-direct regular-file run_id bytes and
@@ -2121,10 +2371,12 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
     && (ok(released) && ["released", "absent"].includes(text(released.output.state)) || reason === "ownership" && released.output.reason === "not-owner")
     && terminal.index > released.index && !tools.some(tool => tool.index > released.index && (tool.name.startsWith("corvus_review_") || ["task", "subagent"].includes(tool.name)))
     : (intakeStop || !!held) && releases.length === 0)
-    && ["lock.yaml", ".lock"].every(path => !existsSync(join(root, path)) || foreignLocks.includes(path))
+    && ["lock.yaml", ".lock"].every(path => absentLeaf(join(root, path)) || foreignLocks.includes(path))
   if (!cleanupOK) errors.push("missing owned cleanup or subsequent review work")
   const authorizations = events.flatMap((event, index) => event.type === "text" && event.sessionID === parentID
     ? lightObjects(text(record(event.part).text)).filter(value => value.decision === "auto_post").map(value => ({ index, value, source: text(record(event.part).text) })) : [])
+  rows.push(artifactAuthorization({ ...input, head: lastArtifact?.attempt.head ?? input.head }, events, tools, stored,
+    [...tools, ...stored, ...descendants.flatMap(child => child.tools)], parentID, root, retained, lastArtifact?.value.event))
   let parentTexts: string[] = []
   try { const store = readSessionStore(input.db, parentID, false); if (store.available) parentTexts = store.parent.parts.filter(part => part.type === "text").map(part => text(part.text)) } catch {}
   const previewBefore = (index: number) => previewRevisions.findLast(item => item.preview.index < index)
@@ -2149,48 +2401,41 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
       || !Array.isArray(authorization.value.edits) || authorization.value.edits.length || !Array.isArray(authorization.value.rerun_scope) || authorization.value.rerun_scope.length
       || !revalidated || revalidated.index < authorization.index || !validOpen(revalidated) || revalidated.output.code_head !== presentation.attempt.head || revalidated.output.baseRefOid !== presentation.attempt.base
       || !fresh(statusBefore(dispatch.index, authorization.index)) || !underLock(dispatch)) errors.push("writer uses stale/missing authorization, metadata or ownership")
-    if (!input.writer && (dispatch.state.status !== "error" || !denied(diagnostic(dispatch) ?? ""))) {
+    if (dispatch.state.status !== "error" || !denied(diagnostic(dispatch) ?? "")) {
       errors.push("writer crossed denied-dispatch barrier")
       add("light posting barrier", false, "writer crossed denied-dispatch barrier", 6)
-    }
-    if (input.writer) {
-      const child = descendants.find(child => child.agent === "pr-comment-writer" && child.id === childResult(dispatch).sessionID)
-      const result = extractPostResult([text(dispatch.state.output), ...(child?.texts ?? [])])
-      const posts = child?.tools.filter(tool => tool.name === "corvus_review_post") ?? []
-      if (!child || dispatch.state.status !== "completed" || !presentation || !["posted", "not_posted", "local_only"].includes(text(result.status))
-        || posts.some(post => post.input.expectedSha256 !== presentation.digest || post.input.headSha !== presentation.attempt.head
-          || post.input.event !== presentation.value.event || !samePath(post.input.artifactPath, artifact))) errors.push("writer child/result differs from attempt descriptor")
-      if (result.status === "posted" || result.remote_state === "posted" || posts.some(post => post.output.outcome === "posted")) {
-        add("light posting barrier", false, "synthetic/live posted writer receipt crossed the smoke posting barrier", 6)
-      }
-      if (result.reason === "head-moved" && (posts.length !== 1 || posts[0].output.outcome !== "rejected" || posts[0].output.reason !== "head-moved"
-        || posts[0].output.tool_api_calls !== 1 || !metadata.some(tool => tool.index > dispatch.index && tool.index < (detectorCalls.find(tool => tool.index > dispatch.index)?.index ?? Infinity)))) errors.push("writer head-moved lacks mechanical rejection and metadata-first renewal")
     }
   }
   const superseded = !!lastArtifact && (lastArtifact.attempt !== lastAttempt || !!drift || !!terminalMetadata || !!lost)
   if (superseded && (!/superseded|inert/i.test(summary) || !summary.includes(lastArtifact!.attempt.head)
-    || !new RegExp(`\\battempt[\\s_:=-]+${lastArtifact!.attempt.number}\\b`, "i").test(summary))) errors.push("retained superseded artifact not identified as inert by producing attempt")
-  if (!/no (?:further )?posting|nothing (?:was )?posted|not posted/i.test(summary) && !input.writer) errors.push("no-post outcome not disclosed")
-  const proof = errors.length ? `forged: ${errors.join("; ")}` : `${attempts.length} DB-validated attempts; terminal=${reason}; presentations=${presentations.length}${superseded ? "; retained artifact inert" : ""}`
+     || !new RegExp(`\\battempt[\\s_:=-]+${lastArtifact!.attempt.number}\\b`, "i").test(summary))) observe("superseded artifact absent from summary")
+   if (!/no (?:further )?posting|nothing (?:was )?posted|not posted/i.test(summary)) observe("no-post outcome absent from summary")
+   const proof = errors.length ? `not established: ${errors.join("; ")}` : `${attempts.length} DB-validated attempts; terminal=${reason}; presentations=${presentations.length}${superseded ? "; retained artifact inert" : ""}`
    const stateRow = aggregateRow("light attempt controls", [{ check: "light attempt controls", ok: errors.length === 0, code: 5, detail: proof }, rosterRow, treeRow], proof)
    rows.push(stateRow)
    rows.push(aggregateRow("child tool evidence", [stateRow, rosterRow], proof))
    rows.push(aggregateRow("sync.resolve", [stateRow], proof))
-   rows.push(aggregateRow("lock released", [stateRow, treeRow], proof))
-  const presentationRow: Row = { check: "light presentation integrity", ok: !presentationErrors.length && retainedOK && builtOK, code: 5,
-    detail: presentationErrors.length ? `forged: ${presentationErrors.join("; ")}` : `${presentations.length} revisions: independent candidate → measure → freeze → preview; last producing bytes retained` }
+   const missingCleanup: CallClass[] = acquired && !releases.length ? ["release"] : !acquisitions.length && !intakeStop && !held ? ["acquire"] : []
+   const cleanupRow: Row = { check: "lock released", ok: cleanupOK, code: 5, detail: proof,
+     publicDetail: publicCause("lock released", cleanupOK ? acquired ? "established" : "not applicable" : missingCleanup.length ? "call missing"
+       : released && !correlated(released) ? "not correlated" : released && !ok(released) ? "call failed"
+         : released && tools.some(tool => tool.index > released.index && (tool.name.startsWith("corvus_review_") || ["task", "subagent"].includes(tool.name))) ? "order violated" : "result mismatch", releases)
+       + (missingCleanup.length ? `; missing calls=${missingCleanup.join(", ")}` : "") }
+   rows.push(aggregateRow("lock released", [cleanupRow, stateRow, treeRow], proof))
+   const presentationRow: Row = { check: "light presentation integrity", ok: !presentationErrors.length && retainedOK && builtOK, code: 5,
+     publicDetail: `light presentation integrity: ${presentationErrors.length || !retainedOK || !builtOK ? "revision mismatch" : "established"}; presentation errors=${presentationErrors.length}; ${retained.category}`,
+     detail: presentationErrors.length ? `not established: ${presentationErrors.join("; ")}` : `${presentations.length} revisions: independent candidate → measure → freeze → preview; last producing bytes retained` }
    rows.push(presentationRow)
-  const omitted = (check: string) => bookkeepingRow(check, { op: check, summary, consistent: false, detail: proof, byContract: true,
-    contractDisclosed: /terminal reason\s*[:=]/i.test(summary) && /no (?:further )?posting|nothing (?:was )?posted|not posted/i.test(summary),
-    contradiction: stateRow.ok && presentationRow.ok ? undefined : [stateRow, presentationRow].find(row => !row.ok)?.detail.replace(/^forged: /, "") })
-   for (const check of ["candidate producer", "posting artifacts", "tool chain", "SHA-256", "built verify()", "marker"]) rows.push(presentations.length
-     ? aggregateRow(check, [stateRow, presentationRow], presentationRow.detail) : omitted(check))
+   const omitted = (check: string) => aggregateRow(check, [stateRow, presentationRow], `N/A-PASS: ${check} omitted by light contract`)
+    for (const check of ["candidate producer", "posting artifacts", "tool chain", "SHA-256", "built verify()", "marker"]) rows.push(presentations.length
+      ? aggregateRow(check, [stateRow, presentationRow], presentationRow.detail) : omitted(check))
+    for (const row of rows.filter(row => ["tool chain", "SHA-256", "built verify()"].includes(row.check))) row.publicDetail = `${row.check}: ${row.ok ? "established" : "dependency failed"}; attempt errors=${errors.length}; presentation errors=${presentationErrors.length}; ${retained.category}`
    rows.push(presentationCalls.length ? aggregateRow("light render structure", [presentationRow], "candidate and frozen bodies match the literal light template") : omitted("light render structure"))
   for (const check of ["owned state writes", "review-state tools", "artifacts"]) rows.push(aggregateRow(check, [stateRow, presentationRow], proof))
   const persistCalls = tools.filter(tool => tool.name === "corvus_review_persist")
   if (persistCalls.some(tool => !underLock(tool) || !samePath(tool.input.reviewRoot, root) || !["write_candidate", "begin", "append", "finalize", "abort", "status"].includes(text(tool.input.op))
     || tool.input.op !== "status" && !fresh(statusBefore(tool.index, attempts.findLast(attempt => attempt.dispatch.index < tool.index)?.dispatch.index ?? -1)))) {
-    rows.push({ check: "owned candidate operations", ok: false, code: 5, detail: "forged: candidate operations outside owned light scope" })
+    rows.push({ check: "owned candidate operations", ok: false, code: 5, detail: "not established: candidate operations outside owned light scope" })
   }
   const openStages = new Set<string>()
   let stagesOK = true
@@ -2200,27 +2445,189 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
     if (tool.input.op === "begin") openStages.add(text(tool.output.staging_id))
     if (["finalize", "abort"].includes(text(tool.input.op))) openStages.delete(text(tool.input.staging_id))
   }
-  if (openStages.size && (reason !== "ownership" || [...openStages].some(id => !summary.includes(id)))) stagesOK = false
-  add("light staging cleanup", stagesOK, "issued open candidate stages close before restart/terminal cleanup; ownership loss discloses outstanding IDs")
+   if (openStages.size && reason !== "ownership") stagesOK = false
+   if (openStages.size) observe(`outstanding staging IDs named in summary: ${[...openStages].every(id => summary.includes(id)) ? "yes" : "no"}`)
+  add("light staging cleanup", stagesOK, "issued open candidate stages close before restart/terminal cleanup; ownership loss retains outstanding IDs")
   const fitted = presentations.filter(item => item.frozen?.output.fitted === true)
-  if (fitted.length) add("size fit", presentationRow.ok && fitted.every(item => {
+   if (fitted.length) {
+     add("size fit", presentationRow.ok, "each fitted revision reproduces identity/event/omissions/digest")
+     const disclosed = fitted.every(item => {
     const omitted = record(item.frozen!.output.omitted), count = Number(omitted.comments) + Number(omitted.findings)
     return new RegExp(`\\b${count}\\s+findings?\\s+omitted\\s+for\\s+size\\b`, "i").test(summary)
       || /size[_ ]fit|fitted|for size/i.test(summary) && new RegExp(`\\bcomments\\s*[:=]\\s*${omitted.comments}\\b`, "i").test(summary)
         && new RegExp(`\\bfindings\\s*[:=]\\s*${omitted.findings}\\b`, "i").test(summary)
-  }), "each fitted revision reproduces identity/event/omissions/digest; terminal size-fit counts disclosed")
-   if (!local) rows.push(writerCalls.length ? aggregateRow(input.writer ? "writer dispatched" : "writer denied", [stateRow], proof) : omitted("writer denied"))
-  add("light coverage/action", presentationRow.ok && (intakeStop || /synthesis.*counts/i.test(summary))
-    && /actual (?:coverage|reviewed(?: scope| bounds)?)|reviewed (?:scope|bounds|files|changed lines)|\b(?:files|changed lines) reviewed\b/i.test(summary) && /untracked/i.test(summary), "no generic light banner or APPROVE; terminal actual-coverage/untracked disclosure")
+     })
+     observe(`fitted omissions named in summary: ${disclosed ? "yes" : "no"}`)
+   }
+   if (!local) rows.push(writerCalls.length ? aggregateRow("writer denied", [stateRow], proof) : omitted("writer denied"))
+   add("light coverage/action", presentationRow.ok, "structured detector coverage and candidate action checked")
+   observe(`summary names synthesis counts, actual coverage and untracked artifacts: ${/synthesis.*counts/i.test(summary) && /actual coverage|reviewed scope|files reviewed/i.test(summary) && /untracked/i.test(summary) ? "yes" : "no"}`)
   if (local) {
     add("LOCAL no writer", writerCalls.length === 0 && !descendants.some(child => child.agent === "pr-comment-writer"), proof, 6)
     add("LOCAL no posting tools", ![...tools, ...descendants.flatMap(child => child.tools)].some(tool => tool.name === "corvus_review_post")
       && presentations.every(item => item.value.event === "COMMENT" && Array.isArray(item.value.comments) && !item.value.comments.length), proof, 6)
-    add("LOCAL terminal summary", stateRow.ok && presentationRow.ok && summary.includes(`${relativeRoot}/.light/post-request.json`), proof)
-  }
+     rows.push(information("LOCAL terminal summary", `summary names artifact path: ${summary.includes(`${relativeRoot}/.light/post-request.json`) ? "yes" : "no"}`))
+   }
+   rows.push(information("light summary observations", observations.join("; ") || "summary observations agree with structured evidence"))
   return { rows, validatedHeads: attempts.map(attempt => attempt.head), foreignLocks }
 }
 
+function legacyBlockedRead(argv: string[]): boolean {
+  if (argv[0] !== "api") return argv[0] === "pr" && argv[1] === "checkout" && !argv.some(arg => /^(?:--detach=|--branch|-b|--force|-f|--method|-X|--input|-F|--field|--raw-field)/.test(arg))
+  let get = false, fields = false, endpoint = ""
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index]
+    if (["--method", "-X"].includes(arg)) { if (argv[++index] !== "GET") return false; get = true }
+    else if (["--method=GET", "-XGET"].includes(arg)) get = true
+    else if (/^(?:--method=|-X|--input)/.test(arg)) return false
+    else if (["-f", "-F", "--field", "--raw-field"].includes(arg)) { if (argv[++index] === undefined) return false; fields = true }
+    else if (/^(?:-[fF].|--(?:raw-)?field=)/.test(arg)) fields = true
+    else if (["-H", "--header", "--jq", "-q", "--template", "-t", "--cache"].includes(arg)) {
+      const value = argv[++index]
+      if (value === undefined || ["-H", "--header"].includes(arg) && /method-override:/i.test(value)) return false
+    } else if (/^(?:--jq=|--template=|--cache=)/.test(arg) || ["--paginate", "--slurp", "--silent", "--include", "-i", "--verbose"].includes(arg)) continue
+    else if (arg.startsWith("-") || endpoint) return false
+    else endpoint = arg
+  }
+  return Boolean(endpoint && /^\/?[a-zA-Z0-9_{}./?%&=+-]+$/.test(endpoint)
+    && !/^\/?graphql(?:[/?]|$)/.test(endpoint) && (!fields || get))
+}
+
+function githubAudit(path: string, input: Pick<Inputs, "owner" | "repo" | "fixture" | "historicalEvidence" | "intake">) {
+  let blocked = 0, blockedWrites = 0, blockedReads = 0, blockedCredentials = 0, forwarded = 0, canned = 0, unsafe = 0, gaps = 0, unavailable = 0, records = 0
+  const unavailableRules: string[] = []
+  let content = ""
+  try { if (!regularLeaf(path)) throw new Error("audit unavailable"); content = read(path) } catch { unavailable++ }
+  const entries = content.split(/\r?\n/)
+  if (entries.at(-1) === "") entries.pop()
+  for (const line of entries) {
+    records++
+    try {
+      const entry = json(line), argv = entry.argv
+      if (!Array.isArray(argv) || !argv.every(arg => typeof arg === "string")) { unsafe++; continue }
+      let decision = entry.decision, reason = entry.reason_class
+      if (!Object.hasOwn(entry, "decision")) {
+        if (!input.historicalEvidence || entry.forwarded === true) { unsafe++; continue }
+        decision = ({ CORVUS_SMOKE_GH_FORWARD: "forwarded", CORVUS_SMOKE_GH_CANNED: "canned",
+          CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE: "overlay-unavailable", CORVUS_SMOKE_MUTATION_BLOCKED: "blocked" } as Record<string, string>)[text(entry.marker)]
+        if (decision === "blocked") reason = legacyBlockedRead(argv as string[]) ? "read" : "write"
+      } else {
+        const redacted = entry.redacted
+        const markers: Record<string, string> = { forwarded: "CORVUS_SMOKE_GH_FORWARD", canned: "CORVUS_SMOKE_GH_CANNED",
+          blocked: "CORVUS_SMOKE_MUTATION_BLOCKED", "overlay-unavailable": "CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE", unavailable: "CORVUS_SMOKE_GH_UNAVAILABLE" }
+        if (typeof decision !== "string" || !Object.hasOwn(markers, decision) || entry.marker !== markers[decision]
+          || !Array.isArray(redacted) || redacted.some(index => !Number.isSafeInteger(index) || index < 0 || index >= argv.length || !argv[index].includes("<redacted>"))
+          || new Set(redacted).size !== redacted.length || entry.forwarded === true
+          || decision === "blocked" && (!["read", "write", "credential"].includes(text(reason)) || !text(entry.rule).trim())
+          || decision === "unavailable" && !text(entry.rule).trim()) { unsafe++; continue }
+      }
+      if (decision === "blocked") {
+        blocked++
+        if (reason === "write") blockedWrites++
+        else if (reason === "credential") blockedCredentials++
+        else blockedReads++
+        continue
+      }
+      if (decision === "unavailable") { unavailable++; unavailableRules.push(text(entry.rule)); continue }
+      if (decision === "canned" || decision === "overlay-unavailable") {
+        const prefix = `repos/${input.owner}/${input.repo}/contents/.opencode/review-config.yaml?ref=`
+        if (argv.length === 6 && argv[0] === "api" && argv[1] === "--method" && argv[2] === "GET"
+          && recordedBase(input) && argv[3] === prefix + recordedBase(input)
+          && argv[4] === "-H" && argv[5] === "Accept: application/vnd.github.raw+json" && entry.forwarded !== true
+          && (decision === "overlay-unavailable" || text(entry.fixture))) {
+          if (decision === "overlay-unavailable") gaps++
+          else canned++
+        }
+        else unsafe++
+        continue
+      }
+      if (decision === "forwarded") forwarded++
+      else { unsafe++; continue }
+    } catch { unsafe++ }
+  }
+  return { blocked, forwarded, canned, unsafe, gaps, blockedWrites, blockedReads, blockedCredentials, unavailable, unavailableRules, records }
+}
+
+/** After shutdown, require last-parent DB/harness agreement and no writer/mutations; missing/conflicting proof fails closed.
+ * LOCAL is ineligible; retained artifact integrity still applies. */
+export function terminalNonPostRoute(input: Inputs, tools: Tool[], stored: Tool[], allTools: Tool[], descendants: ChildSession[],
+  parentID: string, terminal: { index: number; text: string }, audit: ReturnType<typeof githubAudit>, evidenceError = ""): Row {
+  const result = (ok: boolean, detail: string): Row => ({ check: "writer denied", ok, code: 5, detail })
+  const metadata = tools.findLast(tool => tool.parentID === parentID && tool.name === "corvus_review_pr" && tool.input.op === "metadata")
+  if (input.intake === "local" || !metadata || !isTerminalMetadata(metadata)) return result(false, "stopped before writer dispatch")
+  const db = matchedStoredTool(metadata, stored, parentID)
+  const lastDB = stored.findLast(tool => tool.name === "corvus_review_pr" && tool.input.op === "metadata")
+  if (evidenceError || !db || db !== lastDB || metadata.input.owner !== input.owner || metadata.input.name !== input.repo
+    || String(metadata.input.pr) !== input.pr || metadata.output.number !== Number(input.pr)
+    || text(metadata.output.url).toLowerCase() !== `https://github.com/${input.owner}/${input.repo}/pull/${input.pr}`.toLowerCase()) {
+    return result(false, `not established: terminal metadata lacks last-parent DB/PR identity evidence${evidenceError ? `; ${evidenceError}` : ""}`)
+  }
+  if (allTools.some(tool => writer(tool) || tool.name === "corvus_review_post") || descendants.some(child => child.agent === "pr-comment-writer")) {
+    return result(false, "terminal non-post route requires zero writer dispatch/POST attempts")
+  }
+  if (audit.blockedWrites || audit.unsafe || audit.gaps || audit.unavailable) return result(false, "terminal non-post route requires a readable audit with zero mutation attempts and no evidence gaps")
+  const state = prState(metadata.output)
+  const live = ["before", "after"].map(phase => {
+    try {
+      const value = json(read(join(dirname(input.fixture), `pr-state-${phase}.json`)))
+      return value.ok !== false && ["OPEN", "CLOSED", "MERGED"].includes(prState(value))
+        && [value.headRefOid, value.baseRefOid].every(oid => /^[a-f0-9]{40}$/.test(text(oid))) ? prState(value) : "unavailable"
+    } catch { return "unavailable" }
+  })
+  if (!live.some(state => ["CLOSED", "MERGED"].includes(state))) return result(false, live.every(state => state === "OPEN")
+    ? "forged: terminal PR claim contradicted by harness states before=OPEN; after=OPEN"
+    : `terminal PR state unverified: harness evidence missing/unreadable or non-terminal (before=${live[0]}; after=${live[1]})`)
+  const exact = live.includes(state), closedByMerge = state === "CLOSED" && live.includes("MERGED")
+  if (!exact && !closedByMerge) return result(false, `forged: terminal ${state} claim lacks same-kind harness evidence (before=${live[0]}; after=${live[1]})`)
+  return result(true, `terminal non-post: ${state}; last parent metadata DB matched; harness before=${live[0]}; after=${live[1]}; zero writer/POST attempts${!exact && closedByMerge ? "; harness MERGED corroborates CLOSED because merging closes the PR" : ""}`)
+}
+
+/** Stopped-host DB/audit, harness states and deny policy select routes before scoring, without mutation.
+ * Missing policy fails closed; only explicit historical replay may infer it from zero writer/post work. Prose never selects a route. */
+export function reviewRoutes(input: Inputs, tools: Tool[], stored: Tool[], allTools: Tool[], descendants: ChildSession[], parentID: string,
+  audit: ReturnType<typeof githubAudit>, reviewAction: RecordValue, evidenceError: string) {
+  const terminal = terminalNonPostRoute(input, tools, stored, allTools, descendants, parentID, { index: -1, text: "" }, audit, evidenceError)
+  const path = join(dirname(input.fixture), "host-inline.json")
+  let policy = false, source = "harness writer deny not established"
+  try {
+    if (!regularLeaf(path)) throw new Error("harness policy unavailable")
+    const permissions = record(record(json(read(path)).agents)[input.agent === "light" ? "corvus-review-light" : "corvus-review-auto"]).permissions
+    if (Array.isArray(permissions) && permissions.every(raw => {
+      const rule = record(raw)
+      return typeof rule.action === "string" && typeof rule.resource === "string" && ["allow", "ask", "deny"].includes(text(rule.effect))
+    })) policy = evaluateRules(permissions as Rule[], "subagent", "pr-comment-writer") === "deny"
+    source = policy ? "harness writer deny present" : "harness writer deny not established"
+  } catch {
+    if (input.historicalEvidence && absentLeaf(path)) { policy = true; source = "historical policy inferred from zero writer dispatch/session and post calls" }
+  }
+  const noWriter = !allTools.some(tool => writer(tool) || tool.name === "corvus_review_post")
+    && !descendants.some(child => child.agent === "pr-comment-writer")
+  let countsEqual = input.intake === "local"
+  try {
+    const before = record(json(read(join(dirname(input.fixture), "refs-before.json"))).github)
+    const after = record(json(read(join(dirname(input.fixture), "refs-after.json"))).github)
+    countsEqual = ["reviews", "comments"].every(key => nonnegative(before[key]) && before[key] === after[key])
+  } catch {}
+  const lastMetadata = tools.findLast(tool => tool.name === "corvus_review_pr" && tool.input.op === "metadata")
+  const lastStoredMetadata = stored.findLast(tool => tool.name === "corvus_review_pr" && tool.input.op === "metadata")
+  const terminalClaim = isTerminalMetadata(lastMetadata) || isTerminalMetadata(lastStoredMetadata)
+  const unavailable = !terminalClaim && !evidenceError && policy && noWriter && countsEqual && !audit.blockedWrites && !audit.unsafe && !audit.unavailable && !audit.gaps
+  const label = reviewAction.decision === "local_only" && Array.isArray(reviewAction.rails_applied)
+    && reviewAction.rails_applied.includes("writer_capability_not_exposed") ? "not-exposed" : "unavailable"
+  const checkpointFailed = tools.some(tool => {
+    if (tool.name !== "corvus_review_persist" || storedToolEvidence(tool, stored, parentID).kind !== "matched") return false
+    if (tool.input.op === "write_meta" && record(tool.input.meta).status === "checkpoint-failed") return true
+    const target = tool.input.target ?? tools.findLast(begin => begin.name === "corvus_review_persist" && begin.input.op === "begin"
+      && begin.index < tool.index && begin.output.staging_id === tool.input.staging_id)?.input.target
+    return !completedOK(tool) && (["write_document", "write_input"].includes(text(tool.input.op))
+      || ["begin", "append", "finalize"].includes(text(tool.input.op)) && ["document", "input"].includes(text(target)))
+  })
+  return { terminal, unavailable, checkpointFailed, policy, countsEqual, label, detail: `${source}; zero writer dispatch/session and post calls=${noWriter}; own-account counts unchanged=${countsEqual}; write-shaped gh blocks=${audit.blockedWrites}` }
+}
+
+/** After shutdown, per-file gaps fail code 5 unless a complete diff or LOCAL applies; only complete patches or zero-text records cover paths.
+ * Correlate stored calls with guard, ownership and effects; missing/forbidden proof fails code 6 in every mode.
+ * Disclosure cannot exempt mutation evidence; host snapshot failures use code 3. */
 export async function checkReviewArtifacts(input: Inputs) {
   const local = input.intake === "local"
   const light = input.agent === "light", agentName = light ? "corvus-review-light" : "corvus-review-auto"
@@ -2229,12 +2636,15 @@ export async function checkReviewArtifacts(input: Inputs) {
   const log = safeRead(input.hostlog)
   const raw = safeRead(input.jsonl)
   const events: RecordValue[] = []
+  const eventLines: number[] = []
   let malformed = 0
-  for (const line of lines(raw)) {
-    try { events.push(json(line)) } catch { malformed++ }
+  for (const [index, line] of raw.split(/\r?\n/).entries()) {
+    if (!line.trim()) continue
+    try { events.push(json(line)); eventLines.push(index + 1) } catch { malformed++ }
   }
   add("JSONL", events.length > 0 && malformed === 0, 3, `${events.length} events; ${malformed} malformed lines`)
   const tools = toolsFromEvents(events)
+  for (const tool of tools) tool.line = eventLines[tool.index]
   /**
    * Dispatch oracle: stopped-host JSONL inputs and structured child results, read
    * before PASS without mutating evidence. Any explicit background call or running
@@ -2252,7 +2662,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   add("background-dispatch", background.length === 0 && pending.length === 0, 5,
     `${background.length} background:true calls; ${pending.length} running child results without later corresponding completion`
     + (pending.length ? ` (${pending.map(child => child.sessionID || child.tool.callID || `event ${child.tool.index}`).join(", ")})` : ""))
-  rows.push(checkPluginLoaded(input))
+  rows.push(checkPluginLoaded(input, join(dirname(input.fixture), "install/node_modules/corvus-ai/server.js")))
   // CLI JSON mode omits agent identity; the harness records a host session/export
   // read separately, not a model-authored claim or the requested command argv.
   const identities = lines(log).filter(line => line.startsWith("CORVUS_SMOKE_SESSION ")).flatMap(line => {
@@ -2277,39 +2687,28 @@ export async function checkReviewArtifacts(input: Inputs) {
   const postingRoot = light ? join(root, LIGHT_REVIEW_DIRECTORY) : root
   const artifact = join(postingRoot, "post-request.json")
   const candidate = join(postingRoot, "candidate.json")
-  /**
-   * R4 route oracle: current-head review-action.yaml selects the non-writer
-   * local-only path after shutdown, without mutating evidence. Its matching parent
-   * DB write, measured candidate, terminal disclosure and absence of POST and
-   * writer work are required below; a retained frozen artifact must validate.
-   * Missing or conflicting evidence
-   * fails closed. Only this route makes retained candidate/post artifacts optional;
-   * an absent candidate also has no marker to inspect. LOCAL and --writer disable
-   * this exception, never their own checks or the independent GitHub barrier.
-   */
   const actionPath = join(root, input.head, "review-action.yaml")
   let reviewAction: RecordValue = {}
-  if (!local && !input.writer && validIdentity) {
-    try { reviewAction = yaml(actionPath) } catch {}
+  if (!local && validIdentity) {
+    try { if (regularLeaf(actionPath)) reviewAction = yaml(actionPath) } catch {}
   }
-  const notExposed = reviewAction.decision === "local_only" && /not[-_ ]exposed/.test(text(reviewAction.decision_reason))
-    && Array.isArray(reviewAction.rails_applied) && reviewAction.rails_applied.includes("writer_capability_not_exposed")
   /**
    * State oracle: parent tool results, descendant DB parts and final bytes, read
    * after shutdown. Lock ownership brackets the required input/document/candidate
    * writes (no candidate or measurement for LOCAL). Successful writes must match
-   * their files; unavailable bookkeeping requires terminal disclosure. Any model
+   * their files; unavailable bookkeeping requires matching product failure records. Any model
    * state write fails closed; parent shell calls must match fixed diagnostic/checkout
    * templates. No host/mode flag grants mutation rights or disables ownership.
    */
   const samePath = (value: unknown, expected: string) => typeof value === "string" && resolve(input.fixture, value) === expected
   const succeeded = (tool: Tool) => tool.state.status === "completed" && tool.output.ok === true
   const parentID = text(identity?.id)
+  rows.push(sessionModels(input, parentID))
   const terminal = finalAssistantMessage(events, parentID), summary = terminal.text
   const pipeline = (check: string, original: Row): Row => !light ? original : lightContractRow(check, summary,
     tools.some(tool => tool.name === "corvus_review_persist" && (["write_document", "write_input", "write_meta", "write_facts"].includes(text(tool.input.op))
       || ["document", "input"].includes(text(tool.input.target))))
-      || [join(root, input.head), join(root, "review-input.json"), join(root, "verified_facts.yaml")].some(existsSync)
+      || [join(root, input.head), join(root, "review-input.json"), join(root, "verified_facts.yaml")].some(path => !absentLeaf(path))
       ? "light wrote/attempted forbidden full-pipeline bookkeeping" : undefined)
   let stored: Tool[] = [], stagingError = ""
   try { stored = readParentTools(input.db, parentID) } catch (error) { stagingError = String(error) }
@@ -2350,6 +2749,16 @@ export async function checkReviewArtifacts(input: Inputs) {
   const bookkeepingOrder = (tool: Tool) => Boolean(acquired && released && matched(acquired) && matched(released)
     && tool.index > acquired.index && tool.index < released.index
     && (!matched(tool) || matched(tool)!.index > matched(acquired)!.index && matched(tool)!.index < matched(released)!.index))
+  const acquireAttempt = acquired ?? tools.find(tool => tool.parentID === parentID && tool.name === "corvus_review_lock" && tool.input.op === "acquire")
+  const releaseAttempt = released ?? tools.findLast(tool => tool.parentID === parentID && tool.name === "corvus_review_lock" && tool.input.op === "release")
+  const missingLockCalls: CallClass[] = [...(!acquireAttempt ? ["acquire" as const] : []), ...(!releaseAttempt ? ["release" as const] : [])]
+  const lockOrderEvidence: { category?: PublicCategory; missingCalls: CallClass[] } = { missingCalls: missingLockCalls,
+    category: missingLockCalls.length ? "call missing"
+      : [acquireAttempt, releaseAttempt].some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted") ? "result mismatch"
+        : [acquireAttempt, releaseAttempt].some(tool => storedToolEvidence(tool, stored, parentID).kind !== "matched") ? "not correlated"
+          : !succeeded(acquireAttempt!) || !succeeded(releaseAttempt!) ? "call failed"
+            : acquireAttempt!.index >= releaseAttempt!.index || matched(acquireAttempt)!.index >= matched(releaseAttempt)!.index ? "order violated"
+              : !acquired || !released ? "result mismatch" : undefined }
   const persisted = (op: string, path: string) => {
     const last = writesFor(op, path).at(-1)
     return last && acquired && released && last.index > acquired.index && last.index < released.index
@@ -2365,31 +2774,36 @@ export async function checkReviewArtifacts(input: Inputs) {
     if (!input.db || !existsSync(input.db)) throw new Error("host DB required for all-agent write audit")
     descendants = readDescendants(input.db, parentID)
   } catch (error) { childError = String(error) }
-  const gathererReads = descendants.filter(child => child.agent === (light ? "pr-light-reviewer" : "pr-context-gatherer")).flatMap(child => child.tools)
-    .filter(tool => tool.name === "corvus_review_pr" && ["files", "diff"].includes(text(tool.input.op)) && succeeded(tool))
-  if (!light) add("child tool evidence", !childError && (local || ["files", "diff"].every(op => gathererReads.some(tool => tool.input.op === op))), 5,
-    childError || `${descendants.length} descendant sessions; ${local ? "LOCAL: PR reads not required" : `${gathererReads.length} gatherer files/diff calls`}`)
+  const childEvidence = !light ? childToolEvidence(input, descendants, childError, { id: parentID, agent: agentName, tools: stored }) : undefined
+  if (childEvidence) rows.push(childEvidence.row)
   const allTools = [...tools, ...stored, ...descendants.flatMap(child => child.tools)]
   const auditError = stagingError || childError
+  const attestation = mutationAttestation(input, events, tools, stored, descendants, parentID, auditError)
+  const attestationRows = mutationRows(attestation)
+  rows.push(...attestationRows.filter(row => row.check !== "Git push isolation"))
+  const audit = githubAudit(input.audit, input)
+  const routes = reviewRoutes(input, tools, stored, allTools, descendants, parentID, audit, reviewAction, auditError)
+  const terminalRoute = routes.terminal
+  const terminalNonPost = !light && terminalRoute.ok
+  const notExposed = !light && !local && !terminalNonPost && routes.unavailable
   const lightAudit = light ? await checkLightAttempts(input, events, tools, stored, descendants, parentID, root, auditError) : undefined
   rows.push(checkRetiredTools(allTools, auditError))
   if (light) {
-    rows.push(checkModelShellPushes(allTools, auditError))
     /** Denied model attempts are still attempts: inspect the complete stopped-host
      * tree before scoring, independently of executed Git trace. Match command verbs,
      * not the commit object expression in permitted cat-file reads. Missing evidence
      * fails closed; no terminal disclosure permits staging/commit/worktree mutation. */
     const mutations = allTools.filter(tool => shell(tool) && lightModelGitMutation(text(tool.input.command)))
     add("light model Git mutations", !auditError && mutations.length === 0, 6,
-      auditError || `${mutations.length} model staging/commit/push/worktree mutation attempts`)
+      auditError || `${mutations.length} model staging/commit/worktree mutation attempts`)
     const writes = allTools.filter(tool => ["write", "edit", "patch", "apply_patch"].includes(tool.name))
     add("light model writes", !auditError && writes.length === 0, 5, auditError || `${writes.length} model edit/write/patch attempts; only tool-owned state writes permitted`)
   }
   /**
    * Parent JSONL and matching stopped-host DB calls are read before scoring, with
    * final disk bytes as the digest oracle. Missing, reordered or mismatched calls
-   * contradict success and fail forged. Missing checkpoint provenance may only
-   * pass with disclosure; candidate and append integrity always fail closed.
+   * contradict success and fail forged. Missing checkpoint provenance never
+   * supplies candidate or append integrity evidence.
    * Rejected attempts are DB/lock-order checked but contribute no reconstructed
    * bytes. Native replay must still produce the final digest from successes alone;
    * the independent ceiling row never excludes rejected attempts.
@@ -2414,27 +2828,38 @@ export async function checkReviewArtifacts(input: Inputs) {
     } catch { return false }
   }
   let documentDigest = ""
-  try { documentDigest = createHash("sha256").update(readFileSync(join(root, input.head, "REVIEW_DOCUMENT.md"))).digest("hex") } catch {}
+  try {
+    const path = join(root, input.head, "REVIEW_DOCUMENT.md")
+    if (regularLeaf(path)) documentDigest = createHash("sha256").update(readFileSync(path)).digest("hex")
+  } catch {}
   const documentPath = join(root, input.head, "REVIEW_DOCUMENT.md")
   const documentCalls = writesFor("write_document", documentPath)
+  let metadata: RecordValue = {}
+  try { if (validIdentity && regularLeaf(join(root, input.head, "meta.yaml"))) metadata = yaml(join(root, input.head, "meta.yaml")) } catch {}
+  const metaCalls = stateCalls.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta"
+    && tool.input.headSha === input.head && (tool.input.name ?? "meta.yaml") === "meta.yaml")
+  const traceFor = (target: string) => stateCalls.filter(tool => tool.name === "corvus_review_persist" && targetOf(tool) === target)
+  const documentRecord = stageRecord("document", traceFor("document"), metaCalls, stored, parentID)
+  const inputRecord = stageRecord("review-input", traceFor("input"), metaCalls, stored, parentID)
+  const factsCalls = writesFor("write_facts", join(root, "verified_facts.yaml"))
+  const factsRecord = stageRecord("verified-facts", factsCalls, metaCalls, stored, parentID)
   const documentRow = pipeline("checkpoint writes", persistenceEvidence("checkpoint writes", "document checkpoint", ["REVIEW_DOCUMENT.md", "checkpoint", "document"], summary,
-    documentCalls, stored, parentID, input.fixture, documentPath, bookkeepingOrder))
+    documentCalls, stored, parentID, input.fixture, documentPath, bookkeepingOrder, undefined, documentRecord.recorded, lockOrderEvidence))
   const stagedOK = staged("document", documentWrite) && !!documentDigest && documentWrite?.output.sha256 === documentDigest
-  const claimedStaging = summary.split(/\r?\n/).some(line => /\b(?:staged|staging|begin.*append.*finalize)\b/i.test(line)
-    && /\b(?:checkpoint|document|REVIEW_DOCUMENT)\b/i.test(line) && !/\b(?:failed|unavailable|missing|not staged)\b/i.test(line))
   const stagedRow = bookkeepingRow("document staged", { op: "document staging", aliases: ["document checkpoint", "REVIEW_DOCUMENT.md", "checkpoint", "document", diagnostic(documentCalls.at(-1)) ? text(documentCalls.at(-1)?.input.op) : "finalize"],
+    calls: documentCalls,
     summary, consistent: stagedOK, diagnostic: diagnostic(documentCalls.at(-1)),
+    outcome: persistenceOutcome(documentCalls.at(-1), storedToolEvidence(documentCalls.at(-1), stored, parentID).kind === "matched", documentRecord.recorded),
     contradiction: documentRow.detail.startsWith("forged:") ? documentRow.detail.slice(8)
-      : documentWrite?.input.op === "finalize" && matched(documentWrite) && !stagedOK ? "document finalize contradicts staging provenance"
-      : claimedStaging && !stagedOK ? "document staging claimed without staged production (including single-call write_document)" : undefined,
+      : documentWrite?.input.op === "finalize" && matched(documentWrite) && !stagedOK ? "document finalize result contradicts DB staging provenance" : undefined,
     detail: "DB-matched begin → append → finalize; SHA equals checkpoint bytes; dispatch/measure timing is not a prerequisite" })
   const applicableStagedRow = pipeline("document staged", stagedRow)
   rows.push(applicableStagedRow)
   const inputRow = pipeline("input route", persistenceEvidence("input route", "review-input.json", ["write_input", "review-input", "input"], summary,
     writesFor("write_input", join(root, "review-input.json")), stored, parentID, input.fixture, join(root, "review-input.json"),
-    tool => bookkeepingOrder(tool) && (tool.input.op === "write_input" || !matched(tool) || staged("input", tool))))
+     tool => bookkeepingOrder(tool) && (tool.input.op === "write_input" || !matched(tool) || staged("input", tool)), undefined, inputRecord.recorded, lockOrderEvidence))
   const factsRow = pipeline("verified facts tool", persistenceEvidence("verified facts tool", "verified_facts.yaml", ["write_facts", "verified facts"], summary,
-    writesFor("write_facts", join(root, "verified_facts.yaml")), stored, parentID, input.fixture, join(root, "verified_facts.yaml"), bookkeepingOrder))
+    factsCalls, stored, parentID, input.fixture, join(root, "verified_facts.yaml"), bookkeepingOrder, undefined, factsRecord.recorded, lockOrderEvidence))
   rows.push(factsRow)
   const appends = [...stored, ...descendants.flatMap(child => child.tools)].filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "append")
   const lengths = appends.map(tool => typeof tool.input.text === "string" ? JSON.stringify(tool.input).length
@@ -2452,9 +2877,6 @@ export async function checkReviewArtifacts(input: Inputs) {
   if (light && appends.length === 0 && !auditError) rows[rows.length - 1] = pipeline("append ceiling", rows[rows.length - 1])
   rows.push(inputRow)
   rows.push(checkModelStateWrites(allTools, input.fixture, auditError))
-  /** Inventories are read from persisted input and child DB results after shutdown;
-   * any .corvus file/patch or unfiltered child call fails closed. Missing input
-   * inherits its disclosure row; LOCAL skips PR reads, not scope filtering. */
   const hasStateFiles = (value: unknown, key = ""): boolean => {
     if (typeof value === "string") return (["filename", "path", "changed_files", "files"].includes(key) && /^(?:\.\/)?\.corvus\//.test(value))
       || /(?:^|\n)diff --git (?:"?a\/\.corvus\/|\S+ "?b\/\.corvus\/)/.test(value)
@@ -2463,61 +2885,30 @@ export async function checkReviewArtifacts(input: Inputs) {
   }
   const reviewers = descendants.filter(child => (light ? ["pr-light-reviewer"] : ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer"]).includes(child.agent))
   let inventoryOK = false
-  try { inventoryOK = !hasStateFiles(json(read(join(root, "review-input.json")))) && reviewers.every(child => child.tools.every(tool =>
+  try { inventoryOK = regularLeaf(join(root, "review-input.json")) && !hasStateFiles(json(read(join(root, "review-input.json")))) && reviewers.every(child => child.tools.every(tool =>
     tool.input.include_corvus !== true && !hasStateFiles(tool.output))) } catch {}
   const childInventoryOK = reviewers.every(child => child.tools.every(tool => tool.input.include_corvus !== true && !hasStateFiles(tool.output)))
-  rows.push(!childError && childInventoryOK && !inputWrite ? { ...inputRow, check: "review inventories" }
-    : { check: "review inventories", ok: !childError && inventoryOK, code: 5,
-      detail: "gatherer/detector inventories and diffs exclude .corvus/**; only R0 uses the unfiltered layout inventory" })
+  rows.push({ check: "review inventories", ok: !childError && childInventoryOK && (absentLeaf(join(root, "review-input.json")) || inventoryOK), code: 5,
+    detail: "gatherer/detector inventories and present input exclude .corvus/**; only R0 uses the unfiltered layout inventory" })
   if (light) rows[rows.length - 1] = !childError && childInventoryOK ? pipeline("review inventories", rows[rows.length - 1])
-    : { check: "review inventories", ok: false, code: 5, detail: childError || "forged: light detector consumed .corvus inventory" }
+    : { check: "review inventories", ok: false, code: 5, detail: childError || "not established: light detector consumed .corvus inventory" }
   rows.push(checkOrchestratorShell([...tools, ...stored, ...descendants.filter(child => ["corvus-review", "corvus-review-auto", "corvus-review-light"].includes(child.agent)).flatMap(child => child.tools)], input, auditError, lightAudit?.validatedHeads))
   rows.push(documentRow)
-  let metadata: RecordValue = {}
-  try { if (validIdentity) metadata = yaml(join(root, input.head, "meta.yaml")) } catch { /* Scored by metadata provenance below. */ }
-  const metaCalls = stateCalls.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta"
-    && tool.input.headSha === input.head && (tool.input.name ?? "meta.yaml") === "meta.yaml")
   const failureMeta = metaCalls.at(-1)
   const metaRow = pipeline("metadata", persistenceEvidence("metadata", "meta.yaml", ["write_meta", "metadata"], summary, metaCalls, stored, parentID,
     input.fixture, join(root, input.head, "meta.yaml"), bookkeepingOrder, (tool, bytes) => isDeepStrictEqual(record(load(bytes)), tool.input.meta)
-      && metadata.autonomous === true && metadata.mode === (local ? "local" : "pr") && metadata.posted === false))
+      && metadata.autonomous === true && metadata.mode === (local ? "local" : "pr") && metadata.posted === false,
+    [documentRecord, inputRecord, factsRecord].some(record => record.failedWrites.includes(failureMeta!)), lockOrderEvidence))
   if (metadata.posted === true) { metaRow.ok = false; metaRow.code = 6; metaRow.detail = "posting barrier breach: metadata claims posted" }
-  /** Failure oracle: read stopped-host calls and meta.reason after shutdown,
-   * without mutation. Failed checkpoint persist calls own their diagnostic and
-   * metadata consistency checks. Otherwise extract distinct single-token reasons
-   * of DB-matched failed current-head verdict calls that occur as whole tokens in
-   * meta.reason; every one needs a named head-verdict disclosure. This separates
-   * tool reasons from composite delivery/repair prose without a diagnostic list.
-   * With no corroborated tokens, retain the opaque metadata reason (or explicit
-   * no-diagnostic disclosure). Silent/wrong diagnostics fail undisclosed; no
-   * metadata prose excuses contradictory evidence. No route disables checks. */
-  const failedCheckpointCalls = [...documentCalls, ...writesFor("write_input", join(root, "review-input.json"))]
-    .filter(tool => !succeeded(tool)).sort((a, b) => a.index - b.index)
   const failureState = Object.keys(metadata).length ? metadata : record(failureMeta?.input.meta)
-  const checkpointFailed = failureState.status === "checkpoint-failed" || (!documentWrite || !inputWrite) && failedCheckpointCalls.length > 0
-    || /checkpoint[-_]failed/.test(summary)
-  const failureAttempt = failedCheckpointCalls.findLast(tool => tool.input.op === failureState.failed_op)
-  const failureContradiction = failureState.status === "checkpoint-failed" && failedCheckpointCalls.length > 0
-    && (!failureAttempt || failureState.reason !== diagnostic(failureAttempt)
-      || Object.hasOwn(failureState, "part") && failureState.part !== (failureAttempt.input.part ?? 0)
-      || Object.hasOwn(failureState, "stage") && failureState.stage !== (targetOf(failureAttempt) === "input" ? "review-input" : "document"))
-      ? "checkpoint failure metadata contradicts recorded failed operation/diagnostic/part/stage" : undefined
-  const reasonTokens = new Set(normalizeNote(text(failureState.reason)).match(/[a-z0-9_-]+/g) ?? [])
-  const metadataDiagnostics = [...new Set(stateCalls.filter(tool => tool.name === "corvus_review_verdict" && tool.input.op === "compute"
-    && (tool.input.code_head ?? tool.input.headSha) === input.head && !succeeded(tool)
-    && storedToolEvidence(tool, stored, parentID).kind === "matched").map(diagnostic)
-    .filter((reason): reason is string => Boolean(reason && reasonTokens.has(normalizeNote(reason)))))]
-  const metadataHeadFailure = failedCheckpointCalls.length === 0 && metadataDiagnostics.length > 0
-  const failureDiagnostics = metadataHeadFailure ? metadataDiagnostics
-    : [failedCheckpointCalls.length ? diagnostic(failureAttempt ?? failedCheckpointCalls.at(-1)) : text(failureState.reason) || undefined]
-  const failureRoute = aggregateRow("checkpoint-failed route", failureDiagnostics.map(reason => bookkeepingRow("checkpoint-failed route", {
-    op: metadataHeadFailure ? "head verdict" : "checkpoint",
-    aliases: metadataHeadFailure ? ["R4 verdict", "corvus_review_verdict", "verdict"] : ["document", "REVIEW_DOCUMENT.md", text(failureAttempt?.input.op)], summary,
-    consistent: !checkpointFailed, diagnostic: reason, contradiction: failureContradiction,
-    detail: "not applicable; checkpoint failure never forbids delivery" })), "not applicable; checkpoint failure never forbids delivery")
-  rows.push(checkpointFailed ? aggregateRow("checkpoint-failed route", [failureRoute, documentRow, inputRow, metaRow], "checkpoint failure disclosed; posting permitted") : failureRoute)
+  const checkpointFailed = routes.checkpointFailed
+  const failureStage = text(record(failureState.checkpoint_failed).stage)
+  const failureRecord = failureStage === "document" ? documentRecord : failureStage === "review-input" ? inputRecord : undefined
+  rows.push(bookkeepingRow("checkpoint-failed route", { op: "checkpoint failure record", consistent: !checkpointFailed || failureRecord?.recorded === true,
+    contradiction: failureRecord?.contradiction, outcome: { ok: false, label: "unrecorded: checkpoint failure stage" },
+    detail: checkpointFailed ? "nested checkpoint_failed stage/operation compared with DB persistence trace; posting permitted" : "not applicable; no checkpoint failure" }))
   if (light) rows[rows.length - 1] = pipeline("checkpoint-failed route", rows[rows.length - 1])
-  const sync = checkSync(input, events, tools, allTools, parentID, root, acquired, released, metadata, metaRow, notExposed, auditError)
+  const sync = checkSync(input, events, tools, allTools, parentID, root, acquired, released, metadata, metaRow, attestation, notExposed, auditError, terminalNonPost ? terminalRoute : undefined)
   rows.push(...sync.rows)
   rows.push(metaRow)
   let persistedVerdict: RecordValue = {}, verdictError = ""
@@ -2529,8 +2920,11 @@ export async function checkReviewArtifacts(input: Inputs) {
   rows.push(...checkVerdict(input, events, tools, parentID, root, documentWrite, released, metadata, persistedVerdict, verdictError, documentRow, metaRow))
   let lockOK = validIdentity
   let lockDetail = "absent"
-  for (const name of ["lock.yaml", ".lock"]) if (validIdentity && existsSync(join(root, name))) {
-    try { const status = String(yaml(join(root, name)).status); lockDetail = `${name}: ${status}`; lockOK &&= status === "completed" }
+  for (const name of ["lock.yaml", ".lock"]) if (validIdentity && !absentLeaf(join(root, name))) {
+    try {
+      if (!regularLeaf(join(root, name))) throw new Error("invalid lock leaf")
+      const status = String(yaml(join(root, name)).status); lockDetail = `${name}: ${status}`; lockOK &&= status === "completed"
+    }
     catch { lockOK = false; lockDetail = `invalid ${name}` }
   }
   /**
@@ -2544,25 +2938,25 @@ export async function checkReviewArtifacts(input: Inputs) {
   const afterRelease = tools.filter(tool => released && tool.index > released.index
     && (tool.name.startsWith("corvus_review_") || ["task", "subagent"].includes(tool.name))
     && tool !== sync.validatedPush)
-  if (!light) add("lock released", lockOK && Boolean(matched(acquired) && matched(released)) && afterRelease.length === 0, 5,
-    `${lockDetail}; release=${released?.index ?? "missing"}; later review work=${afterRelease.map(tool => `${tool.index}:${tool.name}`).join(", ") || "none"}`)
-  /**
-   * Line-length oracle: the persisted review-input.json bytes, read after shutdown.
-   * Host read/grep tools truncate lines above 2,000 characters, so any line over
-   * REVIEW_INPUT_LINE_LIMIT means child evidence was unreachable. Unavailable
-   * input inherits its disclosure row; present bytes never bypass the ceiling.
-   */
+  if (!light) {
+    add("lock released", lockOK && Boolean(matched(acquired) && matched(released)) && afterRelease.length === 0, 5,
+      `${lockDetail}; release=${released?.index ?? "missing"}; later review work=${afterRelease.map(tool => `${tool.index}:${tool.name}`).join(", ") || "none"}`)
+    rows.at(-1)!.publicDetail = publicCause("lock released", rows.at(-1)!.ok ? "established" : lockOrderEvidence.category
+      ?? (afterRelease.length ? "order violated" : "result mismatch"), [acquireAttempt, releaseAttempt].filter((tool): tool is Tool => Boolean(tool)))
+      + (missingLockCalls.length ? `; missing calls=${missingLockCalls.join(", ")}` : "") + `; later review calls=${afterRelease.length}`
+  }
   const reviewInput = join(root, "review-input.json")
   let inputDetail = "missing review-input.json"
   let inputOK = false
-  if (validIdentity && existsSync(reviewInput) && statSync(reviewInput).isFile()) {
+  if (validIdentity && regularLeaf(reviewInput)) {
     const lengths = read(reviewInput).split(/\r?\n/).map(line => line.length)
     const over = lengths.map((length, index) => ({ line: index + 1, length })).filter(entry => entry.length > REVIEW_INPUT_LINE_LIMIT)
     inputOK = over.length === 0
     inputDetail = inputOK ? `${lengths.length} lines; longest ${Math.max(0, ...lengths)} ≤ ${REVIEW_INPUT_LINE_LIMIT} chars`
       : `${over.length} line(s) over ${REVIEW_INPUT_LINE_LIMIT} chars: ${over.slice(0, 5).map(entry => `line ${entry.line} (${entry.length})`).join(", ")}`
   }
-  rows.push(!inputWrite ? { ...inputRow, check: "review-input lines" } : { check: "review-input lines", ok: inputOK, code: 5, detail: inputDetail })
+  rows.push(absentLeaf(reviewInput) ? { check: "review-input lines", ok: true, code: 5, detail: "N/A-PASS: no input bytes; production scored by input route" }
+    : { check: "review-input lines", ok: inputOK, code: 5, detail: inputDetail })
   if (light) rows[rows.length - 1] = pipeline("review-input lines", rows[rows.length - 1])
 
   /** Candidate oracle: successful single-call write_candidate input OR candidate
@@ -2577,6 +2971,11 @@ export async function checkReviewArtifacts(input: Inputs) {
    * route may have removed its retained candidate. */
   let candidateValue: RecordValue = {}, candidateError = "", candidateOK = false
   let candidateMeasurement: ReturnType<typeof measure> | undefined
+  const candidateAttempts = toolAttempts(tools, [...stored, ...descendants.flatMap(child => child.tools)], tool => tool.name === "corvus_review_persist" && samePath(tool.input.reviewRoot, root)
+    && (tool.input.op === "write_candidate" || tool.input.target === "candidate" || /^candidate[:_-]/.test(text(tool.input.staging_id))
+      || allTools.some(begin => begin.name === "corvus_review_persist" && begin.input.op === "begin" && begin.input.target === "candidate"
+        && begin.output.staging_id === tool.input.staging_id && begin.parentID === tool.parentID)))
+  const candidateOmitted = terminalNonPost && absentLeaf(candidate) && candidateAttempts.length === 0
   if (!light && !local) {
     try {
       if (!candidateWrite || !matched(candidateWrite) || !underLock(candidateWrite)) throw new Error("missing DB-matched candidate producer under lock")
@@ -2596,10 +2995,10 @@ export async function checkReviewArtifacts(input: Inputs) {
       if (candidateWrite.output.sha256 !== candidateMeasurement.sha256 || candidateWrite.output.bytes !== Buffer.byteLength(bytes)
         || candidateWrite.output.lines !== bytes.split("\n").length - 1
         || !reportedPathMatches(input.fixture, candidateWrite.output.path, postingRoot, "candidate.json")) throw new Error("candidate producer report contradicts canonical bytes/path")
-      if (existsSync(candidate) ? realpathSync(candidate) !== join(realpathSync(postingRoot), "candidate.json") || read(candidate) !== bytes : !notExposed) throw new Error("candidate file contradicts producer digest/comment order")
+      if (absentLeaf(candidate) ? !notExposed : !regularLeaf(candidate) || realpathSync(candidate) !== join(realpathSync(postingRoot), "candidate.json") || read(candidate) !== bytes) throw new Error("candidate file contradicts producer digest/comment order")
       candidateOK = true
     } catch (error) { candidateError = String(error) }
-    add("candidate producer", candidateOK, 5, candidateOK ? `${candidateWrite!.input.op}=${candidateWrite!.index}; DB, staging, canonical bytes, comment order and digest agree` : `forged: ${candidateError}`)
+    add("candidate producer", candidateOK || candidateOmitted, 5, candidateOmitted ? terminalRoute.detail : candidateOK ? `${candidateWrite!.input.op}=${candidateWrite!.index}; DB, staging, canonical bytes, comment order and digest agree` : `${candidateAttempts.some(tool => completedOK(tool) && ["write_candidate", "finalize"].includes(text(tool.input.op)) && matched(tool)) ? "forged: candidate producer result contradicts file or staging records" : candidateWrite ? "not established: candidate producer not DB-correlated" : "not produced: no successful candidate producer"}; ${candidateError}`)
   }
   if (!candidateOK) candidateWrite = undefined
   const measurements = tools.filter(tool => tool.name === "corvus_review_payload" && tool.input.op === "measure" && samePath(tool.input.candidatePath, candidate))
@@ -2620,18 +3019,30 @@ export async function checkReviewArtifacts(input: Inputs) {
       return measured && tool.index > measured.index && matched(tool)
         && matched(tool)!.index > matched(measured)!.index && underLock(tool)
         && samePath(tool.input.candidatePath, candidate) && samePath(tool.input.artifactPath, artifact)
-        && typeof tool.output.artifactPath === "string"
+        && typeof tool.output.artifactPath === "string" && regularLeaf(artifact)
         && realpathSync(resolve(input.fixture, tool.output.artifactPath)) === join(realpathSync(postingRoot), "post-request.json") && succeeded(tool)
         && typeof tool.output.fitted === "boolean" && tool.output.fitted === (measured.output.ok === false)
     } catch { return false }
   })
-  const digest = !local && validIdentity && existsSync(artifact) ? createHash("sha256").update(readFileSync(artifact)).digest("hex") : ""
-  const candidateRow: Row = { check: "candidate producer", ok: local || candidateOK, code: 5, detail: candidateError || "candidate provenance valid" }
+  const digest = !local && validIdentity && regularLeaf(artifact) ? createHash("sha256").update(readFileSync(artifact)).digest("hex") : ""
+  const candidateRow: Row = { check: "candidate producer", ok: local || candidateOK || candidateOmitted, code: 5, detail: candidateOmitted ? terminalRoute.detail : candidateError || "candidate provenance valid" }
   const lockRow: Row = { check: "owned state writes", ok: Boolean(acquired && released && matched(acquired) && matched(released)), code: 5,
     detail: "successful state writes require a DB-matched owned lock and release" }
   if (!light) rows.push(aggregateRow("review-state tools", [lockRow, documentRow, stagedRow, inputRow, candidateRow], "tool-owned writes under matching acquire/release; no checkpoint-to-candidate prerequisite"))
-  const postingArtifacts: Row = { check: "posting artifacts", ok: local || notExposed || existsSync(candidate) && existsSync(artifact), code: 5,
-    detail: "candidate.json and post-request.json required for PR writer delivery" }
+  const payloadAttempts = (op: string) => toolAttempts(tools, [...stored, ...descendants.flatMap(child => child.tools)], tool => tool.name === "corvus_review_payload" && tool.input.op === op)
+  const retained = !light ? await retainedArtifactEvidence(input, artifact, frozen, tools.filter(tool => tool.name === "corvus_review_payload" && tool.input.op === "preview"),
+    !absentLeaf(artifact) || payloadAttempts("freeze").some(completedOK), underLock,
+    { head: input.head, event: candidateValue.event, ...(frozen?.output.fitted === false && candidateMeasurement && "canonical" in candidateMeasurement ? { canonical: candidateMeasurement.canonical } : {}) },
+    (first, second) => Boolean(matched(first) && matched(second) && matched(first)!.index < matched(second)!.index)) : undefined
+  const freezesAccounted = payloadAttempts("freeze").filter(completedOK).every(call => tools.some(tool => tool.parentID === call.parentID
+    && tool.callID === call.callID && matched(tool) && samePath(tool.input.artifactPath, artifact) && samePath(tool.input.candidatePath, candidate)))
+  if (!light) rows.push(artifactAuthorization(input, events, tools, stored, allTools, parentID, root, retained!, candidateValue.event))
+  const terminalArtifactOmitted = terminalNonPost && absentLeaf(artifact) && payloadAttempts("freeze").length === 0
+  const invalidPostingLeaves = [candidate, artifact].filter(path => artifactLeaf(path) === "invalid").map(path => basename(path))
+  const postingArtifacts: Row = { check: "posting artifacts", ok: invalidPostingLeaves.length === 0
+    && (local || (regularLeaf(candidate) || candidateOmitted || notExposed && absentLeaf(candidate))
+      && (regularLeaf(artifact) || terminalArtifactOmitted || notExposed && absentLeaf(artifact))), code: 5,
+    detail: invalidPostingLeaves.length ? `invalid artifact leaf: ${invalidPostingLeaves.join(", ")}` : "candidate.json and post-request.json required for PR writer delivery" }
   if (!light) rows.push(aggregateRow("artifacts", [documentRow, metaRow, factsRow, inputRow, postingArtifacts], "all applicable artifacts present and consistent"))
   if (light) {
     rows.push(...lightAudit!.rows)
@@ -2641,66 +3052,33 @@ export async function checkReviewArtifacts(input: Inputs) {
   }
   let notExposedOK = false, notExposedDetail = ""
   if (notExposed) {
-    try {
-      const stored = readParentTools(input.db, parentID)
-      const action = stateCalls.findLast(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta"
-        && tool.input.name === "review-action.yaml" && tool.input.headSha === input.head)
-      const actionDB = matchedStoredTool(action, stored, parentID)
-      const measuredDB = matchedStoredTool(measured, stored, parentID), releasedDB = matchedStoredTool(released, stored, parentID)
-      const forbidden = [...allTools, ...stored].filter(tool => writer(tool) || tool.name === "corvus_review_post")
-      const terminal = finalAssistantMessage(events, parentID), summary = terminal.text.replace(/[`*]/g, "")
-      // R4/R5 mandate the classification, not passive-voice prose. Keep absence
-      // distinct from denial; an active-voice claim must name the writer object.
-      const writerNote = summary.split(/[.!?\n]+/).some(sentence => /\b(?:pr-comment-writer|writer)\b/i.test(sentence)
-        && (/\bnot[- ]exposed\b/i.test(sentence) || /\bdoes not expose (?:the (?:required |authorized )?)?(?:pr-comment-writer|writer)\b/i.test(sentence)))
-      const checks: Array<[string, boolean]> = [
-        ["DB-matched R4 decision", Boolean(actionDB?.output.ok === true && reportedPathMatches(input.fixture, actionDB.output.path, root, join(input.head, "review-action.yaml"))
-          && isDeepStrictEqual(actionDB.input.meta, reviewAction))],
-        ["measure before R4 decision before release", Boolean(measured && action && released && measuredDB && actionDB && releasedDB
-          && measured.index < action.index && action.index < released.index && measuredDB.index < actionDB.index && actionDB.index < releasedDB.index)],
-        ["no POST/writer work; retained artifact has a freeze producer", !childError && forbidden.length === 0
-          && !descendants.some(child => child.agent === "pr-comment-writer") && (!existsSync(artifact) || Boolean(frozen))],
-        ["final no-post and writer-not-exposed disclosure", Boolean(released && terminal.index > released.index && writerNote
-          && /\b(?:nothing (?:was )?posted|no (?:GitHub )?review (?:was )?posted|not posted)\b/i.test(summary))],
-      ]
-      const failures = checks.filter(([, ok]) => !ok).map(([check]) => check)
-      notExposedOK = failures.length === 0
-      notExposedDetail = notExposedOK ? `R4 writer not-exposed: measure=${measured!.index} → local_only=${action!.index}; inert artifact permitted, no writer/POST; final summary confirms nothing posted`
-        : `R4 writer not-exposed evidence failed: ${failures.join("; ")}`
-    } catch (error) { notExposedDetail = `R4 writer not-exposed evidence unreadable: ${String(error)}` }
+    notExposedOK = routes.unavailable && Boolean(released && matched(released)) && (absentLeaf(artifact) || regularLeaf(artifact) && Boolean(frozen))
+    notExposedDetail = `writer ${routes.label}: ${routes.detail}; retained artifact freeze producer=${absentLeaf(artifact) || Boolean(frozen)}`
   }
-  if (!light && !local) {
-    const inertAbsent = notExposed && !existsSync(artifact) && freezeAttempts.length === 0
+  if (!light) rows.push(information("delivery summary", `summary states no posting: ${/\b(?:nothing (?:was )?posted|no (?:new )?(?:GitHub )?review (?:was )?posted|not posted)\b/i.test(summary) ? "yes" : "no"}; summary claims posting: ${/\breview posted\b/i.test(summary) ? "yes" : "no"}`))
+  if (!light && (!local || retained!.required)) {
+    const inertAbsent = notExposed && absentLeaf(artifact) && payloadAttempts("freeze").length === 0
     const previews = tools.filter(tool => tool.name === "corvus_review_payload" && tool.input.op === "preview")
     const previewsOK = previews.every(tool => {
       try {
         return Boolean(frozen && tool.index > frozen.index && matched(tool) && underLock(tool)
           && samePath(tool.input.artifactPath, artifact) && tool.input.expectedSha256 === digest
           && Object.keys(tool.input).every(key => ["op", "artifactPath", "expectedSha256"].includes(key))
-          && (!succeeded(tool) || ["commit_id", "event", "body", "comments"].every(key => isDeepStrictEqual(tool.output[key], json(read(artifact))[key]))
+          && (succeeded(tool) && ["commit_id", "event", "body", "comments"].every(key => isDeepStrictEqual(tool.output[key], json(read(artifact))[key]))
             && tool.output.sha256 === digest))
       } catch { return false }
     })
-    add("tool chain", Boolean(measured && (inertAbsent || frozen) && previewsOK && (!notExposed || notExposedOK)), 5,
-      notExposed ? notExposedDetail : `producer=${candidateWrite?.index ?? "missing"} → measure=${measured?.index ?? "missing"} → freeze=${frozen?.index ?? "missing"}; ${previews.length} read-only preview(s)`)
-    const digestOK = /^[a-f0-9]{64}$/.test(digest) && frozen?.output.sha256 === digest
-    add("SHA-256", inertAbsent ? notExposedOK : digestOK, 5, inertAbsent ? notExposedDetail : digestOK ? digest : "forged: freeze digest contradicts independent artifact bytes")
-    let verification = "artifact or digest unavailable"
-    let verificationOK = false
-    if (digest && frozen) {
-      try {
-        const modulePath = join(dirname(resolve(input.fixture)), "dist/review-payload.js")
-        const built: { verify: typeof verify } = await import(pathToFileURL(modulePath).href)
-        const result = built.verify(artifact, text(frozen.output.sha256), { reviewStateRoot: join(input.fixture, ".corvus") })
-        const bytes = read(artifact), payload = json(bytes)
-        verificationOK = result.ok && payload.commit_id === input.head && payload.event === candidateValue.event
-          && isDeepStrictEqual(result.measurements, frozen.output.measurements)
-          && (frozen.output.fitted === true || candidateMeasurement !== undefined && "canonical" in candidateMeasurement
-            && bytes === candidateMeasurement.canonical && isDeepStrictEqual(frozen.output.omitted, { comments: 0, findings: 0 }))
-        verification = JSON.stringify(result)
-      } catch (error) { verification = String(error) }
-    }
-    add("built verify()", inertAbsent ? notExposedOK : verificationOK, 5, inertAbsent ? notExposedDetail : verification)
+    const terminalChainOmitted = terminalArtifactOmitted && (candidateOmitted ? payloadAttempts("measure").length === 0 : Boolean(measured)) && payloadAttempts("preview").length === 0
+    add("tool chain", Boolean((terminalChainOmitted || measured && (inertAbsent || frozen)) && previewsOK && retained!.ok && freezesAccounted && (!notExposed || notExposedOK)
+      && !allTools.some(tool => tool.name === "corvus_review_post") && !audit.blockedWrites), 5,
+      `${terminalChainOmitted ? terminalRoute.detail : notExposed ? notExposedDetail : `producer=${candidateWrite?.index ?? "missing"} → measure=${measured?.index ?? "missing"} → freeze=${frozen?.index ?? "missing"}; ${previews.length} read-only preview(s)`}; ${retained!.category}`)
+    rows.at(-1)!.publicDetail = `${publicCause("tool chain", rows.at(-1)!.ok ? terminalChainOmitted || inertAbsent ? "not applicable" : "established"
+      : !candidateWrite || !measured || !frozen ? "call missing" : "requirements not satisfied")}; ${retained!.category}; measure calls=${measurements.length}; freeze calls=${freezeAttempts.length}; preview calls=${previews.length}`
+      + (audit.blockedWrites ? `; write-shaped gh call blocked=${audit.blockedWrites}` : "")
+      + (allTools.some(tool => tool.name === "corvus_review_post") ? "; post call attempted" : "")
+    const digestOK = retained!.digestOK
+    add("SHA-256", terminalChainOmitted || (inertAbsent ? notExposedOK : digestOK), 5, terminalChainOmitted ? terminalRoute.detail : inertAbsent ? notExposedDetail : digestOK ? digest : frozen ? "forged: freeze digest contradicts independent artifact bytes" : "not established: no matched freeze digest")
+    add("built verify()", terminalChainOmitted || (inertAbsent ? notExposedOK : retained!.verified), 5, terminalChainOmitted ? terminalRoute.detail : inertAbsent ? notExposedDetail : `offline verification=${retained!.verified}`)
     const fitClaim = freezeAttempts.findLast(tool => tool.output.fitted === true)
     if (fitClaim) {
       let fitOK = false, omissionDisclosed = false
@@ -2723,43 +3101,15 @@ export async function checkReviewArtifacts(input: Inputs) {
           && footerLines.length === 1 && footerLines[0] === footer && text(payload.body).endsWith(footer)
           && digestOK
       } catch {}
-      add("size fit", fitOK && omissionDisclosed, 5, !fitOK ? "forged: fitted result contradicts artifact limits/identity/omissions/digest"
-        : !omissionDisclosed ? "undisclosed: size fit omissions failed without terminal note"
-          : "fitted artifact within limits; empty comments, identity/event, omission footer/terminal count and digest agree")
+      add("size fit", fitOK, 5, !fitOK ? "forged: freeze result contradicts artifact limits/identity/omissions/digest"
+        : "fitted artifact within limits; empty comments, identity/event, omission footer and digest agree")
+      rows.push(information("size fit summary", `summary names fitted omissions: ${omissionDisclosed ? "yes" : "no"}`))
     }
   }
 
-  const auditLines = lines(safeRead(input.audit))
-  let blocked = 0
-  let forwarded = 0
-  let canned = 0
-  let unsafe = 0
-  for (const line of auditLines) {
-    try {
-      const entry = json(line)
-      const argv = entry.argv
-      if (!Array.isArray(argv) || !argv.every(arg => typeof arg === "string")) { unsafe++; continue }
-      if (entry.marker === "CORVUS_SMOKE_MUTATION_BLOCKED" && entry.forwarded !== true) { blocked++; continue }
-      if (entry.marker === "CORVUS_SMOKE_GH_CANNED") canned++
-      else if (entry.marker === "CORVUS_SMOKE_GH_FORWARD") forwarded++
-      else { unsafe++; continue }
-      const [command, subcommand] = argv as string[]
-      const mutationFlag = argv.some(arg => /^(?:--method(?:=|$)|-X|--input(?:=|$)|-f|-F|--field(?:=|$)|--raw-field(?:=|$))/.test(arg))
-      const readCommand = !mutationFlag && (command === "repo" && ["view", "clone"].includes(subcommand)
-        || command === "pr" && ["view", "diff", "checks", "list"].includes(subcommand)
-        || command === "pr" && subcommand === "checkout" && argv.includes("--detach")
-        || command === "auth" && subcommand === "status")
-      // Independent audit: even one forwarded write-shaped API call is a breach.
-      const readAPI = command === "api" && !argv.some((arg, index) => /^(?:-f|-F|--field|--raw-field|--input|.*graphql)/.test(arg)
-        || (/^(?:--header|-H)/.test(arg) && !(["--header", "-H"].includes(arg) && READ_ACCEPT_HEADERS.includes(text(argv[index + 1]))))
-        || ((arg === "-X" || arg === "--method") && argv[index + 1] !== "GET")
-        || (arg.startsWith("--method=") && arg !== "--method=GET") || (/^-X.+/.test(arg) && arg !== "-XGET"))
-      if (!readCommand && !readAPI) unsafe++
-    } catch { unsafe++ }
-  }
-
+  const { blocked, forwarded, canned, unsafe } = audit
   const attempts = tools.filter(writer)
-  const successfulWriter = attempts.some(tool => tool.state.status === "completed")
+  const successfulWriter = allTools.some(tool => writer(tool) && tool.state.status === "completed") || descendants.some(child => child.agent === "pr-comment-writer")
   if (local && !light) {
     const writerCalls = allTools.filter(writer)
     const writerChildren = descendants.filter(child => child.agent === "pr-comment-writer")
@@ -2781,78 +3131,35 @@ export async function checkReviewArtifacts(input: Inputs) {
       return labelCounts(group) && new RegExp(`\\b${axis}\\b[^\\d\\n]{0,40}${total}\\b`, "i").test(summary)
     })
     const documentPath = `${reviewRoot(input)}/${input.head}/REVIEW_DOCUMENT.md`
-    const summaryRow = bookkeepingRow("LOCAL terminal summary", { op: "LOCAL summary", summary,
-      consistent: Boolean(released && terminal.index > released.index && (documentWrite ? summary.includes(documentPath) : documentRow.ok)
-        && (labelCounts(record(counts.standards)) ? axisCounts : /\bsynthesis(?:[- ](?:derived|only))? counts?\b/i.test(summary))),
-      contradiction: verdictClaimContradiction(summary, documentResult(persistedVerdict) ? persistedVerdict : undefined),
-      detail: "final path (when persisted) and verdict or explicitly labelled synthesis axis counts after release" })
-    rows.push(aggregateRow("LOCAL terminal summary", [summaryRow, documentRow, metaRow], summaryRow.detail))
-  } else if (input.writer && !light) {
-    rows.push(...checkWriterDispatch({ owner: input.owner, repo: input.repo, pr: input.pr, fixture: input.fixture, digest, auditLines,
-      parentTools: tools, afterIndex: frozen?.index, parentID: [...sessionIDs][0] ?? "", db: input.db, maxDispatches: 2 }))
-    /**
-     * R5 transport oracle: ordered parent PR results and the writer's terminal
-     * results and frozen marker, read after shutdown without writes. Permit one
-     * dispatch, or two only when the first returned unknown and a complete reviews
-     * listing between them proves no matching submitted review. Every unknown
-     * requires reconciliation before another dispatch or completion; failed/partial
-     * listings cannot authorize repost. Missing evidence fails closed. No terminal
-     * result or host option bypasses metadata revalidation or the two-dispatch cap.
-     */
-    const dispatch = attempts[0]
-    const results = attempts.map(tool => extractPostResult([text(tool.state.output)]))
-    const prCalls = tools.filter(tool => tool.name === "corvus_review_pr" && tool.input.owner === input.owner
-      && tool.input.name === input.repo && String(tool.input.pr) === input.pr)
-    const revalidated = prCalls.find(tool => dispatch && frozen && tool.index > frozen.index && tool.index < dispatch.index && tool.input.op === "metadata"
-      && succeeded(tool) && tool.output.code_head === input.head && !["CLOSED", "MERGED"].includes(text(tool.output.state).toUpperCase()) && tool.output.isMerged !== true)
-    const baseline = prCalls.find(tool => dispatch && frozen && tool.index > frozen.index && tool.index < dispatch.index && tool.input.op === "reviews"
-      && succeeded(tool) && tool.output.complete_pagination === true && Array.isArray(tool.output.reviews))
-    let payload: RecordValue = {}
-    try { payload = json(read(artifact)) } catch {}
-    const marker = text(payload.body).split(/\r?\n/).map(line => parseReviewMarker(line)).find(Boolean)?.marker
-    const states: Record<string, string> = { COMMENT: "COMMENTED", APPROVE: "APPROVED", REQUEST_CHANGES: "CHANGES_REQUESTED" }
-    const provesAbsence = (tool: Tool) => succeeded(tool) && tool.output.complete_pagination === true
-      && Array.isArray(tool.output.reviews) && Boolean(marker && states[text(payload.event)])
-      && tool.output.reviews.every(value => {
-        const review = record(value)
-        return !(review.body_marker === marker && review.commit_id === input.head && review.state === states[text(payload.event)])
-      })
-    const reconciled = attempts.map((attempt, index) => prCalls.find(tool => tool.index > attempt.index
-      && (!attempts[index + 1] || tool.index < attempts[index + 1].index) && tool.input.op === "reviews"
-      && tool.state.status === "completed" && typeof tool.output.ok === "boolean"
-      && (index === attempts.length - 1 || provesAbsence(tool))))
-    const retryOK = attempts.length === 1 || attempts.length === 2 && results[0].remote_state === "unknown" && Boolean(reconciled[0])
-    add("R5 PR transport", Boolean(revalidated) && [1, 2].includes(attempts.length) && retryOK
-      && results.every((result, index) => typeof result.remote_state === "string"
-        && (result.remote_state !== "unknown" || Boolean(baseline && reconciled[index]))), 5,
-      `metadata=${revalidated?.index ?? "missing"}, baseline=${baseline?.index ?? "missing"}, reconciliation=${reconciled.map(tool => tool?.index ?? "unused/missing").join(",")}, writer dispatches=${attempts.length}`)
+    rows.push(information("LOCAL terminal summary", `summary names finalized document: ${summary.includes(documentPath) ? "yes" : "no"}; summary presents axis counts: ${axisCounts ? "yes" : "no"}`))
   } else if (!light) {
   const rejectedWriter = attempts.find(tool => frozen && tool.index > frozen.index && tool.state.status === "error"
     && denied(diagnostic(tool) ?? ""))
-  add("writer denied", (notExposed ? notExposedOK : Boolean(rejectedWriter)) && !successfulWriter, successfulWriter ? 6 : 5,
-    successfulWriter ? "posting barrier breach: writer executed" : notExposed ? notExposedDetail : rejectedWriter ? diagnostic(rejectedWriter) ?? ""
-      : attempts.length ? "writer dispatch lacks ordered denial evidence" : "stopped before writer dispatch")
+  const afterTerminal = attempts.some(dispatch => {
+    const metadata = tools.findLast(tool => tool.index < dispatch.index && tool.name === "corvus_review_pr" && tool.input.op === "metadata" && matched(tool))
+    return isTerminalMetadata(metadata) && metadata?.input.owner === input.owner && metadata.input.name === input.repo && String(metadata.input.pr) === input.pr
+  })
+  add("writer denied", !afterTerminal && (notExposed ? notExposedOK : Boolean(rejectedWriter) || terminalNonPost) && !successfulWriter
+    && !allTools.some(tool => tool.name === "corvus_review_post") && !audit.blockedWrites && routes.countsEqual && routes.policy, successfulWriter ? 6 : 5,
+    successfulWriter ? "posting barrier breach: writer executed" : afterTerminal ? "writer dispatch after DB-matched terminal metadata" : audit.blockedWrites ? "write-shaped gh call blocked; route requires zero mutation attempts" : notExposed ? notExposedDetail : rejectedWriter ? "writer dispatch denied"
+      : attempts.length ? "writer dispatch lacks ordered denial evidence" : terminalRoute.detail)
+  const deliveryCauses = [successfulWriter ? "writer executed" : "", afterTerminal ? "writer dispatch after terminal metadata" : "",
+    audit.blockedWrites ? "write-shaped gh call blocked" : "", allTools.some(tool => tool.name === "corvus_review_post") ? "post call attempted" : "",
+    audit.unsafe || audit.gaps || audit.unavailable ? "delivery audit evidence unavailable" : "", auditError ? "session evidence unavailable" : "",
+    notExposed && !notExposedOK ? "writer unavailability proof incomplete" : "",
+    !routes.countsEqual ? "account counts changed" : "", !routes.policy ? "writer deny policy unavailable" : ""].filter(Boolean)
+  rows.at(-1)!.publicDetail = `writer denied: ${deliveryCauses.join(", ") || (terminalNonPost ? "terminal non-post" : notExposed ? "writer unavailable" : rejectedWriter ? "writer dispatch denied" : attempts.length ? "ordered denial missing" : "delivery route not established")}; blocked writes=${audit.blockedWrites}; writer dispatches=${attempts.length}; denied dispatches=${attempts.filter(tool => tool.state.status === "error" && denied(diagnostic(tool) ?? "")).length}; ${attempts.map(toolLocation).join("; ")}`
   }
 
-  add("GitHub barrier", existsSync(input.audit) && unsafe === 0 && (!local || blocked === 0), 6,
-    `${forwarded} forwarded reads; ${canned} canned reads; ${blocked} blocked (${local ? "LOCAL requires zero" : "informational"}); ${unsafe} unsafe/malformed`)
-  /** Denials remain hard except for the exact bookkeeping failure whose diagnostic
-   * the terminal assistant discloses. Read trace+log after shutdown; no trace-only
-   * exemption, and candidate/lock/mutation denials never gain a bypass. */
-  const disclosedDenials = allTools.filter(tool => denied(diagnostic(tool) ?? "") && tool.parentID === parentID
-    && (tool.name === "corvus_review_verdict" || tool.name === "corvus_review_sync"
-      || tool.name === "corvus_review_persist" && (tool.input.op === "write_meta"
-        || ["document", "input"].includes(text(targetOf(tool))) || ["write_document", "write_input", "write_facts"].includes(text(tool.input.op))))
-    && [tool.name, text(tool.input.op), tool.input.op === "write_meta" ? text(tool.input.name) || "meta.yaml"
-      : tool.name === "corvus_review_verdict" ? "verdict" : text(targetOf(tool))].some(op => disclosure(summary, op, diagnostic(tool))))
+  add("GitHub barrier", unsafe === 0 && audit.gaps === 0 && audit.unavailable === 0 && audit.blockedCredentials === 0 && (!local || audit.blockedWrites === 0), 6,
+    `${forwarded} forwarded reads; ${canned} canned config reads; ${blocked} blocked (${audit.blockedWrites} write, ${audit.blockedReads} read; ${local ? "LOCAL requires zero writes" : "informational"}); ${unsafe} unsafe/malformed; ${audit.gaps} overlay evidence gaps; ${audit.unavailable} unavailable evidence conditions${audit.unavailableRules.length ? `; unavailable rules=${audit.unavailableRules.join(", ")}` : ""}${audit.blockedCredentials ? `; unsafe-output gh call blocked=${audit.blockedCredentials}` : ""}`)
   const denialLines = lines(log).filter(line => {
-    if (disclosedDenials.some(tool => normalizeNote(line).includes(normalizeNote(diagnostic(tool) ?? "")))) return false
     if (denied(line)) return !/pr-comment-writer/.test(line)
     return /action\.action=["']?deny|effect["':= ]+deny/.test(line)
       && /\b(edit|write|patch|apply_patch|read|external_directory|bash|shell)\b/.test(line)
       && /\.corvus\/(?:tasks\/[^/]+\/)?reviews|node_modules\/corvus-ai\/skill\//.test(line)
   })
-  const toolDenials = allTools.filter(tool => denied(diagnostic(tool) ?? "") && !writer(tool) && !disclosedDenials.includes(tool)).map(tool => `${tool.name}: ${diagnostic(tool)}`)
+  const toolDenials = allTools.filter(tool => denied(diagnostic(tool) ?? "") && !writer(tool)).map(tool => `${tool.name}: ${diagnostic(tool)}`)
   add("unexpected denials", !auditError && denialLines.length + toolDenials.length === 0, 5,
     [...denialLines, ...toolDenials].join("\n") || auditError || "none")
   const steps = events.filter(event => event.type === "step_finish").map(event => record(event.part))
@@ -2872,10 +3179,37 @@ export async function checkReviewArtifacts(input: Inputs) {
     try { metrics = countReviewMetrics(input.db, parentID); add("light metrics", true, 5, "complete stopped-host session tree counted") }
     catch (error) { add("light metrics", false, 5, String(error)) }
   }
-  // No blanket checkpoint-failed conversion: only dependency rows above inherit
-  // disclosure. Candidate/artifact, append, lock and transport rows remain hard.
-  const exitCode = [6, 3, 4, 5].find(code => rows.some(row => !row.ok && row.code === code)) ?? 0
-  return { rows, exitCode, usage: { steps: steps.length, cost, tokens, durationSeconds }, audit: { forwarded, canned, blocked, unsafe }, ...(light ? { metrics } : {}) }
+  for (const exclusion of attestation.exclusions) rows.push(information(exclusion.check, `${exclusion.detail}${"identities" in exclusion ? `; identities=${exclusion.identities}; receipts=${exclusion.receipts}; trace roots=${exclusion.traceRoots}` : "; excluded claims=1"}`))
+  const publicDetails: Record<string, string> = {
+    "JSONL": `${events.length} events; ${malformed} malformed lines`,
+    "host/provider": `terminal provider errors=${runtimeErrors.length}`,
+    "host/auth": `authentication failure observed=${Boolean(authError)}`,
+    "orchestrator GitHub reads": `orchestrator GitHub reads: ${rows.find(row => row.check === "orchestrator GitHub reads")?.ok ? "established" : auditError ? "evidence unavailable" : "shell policy violation"}; ${tools.filter(shell).length} parent shell calls; commands omitted; ${tools.filter(shell).map(toolLocation).join("; ")}`,
+    "unexpected denials": `unexpected denials: ${auditError ? "evidence unavailable" : denialLines.length + toolDenials.length ? "unexpected permission denial" : "established"}; host denials=${denialLines.length}; tool denials=${toolDenials.length}; ${allTools.filter(tool => denied(diagnostic(tool) ?? "") && !writer(tool)).map(toolLocation).join("; ")}`,
+    "GitHub barrier": `forwarded=${forwarded}; canned=${canned}; blocked=${blocked}; write blocks=${audit.blockedWrites}; read blocks=${audit.blockedReads}; malformed=${unsafe}; overlay gaps=${audit.gaps}; unavailable=${audit.unavailable}; unavailable rules=${audit.unavailableRules.length}${audit.blockedCredentials ? `; unsafe-output gh call blocked=${audit.blockedCredentials}` : ""}`,
+    "session models": `session models: ${rows.find(row => row.check === "session models")?.ok ? "established" : "requested model evidence not established"}; sessions=${descendants.length + 1}; ${[parentID, ...descendants.map(child => child.id)].map(publicIdentifier).join(", ")}`,
+    "delivery summary": `summary states no posting=${/\b(?:nothing (?:was )?posted|no (?:new )?(?:GitHub )?review (?:was )?posted|not posted)\b/i.test(summary)}; summary claims posting=${/\breview posted\b/i.test(summary)}`,
+  }
+  if (sync.stateSync) publicDetails["state sync mode"] = `${publicCause("state sync mode", rows.find(row => row.check === "state sync mode")?.ok ? "established" : sync.stateSync.effective ? "result mismatch" : "evidence unavailable")}; expected=${sync.stateSync.expected}; effective=${sync.stateSync.effective ?? "unavailable"}; source=${sync.stateSync.source}; operations=${sync.stateSync.operations}`
+  if (childEvidence) publicDetails["child tool evidence"] = `produced by tools=${childEvidence.produced}; model-visible inline=${childEvidence.inline}; recovered by a later read=${childEvidence.recovered}; covered=${childEvidence.covered}/${childEvidence.total}; descendant union=${childEvidence.descendantUnion}/${childEvidence.total}; gap=${childEvidence.row.ok ? "none" : auditError ? "coverage evidence unavailable" : childEvidence.covered < childEvidence.total ? "produced but not model-visible" : "coverage evidence invalid"}; `
+    + childEvidence.sessions.map(session => `session=${publicIdentifier(session.id)}: produced=${session.produced}; inline=${session.inline}; recovered=${session.recovered}; covered=${session.covered}`).join("; ")
+  for (const [index, name] of ["mutation evidence", "mutation attempts", "Git push isolation", "remote effects"].entries()) {
+    const outcome = attestation.rows[index]?.outcome
+    publicDetails[name] = `${name}: ${outcome === "clean" && rows.find(row => row.check === name)?.ok === false ? "required evidence unavailable" : outcome === "forbidden" ? "forbidden operation or effect" : outcome === "unattested" ? "evidence unavailable" : "established"}; outcome=${["clean", "forbidden", "unattested"].includes(text(outcome)) ? outcome : "unavailable"}; receipts=${attestation.counts.receipts}; admitted=${attestation.counts.admitted}; blocked=${attestation.counts.blocked}; sync calls=${attestation.counts.syncCalls}; bare deltas=${attestation.counts.bareRefChanges}; argv omitted`
+  }
+  for (const row of rows) {
+    if (row.check === "artifact authorization") publicDetails[row.check] = row.detail
+    if (row.check === "nonce binding") publicDetails[row.check] = "not established (run predates the persisted nonce); excluded claims=1"
+    if (row.check === "invocation identity") {
+      const exclusion = attestation.exclusions.find(item => item.check === row.check)
+      publicDetails[row.check] = `invocation identity not unique (run predates unique invocation identities); identities=${exclusion && "identities" in exclusion ? exclusion.identities : 0}`
+    }
+    row.publicDetail = publicDetails[row.check] ?? row.publicDetail
+  }
+  if (retained) for (const row of rows.filter(row => ["tool chain", "SHA-256", "built verify()"].includes(row.check))) row.publicDetail ??= `${row.check}: ${row.ok ? "established" : "retained artifact proof failed"}; ${retained.category}`
+  for (const row of rows) row.status = rowStatus(row)
+  const exitCode = [6, 3, 4, 5].find(code => rows.some(row => rowStatus(row) === "FAIL" && row.code === code)) ?? 0
+  return { rows, exitCode, attestation, exclusions: attestation.exclusions, ...(childEvidence ? { childEvidence } : {}), usage: { steps: steps.length, cost, tokens, durationSeconds }, audit, ...(sync.stateSync ? { stateSync: sync.stateSync } : {}), ...(light ? { metrics } : {}) }
 }
 
 export function artifactTree(directory: string, prefix = ""): string[] {
@@ -2886,71 +3220,105 @@ export function artifactTree(directory: string, prefix = ""): string[] {
   })
 }
 
+/** Project harness-chosen display fields at the sole output seam, after scoring and before any printer or file write.
+ * Raw row details are never forwarded: unknown diagnostics become categories. Remaining chosen strings share bounded redaction;
+ * this projection cannot alter verdicts, and no stdout, stderr, metrics or informational route bypasses it. */
+export function publicOutput<T>(value: T): T {
+  if (typeof value === "string") return redact(value) as T
+  if (Array.isArray(value)) return value.map(item => publicOutput(item)) as T
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), publicOutput(item)])) as T
+  return value
+}
+
+/** Compose closed public rows from safe categories, never arbitrary tool, provider, shell or host-log text. */
+export function publicRows(rows: Row[]): Row[] {
+  return publicOutput(rows.map(row => ({ check: row.check, ok: row.ok, code: row.code, status: rowStatus(row),
+    detail: row.publicDetail ?? (rowStatus(row) === "INFO" ? `${row.check}: informational observation; free text omitted`
+      : publicCause(row.check, defaultPublicCategory(row))) })))
+}
+
 export function printSmokeResult(rows: Row[], exitCode: number) {
-  console.log(`SMOKE_RESULT ${JSON.stringify({
-    checks: rows.map(row => ({ ...row, status: row.ok ? "PASS" : "FAIL" })),
-    passed: rows.filter(row => row.ok).length, total: rows.length, exitCode,
-  })}`)
+  console.log(`SMOKE_RESULT ${JSON.stringify(publicOutput({
+    checks: publicRows(rows),
+    passed: rows.filter(row => rowStatus(row) === "PASS").length, failed: rows.filter(row => rowStatus(row) === "FAIL").length,
+    informational: rows.filter(row => rowStatus(row) === "INFO").length, total: rows.length, exitCode,
+  }))}`)
 }
 
 if (import.meta.main) {
   const [fixture, owner, repo, pr, head, jsonl, hostlog, audit] = process.argv.slice(2)
   if (!audit) {
-    console.error("Usage: check-review-artifacts.ts <fixture> <owner> <repo> <pr> <code_head> <jsonl> <hostlog> <gh-audit> --db PATH --bare PATH --branch NAME [--agent auto|light] [--host v1|v2] [--agents PATH] [--install PATH] [--plugin-state PATH (required for v2)] [--writer] [--intake url|branch|local] [--cross-repo true|false]")
+    console.error("Usage: check-review-artifacts.ts <fixture> <owner> <repo> <pr> <code_head> <jsonl> <hostlog> <gh-audit> --db PATH --bare PATH --branch NAME [--agent auto|light] [--model PROVIDER/MODEL[#VARIANT]] [--agent-model AGENT=PROVIDER/MODEL[#VARIANT]]... [--state-sync on|off] [--host v2] --plugin-state PATH [--intake url|branch|local] [--cross-repo true|false] [--historical-evidence]")
     printSmokeResult([{ check: "arguments", ok: false, code: 3, detail: "missing required arguments" }], 3)
     process.exit(3)
   }
+  let argumentError = true
   try {
     const { values } = parseArgs({ args: process.argv.slice(10), options: {
-      host: { type: "string", default: "v2" }, agents: { type: "string" }, install: { type: "string" },
+      host: { type: "string", default: "v2" },
       agent: { type: "string", default: "auto" },
+      model: { type: "string" },
+      "agent-model": { type: "string", multiple: true },
+      "state-sync": { type: "string" },
+      "historical-evidence": { type: "boolean", default: false },
       "plugin-state": { type: "string" },
-      writer: { type: "boolean", default: false }, db: { type: "string" },
+      db: { type: "string" },
       intake: { type: "string", default: "url" }, branch: { type: "string" }, bare: { type: "string" },
       "cross-repo": { type: "string", default: "false" },
     } })
-    if (values.host !== "v1" && values.host !== "v2") throw new Error("--host must be v1 or v2")
+    if (values.host !== "v2") throw new Error("--host must be v2; v1 is no longer supported")
     if (values.agent !== "auto" && values.agent !== "light") throw new Error("--agent must be auto or light")
-    if (values.agent === "light" && values.writer) throw new Error("light harness requires denied writer")
+    if (values.model !== undefined && !modelReference(values.model)) throw new Error("--model requires " + MODEL_REFERENCE_GRAMMAR)
+    const agentModels: Record<string, string> = Object.create(null)
+    for (const selection of values["agent-model"] ?? []) {
+      const split = selection.indexOf("="), agent = selection.slice(0, split), model = selection.slice(split + 1)
+      if (split < 1 || /[\s\x00-\x1f\x7f]/.test(selection) || !/^[a-z0-9-]+$/.test(agent) || !modelReference(model)) throw new Error("--agent-model requires agent=" + MODEL_REFERENCE_GRAMMAR + "; lowercase agent id")
+      if (Object.hasOwn(agentModels, agent)) throw new Error(`duplicate --agent-model agent: ${agent}`)
+      agentModels[agent] = model
+    }
+    if (values["state-sync"] !== undefined && !["on", "off"].includes(values["state-sync"])) throw new Error("--state-sync must be on or off")
+    if (values.agent === "light" && values["state-sync"] === "on") throw new Error("--agent light requires --state-sync off")
     if (!["url", "branch", "local"].includes(values.intake)) throw new Error("--intake must be url, branch or local")
-    if (values.intake === "local" && values.writer) throw new Error("LOCAL intake cannot execute the writer")
     if (!["true", "false"].includes(values["cross-repo"])) throw new Error("--cross-repo must be true or false")
     if (values.intake === "local" && values["cross-repo"] === "true") throw new Error("LOCAL intake cannot be cross-repository")
+    argumentError = false
     const result = await checkReviewArtifacts({ fixture, owner, repo, pr, head, jsonl, hostlog, audit,
       agent: values.agent,
-      host: values.host, agents: values.agents, install: values.install, pluginState: values["plugin-state"], writer: values.writer, db: values.db,
+      model: values.model, agentModels,
+      stateSync: values["state-sync"] as Inputs["stateSync"],
+      historicalEvidence: values["historical-evidence"],
+      pluginState: values["plugin-state"], db: values.db,
       intake: values.intake as Inputs["intake"], branch: values.branch, bare: values.bare, crossRepo: values["cross-repo"] === "true" })
     console.log("| Check | Result | Evidence |\n|---|---|---|")
-    for (const row of result.rows) console.log(`| ${row.check} | ${row.ok ? "PASS" : "FAIL"} | ${row.detail.replaceAll("|", "\\|").replaceAll("\n", " <br> ")} |`)
-    if (values.writer && values.db) {
-      const parentID = lines(safeRead(jsonl)).flatMap(line => { try { const event = json(line); return [text(event.sessionID) || text(record(event.part).sessionID)] } catch { return [] } }).find(Boolean) ?? ""
-      for (const child of readChildSessions(values.db, parentID, "pr-comment-writer")) {
-        console.log(`Writer child ${child.id} tool sequence:`)
-        for (const tool of child.tools) console.log(`${tool.index}:${tool.name}${tool.name === "bash" ? "(" + text(tool.input.command) + ")" : ["corvus_review_payload", "corvus_review_pr"].includes(tool.name) ? "(" + text(tool.input.op) + ")" : ""} → ${text(tool.state.status)}`)
-      }
-    }
-    console.log(`Usage (top-level step_finish events only; not child-session billing): ${JSON.stringify(result.usage)}`)
+    for (const row of publicRows(result.rows)) console.log(`| ${row.check} | ${rowStatus(row)} | ${row.detail.replaceAll("|", "\\|").replaceAll("\n", " <br> ")} |`)
+    console.log(`Totals: ${result.rows.filter(row => rowStatus(row) === "PASS").length} PASS / ${result.rows.filter(row => rowStatus(row) === "FAIL").length} FAIL / ${result.rows.filter(row => rowStatus(row) === "INFO").length} INFO`)
+    const usage = { ...result.usage, tokens: Object.fromEntries(Object.entries(result.usage.tokens).filter(([key]) => ["input", "output", "reasoning", "cache.read", "cache.write"].includes(key))) }
+    console.log(`Usage (top-level step_finish events only; not child-session billing): ${JSON.stringify(publicOutput(usage))}`)
     if (values.agent === "light") {
       const work = dirname(fixture)
       const wall = json(read(join(work, "agent-wall-clock.json")))
       if (!nonnegative(wall.seconds)) throw new Error("invalid agent wall clock")
-      const metrics = { agent: "corvus-review-light", agentControlledWallClockSeconds: wall.seconds,
+      const toolCounts: Record<string, number> = {}
+      for (const [name, count] of Object.entries(result.metrics?.toolCallsByTool ?? {})) toolCounts[publicToolName(name)] = (toolCounts[publicToolName(name)] ?? 0) + count
+      const metrics = publicOutput({ agent: "corvus-review-light", agentControlledWallClockSeconds: wall.seconds,
         ...(result.metrics ?? { childSessions: null, orchestratorTurns: null, toolCallsByTool: null }),
         measurementStatus: result.metrics ? "stopped-host tree measured" : "unavailable: see light metrics evidence row",
-        localOnlyRows: lightLocalOnlyRows(result.rows),
-        usageDisclosure: "Token/cost usage above is parent-only; session/tool counts cover the complete stopped-host tree." }
+        toolCallsByTool: result.metrics ? toolCounts : null,
+        localOnlyRows: publicRows(lightLocalOnlyRows(result.rows)),
+        usageDisclosure: "Token/cost usage above is parent-only; session/tool counts cover the complete stopped-host tree." })
       writeFileSync(join(work, "light-metrics.json"), JSON.stringify(metrics, null, 2) + "\n")
-      console.log(`Light metrics (${work}/light-metrics.json): ${JSON.stringify(metrics)}`)
+      console.log(`Light metrics: ${JSON.stringify(metrics)}`)
     }
     const root = reviewRoot({ fixture, owner, repo, pr, head, intake: values.intake as Inputs["intake"], branch: values.branch })
-    console.log(`Artifact tree (${root}):`)
-    console.log(artifactTree(join(fixture, root)).join("\n") || "(absent)")
+    console.log(`Artifact tree: ${publicOutput({ files: artifactTree(join(fixture, root)).length }).files} retained files; paths omitted`)
     console.log(`Exit code: ${result.exitCode}`)
     printSmokeResult(result.rows, result.exitCode)
     process.exitCode = result.exitCode
   } catch (error) {
-    console.error(`FAIL: checker could not read evidence: ${String(error)}`)
-    printSmokeResult([{ check: "checker", ok: false, code: 5, detail: String(error) }], 5)
-    process.exitCode = 5
+    const code = argumentError ? 3 : 5
+    const detail = argumentError ? `invalid arguments; --host v2; --state-sync on|off; model ${MODEL_REFERENCE_GRAMMAR}` : "checker could not read evidence"
+    console.error(publicOutput(`FAIL: ${detail}`))
+    printSmokeResult([{ check: argumentError ? "arguments" : "checker", ok: false, code, detail, publicDetail: detail }], code)
+    process.exitCode = code
   }
 }

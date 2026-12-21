@@ -1,13 +1,11 @@
-// SYNTHETIC T8 audit cases, not host captures. Real T7 SQL/JSONL stays read-only.
 // Shared fixture data/materialization only: no assertions, checker calls or bun:test.
 import { Database } from "bun:sqlite"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
-export const hosts = ["v1", "v2"] as const
+export const hosts = ["v2"] as const
 export type Host = typeof hosts[number]
 export const captureIDs = {
-  v1: { parent: "ses_f10b2792bffeDm2v1SWgM3LAE7", child: "ses_f10b24434ffehOlM99nwpLaJhN" },
   v2: { parent: "ses_f10b1ed08ffeabthV0E993VahV", child: "ses_f10b1dd73ffelTDYmdsXRADS84" },
 }
 export const syntheticIDs = { parent: "ses_synthetic_parent", child: "ses_synthetic_child", grandchild: "ses_synthetic_grandchild" }
@@ -27,30 +25,26 @@ export function materialize(path: string, host: Host, tool?: SyntheticTool, scop
     db.exec(readFileSync(join(fixtureRoot, host, "schema.sql"), "utf8"))
     db.exec(readFileSync(join(fixtureRoot, host, "data.sql"), "utf8"))
     if (!tool) return []
-    const table = host === "v1" ? "session" : "session_v2"
+    const table = "session_v2"
     const seed = db.query(`select * from ${table} where id = ?`).get(captureIDs[host].parent) as Record<string, string | number | null>
     for (const [index, id] of Object.values(syntheticIDs).entries()) {
       const row = { ...seed, id, parent_id: index === 0 ? null : Object.values(syntheticIDs)[index - 1], agent: index === 0 ? "corvus-review-auto" : index === 1 ? "corvus-review-auto" : "pr-comment-writer" }
       db.run(`insert into ${table} (${Object.keys(row).map(key => `\`${key}\``).join(",")}) values (${Object.keys(row).map(() => "?").join(",")})`, Object.values(row))
     }
-    const legacyNames: Record<string, string> = { shell: "bash", patch: "apply_patch", subagent: "task" }
-    const name = host === "v1" ? legacyNames[tool.name] ?? tool.name : tool.name
+    const name = tool.name
     const state = { status: tool.error ? "error" : "completed", input: tool.input,
       ...(tool.error ? { error: tool.error } : { output: tool.output ?? "{}" }) }
-    const storedState = { ...state, ...(tool.error ? { error: host === "v1" ? tool.storedError ?? tool.error
-      : { type: "tool.execution", message: tool.storedError ?? tool.error } } : host === "v1" ? { output: tool.storedOutput ?? tool.output ?? "{}" }
+    const storedState = { ...state, ...(tool.error ? { error: { type: "tool.execution", message: tool.storedError ?? tool.error } }
       : { output: undefined, content: [{ type: "text", text: tool.storedOutput ?? tool.output ?? "{}" }] }),
-      ...(host === "v2" && tool.storedContent ? { content: tool.storedContent } : {}) }
+      ...(tool.storedContent ? { content: tool.storedContent } : {}) }
     const callID = "synthetic-call"
     for (const id of Object.values(syntheticIDs)) {
       const content = [{ type: "text", text: "Synthetic assistant text" }, ...(id === syntheticIDs[scope]
-        ? [{ type: "tool", ...(host === "v1" ? { tool: name, callID } : { name, id: callID }), state: storedState }] : [])]
-      if (host === "v2") db.run("insert into session_message (id, session_id, type, seq, time_created, time_updated, data) values (?, ?, 'assistant', 1, 1, 1, ?)",
+        ? [{ type: "tool", name, id: callID, state: storedState }] : [])]
+      db.run("insert into session_message (id, session_id, type, seq, time_created, time_updated, data) values (?, ?, 'assistant', 1, 1, 1, ?)",
         [`msg_${id}`, id, JSON.stringify({ content, finish: "stop", time: { created: 1, completed: 2 } })])
-      else for (const [index, part] of content.entries()) db.run("insert into part (id, message_id, session_id, time_created, time_updated, data) values (?, ?, ?, ?, ?, ?)",
-        [`prt_${id}_${index}`, `msg_${id}`, id, index, index, JSON.stringify(part)])
     }
-    return [{ type: "tool_use", sessionID: syntheticIDs[scope], part: { tool: name, ...(host === "v1" ? { callID } : { id: callID }), state } }]
+    return [{ type: "tool_use", sessionID: syntheticIDs[scope], part: { tool: name, id: callID, state } }]
   } finally { db.close() }
 }
 
@@ -111,9 +105,9 @@ export function corruptStore(path: string, host: Host, kind: typeof unavailableC
   const db = new Database(path)
   try {
     db.exec("PRAGMA foreign_keys = OFF")
-    const table = host === "v1" ? "session" : "session_v2", parts = host === "v1" ? "part" : "session_message"
+    const table = "session_v2", parts = "session_message"
     if (kind === "unknown-schema") db.exec(`drop table ${table}; drop table ${parts}`)
-    if (kind === "partial-v2") host === "v1" ? db.exec("create table session_v2 (id text)") : db.exec("drop table session_message")
+    if (kind === "partial-v2") db.exec("drop table session_message")
     if (kind === "missing-parent") db.run(`delete from ${table} where id = ?`, [captureIDs[host].parent])
     if (kind === "malformed-parent" || kind === "malformed-child") db.run(`update ${parts} set data = ? where session_id = ?`, ["not JSON", captureIDs[host][kind === "malformed-parent" ? "parent" : "child"]])
     if (kind === "empty-child") db.run(`delete from ${parts} where session_id = ?`, [captureIDs[host].child])
