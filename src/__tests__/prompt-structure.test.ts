@@ -388,8 +388,12 @@ describe("prompt structure", () => {
     for (const outcome of ["`same-model`", "`cross-model`", "`unverified`"])
       expect(check, outcome).toContain(outcome)
     const tool = `\`${PLAN_REVIEW_MODELS_TOOL}\``, input = `\`{op: "${PLAN_REVIEW_MODELS_OP}"}\``, degraded = "tool-unavailable"
-    expect(lines(check).filter(line => line.includes(tool) && line.includes(input))).toHaveLength(1)
     const mentions = (text: string) => text.split(PLAN_REVIEW_MODELS_TOOL).length - 1
+    const callShape = (section: string) => {
+      const flat = section.replace(/\s+/g, " ")
+      return { tool: flat.includes(tool), input: flat.includes(input), mentions: mentions(section) }
+    }
+    expect(callShape(check)).toEqual({ tool: true, input: true, mentions: 1 })
     expect(Object.entries(corpus).filter(([, text]) => mentions(text) > 0).map(([path]) => path)).toEqual([owner])
     expect(mentions(check)).toBe(mentions(corpus[owner]))
     expect(check).toContain(`\`${degraded}\``)

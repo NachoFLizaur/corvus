@@ -335,23 +335,20 @@ The single plan holds immutable user requirements, acceptance criteria, decision
 Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. [Phase 0's model check](skill/corvus-phase-0/SKILL.md#plan-review-model-check) calls the `corvus_plan_review_models` tool, which asks OpenCode for the models it resolved for the two agents and opens no config file, and reports one of:
 
 - `review_mode: cross-model` — the models differ (models that differ only in their `#variant` suffix count as the same model);
-- `review_mode: same-model` — the models are equal, or neither agent sets one;
+- `review_mode: same-model` — the models are equal, or neither agent has one;
 - `review_mode: unverified` — the comparison could not be made; a reason code says why:
   - `caller-not-allowed` — an agent other than `corvus` or `corvus-auto` called the tool;
   - `invalid-input` — the call's input was not exactly `{op: "check"}`;
-  - `host-read-failed` — OpenCode's agent list could not be read or had an unexpected shape;
+  - `host-read-failed` — OpenCode's agent list could not be read, or the list or one of the two agents' models had an unexpected shape;
   - `agent-unavailable` — `task-planner` or `plan-reviewer` is disabled or not registered;
-  - `model-malformed` — a model is set but is not an accepted reference (below);
   - `one-model-unset` — exactly one agent has a model; the other runs on the session's model, which the check does not resolve;
   - `tool-unavailable` — recorded by the workflow, never by the tool, when the tool cannot be called or returns no usable result, as on manual installs, which have no tool.
 
-Accepted model references are `provider/model[#variant]` of at most 192 characters: ASCII letters, digits and `_ . : -` in the provider, model ID and variant, plus `/`, `@` and one leading `~` in the model ID.
+`same-model` (labelled degraded) and `unverified` (with its reason code) each print one warning line and review proceeds. The tool returns only the mode and, for `unverified`, its reason code; it never returns a model name. The check compares what OpenCode had resolved when it ran; a model chosen at dispatch time is not seen. [ADR-0016](docs/decisions/0016-plan-review-models-from-host.md) records the design and its full limits.
 
-`same-model` (labelled degraded) and `unverified` (with its reason code) each print one warning line and review proceeds. The result is what OpenCode had resolved when the check ran; a model chosen at dispatch time is not seen. [ADR-0016](docs/decisions/0016-plan-review-models-from-host.md) records the design and its full limits.
+What clears `unverified` depends on the reason. `agent-unavailable` and `one-model-unset` clear once both agents are enabled and each has a model; the mode is then `cross-model` if the two models differ and `same-model` if not. `tool-unavailable` needs the plugin install, with no permission rule denying the tool. `caller-not-allowed`, `invalid-input` and `host-read-failed` are returned without the tool comparing the two models, so they say nothing about whether the two models differ.
 
-What clears `unverified` depends on the reason. `agent-unavailable`, `model-malformed` and `one-model-unset` clear once both agents are enabled and each has an accepted model; the mode is then `cross-model` if the two models differ and `same-model` if not. `tool-unavailable` needs the plugin install, with no permission rule denying the tool. `caller-not-allowed`, `invalid-input` and `host-read-failed` are returned without the tool comparing the two models, so they say nothing about which models are set.
-
-Set `agents.<name>.model` for both agents in `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`), the same file that holds `plugins`; a project config that sets the same key takes precedence over it. See [Agent Overrides](#agent-overrides):
+Set `agents.<name>.model` for both agents in the global config file under `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`): `opencode.jsonc` if it exists, otherwise `opencode.json`; the installer picks the file for `plugins` by the same rule. When both files exist and set the same key, OpenCode's source gives `opencode.jsonc` the higher priority (read from source, not tested). A project config that sets the same key takes precedence over the global one. See [Agent Overrides](#agent-overrides):
 
 ```json
 {"agents":{"task-planner":{"model":"<provider/model-a>"},"plan-reviewer":{"model":"<provider/model-b>"}}}

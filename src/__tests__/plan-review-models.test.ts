@@ -1,44 +1,31 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import * as moduleExports from "../plan-review-models"
 import {
   createPlanReviewModelsExecutor,
-  PLAN_REVIEW_MODEL_MAX_LENGTH,
   PLAN_REVIEW_MODELS_CALLERS,
   PLAN_REVIEW_MODELS_OP,
   PLAN_REVIEW_MODELS_REASONS,
   PLAN_REVIEW_MODELS_TOOL,
 } from "../plan-review-models"
 import {
-  A, A_TEXT, accessor, B, B_BARE, B_BARE_TEXT, B_TEXT, type Envelope, inheriting, KEY_ORDER, MARKER, model, PLANNER,
-  REVIEWER, rowFixtures, type Row, secret, throwingAccessor,
+  A, accessor, B, B_BARE, type Capture, captureOutput, CLOSED_SET, CROSS, disclosureCases, type Envelope, failed, inheriting, MARKER,
+  model, PLANNER, type Reason, REVIEWER, rowFixtures, type Row, SAME, secret, secretShapes, settle, throwingAccessor,
 } from "./fixtures/plan-review-models"
 
-type Expected = Readonly<Record<string, string>>
 type Build = () => unknown
 type RowBuilder = (id: string) => unknown
-type ModelState = "none" | "malformed" | { valid: string }
+type ModelState = "none" | "uncomparable" | "comparable"
 
 const MODES = ["cross-model", "same-model", "unverified"]
-const REASONS = ["caller-not-allowed", "invalid-input", "host-read-failed", "agent-unavailable", "model-malformed", "one-model-unset"]
-const CAP = 192
+const REASONS = ["caller-not-allowed", "invalid-input", "host-read-failed", "agent-unavailable", "one-model-unset"]
+const HOST_FAILED = failed("host-read-failed")
 
-const failed = (reason: string, models: Expected = {}): Expected => ({ ...models, review_mode: "unverified", reason })
-const mode = (review_mode: string, models: Expected = {}): Expected => ({ ...models, review_mode })
-
-function expectOutput(output: string, expected: Expected): void {
-  const keys = KEY_ORDER.filter(key => Object.hasOwn(expected, key))
-  expect(keys.length).toBe(Object.keys(expected).length)
-  const parsed: Record<string, unknown> = JSON.parse(output)
-  expect(Object.keys(parsed)).toEqual(keys)
-  for (const key of keys) expect(parsed[key]).toBe(expected[key])
-  expect(output).toBe(JSON.stringify(Object.fromEntries(keys.map(key => [key, expected[key]]))))
-  expect(MODES.some(known => known === parsed.review_mode)).toBe(true)
-  expect(Object.hasOwn(parsed, "reason")).toBe(parsed.review_mode === "unverified")
-  if (Object.hasOwn(parsed, "reason")) expect(REASONS.some(known => known === parsed.reason)).toBe(true)
-  expect(output).not.toContain(MARKER)
-  expect(output).not.toMatch(/error|exception|stack/i)
+function expectOutput(output: string, expected: string): void {
+  expect(CLOSED_SET).toContain(expected)
+  expect(output).toBe(expected)
+  expect(CLOSED_SET).toContain(output)
 }
 
 const validInput = (): unknown => ({ op: "check" })
@@ -51,11 +38,9 @@ async function call(read: () => unknown, input: unknown, caller: unknown): Promi
 
 const check = (answer: unknown) => call(() => answer, validInput(), "corvus")
 
-const compose = (parts: Row): string => `${parts.providerID}/${parts.id}${parts.variant === undefined ? "" : `#${parts.variant}`}`
-const MALFORMED = (): Row => model("anthropic", `claude ${secret("malformed-model")}`)
-const { agentRow, withModel, snapshot, good } = rowFixtures({ color: secret("color"), action: "bash", request: headers => ({ headers }) })
-const CROSS = mode("cross-model", { planner_model: A_TEXT, reviewer_model: B_TEXT })
-
+const UNCOMPARABLE = (): Row => model(secret("uncomparable-provider"), 7)
+const fixtures = rowFixtures({ color: secret("color"), action: "bash", request: headers => ({ headers }) })
+const { agentRow, withModel, snapshot, good } = fixtures
 const thrower = (label: string) => (): never => { throw new Error(secret(label)) }
 const trapThrower = (trap: string, target: object, label: string): object =>
   new Proxy(target, { [trap]: thrower(label) } as ProxyHandler<object>)
@@ -68,65 +53,69 @@ function descriptorOnly<T extends object>(target: T): T {
   const fail = thrower("plain-access")
   return new Proxy(target, { get: fail, has: fail, ownKeys: fail, getPrototypeOf: fail, set: fail, defineProperty: fail, deleteProperty: fail })
 }
-const label = (text: string): string =>
-  [...text].map(char => `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`).join(" ")
 
-const outcomes: { name: string; rows: () => Row[]; expected: Expected }[] = [
-  { name: "cross-model: both valid and different", rows: good, expected: CROSS },
-  { name: "same-model: both valid and equal", rows: () => [withModel(PLANNER, A()), withModel(REVIEWER, A())],
-    expected: mode("same-model", { planner_model: A_TEXT, reviewer_model: A_TEXT }) },
-  { name: "same-model: variant-only difference", rows: () => [withModel(PLANNER, B_BARE()), withModel(REVIEWER, B())],
-    expected: mode("same-model", { planner_model: B_BARE_TEXT, reviewer_model: B_TEXT }) },
-  { name: "same-model: neither has a model", rows: () => [agentRow(PLANNER), agentRow(REVIEWER)], expected: mode("same-model") },
-  { name: "one-model-unset: planner only", rows: () => [withModel(PLANNER, A()), agentRow(REVIEWER)],
-    expected: failed("one-model-unset", { planner_model: A_TEXT }) },
-  { name: "one-model-unset: reviewer only", rows: () => [agentRow(PLANNER), withModel(REVIEWER, B())],
-    expected: failed("one-model-unset", { reviewer_model: B_TEXT }) },
-  { name: "agent-unavailable: reviewer absent, planner valid", rows: () => [withModel(PLANNER, A())],
-    expected: failed("agent-unavailable", { planner_model: A_TEXT }) },
-  { name: "agent-unavailable: planner absent, reviewer valid", rows: () => [withModel(REVIEWER, B())],
-    expected: failed("agent-unavailable", { reviewer_model: B_TEXT }) },
+const outcomes: { name: string; rows: () => Row[]; expected: string }[] = [
+  { name: "cross-model: both comparable and different", rows: good, expected: CROSS },
+  { name: "same-model: both comparable and equal", rows: () => [withModel(PLANNER, A()), withModel(REVIEWER, A())], expected: SAME },
+  { name: "same-model: variant-only difference", rows: () => [withModel(PLANNER, B_BARE()), withModel(REVIEWER, B())], expected: SAME },
+  { name: "same-model: neither has a model", rows: () => [agentRow(PLANNER), agentRow(REVIEWER)], expected: SAME },
+  { name: "one-model-unset: planner only", rows: () => [withModel(PLANNER, A()), agentRow(REVIEWER)], expected: failed("one-model-unset") },
+  { name: "one-model-unset: reviewer only", rows: () => [agentRow(PLANNER), withModel(REVIEWER, B())], expected: failed("one-model-unset") },
+  { name: "agent-unavailable: reviewer absent, planner comparable", rows: () => [withModel(PLANNER, A())], expected: failed("agent-unavailable") },
+  { name: "agent-unavailable: planner absent, reviewer comparable", rows: () => [withModel(REVIEWER, B())], expected: failed("agent-unavailable") },
   { name: "agent-unavailable: reviewer absent, planner without a model", rows: () => [agentRow(PLANNER)], expected: failed("agent-unavailable") },
   { name: "agent-unavailable: planner absent, reviewer without a model", rows: () => [agentRow(REVIEWER)], expected: failed("agent-unavailable") },
-  { name: "agent-unavailable: reviewer absent, planner malformed", rows: () => [withModel(PLANNER, MALFORMED())], expected: failed("agent-unavailable") },
-  { name: "agent-unavailable: planner absent, reviewer malformed", rows: () => [withModel(REVIEWER, MALFORMED())], expected: failed("agent-unavailable") },
   { name: "agent-unavailable: both absent", rows: () => [], expected: failed("agent-unavailable") },
-  { name: "model-malformed: planner malformed, reviewer valid", rows: () => [withModel(PLANNER, MALFORMED()), withModel(REVIEWER, B())],
-    expected: failed("model-malformed", { reviewer_model: B_TEXT }) },
-  { name: "model-malformed: reviewer malformed, planner valid", rows: () => [withModel(PLANNER, A()), withModel(REVIEWER, MALFORMED())],
-    expected: failed("model-malformed", { planner_model: A_TEXT }) },
-  { name: "model-malformed: planner malformed, reviewer without a model", rows: () => [withModel(PLANNER, MALFORMED()), agentRow(REVIEWER)],
-    expected: failed("model-malformed") },
-  { name: "model-malformed: reviewer malformed, planner without a model", rows: () => [agentRow(PLANNER), withModel(REVIEWER, MALFORMED())],
-    expected: failed("model-malformed") },
-  { name: "model-malformed: both malformed", rows: () => [withModel(PLANNER, MALFORMED()), withModel(REVIEWER, MALFORMED())],
-    expected: failed("model-malformed") },
+  { name: "host-read-failed: reviewer absent, planner uncomparable", rows: () => [withModel(PLANNER, UNCOMPARABLE())], expected: HOST_FAILED },
+  { name: "host-read-failed: planner absent, reviewer uncomparable", rows: () => [withModel(REVIEWER, UNCOMPARABLE())], expected: HOST_FAILED },
+  { name: "host-read-failed: planner uncomparable, reviewer comparable", rows: () => [withModel(PLANNER, UNCOMPARABLE()), withModel(REVIEWER, B())], expected: HOST_FAILED },
+  { name: "host-read-failed: reviewer uncomparable, planner comparable", rows: () => [withModel(PLANNER, A()), withModel(REVIEWER, UNCOMPARABLE())], expected: HOST_FAILED },
+  { name: "host-read-failed: planner uncomparable, reviewer without a model", rows: () => [withModel(PLANNER, UNCOMPARABLE()), agentRow(REVIEWER)], expected: HOST_FAILED },
+  { name: "host-read-failed: reviewer uncomparable, planner without a model", rows: () => [agentRow(PLANNER), withModel(REVIEWER, UNCOMPARABLE())], expected: HOST_FAILED },
+  { name: "host-read-failed: both uncomparable", rows: () => [withModel(PLANNER, UNCOMPARABLE()), withModel(REVIEWER, UNCOMPARABLE())], expected: HOST_FAILED },
 ]
 
 const REFERENCE = (): Row => model("reference-provider", "reference-model", "max")
-const REFERENCE_TEXT = "reference-provider/reference-model#max"
+const STATES: Record<ModelState, { reference: string; none: string; absent: string; itself: string }> = {
+  none: { reference: failed("one-model-unset"), none: SAME, absent: failed("agent-unavailable"), itself: SAME },
+  uncomparable: { reference: HOST_FAILED, none: HOST_FAILED, absent: HOST_FAILED, itself: HOST_FAILED },
+  comparable: { reference: CROSS, none: failed("one-model-unset"), absent: failed("agent-unavailable"), itself: SAME },
+}
 
 async function expectState(build: RowBuilder, state: ModelState): Promise<void> {
-  const roles = [[PLANNER, REVIEWER, "planner_model", "reviewer_model"], [REVIEWER, PLANNER, "reviewer_model", "planner_model"]]
-  for (const [subject, other, subjectKey, otherKey] of roles) {
-    const { output, reads } = await check(snapshot(build(subject), withModel(other, REFERENCE())))
-    const expected = state === "none" ? failed("one-model-unset", { [otherKey]: REFERENCE_TEXT })
-      : state === "malformed" ? failed("model-malformed", { [otherKey]: REFERENCE_TEXT })
-      : mode("cross-model", { [subjectKey]: state.valid, [otherKey]: REFERENCE_TEXT })
-    expectOutput(output, expected)
-    expect(reads).toBe(1)
+  for (const [subject, other] of [[PLANNER, REVIEWER], [REVIEWER, PLANNER]]) {
+    const others: [unknown[], string][] = [
+      [[withModel(other, REFERENCE())], STATES[state].reference],
+      [[agentRow(other)], STATES[state].none],
+      [[], STATES[state].absent],
+      [[build(other)], STATES[state].itself],
+    ]
+    for (const [rest, expected] of others) {
+      const { output, reads } = await check(snapshot(build(subject), ...rest))
+      expectOutput(output, expected)
+      expect(reads).toBe(1)
+    }
   }
 }
 const expectModel = (value: Build, state: ModelState) => expectState(id => withModel(id, value()), state)
 
 describe("plan review models: exported contract", () => {
-  test("name, operation, roster, reasons and cap hold the published values", () => {
+  test("name, operation, roster and reasons hold the published values", () => {
     expect(PLAN_REVIEW_MODELS_TOOL).toBe("corvus_plan_review_models")
     expect(PLAN_REVIEW_MODELS_TOOL.startsWith("corvus_review_")).toBe(false)
     expect(PLAN_REVIEW_MODELS_OP).toBe("check")
     expect([...PLAN_REVIEW_MODELS_CALLERS]).toEqual(["corvus", "corvus-auto"])
     expect([...PLAN_REVIEW_MODELS_REASONS] as string[]).toEqual(REASONS)
-    expect(PLAN_REVIEW_MODEL_MAX_LENGTH).toBe(CAP)
+  })
+
+  test("the closed output set is the two verified forms and one form per reason, in reason order", () => {
+    expect(CLOSED_SET).toHaveLength(7)
+    expect(new Set(CLOSED_SET).size).toBe(7)
+    expect(CLOSED_SET).toEqual([
+      JSON.stringify({ review_mode: "cross-model" }),
+      JSON.stringify({ review_mode: "same-model" }),
+      ...PLAN_REVIEW_MODELS_REASONS.map(reason => JSON.stringify({ review_mode: "unverified", reason })),
+    ])
   })
 
   test("roster and reason set cannot be widened at run time", () => {
@@ -139,7 +128,7 @@ describe("plan review models: exported contract", () => {
   test("runtime surface is exactly the named exports", () => {
     expect(Object.keys(moduleExports).sort()).toEqual([
       "PLAN_REVIEW_MODELS_CALLERS", "PLAN_REVIEW_MODELS_OP", "PLAN_REVIEW_MODELS_REASONS", "PLAN_REVIEW_MODELS_TOOL",
-      "PLAN_REVIEW_MODEL_MAX_LENGTH", "createPlanReviewModelsExecutor",
+      "createPlanReviewModelsExecutor",
     ].sort())
   })
 })
@@ -390,12 +379,12 @@ describe("plan review models: host read stage", () => {
     expect(reads).toBe(0)
     expectOutput(await execute(validInput(), "corvus"), CROSS)
     expect(reads).toBe(1)
-    expectOutput(await execute(validInput(), "corvus-auto"), mode("same-model", { planner_model: A_TEXT, reviewer_model: A_TEXT }))
+    expectOutput(await execute(validInput(), "corvus-auto"), SAME)
     expect(reads).toBe(2)
     expectOutput(await execute(validInput(), "unknown"), failed("caller-not-allowed"))
     expectOutput(await execute({}, "corvus"), failed("invalid-input"))
     expect(reads).toBe(2)
-    expectOutput(await execute(validInput(), "corvus"), failed("agent-unavailable", { planner_model: A_TEXT }))
+    expectOutput(await execute(validInput(), "corvus"), failed("agent-unavailable"))
     expectOutput(await execute(validInput(), "corvus"), failed("agent-unavailable"))
     expect(reads).toBe(4)
   })
@@ -429,10 +418,10 @@ describe("plan review models: host read stage", () => {
       () => Object.create(null),
     ]
     for (const input of hostileValues) for (const caller of [...hostileValues, () => "corvus"]) {
+      const admitted = caller() === "corvus"
       const pending = createPlanReviewModelsExecutor(thrower("hostile-read"))(input(), caller())
       expect(pending).toBeInstanceOf(Promise)
-      const parsed: Record<string, unknown> = JSON.parse(await pending)
-      expect(parsed.review_mode).toBe("unverified")
+      expectOutput(await pending, failed(admitted ? "invalid-input" : "caller-not-allowed"))
     }
   })
 })
@@ -510,17 +499,17 @@ describe("plan review models: snapshot contract", () => {
     ["both deciding agents duplicated", () => [...good(), ...good()]],
     ["duplicate rows without models", () => [agentRow(PLANNER), agentRow(PLANNER), agentRow(REVIEWER)]],
     ["duplicate planner, reviewer absent", () => [withModel(PLANNER, A()), withModel(PLANNER, A())]],
-    ["duplicate planner with one malformed model", () => [withModel(PLANNER, A()), withModel(PLANNER, MALFORMED()), withModel(REVIEWER, B())]],
+    ["duplicate planner with one uncomparable model", () => [withModel(PLANNER, A()), withModel(PLANNER, UNCOMPARABLE()), withModel(REVIEWER, B())]],
     ["duplicate reviewer, planner without a model", () => [agentRow(PLANNER), withModel(REVIEWER, B()), withModel(REVIEWER, A())]],
   ]
 
   test("the observed host shape yields the four observed outcomes", async () => {
     expect(snapshot(...good()).data.length).toBe(25)
     expect(snapshot(withModel(PLANNER, A())).data.length).toBe(24)
-    expectOutput((await check(snapshot(agentRow(PLANNER), agentRow(REVIEWER)))).output, mode("same-model"))
+    expectOutput((await check(snapshot(agentRow(PLANNER), agentRow(REVIEWER)))).output, SAME)
     expectOutput((await check(snapshot(...good()))).output, CROSS)
-    expectOutput((await check(snapshot(withModel(PLANNER, A())))).output, failed("agent-unavailable", { planner_model: A_TEXT }))
-    expectOutput((await check(snapshot(withModel(PLANNER, A()), agentRow(REVIEWER)))).output, failed("one-model-unset", { planner_model: A_TEXT }))
+    expectOutput((await check(snapshot(withModel(PLANNER, A())))).output, failed("agent-unavailable"))
+    expectOutput((await check(snapshot(withModel(PLANNER, A()), agentRow(REVIEWER)))).output, failed("one-model-unset"))
   })
 
   test("a minimal envelope holding only the two rows is enough", async () => {
@@ -591,7 +580,7 @@ describe("plan review models: snapshot contract", () => {
     expect(reads).toBe(1)
   })
 
-  for (const [name, rows] of duplicates) test(`host-read-failed without model keys for ${name}`, async () => {
+  for (const [name, rows] of duplicates) test(`host-read-failed for ${name}`, async () => {
     expectOutput((await check({ data: rows() })).output, failed("host-read-failed"))
     expectOutput((await check(snapshot(...rows()))).output, failed("host-read-failed"))
   })
@@ -601,7 +590,7 @@ describe("plan review models: snapshot contract", () => {
     const others = [
       agentRow("ghost"), agentRow("ghost"), agentRow(""), agentRow("toString"), agentRow("__proto__"), agentRow("constructor"),
       agentRow("Task-Planner"), agentRow(`${PLANNER} `), agentRow(`${REVIEWER}\n`), agentRow("task-planner/plan-reviewer"),
-      withModel("ghost", MALFORMED()), withModel("ghost", secret("other-model-string")),
+      withModel("ghost", UNCOMPARABLE()), withModel("ghost", secret("other-model-string")),
       accessor(agentRow("ghost"), "model", hits, A()), throwingAccessor(agentRow("ghost"), "model", hits),
       withModel("ghost", trapThrower("getOwnPropertyDescriptor", A(), "other-model-trap")), withModel("ghost", revoked(A())),
     ]
@@ -673,99 +662,106 @@ describe("plan review models: mapping and precedence", () => {
     expectOutput((await check({ data: rows().reverse() })).output, expected)
   })
 
-  test("every mode and every reason is produced by some case", async () => {
-    const produced = { modes: new Set<unknown>(), reasons: new Set<unknown>() }
-    const record = (output: string): void => {
-      const parsed: Record<string, unknown> = JSON.parse(output)
-      produced.modes.add(parsed.review_mode)
-      if (Object.hasOwn(parsed, "reason")) produced.reasons.add(parsed.reason)
-    }
-    for (const { rows } of outcomes) record((await check(snapshot(...rows()))).output)
-    record((await call(() => snapshot(...good()), validInput(), "unknown")).output)
-    record((await call(() => snapshot(...good()), {}, "corvus")).output)
-    record((await call(thrower("coverage"), validInput(), "corvus")).output)
-    expect([...produced.modes].sort()).toEqual([...MODES].sort())
-    expect([...produced.reasons].sort()).toEqual([...PLAN_REVIEW_MODELS_REASONS].sort())
+  test("every form of the closed output set is produced by some case, and nothing else is", async () => {
+    const produced = new Set<string>()
+    for (const { rows } of outcomes) produced.add((await check(snapshot(...rows()))).output)
+    produced.add((await call(() => snapshot(...good()), validInput(), "unknown")).output)
+    produced.add((await call(() => snapshot(...good()), {}, "corvus")).output)
+    produced.add((await call(thrower("coverage"), validInput(), "corvus")).output)
+    expect([...produced].sort()).toEqual([...CLOSED_SET].sort())
+    const parsed = [...produced].map(output => JSON.parse(output) as Record<string, unknown>)
+    expect([...new Set(parsed.map(result => result.review_mode))].sort()).toEqual([...MODES].sort())
+    for (const result of parsed) expect(Object.keys(result)).toEqual(result.review_mode === "unverified" ? ["review_mode", "reason"] : ["review_mode"])
   })
 
-  test("comparison uses provider and model ID exactly and ignores the variant", async () => {
+  test("comparison uses provider and model ID exactly, part by part, and ignores the variant", async () => {
     const pairs: [Row, Row, string][] = [
-      [model("p", "m", "high"), model("p", "m"), "same-model"],
-      [model("p", "m"), model("p", "m", "high"), "same-model"],
-      [model("p", "m", "high"), model("p", "m", "low"), "same-model"],
-      [model("p", "m", "high"), model("p", "m", "high"), "same-model"],
-      [model("p", "m"), model("p", "m"), "same-model"],
-      [model("p", "a/b"), model("p", "a/b", "max"), "same-model"],
-      [model("p", "m"), model("q", "m"), "cross-model"],
-      [model("p", "m"), model("p", "n"), "cross-model"],
-      [model("p", "m", "high"), model("q", "m", "high"), "cross-model"],
-      [model("p", "m", "high"), model("p", "n", "high"), "cross-model"],
-      [model("p", "m"), model("p", "M"), "cross-model"],
-      [model("p", "m"), model("P", "m"), "cross-model"],
-      [model("p", "m"), model("p", "~m"), "cross-model"],
-      [model("p", "m"), model("p", "m/m"), "cross-model"],
-      [model("p", "m"), model("p", "m@1"), "cross-model"],
-      [model("a", "b/c"), model("a/b", "c"), "malformed"],
+      [model("p", "m", "high"), model("p", "m"), SAME],
+      [model("p", "m"), model("p", "m", "high"), SAME],
+      [model("p", "m", "high"), model("p", "m", "low"), SAME],
+      [model("p", "m", "high"), model("p", "m", "high"), SAME],
+      [model("p", "m"), model("p", "m"), SAME],
+      [model("p", "a/b"), model("p", "a/b", "max"), SAME],
+      [model("p", "m"), model("q", "m"), CROSS],
+      [model("p", "m"), model("p", "n"), CROSS],
+      [model("p", "m", "high"), model("q", "m", "high"), CROSS],
+      [model("p", "m", "high"), model("p", "n", "high"), CROSS],
+      [model("p", "m"), model("p", "M"), CROSS],
+      [model("p", "m"), model("P", "m"), CROSS],
+      [model("p", "m"), model("p", "~m"), CROSS],
+      [model("p", "m"), model("p", "m/m"), CROSS],
+      [model("p", "m"), model("p", "m@1"), CROSS],
+      [model("p", "m"), model("p", "m "), CROSS],
+      [model("p", "m"), model("m", "p"), CROSS],
+      [model("a", "b/c"), model("a/b", "c"), CROSS],
+      [model("a/b", "c"), model("a", "b/c"), CROSS],
+      [model("a", "b#c"), model("a", "b", "c"), CROSS],
     ]
-    for (const [planner, reviewer, outcome] of pairs) {
-      const { output } = await check(snapshot(withModel(PLANNER, planner), withModel(REVIEWER, reviewer)))
-      if (outcome === "malformed") expectOutput(output, failed("model-malformed", { planner_model: compose(planner) }))
-      else expectOutput(output, mode(outcome, { planner_model: compose(planner), reviewer_model: compose(reviewer) }))
-    }
-    expect(compose(model("p", "m", "high"))).toBe("p/m#high")
-    expect(compose(model("p", "m"))).toBe("p/m")
+    for (const [planner, reviewer, expected] of pairs)
+      expectOutput((await check(snapshot(withModel(PLANNER, planner), withModel(REVIEWER, reviewer)))).output, expected)
+  })
+
+  test("names containing error words are compared like any other and never echoed", async () => {
+    const planner = model("openstack", "error-1")
+    const reviewer = model("exception-cloud", "stack-2")
+    const different = (await check(snapshot(withModel(PLANNER, planner), withModel(REVIEWER, reviewer)))).output
+    const equal = (await check(snapshot(withModel(PLANNER, planner), withModel(REVIEWER, { ...planner, variant: "error" })))).output
+    expectOutput(different, CROSS)
+    expectOutput(equal, SAME)
+    for (const word of ["openstack", "exception", "error", "stack"]) for (const output of [different, equal]) expect(output).not.toContain(word)
   })
 
   const intruder = "plan-reviewer"
   const badInput = (): unknown => ({ op: "check", force: true })
-  const pairs: { earlier: string; later: string; caller: unknown; input: Build; read: () => unknown; expected: Expected; reads: number }[] = [
-    { earlier: "caller-not-allowed", later: "invalid-input", caller: intruder, input: badInput, read: () => snapshot(...good()), expected: failed("caller-not-allowed"), reads: 0 },
-    { earlier: "caller-not-allowed", later: "host-read-failed", caller: intruder, input: validInput, read: thrower("pair-read"), expected: failed("caller-not-allowed"), reads: 0 },
-    { earlier: "caller-not-allowed", later: "agent-unavailable", caller: intruder, input: validInput, read: () => snapshot(withModel(PLANNER, A())), expected: failed("caller-not-allowed"), reads: 0 },
-    { earlier: "caller-not-allowed", later: "model-malformed", caller: intruder, input: validInput, read: () => snapshot(withModel(PLANNER, MALFORMED()), withModel(REVIEWER, B())), expected: failed("caller-not-allowed"), reads: 0 },
-    { earlier: "caller-not-allowed", later: "one-model-unset", caller: intruder, input: validInput, read: () => snapshot(withModel(PLANNER, A()), agentRow(REVIEWER)), expected: failed("caller-not-allowed"), reads: 0 },
-    { earlier: "invalid-input", later: "host-read-failed", caller: "corvus", input: badInput, read: thrower("pair-read"), expected: failed("invalid-input"), reads: 0 },
-    { earlier: "invalid-input", later: "agent-unavailable", caller: "corvus", input: badInput, read: () => snapshot(withModel(PLANNER, A())), expected: failed("invalid-input"), reads: 0 },
-    { earlier: "invalid-input", later: "model-malformed", caller: "corvus", input: badInput, read: () => snapshot(withModel(PLANNER, MALFORMED()), withModel(REVIEWER, B())), expected: failed("invalid-input"), reads: 0 },
-    { earlier: "invalid-input", later: "one-model-unset", caller: "corvus", input: badInput, read: () => snapshot(withModel(PLANNER, A()), agentRow(REVIEWER)), expected: failed("invalid-input"), reads: 0 },
-    { earlier: "host-read-failed", later: "agent-unavailable", caller: "corvus", input: validInput, read: () => snapshot(withModel(PLANNER, A()), withModel(PLANNER, A())), expected: failed("host-read-failed"), reads: 1 },
-    { earlier: "host-read-failed", later: "model-malformed", caller: "corvus", input: validInput, read: () => snapshot(withModel(PLANNER, MALFORMED()), withModel(REVIEWER, B()), { name: "row without an id" }), expected: failed("host-read-failed"), reads: 1 },
-    { earlier: "host-read-failed", later: "one-model-unset", caller: "corvus", input: validInput, read: () => snapshot(withModel(PLANNER, A()), withModel(PLANNER, A()), agentRow(REVIEWER)), expected: failed("host-read-failed"), reads: 1 },
-    { earlier: "agent-unavailable", later: "model-malformed", caller: "corvus", input: validInput, read: () => snapshot(withModel(PLANNER, MALFORMED())), expected: failed("agent-unavailable"), reads: 1 },
-    { earlier: "agent-unavailable", later: "one-model-unset", caller: "corvus", input: validInput, read: () => snapshot(withModel(REVIEWER, B())), expected: failed("agent-unavailable", { reviewer_model: B_TEXT }), reads: 1 },
-    { earlier: "model-malformed", later: "one-model-unset", caller: "corvus", input: validInput, read: () => snapshot(withModel(PLANNER, A()), withModel(REVIEWER, MALFORMED())), expected: failed("model-malformed", { planner_model: A_TEXT }), reads: 1 },
+  const pairs: { earlier: Reason; later: Reason; caller: unknown; input: Build; read: () => unknown; reads: number }[] = [
+    { earlier: "caller-not-allowed", later: "invalid-input", caller: intruder, input: badInput, read: () => snapshot(...good()), reads: 0 },
+    { earlier: "caller-not-allowed", later: "host-read-failed", caller: intruder, input: validInput, read: thrower("pair-read"), reads: 0 },
+    { earlier: "caller-not-allowed", later: "agent-unavailable", caller: intruder, input: validInput, read: () => snapshot(withModel(PLANNER, A())), reads: 0 },
+    { earlier: "caller-not-allowed", later: "one-model-unset", caller: intruder, input: validInput, read: () => snapshot(withModel(PLANNER, A()), agentRow(REVIEWER)), reads: 0 },
+    { earlier: "invalid-input", later: "host-read-failed", caller: "corvus", input: badInput, read: thrower("pair-read"), reads: 0 },
+    { earlier: "invalid-input", later: "agent-unavailable", caller: "corvus", input: badInput, read: () => snapshot(withModel(PLANNER, A())), reads: 0 },
+    { earlier: "invalid-input", later: "one-model-unset", caller: "corvus", input: badInput, read: () => snapshot(withModel(PLANNER, A()), agentRow(REVIEWER)), reads: 0 },
+    { earlier: "host-read-failed", later: "agent-unavailable", caller: "corvus", input: validInput, read: () => snapshot(withModel(PLANNER, UNCOMPARABLE())), reads: 1 },
+    { earlier: "host-read-failed", later: "one-model-unset", caller: "corvus", input: validInput, read: () => snapshot(withModel(PLANNER, UNCOMPARABLE()), agentRow(REVIEWER)), reads: 1 },
+    { earlier: "agent-unavailable", later: "one-model-unset", caller: "corvus", input: validInput, read: () => snapshot(withModel(REVIEWER, B())), reads: 1 },
   ]
 
   test("the precedence table names every ordered pair of reasons once", () => {
     const expected = PLAN_REVIEW_MODELS_REASONS.flatMap((earlier, index) => PLAN_REVIEW_MODELS_REASONS.slice(index + 1).map(later => `${earlier} > ${later}`))
-    expect(expected.length).toBe(15)
+    expect(expected.length).toBe(10)
     expect(pairs.map(pair => `${pair.earlier} > ${pair.later}`)).toEqual(expected)
-    for (const pair of pairs) expect(pair.expected.reason).toBe(pair.earlier)
   })
 
   for (const pair of pairs) test(`${pair.earlier} wins over ${pair.later}`, async () => {
     const { output, reads } = await call(pair.read, pair.input(), pair.caller)
-    expectOutput(output, pair.expected)
+    expectOutput(output, failed(pair.earlier))
     expect(reads).toBe(pair.reads)
   })
 
+  test("a snapshot defect wins over an absent row and an unset model", async () => {
+    expectOutput((await check(snapshot(withModel(PLANNER, A()), withModel(PLANNER, A())))).output, HOST_FAILED)
+    expectOutput((await check(snapshot(withModel(PLANNER, A()), withModel(PLANNER, A()), agentRow(REVIEWER)))).output, HOST_FAILED)
+    expectOutput((await check(snapshot(withModel(PLANNER, A()), { name: "row without an id" }))).output, HOST_FAILED)
+  })
+
   test("with every condition present the earliest reason still wins", async () => {
-    const everything = (): Envelope => snapshot(withModel(PLANNER, MALFORMED()), withModel(PLANNER, A()), null)
+    const everything = (): Envelope => snapshot(withModel(PLANNER, UNCOMPARABLE()), withModel(PLANNER, A()), null)
     expectOutput((await call(everything, badInput(), intruder)).output, failed("caller-not-allowed"))
     expectOutput((await call(everything, badInput(), "corvus")).output, failed("invalid-input"))
-    expectOutput((await call(everything, validInput(), "corvus")).output, failed("host-read-failed"))
+    expectOutput((await call(everything, validInput(), "corvus")).output, HOST_FAILED)
   })
 })
 
 describe("plan review models: model contract", () => {
+  const TEXT = "anthropic/claude-sonnet-4"
   const noModel: [string, RowBuilder][] = [
     ["missing key", id => agentRow(id)],
     ["own undefined", id => agentRow(id, { model: undefined })],
     ["own null", id => agentRow(id, { model: null })],
     ["inherited only", id => inheriting({ model: A() }, agentRow(id))],
   ]
-  const malformedModels: [string, Build][] = [
-    ["reference string", () => A_TEXT],
+  const uncomparableModels: [string, Build][] = [
+    ["reference string", () => TEXT],
     ["empty string", () => ""],
     ["number", () => 1],
     ["zero", () => 0],
@@ -778,9 +774,9 @@ describe("plan review models: model contract", () => {
     ["array of parts", () => ["anthropic", "claude-sonnet-4"]],
     ["array carrying parts", () => Object.assign([], A())],
     ["empty object", () => ({})],
-    ["wrapper String", () => new String(A_TEXT)],
-    ["other part names", () => ({ provider: "anthropic", providerId: "anthropic", model: "claude-sonnet-4", modelID: "claude-sonnet-4", name: A_TEXT })],
-    ["object coercing to a reference", () => ({ toString: () => A_TEXT, toJSON: () => A_TEXT, valueOf: () => A_TEXT })],
+    ["wrapper String", () => new String(TEXT)],
+    ["other part names", () => ({ provider: "anthropic", providerId: "anthropic", model: "claude-sonnet-4", modelID: "claude-sonnet-4", name: TEXT })],
+    ["object coercing to a reference", () => ({ toString: () => TEXT, toJSON: () => TEXT, valueOf: () => TEXT })],
     ["nested model", () => ({ model: A() })],
     ["secret string", () => secret("model-string")],
   ]
@@ -799,254 +795,136 @@ describe("plan review models: model contract", () => {
     ["bigint", () => 4n],
     ["function", () => () => "anthropic"],
   ]
-  const badVariants: [string, Build][] = [
+  const anyVariant: [string, Build][] = [
+    ["own undefined", () => undefined],
+    ["null", () => null],
     ["empty string", () => ""],
+    ["a plain name", () => "high"],
+    ["punctuation and spaces", () => "hi/gh#x y"],
+    ["a secret", () => secret("variant")],
     ["number", () => 5],
     ["zero", () => 0],
     ["false", () => false],
     ["true", () => true],
     ["array", () => ["high"]],
     ["wrapper String", () => new String("high")],
-    ["object with toString", () => ({ toString: () => "high", toJSON: () => "high", [Symbol.toPrimitive]: () => "high" })],
+    ["object with throwing toString", () => ({ toString: thrower("variant-toString"), toJSON: thrower("variant-toJSON"), [Symbol.toPrimitive]: thrower("variant-toPrimitive") })],
     ["symbol", () => Symbol("high")],
     ["bigint", () => 2n],
     ["function", () => () => "high"],
   ]
+  const anyText: [string, Build][] = [
+    ["spaces", () => model("pro vider", "mo del")],
+    ["a hash in the model ID", () => model("provider", "model#fast")],
+    ["a slash in the provider", () => model("anthropic/claude", "sonnet-4")],
+    ["placeholder text", () => model("{env:PROVIDER}", "{file:./model.txt}")],
+    ["non-ASCII letters and a combining mark", () => model("provider", "mod\u00e8l\u0301\uff4d")],
+    ["control characters", () => model("pro\nvider", "mo\0del\x1b")],
+    ["single punctuation characters", () => model("~", "#")],
+    ["a very long provider and model ID", () => model("p".repeat(4096), "m".repeat(4096))],
+    ["secrets in every part", () => model(secret("provider"), secret("id"), secret("variant"))],
+  ]
 
   for (const [name, build] of noModel) test(`no model: ${name}`, async () => {
     await expectState(build, "none")
-    for (const [, other] of noModel) expectOutput((await check(snapshot(build(PLANNER), other(REVIEWER)))).output, mode("same-model"))
+    for (const [, other] of noModel) expectOutput((await check(snapshot(build(PLANNER), other(REVIEWER)))).output, SAME)
   })
 
-  for (const [name, build] of malformedModels) test(`malformed model value: ${name}`, async () => {
-    await expectModel(build, "malformed")
-    expectOutput((await check(snapshot(withModel(PLANNER, build()), withModel(REVIEWER, build())))).output, failed("model-malformed"))
+  for (const [name, build] of uncomparableModels) test(`uncomparable model value: ${name}`, async () => {
+    await expectModel(build, "uncomparable")
   })
 
-  test("an accessor model is malformed and never invoked, throwing or not", async () => {
+  test("an accessor model is uncomparable and never invoked, throwing or not", async () => {
     const hits = { count: 0 }
-    await expectState(id => accessor(agentRow(id), "model", hits, A()), "malformed")
-    await expectState(id => throwingAccessor(agentRow(id), "model", hits), "malformed")
+    await expectState(id => accessor(agentRow(id), "model", hits, A()), "uncomparable")
+    await expectState(id => throwingAccessor(agentRow(id), "model", hits), "uncomparable")
     expect(hits.count).toBe(0)
   })
 
   for (const part of ["providerID", "id"]) {
-    for (const [name, build] of badParts) test(`malformed ${part}: ${name}`, async () => {
-      await expectModel(() => ({ ...A(), [part]: build() }), "malformed")
-      await expectModel(() => ({ ...B(), [part]: build() }), "malformed")
+    for (const [name, build] of badParts) test(`uncomparable ${part}: ${name}`, async () => {
+      await expectModel(() => ({ ...A(), [part]: build() }), "uncomparable")
+      await expectModel(() => ({ ...B(), [part]: build() }), "uncomparable")
     })
 
-    test(`malformed ${part}: missing or inherited only`, async () => {
+    test(`uncomparable ${part}: missing or inherited only`, async () => {
       const { [part]: inherited, ...rest } = A()
       expect(inherited).toBeString()
-      await expectModel(() => ({ ...rest }), "malformed")
-      await expectModel(() => inheriting({ [part]: inherited }, rest), "malformed")
-      await expectModel(() => inheriting(A(), {}), "malformed")
+      await expectModel(() => ({ ...rest }), "uncomparable")
+      await expectModel(() => inheriting({ [part]: inherited }, rest), "uncomparable")
+      await expectModel(() => inheriting(A(), {}), "uncomparable")
     })
 
-    test(`malformed ${part}: an accessor, never invoked, throwing or not`, async () => {
+    test(`uncomparable ${part}: an accessor, never invoked, throwing or not`, async () => {
       const hits = { count: 0 }
-      await expectModel(() => accessor(A(), part, hits, "anthropic"), "malformed")
-      await expectModel(() => throwingAccessor(A(), part, hits), "malformed")
+      await expectModel(() => accessor(A(), part, hits, "anthropic"), "uncomparable")
+      await expectModel(() => throwingAccessor(A(), part, hits), "uncomparable")
       expect(hits.count).toBe(0)
     })
   }
 
-  test("a missing, undefined, null or inherited-only variant is no variant", async () => {
-    const absent: Build[] = [
-      () => A(),
-      () => ({ ...A(), variant: undefined }),
-      () => ({ ...A(), variant: null }),
-      () => inheriting({ variant: "high" }, A()),
-    ]
-    for (const build of absent) await expectModel(build, { valid: A_TEXT })
+  for (const [name, build] of anyVariant) test(`the variant changes nothing: ${name}`, async () => {
+    const withVariant = (): Row => ({ ...A(), variant: build() })
+    await expectModel(withVariant, "comparable")
+    expectOutput((await check(snapshot(withModel(PLANNER, withVariant()), withModel(REVIEWER, A())))).output, SAME)
+    expectOutput((await check(snapshot(withModel(PLANNER, model("anthropic", "claude-sonnet-4", "other")), withModel(REVIEWER, withVariant())))).output, SAME)
+    expectOutput((await check(snapshot(withModel(PLANNER, withVariant()), withModel(REVIEWER, B())))).output, CROSS)
   })
 
-  for (const [name, build] of badVariants) test(`malformed variant: ${name}`, async () => {
-    await expectModel(() => ({ ...A(), variant: build() }), "malformed")
+  test("an inherited variant changes nothing", async () => {
+    await expectModel(() => inheriting({ variant: "high" }, A()), "comparable")
+    expectOutput((await check(snapshot(withModel(PLANNER, inheriting({ variant: "high" }, A())), withModel(REVIEWER, A())))).output, SAME)
   })
 
-  test("an accessor variant is malformed and never invoked, throwing or not", async () => {
+  test("a variant-only difference is same-model and the variant is never read", async () => {
     const hits = { count: 0 }
-    await expectModel(() => accessor(A(), "variant", hits, "high"), "malformed")
-    await expectModel(() => throwingAccessor(A(), "variant", hits), "malformed")
+    const seen: PropertyKey[] = []
+    const watched = (target: object): object => new Proxy(target, {
+      getOwnPropertyDescriptor(inner, key) { seen.push(key); return Reflect.getOwnPropertyDescriptor(inner, key) },
+      get(inner, key, receiver) { seen.push(key); return Reflect.get(inner, key, receiver) },
+      has(inner, key) { seen.push(key); return Reflect.has(inner, key) },
+      ownKeys(inner) { seen.push("ownKeys"); return Reflect.ownKeys(inner) },
+    })
+    const trapped: Build[] = [
+      () => accessor(B_BARE(), "variant", hits, "high"),
+      () => throwingAccessor(B_BARE(), "variant", hits),
+      () => watched(throwingAccessor(B_BARE(), "variant", hits)),
+      () => watched(B()),
+    ]
+    for (const build of trapped) {
+      expectOutput((await check(snapshot(withModel(PLANNER, build()), withModel(REVIEWER, B())))).output, SAME)
+      expectOutput((await check(snapshot(withModel(PLANNER, B_BARE()), withModel(REVIEWER, build())))).output, SAME)
+      expectOutput((await check(snapshot(withModel(PLANNER, build()), withModel(REVIEWER, build())))).output, SAME)
+      expectOutput((await check(snapshot(withModel(PLANNER, build()), withModel(REVIEWER, A())))).output, CROSS)
+    }
     expect(hits.count).toBe(0)
+    expect([...new Set(seen)]).toEqual(["providerID", "id"])
+  })
+
+  for (const [name, build] of anyText) test(`provider and model ID are compared as given, with no character or length rule: ${name}`, async () => {
+    await expectModel(build, "comparable")
   })
 
   test("unknown model keys are ignored", async () => {
-    await expectModel(() => ({ ...B(), name: secret("model-name"), options: { apiKey: secret("model-options") }, modelID: secret("model-alias") }), { valid: B_TEXT })
-  })
-})
-
-describe("plan review models: model references", () => {
-  const ARN = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/"
-  const accepted: [string, number?][] = [
-    ["anthropic/claude-sonnet-4"],
-    ["amazon-bedrock/global.openai.gpt-6.1-terra#xhigh"],
-    ["openrouter/anthropic/claude-sonnet-4"],
-    ["provider/a.b:c-d_e#high.v_2:fast"],
-    ["provider/nested/model#low"],
-    ["provider/a/b/c"],
-    ["fakeprov-a/model-one#high"],
-    ["fakeprov-b/model-two"],
-    ["fakeprov-c/legacy"],
-    ["amazon-bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0"],
-    ["amazon-bedrock/global.anthropic.claude-sonnet-4-5-20250929-v1:0#xhigh", 69],
-    ["thinkingmachines/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16:peft:262144", 79],
-    ["google-vertex/claude-haiku-4-5@20251001", 39],
-    ["google-vertex/claude-haiku-4-5@20251001#high", 44],
-    [`amazon-bedrock/${ARN}us.anthropic.claude-sonnet-4-5-20250929-v1:0`, 116],
-    [`amazon-bedrock/${ARN}us.anthropic.claude-sonnet-4-5-20250929-v1:0#xhigh`, 122],
-    ["amazon-bedrock/arn:aws:bedrock:ap-northeast-1:123456789012:inference-profile/global.anthropic.claude-sonnet-4-5-20250929-v1:0#xhigh", 131],
-    ["cloudflare-workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast", 62],
-    ["requesty/claude-haiku-4-5@eu", 28],
-    ["openrouter/~anthropic/claude-sonnet-latest", 42],
-    ["provider/@model"],
-    ["provider/mo@del"],
-    ["provider/model@"],
-    ["provider/a@b@c#high"],
-    ["provider/~model"],
-    ["provider/~a"],
-    ["provider/~@a#max"],
-    ["p/m", 3],
-    ["p/m#v", 5],
-    ["A.b_c:d-9/Model_1.2:3-x#V.a_b:c-9"],
-  ]
-  const rejected: [string, unknown, unknown, unknown?][] = [
-    ["provider@x/model", "provider@x", "model"],
-    ["provider/model#hi@gh", "provider", "model", "hi@gh"],
-    ["provider/a~b", "provider", "a~b"],
-    ["provider/~~a", "provider", "~~a"],
-    ["provider/~", "provider", "~"],
-    ["provider/model~", "provider", "model~"],
-    ["provider/a/~b", "provider", "a/~b"],
-    ["provider/~model~", "provider", "~model~"],
-    ["pro~vider/model", "pro~vider", "model"],
-    ["~provider/model", "~provider", "model"],
-    ["provider/model#~v", "provider", "model", "~v"],
-    ["provider/model#v~", "provider", "model", "v~"],
-    ["google-vertex/claude+opus", "google-vertex", "claude+opus"],
-    ["google+vertex/claude-opus", "google+vertex", "claude-opus"],
-    ["google-vertex/claude-opus#hi+gh", "google-vertex", "claude-opus", "hi+gh"],
-    ["provider/model#a#b", "provider", "model", "a#b"],
-    ["provider/model=x", "provider", "model=x"],
-    ["provider/model#fast inside the model ID", "provider", "model#fast"],
-    ["provider#x/model", "provider#x", "model"],
-    ["a whole reference as the provider", "anthropic/claude-sonnet-4", "claude-sonnet-4"],
-    ["a slash in the variant", "provider", "model", "hi/gh"],
-    ["an unsubstituted environment placeholder", "provider", "{env:PLAN_REVIEW_MODEL}"],
-    ["an unsubstituted file placeholder", "provider", "{file:./model.txt}"],
-    ["a placeholder provider", "{env:PROVIDER}", "model"],
-    ["a placeholder variant", "provider", "model", "{env:EFFORT}"],
-    ["a placeholder carrying a secret", "provider", `{env:${secret("placeholder")}}`],
-    ["a non-ASCII letter", "provider", "modèl"],
-    ["a full-width letter", "provider", "ｍodel"],
-    ["a combining mark", "provider", "mode\u0301l"],
-  ]
-  const excluded = [
-    " ", "\t", "\n", "\r", "\0", "\x1b", "\x7f", "\"", "'", "`", "\\", "{", "}", "$", "%", "+", "=", ",", ";", "<", ">", "#",
-    "?", "&", "*", "(", ")", "[", "]", "|", "!", "^", "è", "ｍ", "\u0301", "\u00a0", "\u200b", "\u2028", "\u{1f600}",
-  ]
-  const BASE: Record<string, string> = { providerID: "prov", id: "model", variant: "fast" }
-  const partOnly: Record<string, string[]> = { providerID: ["/", "@", "~"], variant: ["/", "@", "~"] }
-  const placements: [string, (base: string, char: string) => string][] = [
-    ["first", (base, char) => char + base],
-    ["middle", (base, char) => base.slice(0, 2) + char + base.slice(2)],
-    ["last", (base, char) => base + char],
-  ]
-  function split(reference: string): Row {
-    const slash = reference.indexOf("/")
-    const hash = reference.indexOf("#")
-    return model(reference.slice(0, slash), reference.slice(slash + 1, hash === -1 ? reference.length : hash), hash === -1 ? undefined : reference.slice(hash + 1))
-  }
-
-  for (const [reference, length] of accepted) test(`accepts ${reference}`, async () => {
-    if (length !== undefined) expect(reference.length).toBe(length)
-    expect(reference.length).toBeLessThanOrEqual(CAP)
-    expect(compose(split(reference))).toBe(reference)
-    await expectModel(() => split(reference), { valid: reference })
-    expectOutput((await check(snapshot(withModel(PLANNER, split(reference)), withModel(REVIEWER, split(reference))))).output,
-      mode("same-model", { planner_model: reference, reviewer_model: reference }))
-  })
-
-  for (const [name, providerID, id, variant] of rejected) test(`rejects ${name}`, async () => {
-    await expectModel(() => model(providerID, id, variant), "malformed")
-    expectOutput((await check(snapshot(withModel(PLANNER, model(providerID, id, variant)), agentRow(REVIEWER)))).output, failed("model-malformed"))
-  })
-
-  test("the base reference of the character matrix is valid", async () => {
-    await expectModel(() => ({ ...BASE }), { valid: "prov/model#fast" })
-  })
-
-  for (const char of excluded) test(`rejects ${label(char)} in every part and position`, async () => {
-    for (const part of Object.keys(BASE)) for (const [, place] of placements)
-      await expectModel(() => ({ ...BASE, [part]: place(BASE[part], char) }), "malformed")
-    await expectModel(() => ({ ...BASE, id: char }), "malformed")
-  })
-
-  for (const part of Object.keys(partOnly)) for (const char of partOnly[part]) test(`rejects ${label(char)} anywhere in ${part}`, async () => {
-    for (const [, place] of placements) await expectModel(() => ({ ...BASE, [part]: place(BASE[part], char) }), "malformed")
-    await expectModel(() => ({ ...BASE, [part]: char }), "malformed")
-  })
-
-  test("the model ID takes a slash or an at sign anywhere and a tilde only first", async () => {
-    for (const char of ["/", "@"]) for (const [, place] of placements) {
-      const id = place(BASE.id, char)
-      await expectModel(() => ({ ...BASE, id }), { valid: `prov/${id}#fast` })
-    }
-    await expectModel(() => ({ ...BASE, id: "~model" }), { valid: "prov/~model#fast" })
-    for (const id of ["mo~del", "model~", "~~model", "~", "~mo~del", "model/~"]) await expectModel(() => ({ ...BASE, id }), "malformed")
-  })
-
-  test("allowed punctuation may lead or trail every part", async () => {
-    for (const char of [".", "-", ":", "_"]) for (const part of Object.keys(BASE)) for (const [, place] of [placements[0], placements[2]]) {
-      const parts = { ...BASE, [part]: place(BASE[part], char) }
-      await expectModel(() => ({ ...parts }), { valid: `${parts.providerID}/${parts.id}#${parts.variant}` })
-    }
-  })
-
-  const boundaries: [string, (total: number) => Row][] = [
-    ["the provider", total => model("p".repeat(total - 2), "m")],
-    ["the model ID", total => model("p", "m".repeat(total - 2))],
-    ["the variant", total => model("p", "m", "v".repeat(total - 4))],
-    ["an inference-profile ID with a variant", total => model("amazon-bedrock", ARN + "x".repeat(total - "amazon-bedrock/".length - ARN.length - "#xhigh".length), "xhigh")],
-    ["a leading tilde and an at sign", total => model("openrouter", `~org/${"m".repeat(total - "openrouter/~org/@1".length)}@1`)],
-  ]
-
-  for (const [name, build] of boundaries) test(`cap boundary reached through ${name}`, async () => {
-    for (const total of [CAP - 1, CAP]) {
-      const text = compose(build(total))
-      expect(text.length).toBe(total)
-      await expectModel(() => build(total), { valid: text })
-    }
-    for (const total of [CAP + 1, CAP + 2, 4096]) {
-      expect(compose(build(total)).length).toBe(total)
-      await expectModel(() => build(total), "malformed")
-    }
-    expectOutput((await check(snapshot(withModel(PLANNER, build(CAP)), withModel(REVIEWER, build(CAP + 1))))).output,
-      failed("model-malformed", { planner_model: compose(build(CAP)) }))
-    expectOutput((await check(snapshot(withModel(PLANNER, build(CAP + 1)), withModel(REVIEWER, build(CAP + 1))))).output, failed("model-malformed"))
-  })
-
-  test("a variant alone can push a reference under the cap past it", async () => {
-    const bare = model("p", "m".repeat(CAP - 2))
-    expect(compose(bare).length).toBe(CAP)
-    await expectModel(() => bare, { valid: compose(bare) })
-    const withVariant = { ...bare, variant: "v" }
-    expect(compose(withVariant).length).toBe(CAP + 2)
-    await expectModel(() => withVariant, "malformed")
+    await expectModel(() => ({ ...B(), name: secret("model-name"), options: { apiKey: secret("model-options") }, modelID: secret("model-alias") }), "comparable")
   })
 })
 
 describe("plan review models: disclosure", () => {
-  test("fixtures carry secrets in unrelated agent fields and in another agent's valid model", () => {
+  let capture: Capture | undefined
+  afterEach(() => {
+    capture?.restore()
+    capture = undefined
+  })
+
+  test("fixtures carry secrets in unrelated agent fields and in another agent's model", () => {
     const text = JSON.stringify(snapshot(...good()))
     for (const field of ["color", "description", "permissions", "request", "system", "instructions", "location", "other-agent-model"])
       expect(text).toContain(secret(field))
-    expect(JSON.stringify(MALFORMED())).toContain(MARKER)
+    expect(JSON.stringify(UNCOMPARABLE())).toContain(MARKER)
   })
 
-  test("no outcome carries a secret from unrelated fields or malformed models", async () => {
+  test("no outcome carries a secret from unrelated fields or uncomparable models", async () => {
     for (const { rows, expected } of outcomes) {
       const answer = snapshot(...rows())
       expect(JSON.stringify(answer)).toContain(MARKER)
@@ -1056,45 +934,47 @@ describe("plan review models: disclosure", () => {
     }
   })
 
-  test("caller, input and host failures carry no model string the host holds", async () => {
+  test("no output, verified or not, carries a model name the host holds", async () => {
     const holdsModels = (): Envelope => snapshot(...good())
     const outputs = [
+      ...await Promise.all(outcomes.map(async ({ rows }) => (await check(snapshot(...rows()))).output)),
       (await call(holdsModels, validInput(), "unknown")).output,
-      (await call(holdsModels, { op: "check", extra: A_TEXT }, "corvus")).output,
+      (await call(holdsModels, { op: "check", extra: "anthropic" }, "corvus")).output,
       (await check(snapshot(...good(), withModel(PLANNER, A())))).output,
       (await check(snapshot(...good(), { name: "row without an id" }))).output,
       (await check({ rows: good() })).output,
     ]
     for (const output of outputs) {
-      expect(output).not.toContain("anthropic")
-      expect(output).not.toContain("openai")
-      expect(Object.keys(JSON.parse(output))).toEqual(["review_mode", "reason"])
+      expect(CLOSED_SET).toContain(output)
+      for (const name of ["anthropic", "claude", "openai", "gpt", "high", "_model"]) expect(output).not.toContain(name)
     }
   })
 
-  test("a model that fails validation is absent, whichever part carries the secret", async () => {
-    const carriers: Build[] = [
+  test("a model string is absent whether or not the model is comparable, whichever part carries the secret", async () => {
+    const comparable: Build[] = [
       () => model(`${secret("provider")} key`, "model"),
       () => model("provider", `model ${secret("id")}`),
       () => model("provider", "model", `${secret("variant")}!`),
       () => model("provider", secret("long").repeat(40)),
       () => model("provider", "model", secret("long-variant").repeat(20)),
       () => model(secret("long-provider").repeat(20), "model"),
+    ]
+    const uncomparable: Build[] = [
       () => secret("model-as-string"),
       () => [secret("model-as-array")],
+      () => model(secret("provider-beside-a-missing-id"), undefined),
+      () => model({ toString: () => secret("coerced-provider"), toJSON: () => secret("serialized-provider") }, secret("id")),
     ]
-    for (const build of carriers) {
-      expect(JSON.stringify(build())).toContain(MARKER)
-      await expectModel(build, "malformed")
-    }
+    for (const build of [...comparable, ...uncomparable]) expect(JSON.stringify(build())).toContain(MARKER)
+    for (const build of comparable) await expectModel(build, "comparable")
+    for (const build of uncomparable) await expectModel(build, "uncomparable")
   })
 
-  test("inherited and coercible values never reach the output", async () => {
+  test("inherited values never reach the output or the comparison", async () => {
     const inherited = (id: string): Row => inheriting({ model: model("inherited", secret("inherited-model")), id: secret("inherited-id") }, agentRow(id))
-    expectOutput((await check(snapshot(inherited(PLANNER), inherited(REVIEWER)))).output, mode("same-model"))
-    await expectModel(() => inheriting({ variant: secret("inherited-variant") }, A()), { valid: A_TEXT })
-    await expectModel(() => inheriting({ providerID: secret("inherited-provider"), id: secret("inherited-id") }, {}), "malformed")
-    await expectModel(() => ({ providerID: { toString: () => secret("coerced-provider"), toJSON: () => secret("serialized-provider") }, id: "model" }), "malformed")
+    expectOutput((await check(snapshot(inherited(PLANNER), inherited(REVIEWER)))).output, SAME)
+    await expectModel(() => inheriting({ variant: secret("inherited-variant") }, A()), "comparable")
+    await expectModel(() => inheriting({ providerID: secret("inherited-provider"), id: secret("inherited-id") }, {}), "uncomparable")
   })
 
   test("thrown and rejected host values never reach the output", async () => {
@@ -1104,7 +984,50 @@ describe("plan review models: disclosure", () => {
       () => Promise.reject(new Error(secret("rejected-message"))),
       () => { throw { message: secret("thrown-object"), toJSON: () => secret("thrown-toJSON"), toString: () => secret("thrown-toString") } },
     ]
-    for (const read of readers) expectOutput((await call(read, validInput(), "corvus")).output, failed("host-read-failed"))
+    for (const read of readers) expectOutput((await call(read, validInput(), "corvus")).output, HOST_FAILED)
+  })
+
+  test("the secret-shaped values are a long hex token, a JWT-like value and a key-like prefixed value", () => {
+    const [[, hex], [, jwt], [, key]] = secretShapes()
+    expect(hex).toMatch(/^[0-9a-f]{64}$/)
+    expect(jwt.split(".").map(part => part.length > 20)).toEqual([true, true, true])
+    expect(JSON.parse(Buffer.from(jwt.split(".")[0], "base64url").toString())).toEqual({ alg: "none", typ: "JWT" })
+    expect(key).toMatch(/^sk-[A-Za-z0-9_-]{40,}$/)
+    for (const [, value] of secretShapes()) for (const output of CLOSED_SET) expect(output).not.toContain(value)
+  })
+
+  test("the capture records every console method and both output streams, and restores them", () => {
+    const methods = ["log", "error", "warn", "info", "debug", "trace", "dir", "table"] as const
+    const before = [...methods.map(method => console[method]), process.stdout.write, process.stderr.write]
+    capture = captureOutput()
+    const { lines } = capture
+    for (const method of methods) (console[method] as (...parts: unknown[]) => void)(new Error(secret(`console-${method}`)))
+    process.stdout.write(`${secret("stdout")}\n`)
+    process.stderr.write(`${secret("stderr")}\n`)
+    capture.restore()
+    for (const label of [...methods.map(method => `console-${method}`), "stdout", "stderr"])
+      expect(lines.filter(line => line.includes(secret(label))), label).toHaveLength(1)
+    const after = [...methods.map(method => console[method]), process.stdout.write, process.stderr.write]
+    for (const [index, restored] of after.entries()) expect(restored === before[index], String(index)).toBe(true)
+  })
+
+  for (const [shape, value] of secretShapes()) test(`a ${shape} in any model position, argument or failure message reaches no result and no output line`, async () => {
+    const cases = disclosureCases(fixtures, value)
+    expect(new Set(cases.map(item => item.expected))).toEqual(new Set(CLOSED_SET))
+    capture = captureOutput()
+    const { lines } = capture
+    const settled: PromiseSettledResult<string>[] = []
+    for (const item of cases)
+      settled.push(await settle(() => createPlanReviewModelsExecutor(item.read)(item.input ?? validInput(), item.caller ?? "corvus")))
+    capture.restore()
+    for (const [index, result] of settled.entries()) {
+      expect(result.status, cases[index].name).toBe("fulfilled")
+      const output = (result as PromiseFulfilledResult<string>).value
+      expectOutput(output, cases[index].expected)
+      expect(output.includes(value), cases[index].name).toBe(false)
+    }
+    expect(lines.filter(line => line.includes(value))).toEqual([])
+    expect(lines).toEqual([])
   })
 })
 
@@ -1120,6 +1043,10 @@ describe("plan review models: module boundary", () => {
     ["runtime globals", /\b(?:Bun|Deno|globalThis|global|window|self)\b/],
     ["network access", /\b(?:fetch|XMLHttpRequest|WebSocket)\b/],
     ["timers", /\b(?:setTimeout|setInterval|setImmediate|queueMicrotask)\b/],
+    ["console or a logger", /\bconsole\b|\blog(?:ger|ging)?\b/i],
+    ["the variant", /variant/i],
+    ["a template placeholder or string concatenation", /\$\{|(?<!\+)\+(?![+=])|\bconcat\b|\bjoin\b/],
+    ["a pattern or length rule", /RegExp|\.(?:test|match|exec)\(|\.length\s*[<>]/],
     ["code evaluation", /\beval\b|\bFunction\b/],
     ["an SDK or schema-library reference", /@opencode(?:-ai)?\/|zod/],
   ]

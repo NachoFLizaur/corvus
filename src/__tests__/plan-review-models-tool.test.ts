@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { evaluateRules } from "../evaluate-rules"
 import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
@@ -11,52 +11,49 @@ import { registerTools } from "../v2/register-tools"
 import type { SetupContext } from "../v2/types"
 import { createFakeContext, type FakeContext } from "./fake-context"
 import {
-  A, A_TEXT, accessor, B, B_BARE, B_BARE_TEXT, B_TEXT, type Counter, inheriting, KEY_ORDER, MARKER, PLANNER, REVIEWER,
-  rowFixtures, type Row, secret, throwingAccessor,
+  A, accessor, B, B_BARE, type Capture, captureOutput, CLOSED_SET, type Counter, CROSS, disclosureCases, failed, inheriting, MARKER,
+  model, PLANNER, REVIEWER, rowFixtures, type Row, SAME, secret, secretShapes, settle, throwingAccessor,
 } from "./fixtures/plan-review-models"
 
-type Expected = Readonly<Partial<Record<(typeof KEY_ORDER)[number], string>>>
 type Reader = () => unknown
 type Call = (args: unknown, context: unknown) => Promise<string>
 
 const ROSTER = ["corvus", "corvus-auto"]
 const LIGHT = "corvus-review-light"
 
-const failed = (reason: string, models: Expected = {}): Expected => ({ ...models, review_mode: "unverified", reason })
 const REJECTED = failed("caller-not-allowed")
 const INVALID = failed("invalid-input")
 const HOST_FAILED = failed("host-read-failed")
 
-function expectResult(raw: string, expected: Expected, label?: string): void {
-  const ordered = KEY_ORDER.filter(key => Object.hasOwn(expected, key)).map(key => [key, expected[key]])
-  expect(raw, label).toBe(JSON.stringify(Object.fromEntries(ordered)))
-  expect(raw, label).not.toContain(MARKER)
-  expect(raw, label).not.toMatch(/error|exception|stack/i)
+function expectResult(raw: string, expected: string, label?: string): void {
+  expect(CLOSED_SET, label).toContain(expected)
+  expect(raw, label).toBe(expected)
+  expect(CLOSED_SET, label).toContain(raw)
 }
 
 const checkInput = (): unknown => ({ op: "check" })
 const as = (agent: unknown): unknown => ({ agent })
 
-const { agentRow, withModel, snapshot, good } =
-  rowFixtures({ color: "#336699", action: "*", request: headers => ({ settings: {}, headers, body: {} }) })
-const CROSS: Expected = { planner_model: A_TEXT, reviewer_model: B_TEXT, review_mode: "cross-model" }
-const NEITHER: Expected = { review_mode: "same-model" }
+const fixtures = rowFixtures({ color: "#336699", action: "*", request: headers => ({ settings: {}, headers, body: {} }) })
+const { agentRow, withModel, snapshot, good } = fixtures
 
-const outcomes: { name: string; rows: () => Row[]; expected: Expected }[] = [
+const outcomes: { name: string; rows: () => Row[]; expected: string }[] = [
   { name: "cross-model for different models", rows: good, expected: CROSS },
-  { name: "same-model for equal models", rows: () => [withModel(PLANNER, A()), withModel(REVIEWER, A())],
-    expected: { planner_model: A_TEXT, reviewer_model: A_TEXT, review_mode: "same-model" } },
-  { name: "same-model for a variant-only difference", rows: () => [withModel(PLANNER, B_BARE()), withModel(REVIEWER, B())],
-    expected: { planner_model: B_BARE_TEXT, reviewer_model: B_TEXT, review_mode: "same-model" } },
-  { name: "same-model alone when neither agent has a model", rows: () => [agentRow(PLANNER), agentRow(REVIEWER)], expected: NEITHER },
-  { name: "one-model-unset when only the planner has a model", rows: () => [withModel(PLANNER, A()), agentRow(REVIEWER)],
-    expected: failed("one-model-unset", { planner_model: A_TEXT }) },
-  { name: "one-model-unset when only the reviewer has a model", rows: () => [agentRow(PLANNER), withModel(REVIEWER, B())],
-    expected: failed("one-model-unset", { reviewer_model: B_TEXT }) },
-  { name: "agent-unavailable when the reviewer row is absent", rows: () => [withModel(PLANNER, A())],
-    expected: failed("agent-unavailable", { planner_model: A_TEXT }) },
-  { name: "agent-unavailable alone when the reviewer row is absent and the planner has no model", rows: () => [agentRow(PLANNER)],
-    expected: failed("agent-unavailable") },
+  { name: "cross-model for different models whose names contain error words",
+    rows: () => [withModel(PLANNER, model("openstack", "error-1")), withModel(REVIEWER, model("exception-cloud", "stack-2"))], expected: CROSS },
+  { name: "cross-model when only the split between provider and model ID differs",
+    rows: () => [withModel(PLANNER, model("a", "b/c")), withModel(REVIEWER, model("a/b", "c"))], expected: CROSS },
+  { name: "same-model for equal models", rows: () => [withModel(PLANNER, A()), withModel(REVIEWER, A())], expected: SAME },
+  { name: "same-model for a variant-only difference", rows: () => [withModel(PLANNER, B_BARE()), withModel(REVIEWER, B())], expected: SAME },
+  { name: "same-model when neither agent has a model", rows: () => [agentRow(PLANNER), agentRow(REVIEWER)], expected: SAME },
+  { name: "one-model-unset when only the planner has a model", rows: () => [withModel(PLANNER, A()), agentRow(REVIEWER)], expected: failed("one-model-unset") },
+  { name: "one-model-unset when only the reviewer has a model", rows: () => [agentRow(PLANNER), withModel(REVIEWER, B())], expected: failed("one-model-unset") },
+  { name: "agent-unavailable when the reviewer row is absent", rows: () => [withModel(PLANNER, A())], expected: failed("agent-unavailable") },
+  { name: "agent-unavailable when the reviewer row is absent and the planner has no model", rows: () => [agentRow(PLANNER)], expected: failed("agent-unavailable") },
+  { name: "host-read-failed when the planner model is uncomparable and the reviewer row is absent",
+    rows: () => [withModel(PLANNER, model(secret("uncomparable-provider"), 7))], expected: HOST_FAILED },
+  { name: "host-read-failed when the reviewer model is uncomparable and the planner has no model",
+    rows: () => [agentRow(PLANNER), withModel(REVIEWER, model("", "gpt-5"))], expected: HOST_FAILED },
 ]
 
 const wrap = (fake: FakeContext, agent: unknown): SetupContext =>
@@ -143,8 +140,9 @@ describe("plan review models tool: registration", () => {
       })
       expect(structuredClone(tool.input)).toStrictEqual(tool.input)
       expect(typeof tool.description).toBe("string")
-      for (const text of [PLANNER, REVIEWER, ...ROSTER, `"${PLAN_REVIEW_MODELS_OP}"`, "cross-model", "same-model", "unverified"])
+      for (const text of [PLANNER, REVIEWER, ...ROSTER, `"${PLAN_REVIEW_MODELS_OP}"`, "review_mode", "cross-model", "same-model", "unverified", "reason"])
         expect(tool.description).toContain(text)
+      for (const text of ["_model", "provider/model", "variant"]) expect(tool.description).not.toContain(text)
       expect(typeof tool.execute).toBe("function")
     })
   })
@@ -157,7 +155,7 @@ describe("plan review models tool: registration", () => {
       expectResult(await call(checkInput(), as("corvus")), CROSS)
       expect(host.calls.count).toBe(1)
       rows = () => [agentRow(PLANNER), agentRow(REVIEWER)]
-      expectResult(await call(checkInput(), as("corvus-auto")), NEITHER)
+      expectResult(await call(checkInput(), as("corvus-auto")), SAME)
       expect(host.calls.count).toBe(2)
       expectResult(await call(checkInput(), as("unknown")), REJECTED)
       expectResult(await call({}, as("corvus")), INVALID)
@@ -357,12 +355,12 @@ describe("plan review models tool: fail-closed host reads", () => {
   test("an inherited model is no model", async () => {
     const inherited = (id: string, value: Row): Row => inheriting({ model: value }, agentRow(id))
     expect(inherited(PLANNER, A()).model).toEqual(A())
-    expectResult((await checkRows(inherited(PLANNER, A()), withModel(REVIEWER, B()))).raw, failed("one-model-unset", { reviewer_model: B_TEXT }))
-    expectResult((await checkRows(withModel(PLANNER, A()), inherited(REVIEWER, B()))).raw, failed("one-model-unset", { planner_model: A_TEXT }))
-    expectResult((await checkRows(inherited(PLANNER, A()), inherited(REVIEWER, B()))).raw, NEITHER)
+    expectResult((await checkRows(inherited(PLANNER, A()), withModel(REVIEWER, B()))).raw, failed("one-model-unset"))
+    expectResult((await checkRows(withModel(PLANNER, A()), inherited(REVIEWER, B()))).raw, failed("one-model-unset"))
+    expectResult((await checkRows(inherited(PLANNER, A()), inherited(REVIEWER, B()))).raw, SAME)
   })
 
-  test("an accessor in place of a model or model part is model-malformed and is never invoked", async () => {
+  test("an accessor in place of a model or model part is host-read-failed, whatever the other row, and is never invoked", async () => {
     const hits = { count: 0 }
     const models: ((id: string) => Row)[] = [
       id => accessor(agentRow(id), "model", hits, A()) as Row,
@@ -370,18 +368,33 @@ describe("plan review models tool: fail-closed host reads", () => {
       id => withModel(id, accessor({ id: "claude-sonnet-4" }, "providerID", hits, "anthropic")),
       id => withModel(id, throwingAccessor({ id: "claude-sonnet-4" }, "providerID", hits)),
       id => withModel(id, accessor({ providerID: "anthropic" }, "id", hits, "claude-sonnet-4")),
-      id => withModel(id, accessor(A(), "variant", hits, "high")),
     ]
     for (const build of models) {
-      expectResult((await checkRows(build(PLANNER), withModel(REVIEWER, B()))).raw, failed("model-malformed", { reviewer_model: B_TEXT }))
-      expectResult((await checkRows(withModel(PLANNER, A()), build(REVIEWER))).raw, failed("model-malformed", { planner_model: A_TEXT }))
-      expectResult((await checkRows(build(PLANNER), build(REVIEWER))).raw, failed("model-malformed"))
-      expectResult((await checkRows(build(PLANNER), agentRow(REVIEWER))).raw, failed("model-malformed"))
+      expectResult((await checkRows(build(PLANNER), withModel(REVIEWER, B()))).raw, HOST_FAILED)
+      expectResult((await checkRows(withModel(PLANNER, A()), build(REVIEWER))).raw, HOST_FAILED)
+      expectResult((await checkRows(build(PLANNER), build(REVIEWER))).raw, HOST_FAILED)
+      expectResult((await checkRows(build(PLANNER), agentRow(REVIEWER))).raw, HOST_FAILED)
+      expectResult((await checkRows(build(PLANNER))).raw, HOST_FAILED)
+      expectResult((await checkRows(build(REVIEWER))).raw, HOST_FAILED)
     }
     expect(hits.count).toBe(0)
   })
 
-  test("an inherited provider or model ID is model-malformed", async () => {
+  test("a variant-only difference is same-model and an accessor in place of the variant is never invoked", async () => {
+    const hits = { count: 0 }
+    const models: (() => Row)[] = [
+      () => accessor(B_BARE(), "variant", hits, "high") as Row,
+      () => throwingAccessor(B_BARE(), "variant", hits) as Row,
+    ]
+    for (const build of models) {
+      expectResult((await checkRows(withModel(PLANNER, build()), withModel(REVIEWER, B()))).raw, SAME)
+      expectResult((await checkRows(withModel(PLANNER, B_BARE()), withModel(REVIEWER, build()))).raw, SAME)
+      expectResult((await checkRows(withModel(PLANNER, build()), withModel(REVIEWER, A()))).raw, CROSS)
+    }
+    expect(hits.count).toBe(0)
+  })
+
+  test("an inherited provider or model ID is host-read-failed", async () => {
     const models: (() => Row)[] = [
       () => inheriting({ providerID: "anthropic" }, { id: "claude-sonnet-4" }),
       () => inheriting({ id: "claude-sonnet-4" }, { providerID: "anthropic" }),
@@ -390,8 +403,8 @@ describe("plan review models tool: fail-closed host reads", () => {
     for (const build of models) {
       expect(build().providerID).toBe("anthropic")
       expect(build().id).toBe("claude-sonnet-4")
-      expectResult((await checkRows(withModel(PLANNER, build()), withModel(REVIEWER, B()))).raw, failed("model-malformed", { reviewer_model: B_TEXT }))
-      expectResult((await checkRows(withModel(PLANNER, A()), withModel(REVIEWER, build()))).raw, failed("model-malformed", { planner_model: A_TEXT }))
+      expectResult((await checkRows(withModel(PLANNER, build()), withModel(REVIEWER, B()))).raw, HOST_FAILED)
+      expectResult((await checkRows(withModel(PLANNER, A()), withModel(REVIEWER, build()))).raw, HOST_FAILED)
     }
   })
 
@@ -436,6 +449,50 @@ describe("plan review models tool: fail-closed host reads", () => {
       expect(host.calls.count).toBe(0)
       expectResult(await call(checkInput(), as("corvus")), CROSS)
       expect(host.calls.count).toBe(1)
+    })
+  })
+})
+
+describe("plan review models tool: disclosure", () => {
+  let capture: Capture | undefined
+  afterEach(() => {
+    capture?.restore()
+    capture = undefined
+  })
+
+  test("every outcome through the registered tool carries no name or secret the host holds", async () => {
+    for (const { rows, expected } of outcomes) {
+      const answer = snapshot(...rows())
+      expect(JSON.stringify(answer)).toContain(MARKER)
+      const { raw } = await check(async () => answer)
+      expectResult(raw, expected)
+      for (const text of [MARKER, "anthropic", "openai", "openstack", "exception", "error", "stack", "_model"]) expect(raw).not.toContain(text)
+    }
+  })
+
+  for (const [shape, value] of secretShapes()) test(`a ${shape} in any model position, argument or failure message reaches no result and no output line`, async () => {
+    const cases = disclosureCases(fixtures, value)
+    expect(new Set(cases.map(item => item.expected))).toEqual(new Set(CLOSED_SET))
+    let read: Reader = () => undefined
+    const host = reading(() => read())
+    await withTool(host.domain, async call => {
+      capture = captureOutput()
+      const { lines } = capture
+      const settled: PromiseSettledResult<string>[] = []
+      for (const item of cases) {
+        read = item.read
+        settled.push(await settle(() => call(item.input ?? checkInput(), as(item.caller ?? "corvus"))))
+      }
+      capture.restore()
+      for (const [index, result] of settled.entries()) {
+        expect(result.status, cases[index].name).toBe("fulfilled")
+        const raw = (result as PromiseFulfilledResult<string>).value
+        expectResult(raw, cases[index].expected, cases[index].name)
+        expect(raw.includes(value), cases[index].name).toBe(false)
+      }
+      expect(lines.filter(line => line.includes(value))).toEqual([])
+      expect(lines).toEqual([])
+      expect(host.calls.count).toBe(cases.filter(item => item.input === undefined && item.caller === undefined).length)
     })
   })
 })

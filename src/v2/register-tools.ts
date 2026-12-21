@@ -276,7 +276,7 @@ export const registerTools: Registrar = async (ctx) => {
     const planReviewModels = createPlanReviewModelsExecutor(() => ctx.agent.list())
     draft.add({
       name: PLAN_REVIEW_MODELS_TOOL,
-      description: "Report whether the planner (task-planner) and plan reviewer (plan-reviewer) resolve to different models, by reading the host's resolved agents at call time; it opens no files. Supply { op: \"check\" }; returns JSON that always has review_mode (cross-model | same-model | unverified), has reason only with unverified, and has planner_model / reviewer_model as provider/model[#variant] only for a model that is set and valid, never for a rejected caller, an invalid input or a failed host read. Any caller other than corvus and corvus-auto gets unverified with reason caller-not-allowed.",
+      description: "Report whether the planner (task-planner) and plan reviewer (plan-reviewer) resolve to different models, by reading the host's resolved agents at call time; it opens no files. Supply { op: \"check\" }; returns JSON that holds review_mode (cross-model | same-model | unverified), a reason code only with unverified, and nothing else: no model name and no other host or argument value. Any caller other than corvus and corvus-auto gets unverified with reason caller-not-allowed.",
       input: {
         type: "object",
         properties: {
