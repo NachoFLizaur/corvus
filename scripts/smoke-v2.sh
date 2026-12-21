@@ -206,32 +206,36 @@ cleanup() {
     tail -n 60 "$WORK/xdg/data/opencode/log/"*.log 2>/dev/null | smoke_rows || true
   fi
 
-  stop_service
-  smoke_live_assert || status=1
+  stop_service || { ((status != 0)) || status=1; }
+  smoke_live_assert || { ((status != 0)) || status=1; }
   if [[ -n "$WORK" ]]; then rm -rf "$WORK"; fi
 
   exit "$status"
 }
 
-# Stops only the service this run started, identified by its own port. Never
-# touches USER_SERVICE_PORT: port selection rejects it and the SIGTERM fallback
-# is keyed to SERVICE_PORT.
+# A port does not prove process ownership, so shutdown only observes listeners.
+# Survivors or unavailable status after host stop fail without sending signals.
 stop_service() {
   ((SERVICE_STARTED)) || return 0
   [[ -n "$SERVICE_PORT" && "$SERVICE_PORT" != "$USER_SERVICE_PORT" ]] || return 0
 
   run_capped 30 "$CLI" service stop >/dev/null 2>&1 || true
 
-  local pids
-  pids="$(lsof -nP -iTCP:"$SERVICE_PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
-  if [[ -n "$pids" ]]; then
-    log "sandboxed service still listening on $SERVICE_PORT; sending SIGTERM to: $pids"
-    kill $pids 2>/dev/null || true
-    sleep 1
-    pids="$(lsof -nP -iTCP:"$SERVICE_PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
-    if [[ -n "$pids" ]]; then kill -9 $pids 2>/dev/null || true; fi
-  fi
-  SERVICE_STARTED=0
+  local pids pid attempt status
+  for attempt in 1 2 3; do
+    status=0
+    pids="$(lsof -nP -iTCP:"$SERVICE_PORT" -sTCP:LISTEN -t 2>/dev/null)" || status=$?
+    if ((status > 1)); then
+      log "FAIL: Sandbox listener status unavailable on port $SERVICE_PORT; no signal sent" >&2
+      return 1
+    fi
+    [[ -n "$pids" ]] || { SERVICE_STARTED=0; return 0; }
+    [[ "$attempt" == 3 ]] || sleep 1
+  done
+  while IFS= read -r pid; do
+    log "FAIL: Sandbox listener pid=$pid port=$SERVICE_PORT still running after host stop; no port-based signal sent" >&2
+  done <<<"$pids"
+  return 1
 }
 
 make_workspace() {

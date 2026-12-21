@@ -165,18 +165,13 @@ Checkpoint, verdict, metadata and sync calls stay at their existing phases, best
 
 Document save/finalize warnings come from the verdict's document validator without unit-plan or invocation-identity checks, including `invalid-coverage`; they are advisory and finalize returns `sha256`. R3 is the single head-verdict owner. Its [single checkpoint repair](../skill/corvus-review-r3/SKILL.md#checkpoint-repair) handles finalize warnings before computing, or qualifying verdict errors afterward, rebuilding ID rows and the status projection and comparing finalize digests. Even if warning-triggered repair fails, the first compute runs over current on-disk bytes; a second compute requires changed bytes. R4 reuses that result unless the document changed; bytes with a recorded result are not recomputed. Metadata sets `verdict_file` only after successful compute.
 
-The [smoke audit](../scripts/check-review-artifacts.ts) applies evidence precedence to bookkeeping and dependent aggregate rows; contradictory success takes precedence over any unavailability note:
+The [smoke audit](../scripts/check-review-artifacts.ts) derives bookkeeping verdicts from stored tool calls/results, stopped-host database records and produced files; missing required evidence fails closed, with mutation-evidence gaps labelled `unattested`.
 
-| Evidence | Audit result |
-|----------|--------------|
-| Present and consistent | PASS |
-| Absent/failed, disclosed, with no contradictory claim | `N/A-PASS: <op> unavailable, disclosed` |
-| Absent/failed without terminal disclosure | FAIL — `undisclosed: <op> failed without terminal note` |
-| Claimed success contradicted by files, tool/DB evidence or unsupported tool-produced counts | FAIL — `forged: <what contradicted>` |
+Rows print `PASS`, `FAIL` and `INFO`. Consistent production, trusted contract omissions or diagnosed unavailability with matching product failure records can pass (`unavailable, recorded`); missing or incomplete production and unrecorded failures fail (`not produced`, `unrecorded`), as does a successful tool result contradicted by structured evidence (`structured contradiction` is reserved for contradictions between structured records).
 
-Disclosure means the **final assistant note** uses `<Operation> failed: "<exact diagnostic>"` or `<Operation> failed: no diagnostic exists`, with R5's fixed operation names and `Head verdict` for head failures. A failed call visible only in the tool trace is not disclosure; if failure metadata could not be written, name that failure too. Explicitly labelled synthesis counts are accepted when the verdict is noted unavailable; invented tool counts, rounds or convergence are not.
+Final-summary observations, including `verdict summary claims` and `delivery summary`, are `INFO` and do not decide verdicts or exit status. [R5 completion](../skill/corvus-review-r5/SKILL.md#complete-locally-or-remotely) owns the product's final-note disclosure contract, including `<Operation> failed: "<exact diagnostic>"` or `<Operation> failed: no diagnostic exists` for failed or unavailable operations.
 
-Candidate production may be a successful `write_candidate` or a provenance-checked staged-candidate `finalize` (matching candidate begin, staging ID, lock, canonical path, digest and comment order). A schema-valid measurement with size violations can precede fitted freeze. The conditional `size fit` row checks limits, empty comments, identity/event, omission footer count, terminal disclosure and digest; the offline `built verify()` row remains. An inert frozen artifact is allowed when the writer is not exposed, without writer dispatch or POST. Integrity, containment, lock ownership and mutation-barrier failures remain hard audit failures.
+Candidate production may be a successful `write_candidate` or a provenance-checked staged-candidate `finalize` (matching candidate begin, staging ID, lock, canonical path, digest and comment order). A schema-valid measurement with size violations can precede fitted freeze. The conditional `size fit` row checks limits, empty comments, identity/event, omission footer count and digest; omission disclosure is recorded as `INFO` in `size fit summary`. An inert frozen artifact is allowed when the writer is not exposed, without writer dispatch or POST. Integrity, containment, lock ownership and mutation-barrier failures remain hard audit failures.
 
 ## Configuration, Prior Reviews and Resume
 

@@ -13,6 +13,8 @@ scope:
 
 # ADR-0006: Bookkeeping is best-effort; the audit separates disclosed-unavailable from forged
 
+Audit scope: since [ADR-0014](0014-smoke-mutation-attestation.md), smoke-checker verdicts and display follow that record; the product bookkeeping and disclosure decisions below are unchanged.
+
 ## Context and Problem
 
 Since beta.10 the prose treats checkpoint persistence and verdict computation as best-effort:
