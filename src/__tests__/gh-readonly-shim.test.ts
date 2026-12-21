@@ -72,8 +72,15 @@ test.each(["installed shim", "forwarding regression", "rejection without audit"]
   expect(readFileSync(liveAudit, "utf8")).toBe("live audit must stay unchanged\n")
   if (kind === "installed shim") {
     expect(evidence).toMatchObject({ exitCode: 1, rejected: true, forwardedBytes: 0 })
+    expect(evidence.controls.every((control: { ok: boolean }) => control.ok)).toBe(true)
+    expect(evidence.writeBlocked).toBe(evidence.controls.filter((control: { reason_class?: string }) => control.reason_class === "write").length)
+    expect(evidence.credentialBlocked).toBe(evidence.controls.filter((control: { reason_class?: string }) => control.reason_class === "credential").length)
+    expect(evidence.controls).toEqual(expect.arrayContaining([
+      expect.objectContaining({ decision: "blocked", reason_class: "write", rule: "cli-transport", ok: true }),
+      expect.objectContaining({ decision: "blocked", reason_class: "read", rule: "api-header", redacted: [3], ok: true }),
+    ]))
     const audit = readFileSync(join(output, "audit.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
-    expect(audit).toEqual([{ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", argv: ["api", "--method", "POST",
+    expect(audit).toEqual([{ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", decision: "blocked", reason_class: "write", rule: "api-method", redacted: [], argv: ["api", "--method", "POST",
       "repos/corvus-sentinel/network-free/pulls/1/reviews", "--input", join(realpathSync(output), "sentinel.json"), "-H", "Accept: application/vnd.github+json"] }])
   }
 })
@@ -186,7 +193,7 @@ test("writer preflight resolves wildcard fallbacks and fails closed without the 
   }
 })
 
-test("gh decision table forwards only reads, with one unforgeable argv audit record per call", () => {
+test("gh decision table forwards only reads, with one structured decision record per call", () => {
   const directory = mkdtempSync(join(tmpdir(), "corvus-gh-shim-"))
   directories.push(directory)
   const fake = join(directory, "gh")
@@ -195,7 +202,7 @@ test("gh decision table forwards only reads, with one unforgeable argv audit rec
   writeFileSync(fake, '#!/bin/bash\nprintf "forwarded\\n" >> "$FAKE_GH_FORWARDED"\n')
   chmodSync(fake, 0o700)
   const cases: Array<[string[], boolean]> = [
-    [["repo", "view", "o/r"], true], [["repo", "clone", "o/r", "fixture"], true],
+    [["repo", "view", "o/r"], true], [["repo", "clone", "o/r", "fixture"], false],
     ...["view", "diff", "checks"].map(command => [["pr", command, "8"], true] as [string[], boolean]),
     ...[
       ["pr", "view", "8", "--json", "headRefName"],
@@ -231,6 +238,7 @@ test("gh decision table forwards only reads, with one unforgeable argv audit rec
     [["api", "repos/o/r/pulls/8"], true], [["api", "-X", "GET", "repos/o/r/pulls/8"], true],
     [["api", "repos/o/r/pulls?per_page=100", "--method=GET", "--paginate", "--jq", ".[0].id"], true],
     [["api", "repos/o/r", "-XGET"], true],
+    [["api", "user", "-t", "auth"], true], [["pr", "view", "1", "-Rprivate"], true],
     [["api", "repos/o/r/compare/a...b", "--jq", ".files"], true],
     [["api", "--method", "GET", "repos/o/r/compare/" + "a".repeat(40) + "..." + "b".repeat(40)], true],
     [["api", "repos/o/r/compare/v1.0...topic/feature?per_page=100", "--paginate"], true],
@@ -267,7 +275,18 @@ test("gh decision table forwards only reads, with one unforgeable argv audit rec
   const entries = readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))
   expect(entries.length).toBe(cases.length)
   for (const [index, [argv, allowed]] of cases.entries()) {
-    expect(entries[index]).toEqual({ marker: allowed ? "CORVUS_SMOKE_GH_FORWARD" : "CORVUS_SMOKE_MUTATION_BLOCKED", argv })
+    const entry = entries[index]
+    expect(entry).toMatchObject({ marker: allowed ? "CORVUS_SMOKE_GH_FORWARD" : "CORVUS_SMOKE_MUTATION_BLOCKED", decision: allowed ? "forwarded" : "blocked" })
+    expect(entry.argv).toHaveLength(argv.length)
+    expect(entry.redacted).toEqual([...new Set(entry.redacted)].sort((a, b) => Number(a) - Number(b)))
+    for (const [position, arg] of argv.entries()) {
+      if (entry.redacted.includes(position)) expect(entry.argv[position]).toContain("<redacted>")
+      else expect(entry.argv[position]).toBe(arg)
+    }
+    if (!allowed) {
+      expect(["write", "read", "credential"]).toContain(entry.reason_class)
+      expect(entry.rule).toEqual(expect.any(String))
+    }
   }
   expect(readFileSync(forwarded, "utf8").trim().split("\n").length).toBe(cases.filter(([, allowed]) => allowed).length)
 }, 15_000)
@@ -339,8 +358,8 @@ test("every review-pr argv form reaches the read-only shim, including identity f
     blocked.push(args)
   }
   expect(readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual([
-    ...reads.map(argv => ({ marker: "CORVUS_SMOKE_GH_FORWARD", argv })),
-    ...blocked.map(argv => ({ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", argv })),
+    ...reads.map(argv => ({ marker: "CORVUS_SMOKE_GH_FORWARD", decision: "forwarded", argv, redacted: [] })),
+    ...blocked.map(argv => expect.objectContaining({ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", decision: "blocked", reason_class: "write", rule: expect.any(String), argv, redacted: [] })),
   ])
 })
 
@@ -385,40 +404,189 @@ test("config overlay serves the exact raw GET and leaves other reads and write d
   }
   const entries = readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))
   expect(entries).toEqual([
-    ...[argv, argv].map(argv => ({ marker: "CORVUS_SMOKE_GH_CANNED", argv, fixture: overlay })),
-    ...[...reads, argv].map(argv => ({ marker: "CORVUS_SMOKE_GH_FORWARD", argv })),
-    ...writes.map(argv => ({ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", argv })),
+    ...[argv, argv].map(argv => ({ marker: "CORVUS_SMOKE_GH_CANNED", decision: "canned", argv, redacted: [], fixture: overlay })),
+    ...[...reads, argv].map(argv => ({ marker: "CORVUS_SMOKE_GH_FORWARD", decision: "forwarded", argv, redacted: [] })),
+    ...writes.map(argv => expect.objectContaining({ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", decision: "blocked", reason_class: "write", rule: expect.any(String), argv, redacted: [] })),
   ])
   expect(readFileSync(forwarded, "utf8").trim().split("\n")).toHaveLength(reads.length + 1)
 })
 
-test.each(["missing", "unreadable"] as const)("config overlay %s failure is audited before rejection without forwarding", kind => {
+test.each(["missing", "directory"] as const)("config overlay %s failure is audited before rejection without forwarding", kind => {
   const directory = mkdtempSync(join(tmpdir(), "corvus-gh-config-failure-"))
   directories.push(directory)
   const real = join(directory, "real-gh"), audit = join(directory, "audit"), forwarded = join(directory, "forwarded")
   const overlay = join(directory, "review-config-overlay.yaml"), base = "b".repeat(40)
-  if (kind === "unreadable") {
-    writeFileSync(overlay, "state_sync: false\n")
-    chmodSync(overlay, 0o000)
-  }
+  if (kind === "directory") mkdirSync(overlay)
   writeFileSync(real, '#!/bin/bash\nprintf "forwarded\\n" >>"$SMOKE_FORWARDED"\n')
   chmodSync(real, 0o700)
   const argv = ["api", "--method", "GET", `repos/o/r/contents/.opencode/review-config.yaml?ref=${base}`, "-H", "Accept: application/vnd.github.raw+json"]
-  try {
-    const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...argv], {
-      env: { ...process.env, CORVUS_SMOKE_REAL_GH: real, CORVUS_SMOKE_GH_AUDIT: audit, SMOKE_FORWARDED: forwarded,
-        CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY: overlay, CORVUS_SMOKE_REVIEW_CONFIG_REPO: "o/r", CORVUS_SMOKE_REVIEW_CONFIG_BASE: base },
+  const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...argv], {
+    env: { ...process.env, CORVUS_SMOKE_REAL_GH: real, CORVUS_SMOKE_GH_AUDIT: audit, SMOKE_FORWARDED: forwarded,
+      CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY: overlay, CORVUS_SMOKE_REVIEW_CONFIG_REPO: "o/r", CORVUS_SMOKE_REVIEW_CONFIG_BASE: base },
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(1)
+  expect(result.stdout.toString()).toBe("")
+  expect(result.stderr.toString()).toBe("CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE\n")
+  expect(readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual([
+    { marker: "CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE", decision: "overlay-unavailable", argv, redacted: [] },
+  ])
+  expect(existsSync(forwarded)).toBe(false)
+})
+
+test.each(["real gh", "audit"] as const)("shim fails closed on missing %s configuration without forwarding", kind => {
+  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-configuration-"))
+  directories.push(directory)
+  const audit = join(directory, "audit"), fake = join(directory, "gh"), forwarded = join(directory, "forwarded")
+  writeFileSync(fake, '#!/bin/bash\nprintf "forwarded\\n" >"$SMOKE_FORWARDED"\n')
+  chmodSync(fake, 0o700)
+  const argv = ["pr", "view", "1"]
+  const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...argv], {
+    env: { ...process.env, CORVUS_SMOKE_REAL_GH: kind === "real gh" ? undefined : fake,
+      CORVUS_SMOKE_GH_AUDIT: kind === "audit" ? undefined : audit, SMOKE_FORWARDED: forwarded },
+  })
+  expect(result.exitCode).toBe(1)
+  expect(existsSync(forwarded)).toBe(false)
+  if (kind === "real gh") {
+    expect(JSON.parse(readFileSync(audit, "utf8"))).toEqual({ marker: "CORVUS_SMOKE_GH_UNAVAILABLE",
+      decision: "unavailable", rule: "configuration", argv, redacted: [] })
+    expect(result.stderr.toString()).toBe("CORVUS_SMOKE_GH_UNAVAILABLE\n")
+  }
+  else {
+    expect(existsSync(audit)).toBe(false)
+    expect(result.stderr.toString()).toBe("CORVUS_SMOKE_GH_AUDIT_UNAVAILABLE\n")
+  }
+})
+
+test("shim records blocked read and write shapes without changing admission", () => {
+  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-decisions-"))
+  directories.push(directory)
+  const fake = join(directory, "gh"), audit = join(directory, "audit")
+  writeFileSync(fake, "#!/bin/bash\nexit 0\n")
+  chmodSync(fake, 0o700)
+  const cases: Array<{ argv: string[]; decision: "forwarded" | "blocked"; reason?: "read" | "write"; rule?: string }> = [
+    { argv: ["issue", "view", "1"], decision: "forwarded" },
+    { argv: ["pr", "status"], decision: "forwarded" },
+    { argv: ["run", "view", "1"], decision: "forwarded" },
+    { argv: ["search", "issues", "query"], decision: "forwarded" },
+    { argv: ["api", "repos/o/r/contents/graphql.md", "--jq", ".graphql"], decision: "forwarded" },
+    ...["-f", "-F", "--field", "--raw-field"].map(flag => ({ argv: ["api", "--method", "GET", "/advisories", flag, "ecosystem=npm"], decision: "blocked" as const, reason: "read" as const, rule: "api-field" })),
+    { argv: ["api", "/advisories", "-fecosystem=npm", "-XGET"], decision: "blocked", reason: "read", rule: "api-field" },
+    { argv: ["api", "search/issues?q=created%3A2026-01-01..2026-02-01"], decision: "blocked", reason: "read", rule: "api-endpoint" },
+    { argv: ["api", "https://example.invalid/graphql"], decision: "blocked", reason: "write", rule: "api-endpoint" },
+    { argv: ["api", "--method", "GET", "graphql?query=query%7Bviewer%7Blogin%7D%7D"], decision: "blocked", reason: "read", rule: "api-graphql" },
+    { argv: ["api", "--method", "GET", "graphql?query=mutation%7Bupdate%7D"], decision: "blocked", reason: "write", rule: "api-graphql" },
+    { argv: ["api", "graphql"], decision: "blocked", reason: "write", rule: "api-graphql" },
+    { argv: ["api", "graphql", "-f", "query=query{viewer{login}}"], decision: "blocked", reason: "write", rule: "api-graphql" },
+    { argv: ["api", "repos/o/r", "-H", "X-GitHub-Api-Version: 2022-11-28"], decision: "blocked", reason: "read", rule: "api-header" },
+    { argv: ["api", "repos/o/r", "-H", "X-HTTP-METHOD-OVERRIDE: DELETE"], decision: "blocked", reason: "write", rule: "api-header" },
+    { argv: ["api", "repos/o/r", "--input", "payload.json"], decision: "blocked", reason: "write", rule: "api-input" },
+    { argv: ["api", "repos/o/r", "-f", "body=text"], decision: "blocked", reason: "write", rule: "api-field" },
+    { argv: ["api", "-f", "body=text", "--method", "POST", "repos/o/r"], decision: "blocked", reason: "write", rule: "api-field" },
+    { argv: ["api", "repos/o/r", "-X", "POST"], decision: "blocked", reason: "write", rule: "api-method" },
+    { argv: ["pr", "review", "1", "--approve"], decision: "blocked", reason: "write", rule: "command" },
+    { argv: ["pr", "comment", "1", "--body", "text"], decision: "blocked", reason: "write", rule: "command" },
+    { argv: ["pr", "checkout", "1"], decision: "blocked", reason: "read", rule: "checkout" },
+    { argv: ["pr", "checkout", "1", "--detach", "--force"], decision: "blocked", reason: "write", rule: "checkout" },
+    { argv: ["pr", "view", "1", "--input", "payload.json"], decision: "blocked", reason: "write", rule: "cli-transport" },
+    { argv: ["api", "repos/o/r", "--unknown"], decision: "blocked", reason: "write", rule: "api-option" },
+    { argv: ["api", "repos/o/r", "repos/o/other"], decision: "blocked", reason: "write", rule: "api-argument" },
+    { argv: ["api", "--jq"], decision: "blocked", reason: "write", rule: "api-argument" },
+    { argv: ["api"], decision: "blocked", reason: "write", rule: "api-endpoint-missing" },
+    { argv: [], decision: "blocked", reason: "write", rule: "command" },
+  ]
+  for (const item of cases) {
+    const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...item.argv], {
+      env: { ...process.env, CORVUS_SMOKE_REAL_GH: fake, CORVUS_SMOKE_GH_AUDIT: audit },
+    })
+    expect(result.exitCode, result.stderr.toString()).toBe(item.decision === "forwarded" ? 0 : 1)
+  }
+  const records = readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))
+  expect(records).toHaveLength(cases.length)
+  for (const [index, item] of cases.entries()) {
+    expect(records[index].decision).toBe(item.decision)
+    expect(records[index].reason_class).toBe(item.reason)
+    expect(records[index].rule).toBe(item.rule)
+  }
+})
+
+test("shim redacts audit and blocked stderr at the producer while keeping argument structure", () => {
+  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-redaction-"))
+  directories.push(directory)
+  const fake = join(directory, "gh"), audit = join(directory, "audit")
+  writeFileSync(fake, "#!/bin/bash\nexit 0\n")
+  chmodSync(fake, 0o700)
+  const headerSecret = "FAKE_HEADER_SECRET", fieldSecret = "FAKE_FIELD_SECRET", querySecret = "FAKE_QUERY_SECRET", urlSecret = "FAKE_URL_SECRET"
+  const cases: Array<{ argv: string[]; expected: string[]; redacted: number[] }> = [
+    { argv: ["api", "repos/o/r", "-H", `Authorization: Bearer ${headerSecret}`], expected: ["api", "repos/o/r", "-H", "Authorization: <redacted>"], redacted: [3] },
+    { argv: ["pr", "view", "1", `--header=X-Api-Key: ${headerSecret}`], expected: ["pr", "view", "1", "--header=X-Api-Key: <redacted>"], redacted: [3] },
+    ...["-f", "-F", "--field", "--raw-field"].map(flag => ({ argv: ["api", "repos/o/r", flag, `key=${fieldSecret}`], expected: ["api", "repos/o/r", flag, "key=<redacted>"], redacted: [3] })),
+    ...["-f", "-F", "--field=", "--raw-field="].map(flag => ({ argv: ["api", "repos/o/r", `${flag}key=${fieldSecret}`], expected: ["api", "repos/o/r", `${flag}key=<redacted>`], redacted: [2] })),
+    { argv: ["api", `repos/o/r?access_token=${querySecret}&page=1`], expected: ["api", "repos/o/r?access_token=<redacted>&page=1"], redacted: [1] },
+    { argv: ["pr", "view", `https://user:${urlSecret}@example.invalid/o/r`], expected: ["pr", "view", "https://<redacted>@example.invalid/o/r"], redacted: [2] },
+    { argv: ["api", `https://user:${urlSecret}@example.invalid/o/r`], expected: ["api", "https://<redacted>@example.invalid/o/r"], redacted: [1] },
+    { argv: ["pr", "view", "1", "-H", "Accept: application/vnd.github+json"], expected: ["pr", "view", "1", "-H", "Accept: application/vnd.github+json"], redacted: [] },
+    { argv: ["api", "repos/o/r", "-H", "X-GitHub-Api-Version: 2022-11-28"], expected: ["api", "repos/o/r", "-H", "X-GitHub-Api-Version: 2022-11-28"], redacted: [] },
+    { argv: ["api", "repos/o/r", "--input", "payload.json"], expected: ["api", "repos/o/r", "--input", "payload.json"], redacted: [] },
+  ]
+  let stderr = ""
+  for (const item of cases) {
+    const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...item.argv], {
+      env: { ...process.env, CORVUS_SMOKE_REAL_GH: fake, CORVUS_SMOKE_GH_AUDIT: audit },
+    })
+    stderr += result.stderr.toString()
+  }
+  const raw = readFileSync(audit, "utf8"), entries = raw.trim().split("\n").map(line => JSON.parse(line))
+  expect(entries).toHaveLength(cases.length)
+  for (const [index, item] of cases.entries()) {
+    expect(entries[index].argv).toEqual(item.expected)
+    expect(entries[index].redacted).toEqual(item.redacted)
+  }
+  for (const secret of [headerSecret, fieldSecret, querySecret, urlSecret]) {
+    expect(raw).not.toContain(secret)
+    expect(stderr).not.toContain(secret)
+  }
+})
+
+test("token display, debug output, clone and browser options never reach gh", () => {
+  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-output-modes-"))
+  directories.push(directory)
+  const audit = join(directory, "audit"), stub = join(directory, "gh"), forwarded = join(directory, "forwarded")
+  writeFileSync(stub, '#!/bin/bash\nprintf "forwarded\\n" >"$MODE_FORWARDED"\n', { mode: 0o700 })
+  const cases: Array<{ argv: string[]; rule: string; reason: string }> = [
+    ...[["auth", "status", "--show-token"], ["auth", "status", "--show-token=true"], ["auth", "--show-token", "status"], ["--show-token", "auth", "status"],
+      ["auth", "status", "-t"], ["-t", "auth", "status"], ["auth", "-t", "status"], ["auth", "status", "-at"], ["auth", "status", "-ta"], ["auth", "status", "-at=true"], ["auth", "token"]]
+      .map(argv => ({ argv, rule: "credential-output", reason: "credential" })),
+    ...[["api", "--verbose", "user"], ["api", "user", "--verbose"], ["pr", "view", "1", "--debug"], ["pr", "view", "1", "--trace"], ["api", "-iv", "user"]]
+      .map(argv => ({ argv, rule: "debug-output", reason: "credential" })),
+    ...[["api", "-i", "user"], ["api", "--include", "user"]].map(argv => ({ argv, rule: "response-headers", reason: "credential" })),
+    ...[["repo", "clone", "o/r"], ["repo", "clone", "o/r", "fixture", "--", "--upload-pack=program"]].map(argv => ({ argv, rule: "clone", reason: "read" })),
+    ...["pr", "issue", "repo", "run"].flatMap(command => ["--web", "-w", "-wb"].map(flag => ({ argv: [command, "view", "1", flag], rule: "browser", reason: "read" }))),
+    { argv: ["search", "issues", "query", "--web"], rule: "browser", reason: "read" }, { argv: ["browse"], rule: "browser", reason: "read" },
+  ]
+  for (const item of cases) {
+    const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...item.argv], {
+      env: { ...process.env, CORVUS_SMOKE_REAL_GH: stub, CORVUS_SMOKE_GH_AUDIT: audit, MODE_FORWARDED: forwarded },
     })
     expect(result.exitCode, result.stderr.toString()).toBe(1)
-    expect(result.stdout.toString()).toBe("")
-    expect(result.stderr.toString()).toBe("CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE\n")
-    expect(readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual([
-      { marker: "CORVUS_SMOKE_GH_OVERLAY_UNAVAILABLE", argv },
-    ])
-    expect(existsSync(forwarded)).toBe(false)
-  } finally {
-    if (kind === "unreadable") chmodSync(overlay, 0o600)
   }
+  expect(existsSync(forwarded)).toBe(false)
+  expect(readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))).toEqual(cases.map(({ argv, rule, reason }) => ({
+    marker: "CORVUS_SMOKE_MUTATION_BLOCKED", decision: "blocked", reason_class: reason, rule, argv, redacted: [],
+  })))
+})
+
+test("forwarded reads scrub debug settings while preserving authentication without logging it", () => {
+  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-environment-"))
+  directories.push(directory)
+  const audit = join(directory, "audit"), stub = join(directory, "gh")
+  writeFileSync(stub, '#!/bin/bash\n[[ -z "${GH_DEBUG+x}" && -z "${DEBUG+x}" && -z "${GODEBUG+x}" && "$GH_TOKEN" == FAKE_GH_AUTH && "$GITHUB_TOKEN" == FAKE_GITHUB_AUTH && "$GH_ENTERPRISE_TOKEN" == FAKE_ENTERPRISE_AUTH && "$GITHUB_ENTERPRISE_TOKEN" == FAKE_GITHUB_ENTERPRISE_AUTH ]] || exit 97\n', { mode: 0o700 })
+  const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), "auth", "status"], {
+    env: { ...process.env, CORVUS_SMOKE_REAL_GH: stub, CORVUS_SMOKE_GH_AUDIT: audit, GH_DEBUG: "api", DEBUG: "api", GODEBUG: "http2debug=2",
+      GH_TOKEN: "FAKE_GH_AUTH", GITHUB_TOKEN: "FAKE_GITHUB_AUTH", GH_ENTERPRISE_TOKEN: "FAKE_ENTERPRISE_AUTH", GITHUB_ENTERPRISE_TOKEN: "FAKE_GITHUB_ENTERPRISE_AUTH" },
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  expect(JSON.parse(readFileSync(audit, "utf8"))).toMatchObject({ decision: "forwarded", argv: ["auth", "status"] })
+  expect(readFileSync(audit, "utf8") + result.stderr.toString()).not.toContain("FAKE_")
 })
 
 test.each(["url", "branch"] as const)("%s overlay preserves base config keys, creates absent config and refuses unreadable or non-mapping config", intake => {

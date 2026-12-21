@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs"
+import { existsSync, statSync } from "node:fs"
+import { pathToFileURL } from "node:url"
 import { Database } from "bun:sqlite"
 
 type RecordValue = Record<string, unknown>
@@ -59,7 +60,8 @@ export function readSessionStore(dbPath: string | undefined, parentID: string, i
   let db: Database | undefined
   try {
     if (!dbPath || !existsSync(dbPath) || !parentID) throw new Error("host DB and parent session required")
-    db = new Database(dbPath, { readonly: true })
+    const wal = dbPath + "-wal", immutable = !existsSync(wal) || statSync(wal).size === 0
+    db = new Database(pathToFileURL(dbPath).href + `?mode=ro${immutable ? "&immutable=1" : ""}`, { readonly: true })
     const connection = db
     return connection.transaction((): SessionStoreResult => {
       const tables = new Set((connection.query("select name from sqlite_master where type = 'table'").all() as { name: string }[]).map(row => row.name))

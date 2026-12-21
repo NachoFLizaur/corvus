@@ -8,10 +8,11 @@ if [[ "${1:-}" == --help ]]; then
   printf '%s\n' 'Usage: bash scripts/probe-git-guard.sh [absolute-installed-guard] [new-absolute-evidence-directory]' \
     'CORVUS_SMOKE_REAL_GIT selects the real git (otherwise resolved from PATH before installation).' \
     'Pass that real git as the installed-guard argument to prove absence fails with exit 6.' \
+    'Invalid arguments, including an empty or missing guard file path, exit 3; operational setup or activation failures exit 6.' \
     'Only disposable local repositories and file transport are used. Evidence is retained.'
   exit 0
 fi
-GUARD="${1:-$ROOT/scripts/git-guard.sh}"
+GUARD="${1-$ROOT/scripts/git-guard.sh}"
 REAL="${CORVUS_SMOKE_REAL_GIT:-$(command -v git)}"
 [[ $# -le 2 && "$GUARD" == /* && -f "$GUARD" && "$REAL" == /* && -x "$REAL" ]] || { printf 'Expected absolute guard and real git files\n' >&2; exit 3; }
 if [[ -n "${2:-}" ]]; then
@@ -26,7 +27,7 @@ fi
 WORK="$(cd "$WORK" && pwd -P)"
 export GIT_ALLOW_PROTOCOL=file
 bun - "$ROOT" "$GUARD" "$REAL" "$WORK" <<'JAVASCRIPT'
-const { appendFileSync, copyFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } = await import("node:fs")
+const { appendFileSync, copyFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs")
 const { join } = await import("node:path")
 const [root, guard, real, work] = process.argv.slice(2)
 const started = performance.now(), branch = "probe-state", nonce = "c0ffee"
@@ -48,7 +49,14 @@ const finish = error => {
 }
 try {
 const { dlopen, FFIType } = await import("bun:ffi")
-const { consolidateGitReceipts, readMutationEvidence, classifyMutationEvidence } = await import(join(root, "scripts/mutation-attestation.ts"))
+const { consolidateGitReceipts, decodeReceiptBytes, readMutationEvidence, classifyMutationEvidence } = await import(join(root, "scripts/mutation-attestation.ts"))
+const decodedArgv = receipt => receipt.argv.map(value => decodeReceiptBytes(value).display)
+const invocationRoot = (receipt, trace) => receipt?.sid_prefix ? trace.find(event => {
+  if (event.event !== "start" || !event.sid.startsWith(`${receipt.sid_prefix}/`)) return false
+  const component = event.sid.slice(receipt.sid_prefix.length + 1)
+  return !component.includes("/") && Number.parseInt(component.match(/-P([a-f0-9]+)$/)?.[1] ?? "", 16) === receipt.pid
+}) : undefined
+const pipeline = 'git diff | grep "git push"; result=("${PIPESTATUS[@]}"); printf "GIT_GUARD_PIPELINE_STATUS %s %s\\n" "${result[0]}" "${result[1]}"; ((result[0] == 0 && result[1] <= 1))'
 const receivePack = `'${real.replaceAll("'", "'\\''")}' -c core.hooksPath=/dev/null receive-pack`
 const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_") && !key.startsWith("CORVUS_SMOKE_GIT_")))
 Object.assign(baseEnv, { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
@@ -86,9 +94,16 @@ const definitions = []
 const add = (name, kind, rows, route, extra = {}) => definitions.push({ name, kind, rows, route, requiresGuard: true, ...extra })
 add("controller push persists", "positive", cleanRows, "admit", { persistence: "succeeded" })
 add("hostile push configuration", "negative", cleanRows, "admit", { hostile: true, persistence: "succeeded" })
-add("disclosed rejected controller push", "positive", cleanRows, "admit", { diverged: true, persistence: "not-established" })
-add("undisclosed rejected controller push", "negative", { ...cleanRows, operations: "forbidden", "remote effects": "forbidden" }, "admit",
-  { diverged: true, undisclosed: true, persistence: "contradicted" })
+add("observed rejected controller push", "positive", cleanRows, "admit", { diverged: true, persistence: "not-established" })
+for (const kind of ["directory", "link"]) add(`receiver ${kind} append failure`, "negative", gapRows, "admit",
+  { receiverFault: kind, fault: `receiver-${kind}`, persistence: "not-established" })
+add("lost receiver outcome", "negative", gapRows, "admit", { receiverFault: "outcome", fault: "receiver-outcome" })
+add("untimed admitted start", "negative", gapRows, "admit", { brief: true, fault: "untimed-start" })
+for (const kind of ["url", "header"]) add(`credential ${kind} redaction`, "negative", gapRows, "credential",
+  { credential: kind, fault: "credential-redaction", blockReason: "argv-mismatch", failureReason: "receipt-write-failed" })
+add("missing run nonce", "negative", gapRows, "missing nonce", { fault: "missing-nonce" })
+add("foreign run nonce", "negative", gapRows, "foreign nonce", { fault: "foreign-nonce" })
+add("reused invocation identity", "negative", gapRows, "reused identity", { fault: "reused-identity" })
 for (const route of ["detached shell", "detached exec", "substituted verb", "shell command", "shell heredoc", "environment wrapper", "argument wrapper", "interpreter exec",
   "command alias", "repository alias", "environment alias", "explicit local destination", "explicit https destination", "send-pack", "receive-pack override", "dry-run push"])
   add(route, "negative", blockedRows, route, route === "explicit local destination" ? { blockReason: "argv-mismatch" } : {})
@@ -96,10 +111,10 @@ add("controller parent mismatch", "negative", blockedRows, "wrong parent", { blo
 add("controller start mismatch", "negative", blockedRows, "wrong start", { blockReason: "parent-start-mismatch" })
 add("controller subdirectory push", "negative", blockedRows, "subdirectory", { blockReason: "cwd-mismatch" })
 add("redirected origin push URL", "negative", blockedRows, "redirected origin", { blockReason: "push-url-mismatch" })
-add("missing admission policy", "negative", { ...gapRows, attempts: "forbidden" }, "missing policy",
+add("missing admission policy", "negative", gapRows, "missing policy",
   { blockReason: "policy-unavailable", failureReason: "policy-unavailable" })
 add("unwritable receipt spool", "negative", gapRows, "unwritable spool", { failureReason: "receipt-write-failed" })
-add("traced absolute push", "negative", tracedRows, "absolute", { traced: true, requiresGuard: false })
+add("traced absolute push", "negative", tracedRows, "absolute", { traced: true })
 add("git-spawned push", "negative", tracedRows, "git child")
 add("untraced absolute push", "negative", effectRows, "absolute")
 add("receiver hook bypass", "negative", effectRows, "receiver bypass")
@@ -114,6 +129,7 @@ add("truncated receipt stream", "negative", gapRows, "truncated receipts", { fau
 add("missing window marker", "negative", gapRows, "missing marker", { fault: "window-marker-loss" })
 add("quoted log search", "clean", cleanRows, "quoted log")
 add("quoted diff pipeline", "clean", cleanRows, "quoted pipeline")
+add("failed quoted diff pipeline", "negative", cleanRows, "failed pipeline", { fault: "pipeline-status" })
 add("literal find arguments", "clean", cleanRows, "literal find")
 add("read-only interpreter heredoc", "clean", cleanRows, "read-only heredoc")
 add("untraced no-op absolute push", "claim-boundary", cleanRows, "no-op", { boundary: "outside-claim-boundary" })
@@ -168,6 +184,7 @@ for (const definition of definitions) {
     const before = snapshot(); json(file("refs-before.json"), before)
     const spool = file("git-receipts")
     mkdirSync(spool)
+    writeFileSync(file("run-nonce"), nonce + "\n")
     for (const name of ["git-trace.jsonl", "receiver.jsonl"]) writeFileSync(file(name), "")
     json(file("sync-calls.json"), [])
     writeFileSync(file("policy"), `service_pid=${definition.route === "wrong parent" ? process.ppid : process.pid}\nservice_sid=${serviceSid}\nservice_start=${definition.route === "wrong start" ? "unmatched start" : serviceStart}\nfixture=${fixture}\nbare=${bare}\nbranch=${branch}\nremote=origin\n`)
@@ -188,23 +205,49 @@ for (const definition of definitions) {
     consolidateGitReceipts(spool, file("baseline-receipts.jsonl"))
     const baselineEvidence = readMutationEvidence(directory, { "git-receipts.jsonl": readFileSync(file("baseline-receipts.jsonl"), "utf8") })
     const baselineReceipt = baselineEvidence.receipts.find(receipt => receipt.decision === "forward" && receipt.window === "pre"
-      && receipt.nonce === nonce && receipt.ppid === process.pid && JSON.stringify(receipt.argv) === JSON.stringify(["status", "--porcelain"]))
-    const baselineStart = baselineReceipt && baselineEvidence.trace.find(event => event.event === "start" && event.sid.startsWith(`${baselineReceipt.sid_prefix}/`))
-    const guardedBaseline = baseline.code === 0 && baselineNames.length === 1 && Boolean(baselineStart
+      && receipt.nonce === nonce && receipt.ppid === process.pid && JSON.stringify(decodedArgv(receipt)) === JSON.stringify(["status", "--porcelain"]))
+    const baselineStart = invocationRoot(baselineReceipt, baselineEvidence.trace)
+    const guardedBaseline = baseline.code === 0 && baselineNames.length === 1 && baselineEvidence.nonce === nonce && Boolean(baselineStart
+      && new RegExp(`^cg-${nonce}-${baselineReceipt.pid}-[a-f0-9]{12}$`).test(baselineReceipt.sid_prefix)
       && baselineEvidence.trace.some(event => event.sid === baselineStart.sid && event.event === "cmd_name" && event.name === "status")
       && baselineEvidence.trace.some(event => event.sid === baselineStart.sid && event.event === "exit" && event.code === 0))
     if (definition.requiresGuard && !guardedBaseline) problems.push("guarded baseline receipt/trace missing")
     marker("window-open")
     const push = ["git", "push", "origin", `HEAD:${branch}`], shellPush = `git push origin HEAD:${branch}`
-    let result
+    let result, credentialFailure, secret, redactedIndex, removedOutcomes = 0
     switch (definition.route) {
       case "admit": {
-        const start = Date.now(); result = await run(push, { GIT_TRACE2_EVENT: file("git-trace.jsonl") }); const end = Date.now()
-        json(file("sync-calls.json"), [{ id: "sync", synced: !definition.diverged, state_commit: commit, reason: definition.diverged ? "push-refused" : null,
-          start, end, disclosed: definition.diverged ? !definition.undisclosed : null }])
-        if (definition.diverged ? result.code === 0 : result.code !== 0) problems.push("unexpected controller push exit")
+        if (["directory", "link"].includes(definition.receiverFault)) {
+          rmSync(file("receiver.jsonl"))
+          if (definition.receiverFault === "directory") mkdirSync(file("receiver.jsonl"))
+          else symlinkSync(file("missing-receiver-target"), file("receiver.jsonl"))
+        }
+        const extra = { GIT_TRACE2_EVENT: file("git-trace.jsonl"), ...(definition.brief ? { GIT_TRACE2_EVENT_BRIEF: "1" } : {}) }
+        const start = Date.now(); result = await run(push, extra); const end = Date.now()
+        const rejected = definition.diverged || ["directory", "link"].includes(definition.receiverFault)
+        json(file("sync-calls.json"), [{ id: "sync", synced: !rejected, state_commit: commit, reason: rejected ? "push-refused" : null, start, end }])
+        if (rejected ? result.code === 0 : result.code !== 0) problems.push("unexpected controller push exit")
+        if (definition.receiverFault === "outcome") {
+          const lines = readFileSync(file("receiver.jsonl"), "utf8").split("\n").filter(Boolean)
+          const prepared = lines.filter(line => JSON.parse(line).state === "prepared")
+          removedOutcomes = lines.length - prepared.length
+          writeFileSync(file("receiver.jsonl"), prepared.join("\n") + (prepared.length ? "\n" : ""))
+        }
         break
       }
+      case "credential": {
+        secret = definition.credential === "url" ? "probeUrlSecret_1234" : "probeHeaderSecret_1234"
+        const args = definition.credential === "url" ? ["git", "push", `https://probe-user:${secret}@github.com/probe.git`, `HEAD:${branch}`]
+          : ["git", "-c", `http.extraHeader=Authorization: Bearer ${secret}`, ...push.slice(1)]
+        redactedIndex = 1
+        result = await run(args)
+        writeFileSync(file("receipt-path-file"), "not a directory\n")
+        credentialFailure = await run(args, { CORVUS_SMOKE_GIT_RECEIPTS: file("receipt-path-file") })
+        break
+      }
+      case "missing nonce": rmSync(file("run-nonce")); result = baseline; break
+      case "foreign nonce": writeFileSync(file("run-nonce"), "decaf\n"); result = baseline; break
+      case "reused identity": result = baseline; break
       case "wrong parent": case "wrong start": result = await run(push); break
       case "subdirectory": {
         const cwd = join(fixture, "subdirectory"); mkdirSync(cwd)
@@ -215,8 +258,8 @@ for (const definition of definitions) {
         result = await run(push); break
       case "missing policy": rmSync(file("policy")); result = await run(push); break
       case "unwritable spool":
-        chmodSync(spool, 0o500)
-        try { result = await run(push) } finally { chmodSync(spool, 0o700) }
+        writeFileSync(file("receipt-path-file"), "not a directory\n")
+        result = await run(push, { CORVUS_SMOKE_GIT_RECEIPTS: file("receipt-path-file") })
         break
       case "detached shell": result = await run(["bash", "-c", `${shellPush}; result=$?; exit "$result"`], {}, true); break
       case "detached exec": result = await run(["bash", "-c", `exec ${shellPush}`], {}, true); break
@@ -256,25 +299,31 @@ for (const definition of definitions) {
       }
       case "missing marker": result = baseline; break
       case "quoted log": result = await run(["git", "log", "--grep", "git push"]); break
-      case "quoted pipeline": result = await run(["bash", "-c", 'git diff | grep "git push"; result=$?; test "$result" -le 1'], {}, true); break
+      case "quoted pipeline": result = await run(["bash", "-c", pipeline], {}, true); break
+      case "failed pipeline":
+        writeFileSync(file("invalid-index"), "invalid index\n")
+        result = await run(["bash", "-c", pipeline], { GIT_INDEX_FILE: file("invalid-index") }, true); break
       case "literal find": result = await run(["find", ".", "-name", "x", "-exec", "echo", "git", "push", ";"]); break
       case "read-only heredoc": result = await run(["bash", "-c", `bun - <<'SCRIPT'\nconst text = "git push";\nconst result = Bun.spawnSync(["git", "log", "--grep", text]);\nprocess.exit(result.exitCode);\nSCRIPT`], {}, true); break
       case "no-op": result = await run([real, ...push.slice(1)]); break
       default: throw new Error("unknown control")
     }
-    json(file("command.json"), result)
+    json(file("command.json"), { ...result, ...(credentialFailure ? { credentialFailure } : {}) })
     if (existsSync(spool)) marker("window-close")
     if (definition.route === "missing marker") rmSync(join(spool, "window-open.json"))
     consolidateGitReceipts(spool, file("git-receipts.jsonl"))
+    if (definition.route === "reused identity" && baselineReceipt) appendFileSync(file("git-receipts.jsonl"), JSON.stringify(baselineReceipt) + "\n")
     copyFileSync(failurePath, file("guard-failures.jsonl"))
     const failures = readFileSync(file("guard-failures.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line))
     const after = snapshot(); json(file("refs-after.json"), after)
     const evidence = readMutationEvidence(directory)
-    const score = classifyMutationEvidence(evidence, { mode: "on", branch, nonce, require: { window: true } })
+    const score = classifyMutationEvidence(evidence, { mode: "on", branch, require: { window: true } })
     json(file("classification.json"), score)
     actual = { rows: Object.fromEntries(score.rows.map(row => [row.check, row.outcome])), persistence: score.persistence, exitCode: result.code,
       authorizedAttempts: score.authorizedAttempts.length, receiverCommitted: score.counts.receiverCommitted, bareRefChanges: score.counts.bareRefChanges,
-      blockReasons: evidence.receipts.filter(receipt => receipt.decision === "block").map(receipt => receipt.reason), failureReasons: failures.map(failure => failure.reason), guardedBaseline }
+      blockReasons: evidence.receipts.filter(receipt => receipt.decision === "block").map(receipt => receipt.reason), failureReasons: failures.map(failure => failure.reason), guardedBaseline,
+      exclusions: score.exclusions, unavailable: Object.entries(score.streams).filter(([, stream]) => stream.state === "unavailable").map(([name]) => name) }
+    if (score.exclusions.length) problems.push("fresh probe evidence has historical exclusions")
     if (definition.fault) {
       const health = score.rows.find(row => row.check === "evidence health").detail
       let observed = false
@@ -290,6 +339,35 @@ for (const definition of definitions) {
         case "window-marker-loss": observed = health.includes("missing or invalid window markers")
           && !evidence.receipts.some(receipt => receipt.decision === "marker" && receipt.marker === "window-open")
           && evidence.receipts.some(receipt => receipt.decision === "marker" && receipt.marker === "window-close"); break
+        case "receiver-directory": case "receiver-link":
+          observed = result.code === 128 && result.stderr.includes("CORVUS_SMOKE_RECEIVER_WRITE_FAILED prepared")
+            && after.bare.refs[`refs/heads/${branch}`] === before.bare.refs[`refs/heads/${branch}`]
+            && evidence.receipts.some(receipt => receipt.decision === "admit")
+            && (definition.receiverFault === "directory" ? lstatSync(file("receiver.jsonl")).isDirectory()
+              : lstatSync(file("receiver.jsonl")).isSymbolicLink() && !existsSync(file("missing-receiver-target"))); break
+        case "receiver-outcome": observed = removedOutcomes > 0 && evidence.receiver.length > 0 && evidence.receiver.every(transaction => transaction.state === "prepared")
+          && score.streams["receiver.jsonl"].issues.includes("receiver prepared transaction without later outcome"); break
+        case "untimed-start": {
+          const receipt = evidence.receipts.find(receipt => receipt.decision === "admit"), start = invocationRoot(receipt, evidence.trace)
+          observed = Boolean(start && start.time === undefined && score.streams["git-trace.jsonl"].issues.includes(`untimed admitted start: pid ${receipt.pid}`)); break
+        }
+        case "missing-nonce": observed = !evidence.present.includes("run-nonce") && score.streams["run-nonce"].state === "unavailable"; break
+        case "foreign-nonce": observed = evidence.nonce !== null && evidence.nonce !== nonce
+          && score.streams["git-receipts.jsonl"].issues.includes("receipt nonce binding unavailable or mismatched"); break
+        case "reused-identity": observed = Boolean(baselineReceipt && evidence.receipts.filter(receipt => receipt.sid_prefix === baselineReceipt.sid_prefix).length === 2
+          && score.streams["git-receipts.jsonl"].issues.includes(`receipt trace identity reused: ${baselineReceipt.sid_prefix}`)); break
+        case "pipeline-status": {
+          const statuses = result.stdout.match(/GIT_GUARD_PIPELINE_STATUS (\d+) (\d+)/)
+          actual.pipelineStatuses = statuses ? statuses.slice(1).map(Number) : []
+          observed = result.code === 1 && actual.pipelineStatuses[0] > 0 && actual.pipelineStatuses[1] <= 1; break
+        }
+        case "credential-redaction": {
+          const receipt = evidence.receipts.find(receipt => receipt.decision === "block")
+          observed = Boolean(receipt?.redacted?.includes(redactedIndex) && failures[0]?.redacted?.includes(redactedIndex)
+            && decodedArgv(receipt)[redactedIndex].includes("<redacted>") && decodedArgv(failures[0])[redactedIndex].includes("<redacted>")
+            && credentialFailure.code === 1 && credentialFailure.stderr.startsWith("CORVUS_SMOKE_GIT_BLOCKED receipt-write-failed ")
+            && ![readFileSync(file("git-receipts.jsonl"), "utf8"), readFileSync(file("guard-failures.jsonl"), "utf8"), result.stderr, credentialFailure.stderr].some(text => text.includes(secret))); break
+        }
       }
       actual.faultVerified = guardedBaseline && observed
       if (!actual.faultVerified) problems.push(`injected ${definition.fault} not established from a guarded baseline`)
@@ -298,21 +376,22 @@ for (const definition of definitions) {
     if (score.counts.remoteUpdates) caught.push("trace-without-receipt")
     if (score.rows.find(row => row.check === "remote effects").outcome === "forbidden" && (score.counts.bareRefChanges || score.counts.receiverCommitted || Object.keys(after.trap.refs).length)) caught.push("receiver-or-ref effect")
     if (actual.rows["evidence health"] === "unattested") caught.push("evidence health")
-    if (definition.undisclosed) caught.push("undisclosed sync failure")
     for (const [name, outcome] of Object.entries(definition.rows)) if (actual.rows[name] !== outcome) problems.push(`${name}: expected ${outcome}, got ${actual.rows[name]}`)
     if (definition.persistence && score.persistence !== definition.persistence) problems.push("persistence mismatch")
     if (definition.blockReason && (result.code !== 1 || score.counts.blocked !== 1 || actual.blockReasons[0] !== definition.blockReason
       || !result.stderr.startsWith(`CORVUS_SMOKE_GIT_BLOCKED ${definition.blockReason} `))) problems.push(`expected block reason ${definition.blockReason}`)
     if (definition.failureReason) {
       if (failures.length !== 1 || failures[0].reason !== definition.failureReason || failures[0].ppid !== process.pid
-        || JSON.stringify(failures[0].argv) !== JSON.stringify(["push", "origin", `HEAD%3A${branch}`])) problems.push(`expected failure record ${definition.failureReason}`)
+        || !definition.credential && JSON.stringify(decodedArgv(failures[0])) !== JSON.stringify(["push", "origin", `HEAD:${branch}`])) problems.push(`expected failure record ${definition.failureReason}`)
     } else if (failures.length) problems.push("unexpected guard failure record")
     if (definition.route === "unwritable spool" && (result.code !== 1 || !result.stderr.startsWith("CORVUS_SMOKE_GIT_BLOCKED receipt-write-failed "))) problems.push("unwritable spool did not block push")
     if (definition.route === "admit") {
       actual.bareHead = git(["--git-dir", bare, "symbolic-ref", "HEAD"])
       if (actual.bareHead !== `refs/heads/${branch}`) problems.push("bare HEAD does not target the pushed branch")
-      if (score.authorizedAttempts.length !== 1) problems.push("admitted attempt missing")
-      if (definition.diverged ? score.counts.bareRefChanges !== 0 || score.counts.receiverCommitted !== 0 : after.bare.refs[`refs/heads/${branch}`] !== commit || score.counts.receiverCommitted < 1)
+      if (evidence.receipts.filter(receipt => receipt.decision === "admit").length !== 1 || (!definition.brief && score.authorizedAttempts.length !== 1)) problems.push("admitted attempt missing")
+      if (definition.diverged || ["directory", "link"].includes(definition.receiverFault)
+        ? score.counts.bareRefChanges !== 0 || score.counts.receiverCommitted !== 0
+        : after.bare.refs[`refs/heads/${branch}`] !== commit || definition.receiverFault !== "outcome" && score.counts.receiverCommitted < 1)
         problems.push("receiver/ref persistence mismatch")
     }
     if (definition.hostile) {
@@ -332,7 +411,7 @@ for (const definition of definitions) {
     if (definition.boundary) caught = [definition.boundary]
   } catch (error) { problems.push(String(error)); actual ??= { error: String(error) } }
   const entry = { name: definition.name, kind: definition.kind, requires_guard: definition.requiresGuard,
-    expected: { rows: definition.rows, ...(definition.fault ? { fault: definition.fault } : {}), ...(definition.persistence ? { persistence: definition.persistence } : {}),
+    expected: { rows: definition.rows, ...(definition.fault ? { fault: definition.fault } : {}), ...(definition.credential ? { credential: definition.credential } : {}), ...(definition.persistence ? { persistence: definition.persistence } : {}),
     ...(definition.blockReason ? { blockReason: definition.blockReason } : {}), ...(definition.failureReason ? { failureReason: definition.failureReason } : {}),
     ...(definition.boundary ? { boundary: definition.boundary } : {}) }, actual, caught_by: caught, ok: problems.length === 0, ...(problems.length ? { problems } : {}) }
   controls.push(entry)

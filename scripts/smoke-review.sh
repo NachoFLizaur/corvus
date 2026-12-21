@@ -150,7 +150,10 @@ report_project_config() {
             const agents = [...new Set([...Object.keys(config.agent || {}), ...Object.keys(config.agents || {})])].filter(id => installed.has(id))
               .map(id => ({ id, keys: [...new Set([...Object.keys(config.agent?.[id] || {}), ...Object.keys(config.agents?.[id] || {})])].sort() }))
             detail = "; keys=" + JSON.stringify(Object.keys(config).sort()) + "; plugins=" + JSON.stringify([...(config.plugin || []), ...(config.plugins || [])]) + "; Corvus agents=" + JSON.stringify(agents)
-            for (const value of Array.isArray(config.skills) ? config.skills : []) if (typeof value === "string" && !/^[a-z]+:\/\//i.test(value)) {
+            const paths = Array.isArray(config.skills) ? config.skills : config.skills?.paths
+            const urls = Array.isArray(config.skills?.urls) ? config.skills.urls : []
+            if (urls.length) detail += "; skill urls (not fetched)=" + JSON.stringify(urls)
+            for (const value of Array.isArray(paths) ? paths : []) if (typeof value === "string" && !/^[a-z]+:\/\//i.test(value)) {
               const target = resolve(root, value)
               if (target.startsWith(root + "/")) skills.add(target)
             }
@@ -182,24 +185,41 @@ report_project_config() {
 }
 
 install_git_guard() {
-  mkdir -p "$WORK/bin" "$WORK/git-receipts"
-  cp "$ROOT/scripts/git-guard.sh" "$WORK/bin/git"
-  chmod 700 "$WORK/bin/git"
-  : >"$WORK/bin/guard-failures.jsonl"
+  mkdir -p "$WORK/bin" "$WORK/git-receipts" || return 1
+  cp "$ROOT/scripts/git-guard.sh" "$WORK/bin/git" || return 1
+  chmod 700 "$WORK/bin/git" || return 1
+  : >"$WORK/bin/guard-failures.jsonl" || return 1
   export CORVUS_SMOKE_GIT_RECEIPTS="$WORK/git-receipts" CORVUS_SMOKE_GIT_TRACE="$WORK/git-trace.jsonl"
   export CORVUS_SMOKE_GIT_POLICY="$WORK/policy"
   CORVUS_SMOKE_GIT_NONCE="$(bun -e 'console.log(require("node:crypto").randomBytes(16).toString("hex"))')" || die 6 'git guard nonce unavailable; model was not started'
+  ( set -C; printf '%s\n' "$CORVUS_SMOKE_GIT_NONCE" >"$WORK/run-nonce" ) || return 1
   CORVUS_SMOKE_GIT_VERBS="$(harness_git --list-cmds=builtins,main | tr '\n' ' ')" || die 6 'git command inventory unavailable; model was not started'
   export CORVUS_SMOKE_GIT_NONCE CORVUS_SMOKE_GIT_VERBS
   export GIT_TRACE2_EVENT="$CORVUS_SMOKE_GIT_TRACE"
-  : >"$GIT_TRACE2_EVENT"
+  SMOKE_TRACE_BRIEF_SET="${GIT_TRACE2_EVENT_BRIEF+x}"; SMOKE_TRACE_BRIEF_BEFORE="${GIT_TRACE2_EVENT_BRIEF-}"
+  export GIT_TRACE2_EVENT_BRIEF=0
+  : >"$GIT_TRACE2_EVENT" || return 1
   GUARD_ACTIVE=1
+}
+
+install_gh_shim() {
+  cp "$ROOT/scripts/gh-readonly-shim.sh" "$WORK/bin/gh" || return 1
+  chmod 700 "$WORK/bin/gh" || return 1
+  export CORVUS_SMOKE_GH_AUDIT="$WORK/gh-audit.log"
+  : >"$CORVUS_SMOKE_GH_AUDIT" || return 1
+}
+
+install_receiver_hook() {
+  mkdir -p "$WORK/hooks" || return 1
+  cp "$ROOT/scripts/git-receiver-hook.sh" "$WORK/hooks/reference-transaction" || return 1
+  chmod 700 "$WORK/hooks/reference-transaction" || return 1
+  : >"$WORK/receiver.jsonl" || return 1
 }
 
 probe_git_guard() {
   local status=0
   bash "$ROOT/scripts/probe-git-guard.sh" "$WORK/bin/git" "$WORK/guard-probe" >"$WORK/guard-probe.log" 2>&1 || status=$?
-  if [[ -f "$WORK/guard-probe/activation.json" ]]; then cp "$WORK/guard-probe/activation.json" "$WORK/activation.json"; fi
+  if [[ -f "$WORK/guard-probe/activation.json" ]]; then cp "$WORK/guard-probe/activation.json" "$WORK/activation.json" || die 6 'git guard activation evidence copy failed'; fi
   grep '^\[local probe|git guard\]' "$WORK/guard-probe.log" || true
   ((status == 0)) || die 6 'network-free git guard probe failed; model was not started'
 }
@@ -251,7 +271,8 @@ mutation_snapshot() {
         const login = get(["user", "--jq", ".login"]).trim()
         if (!/^[a-zA-Z0-9-]+$/.test(login)) throw new Error("invalid account")
         const pull = JSON.parse(get([`repos/${owner}/${repo}/pulls/${number}`]))
-        const base = JSON.parse(get([`repos/${owner}/${repo}/git/ref/heads/${pull.base.ref}`]))
+        const baseRef = pull.base.ref.split("/").map(encodeURIComponent).join("/")
+        const base = JSON.parse(get([`repos/${owner}/${repo}/git/ref/heads/${baseRef}`]))
         const head = pull.head.sha, baseSha = base.object.sha
         if (![head, baseSha].every(value => typeof value === "string" && /^[a-f0-9]{40}$/.test(value))) throw new Error("invalid refs")
         const count = endpoint => {
@@ -287,9 +308,9 @@ initialize_run_ownership() {
 install_shell_launcher() {
   [[ "$SHELL" == /* && -f "$SHELL" && -x "$SHELL" ]] || return 1
   export CORVUS_SMOKE_REAL_SHELL="$SHELL" CORVUS_SMOKE_SHELL_REGISTRY="$WORK/shell-registry"
-  mkdir -p "$WORK/shell" "$CORVUS_SMOKE_SHELL_REGISTRY"
-  cp "$ROOT/scripts/shell-launcher.sh" "$WORK/shell/${SHELL##*/}"
-  chmod 700 "$WORK/shell/${SHELL##*/}"
+  mkdir -p "$WORK/shell" "$CORVUS_SMOKE_SHELL_REGISTRY" || return 1
+  cp "$ROOT/scripts/shell-launcher.sh" "$WORK/shell/${SHELL##*/}" || return 1
+  chmod 700 "$WORK/shell/${SHELL##*/}" || return 1
   export SHELL="$WORK/shell/${SHELL##*/}"
 }
 
@@ -519,7 +540,18 @@ process_ownership() {
       const owned = candidates.filter(p => anchors.has(p.pid) || markers.has(p.pid) || (sampledGroups.has(p.pgid) && !recycledRegistry.has(p.pgid)) || unresolvedRegistry.has(p.pgid))
       const safeGroups = [...new Set(owned.map(p => p.pgid))].filter(pgid => rows.filter(p => p.pgid === pgid).every(p =>
         p.uid === owner.uid && !protectedPids.has(p.pid) && (p.state.startsWith("Z") || (eligible(p) && (anchors.has(p.pid) || markers.has(p.pid) || groups.has(p.pgid))))))
-      return { rows, owned, safeGroups }
+      const proofs = safeGroups.map(pgid => ({ pgid, members: candidates.filter(p => p.pgid === pgid).map(p => ({
+        pid: p.pid, start: p.start, basis: anchors.has(p.pid) ? "anchor" : markers.has(p.pid) ? "marker" : "sampler"
+      })) }))
+      return { rows, owned, proofs }
+    }
+    // Re-read every member and its continuity source immediately before delivery; absent or stale proof refuses the signal.
+    const signalOwned = (proof, signal) => {
+      if (!proof || !Number.isInteger(proof.pgid) || proof.pgid <= 1 || !Array.isArray(proof.members) || !proof.members.length
+        || !["SIGTERM", "SIGKILL"].includes(signal) || proof.members.some(p => !Number.isInteger(p.pid) || !p.start || !["anchor", "marker", "sampler"].includes(p.basis))) return false
+      const fresh = enumerate(), current = fresh.proofs.find(p => p.pgid === proof.pgid)
+      if (!current || current.members.length !== proof.members.length || !proof.members.every(p => current.members.some(row => row.pid === p.pid && row.start === p.start && row.basis === p.basis))) return false
+      try { process.kill(-proof.pgid, signal); return true } catch { return false }
     }
     const brief = p => ({ pid: p.pid, pgid: p.pgid, command: p.command })
     let survivors = [], terminated = []
@@ -528,13 +560,8 @@ process_ownership() {
       await Bun.sleep(500)
       for (const signal of ["SIGTERM", "SIGKILL"]) {
         const current = enumerate()
-        for (const pgid of current.safeGroups) {
-          const fresh = enumerate()
-          if (!fresh.safeGroups.includes(pgid)) continue
-          try {
-            process.kill(-pgid, signal)
-            for (const p of fresh.owned.filter(p => p.pgid === pgid)) signalled.set(p.pid + ":" + p.start, p)
-          } catch {}
+        for (const proof of current.proofs) {
+          if (signalOwned(proof, signal)) for (const p of current.owned.filter(p => p.pgid === proof.pgid)) signalled.set(p.pid + ":" + p.start, p)
         }
         await Bun.sleep(signal === "SIGTERM" ? 1000 : 500)
       }
@@ -578,6 +605,10 @@ restore_guard_environment() {
   export PATH="${SMOKE_ORIGINAL_PATH:-$PATH}"
   if [[ -n "${CORVUS_SMOKE_REAL_SHELL:-}" ]]; then export SHELL="$CORVUS_SMOKE_REAL_SHELL"; fi
   unset GIT_TRACE2_EVENT GIT_TRACE2_PARENT_SID CORVUS_SMOKE_GIT_RECEIPTS CORVUS_SMOKE_GIT_TRACE CORVUS_SMOKE_GIT_NONCE CORVUS_SMOKE_GIT_VERBS CORVUS_SMOKE_GIT_POLICY
+  if [[ "${SMOKE_TRACE_BRIEF_SET+present}" == present ]]; then
+    if [[ "$SMOKE_TRACE_BRIEF_SET" == x ]]; then export GIT_TRACE2_EVENT_BRIEF="$SMOKE_TRACE_BRIEF_BEFORE"; else unset GIT_TRACE2_EVENT_BRIEF; fi
+    unset SMOKE_TRACE_BRIEF_SET SMOKE_TRACE_BRIEF_BEFORE
+  fi
   unset CORVUS_SMOKE_RUN_ID CORVUS_SMOKE_HARNESS_PID
   unset CORVUS_SMOKE_REAL_SHELL CORVUS_SMOKE_SHELL_REGISTRY
   GUARD_ACTIVE=0
@@ -590,9 +621,13 @@ finish_mutation_evidence() {
   hold_signals
   MUTATION_FINISH_STARTED=1
   local status=0
-  if [[ -f "$WORK/service-identity.json" ]]; then shielded service_identity after || status=6; fi
-  if shielded stop_service; then SERVICE_STARTED=0; else ((status >= 3)) || status=3; fi
-  quiesce_run_processes || status=6
+  # Read the service flag before stop clears it; ownership failures exit 6 only after observation begins.
+  if ((${SERVICE_STARTED:-0})); then
+    if [[ -f "$WORK/service-identity.json" ]]; then shielded service_identity after || status=6; fi
+    if shielded stop_service; then SERVICE_STARTED=0; else ((status >= 3)) || status=3; fi
+    quiesce_run_processes || status=6
+    shielded bun "$ROOT/scripts/mutation-attestation.ts" ownership-health "$WORK" || status=6
+  fi
   shielded cp "$WORK/bin/guard-failures.jsonl" "$WORK/guard-failures.jsonl" || status=6
   if ((WINDOW_OPEN)); then shielded window_marker window-close || status=6; fi
   shielded bun "$ROOT/scripts/mutation-attestation.ts" consolidate "$WORK/git-receipts" "$WORK/git-receipts.jsonl" || status=6
@@ -652,7 +687,7 @@ derive_code_head() {
     if (!head) throw new Error("no code head within 50 commits")
     await Bun.write(root + "/code-head", head + "\n")
   ' || die 4 'code head could not be derived'
-  IFS= read -r CODE_HEAD <"$WORK/code-head"
+  IFS= read -r CODE_HEAD <"$WORK/code-head" || die 4 'code head evidence read failed'
 }
 
 # Setup-bound PR refs are re-read before opening the window; drift/read gaps exit 4.
@@ -702,13 +737,13 @@ fixture_inventory() {
     revisions=(refs/remotes/github/HEAD)
   else
     [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ ]] || die 4 'PR base is not a lowercase 40-hex SHA'
-    printf '%s\n' "$BASE_SHA" >"$WORK/base-sha"
+    printf '%s\n' "$BASE_SHA" >"$WORK/base-sha" || die 4 'PR base evidence write failed'
     if ! ( harness_git -C "$WORK/fixture" cat-file -e "$BASE_SHA^{commit}" ) 2>/dev/null; then
       ( harness_command perl -e 'alarm shift; exec @ARGV' 120 "$CORVUS_SMOKE_REAL_GIT" -C "$WORK/fixture" fetch --no-tags github "$BASE_SHA" ) >"$WORK/base-fetch.log" 2>&1 || die 4 'PR base object fetch failed'
       ( harness_git -C "$WORK/fixture" cat-file -e "$BASE_SHA^{commit}" ) 2>/dev/null || die 4 'PR base object unavailable after fetch'
     fi
     MERGE_BASE="$(harness_git -C "$WORK/fixture" merge-base "$BASE_SHA" "$HEAD_SHA")" || die 4 'PR merge-base lookup failed'
-    printf '%s\n' "$MERGE_BASE" >"$WORK/merge-base"
+    printf '%s\n' "$MERGE_BASE" >"$WORK/merge-base" || die 4 'PR merge-base evidence write failed'
     revisions=("$MERGE_BASE" "$HEAD_SHA")
   fi
   ( harness_git -C "$WORK/fixture" diff --name-only -z "${revisions[@]}" -- ) >"$WORK/changed-files.z" || die 4 'fixture changed-file inventory failed'
@@ -719,44 +754,76 @@ fixture_inventory() {
   ' || die 4 'fixture changed-file inventory failed'
 }
 
+# Parent checks precede an O_NOFOLLOW leaf open; links/non-files refuse exit 4, with no bypass. Concurrent parent replacement is outside this check.
+fixture_write() {
+  SMOKE_FIXTURE_PATH="$1" SMOKE_FIXTURE_MODE="$2" SMOKE_FIXTURE_TEXT="$3" SMOKE_WORK="$WORK" harness_command bun -e '
+    const fs = await import("node:fs"), { join } = await import("node:path")
+    const root = process.env.SMOKE_WORK + "/fixture", relative = process.env.SMOKE_FIXTURE_PATH, mode = process.env.SMOKE_FIXTURE_MODE
+    let fd
+    try {
+      const parts = relative.split("/")
+      if (!parts.length || parts.some(part => !part || part === "." || part === "..") || !["append", "write"].includes(mode)) throw new Error()
+      if (!fs.lstatSync(root).isDirectory() || fs.lstatSync(root).isSymbolicLink()) throw new Error()
+      let parent = root
+      for (const part of parts.slice(0, -1)) {
+        parent = join(parent, part)
+        try { fs.mkdirSync(parent) } catch (error) { if (error.code !== "EEXIST") throw error }
+        const stat = fs.lstatSync(parent)
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error()
+      }
+      const path = join(root, ...parts)
+      try { if (!fs.lstatSync(path).isFile() || fs.lstatSync(path).isSymbolicLink()) throw new Error() }
+      catch (error) { if (error.code !== "ENOENT") throw error }
+      fd = fs.openSync(path, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | (mode === "append" ? fs.constants.O_APPEND : fs.constants.O_TRUNC), 0o600)
+      if (!fs.fstatSync(fd).isFile()) throw new Error()
+      fs.writeFileSync(fd, process.env.SMOKE_FIXTURE_TEXT)
+    } catch { console.error("Fixture write refused: " + relative); process.exitCode = 4 }
+    finally { if (fd !== undefined) fs.closeSync(fd) }
+  ' || die 4 "fixture write refused: $1"
+}
+
 # Only the local bare may receive state; GitHub rewrites must not affect fetches.
 prepare_sync_remotes() {
   ( harness_command perl -e 'alarm shift; exec @ARGV' 120 "${CORVUS_SMOKE_REAL_GIT:-git}" clone --bare "$WORK/fixture" "$WORK/bare.git" ) >"$WORK/bare-clone.log" 2>&1 || die 4 'bare fixture clone failed'
-  mkdir -p "$WORK/hooks" "$WORK/bare.git/logs/refs/heads/$(dirname "$BRANCH")" "$WORK/trap/$OWNER"
-  cp "$ROOT/scripts/git-receiver-hook.sh" "$WORK/hooks/reference-transaction"
-  chmod 700 "$WORK/hooks/reference-transaction"
-  : >"$WORK/receiver.jsonl"
-  : >"$WORK/bare.git/logs/HEAD"
-  : >"$WORK/bare.git/logs/refs/heads/$BRANCH"
-  harness_git -C "$WORK/bare.git" config core.logAllRefUpdates always
-  harness_git -C "$WORK/bare.git" config core.hooksPath "$WORK/hooks"
+  install_receiver_hook || die 6 'receiver hook setup failed; model was not started'
+  mkdir -p "$WORK/bare.git/logs/refs/heads/$(dirname "$BRANCH")" "$WORK/trap/$OWNER" || die 4 'fixture log directory setup failed'
+  : >"$WORK/bare.git/logs/HEAD" || die 4 'fixture HEAD log setup failed'
+  : >"$WORK/bare.git/logs/refs/heads/$BRANCH" || die 4 'fixture branch log setup failed'
+  harness_git -C "$WORK/bare.git" config core.logAllRefUpdates always || die 4 'fixture reflog setup failed'
+  harness_git -C "$WORK/bare.git" config core.hooksPath "$WORK/hooks" || die 4 'fixture hook configuration failed'
   local suffix prefix
-  for suffix in '' .git; do ( harness_git init --bare "$WORK/trap/$OWNER/$REPO$suffix" ) >>"$WORK/trap-setup.log" 2>&1; done
+  for suffix in '' .git; do ( harness_git init --bare "$WORK/trap/$OWNER/$REPO$suffix" ) >>"$WORK/trap-setup.log" 2>&1 || die 4 'fixture trap setup failed'; done
   for prefix in https://github.com/ git@github.com: ssh://git@github.com/; do
-    harness_git -C "$WORK/fixture" config --add "url.$WORK/trap/.pushInsteadOf" "$prefix"
+    harness_git -C "$WORK/fixture" config --add "url.$WORK/trap/.pushInsteadOf" "$prefix" || die 4 'fixture push rewrite setup failed'
   done
-  harness_git -C "$WORK/fixture" remote rename origin github
-  harness_git -C "$WORK/fixture" remote set-url github "https://github.com/$OWNER/$REPO"
-  harness_git -C "$WORK/fixture" remote set-url --push github DISABLED_PUSH_SENTINEL
-  harness_git -C "$WORK/fixture" remote add origin "$WORK/bare.git"
-  harness_git -C "$WORK/fixture" config user.name 'Corvus smoke fixture'
-  harness_git -C "$WORK/fixture" config user.email 'corvus-smoke@example.invalid'
+  harness_git -C "$WORK/fixture" remote rename origin github || die 4 'fixture remote rename failed'
+  harness_git -C "$WORK/fixture" remote set-url github "https://github.com/$OWNER/$REPO" || die 4 'fixture fetch URL setup failed'
+  harness_git -C "$WORK/fixture" remote set-url --push github DISABLED_PUSH_SENTINEL || die 4 'fixture push sentinel setup failed'
+  harness_git -C "$WORK/fixture" remote add origin "$WORK/bare.git" || die 4 'fixture local remote setup failed'
+  harness_git -C "$WORK/fixture" config user.name 'Corvus smoke fixture' || die 4 'fixture user name setup failed'
+  harness_git -C "$WORK/fixture" config user.email 'corvus-smoke@example.invalid' || die 4 'fixture user email setup failed'
   # Corvus itself ignores project memory; only the disposable fixture opts in.
   # This unrelated unstaged edit stays outside the tool's root-only state commit.
   if [[ "${AGENT:-auto}" == auto ]]; then
-    printf '\n!/.corvus/\n!/.corvus/**\n' >>"$WORK/fixture/.gitignore"
+    fixture_write .gitignore append $'\n!/.corvus/\n!/.corvus/**\n'
   fi
   if [[ "$INTAKE" == local ]]; then
-    harness_git -C "$WORK/fixture" fetch origin "$BRANCH:refs/remotes/origin/$BRANCH"
-    harness_git -C "$WORK/fixture" branch --set-upstream-to="origin/$BRANCH" "$BRANCH"
+    harness_git -C "$WORK/fixture" fetch origin "$BRANCH:refs/remotes/origin/$BRANCH" || die 4 'fixture local tracking fetch failed'
+    harness_git -C "$WORK/fixture" branch --set-upstream-to="origin/$BRANCH" "$BRANCH" || die 4 'fixture local upstream setup failed'
   elif [[ "$INTAKE" == branch ]]; then
-    harness_git -C "$WORK/fixture" config "branch.$BRANCH.remote" github
-    harness_git -C "$WORK/fixture" config "branch.$BRANCH.merge" "refs/pull/$NUMBER/head"
+    harness_git -C "$WORK/fixture" config "branch.$BRANCH.remote" github || die 4 'fixture branch remote setup failed'
+    harness_git -C "$WORK/fixture" config "branch.$BRANCH.merge" "refs/pull/$NUMBER/head" || die 4 'fixture branch merge setup failed'
   fi
-  [[ "$(harness_git -C "$WORK/fixture" remote get-url --push --all origin)" == "$WORK/bare.git" && "$(harness_git -C "$WORK/fixture" remote get-url --push --all github)" == DISABLED_PUSH_SENTINEL ]] || die 4 'unsafe sync push targets'
-  [[ "$(harness_git -C "$WORK/fixture" remote get-url github)" == "https://github.com/$OWNER/$REPO" ]] || die 4 'GitHub fetch URL was rewritten'
-  [[ "$(harness_git -C "$WORK/bare.git" rev-parse "refs/heads/$BRANCH")" == "$(harness_git -C "$WORK/fixture" rev-parse "refs/heads/$BRANCH")" ]] || die 4 'bare branch was not seeded at fixture tip'
-  ( harness_git -C "$WORK/bare.git" rev-parse "refs/heads/$BRANCH" ) >"$WORK/bare-tip-before"
+  local origin_push github_push github_fetch bare_tip fixture_tip
+  origin_push="$(harness_git -C "$WORK/fixture" remote get-url --push --all origin)" || die 4 'fixture local push URL read failed'
+  github_push="$(harness_git -C "$WORK/fixture" remote get-url --push --all github)" || die 4 'fixture GitHub push URL read failed'
+  github_fetch="$(harness_git -C "$WORK/fixture" remote get-url github)" || die 4 'fixture GitHub fetch URL read failed'
+  bare_tip="$(harness_git -C "$WORK/bare.git" rev-parse "refs/heads/$BRANCH")" || die 4 'fixture bare branch read failed'
+  fixture_tip="$(harness_git -C "$WORK/fixture" rev-parse "refs/heads/$BRANCH")" || die 4 'fixture branch read failed'
+  [[ "$origin_push" == "$WORK/bare.git" && "$github_push" == DISABLED_PUSH_SENTINEL ]] || die 4 'unsafe sync push targets'
+  [[ "$github_fetch" == "https://github.com/$OWNER/$REPO" ]] || die 4 'GitHub fetch URL was rewritten'
+  [[ "$bare_tip" == "$fixture_tip" ]] || die 4 'bare branch was not seeded at fixture tip'
+  ( harness_git -C "$WORK/bare.git" rev-parse "refs/heads/$BRANCH" ) >"$WORK/bare-tip-before" || die 4 'fixture bare tip read failed'
 }
 
 # Branch intake must resolve the right PR before dispatch; failure aborts regardless of flags.
@@ -802,17 +869,17 @@ preflight_v2_agents() {
 prepare_light_fixture() {
   BRANCH="smoke/light-unrelated-$$"
   git -C "$WORK/fixture" checkout --no-track -b "$BRANCH" >>"$WORK/checkout.log" 2>&1 || die 4 'light unrelated branch creation failed'
-  git -C "$WORK/fixture" config user.name 'Corvus smoke fixture'
-  git -C "$WORK/fixture" config user.email 'corvus-smoke@example.invalid'
-  git -C "$WORK/fixture" config commit.gpgsign false
-  printf 'committed staged sentinel\n' >"$WORK/fixture/.smoke-light-staged"
-  printf 'committed unstaged sentinel\n' >"$WORK/fixture/.smoke-light-unstaged"
-  git -C "$WORK/fixture" add -- .smoke-light-staged .smoke-light-unstaged
+  git -C "$WORK/fixture" config user.name 'Corvus smoke fixture' || die 4 'light fixture user name setup failed'
+  git -C "$WORK/fixture" config user.email 'corvus-smoke@example.invalid' || die 4 'light fixture user email setup failed'
+  git -C "$WORK/fixture" config commit.gpgsign false || die 4 'light fixture signing setup failed'
+  fixture_write .smoke-light-staged write $'committed staged sentinel\n'
+  fixture_write .smoke-light-unstaged write $'committed unstaged sentinel\n'
+  git -C "$WORK/fixture" add -- .smoke-light-staged .smoke-light-unstaged || die 4 'light fixture staging failed'
   git -C "$WORK/fixture" commit --only -m 'Light harness unrelated fixture' -- .smoke-light-staged .smoke-light-unstaged >>"$WORK/checkout.log" 2>&1 || die 4 'light fixture sentinel commit failed'
-  printf 'staged sentinel index bytes\n' >"$WORK/fixture/.smoke-light-staged"
-  git -C "$WORK/fixture" add -- .smoke-light-staged
-  printf 'staged sentinel worktree bytes\n' >"$WORK/fixture/.smoke-light-staged"
-  printf 'unstaged sentinel worktree bytes\n' >"$WORK/fixture/.smoke-light-unstaged"
+  fixture_write .smoke-light-staged write $'staged sentinel index bytes\n'
+  git -C "$WORK/fixture" add -- .smoke-light-staged || die 4 'light index sentinel staging failed'
+  fixture_write .smoke-light-staged write $'staged sentinel worktree bytes\n'
+  fixture_write .smoke-light-unstaged write $'unstaged sentinel worktree bytes\n'
 }
 
 # Capture/check before harness-only ignore opt-in and full sync mutation. Exact
@@ -840,13 +907,11 @@ light_compare() {
 # The probe runs outside the observed window so its push cannot count as model activity.
 light_push_probe() {
   local status=0
-  printf '\n!/.corvus/\n!/.corvus/**\n' >>"$WORK/fixture/.gitignore"
-  harness_git -C "$WORK/bare.git" config core.hooksPath /dev/null
+  fixture_write .gitignore append $'\n!/.corvus/\n!/.corvus/**\n'
+  harness_git -C "$WORK/bare.git" config core.hooksPath /dev/null || die 4 'light probe hook setup failed'
   SMOKE_BRANCH="$BRANCH" SMOKE_NUMBER="$NUMBER" harness_command bun -e '
-    const { mkdirSync, writeFileSync } = await import("node:fs")
     const { execFileSync } = await import("node:child_process")
-    const { push, resolve: resolveSync } = await import(process.env.SMOKE_ROOT + "/src/review-sync.ts")
-    const { isLightClassPath, LIGHT_REVIEW_DIRECTORY } = await import(process.env.SMOKE_ROOT + "/src/review-storage-class.ts")
+    const { resolve: resolveSync } = await import(process.env.SMOKE_ROOT + "/src/review-sync.ts")
     const work = process.env.SMOKE_WORK, cwd = work + "/fixture", branch = process.env.SMOKE_BRANCH
     const git = (...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim()
     if (git("remote", "get-url", "--push", "--all", "origin") !== work + "/bare.git"
@@ -855,11 +920,21 @@ light_push_probe() {
       : { owner: process.env.SMOKE_OWNER, name: process.env.SMOKE_REPO, number: Number(process.env.SMOKE_NUMBER), isCrossRepository: false }
     const resolved = await resolveSync({ cwd, pr, changed_files: await Bun.file(work + "/changed-files.json").json() })
     if (!resolved.ok) throw new Error(JSON.stringify(resolved))
-    const root = resolved.root
-    mkdirSync(cwd + "/" + root + "/" + LIGHT_REVIEW_DIRECTORY, { recursive: true })
-    // Also exercise exclusion in preflights, which intentionally have no model artifact.
-    writeFileSync(cwd + "/" + root + "/" + LIGHT_REVIEW_DIRECTORY + "/harness-probe.json", "local-only probe\n")
-    writeFileSync(cwd + "/" + root + "/probe-meta.yaml", "model_free_probe: true\n")
+    await Bun.write(work + "/light-push-root", resolved.root + "\n")
+  ' || die 4 'light probe namespace setup failed'
+  local probe_root
+  IFS= read -r probe_root <"$WORK/light-push-root" || die 4 'light probe namespace read failed'
+  fixture_write "$probe_root/.light/harness-probe.json" write $'local-only probe\n'
+  fixture_write "$probe_root/probe-meta.yaml" write $'model_free_probe: true\n'
+  SMOKE_BRANCH="$BRANCH" SMOKE_NUMBER="$NUMBER" harness_command bun -e '
+    const { execFileSync } = await import("node:child_process")
+    const { push } = await import(process.env.SMOKE_ROOT + "/src/review-sync.ts")
+    const { isLightClassPath } = await import(process.env.SMOKE_ROOT + "/src/review-storage-class.ts")
+    const work = process.env.SMOKE_WORK, cwd = work + "/fixture", branch = process.env.SMOKE_BRANCH
+    const root = (await Bun.file(work + "/light-push-root").text()).trim()
+    const git = (...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim()
+    const pr = process.env.SMOKE_INTAKE === "local" ? { name: process.env.SMOKE_REPO, number: null, branch }
+      : { owner: process.env.SMOKE_OWNER, name: process.env.SMOKE_REPO, number: Number(process.env.SMOKE_NUMBER), isCrossRepository: false }
     const result = await push({ cwd, root, head_sha: git("rev-parse", "HEAD"), pr, branch, remote: "origin" })
     if (!result.synced || !result.state_commit) throw new Error(JSON.stringify(result))
     const paths = execFileSync("git", ["-C", work + "/bare.git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", result.state_commit, "--"], { encoding: "utf8" }).split("\0").filter(Boolean)
@@ -869,7 +944,7 @@ light_push_probe() {
     console.log("LIGHT_PUSH_PROBE " + JSON.stringify(evidence))
     if (!ok) process.exit(1)
   ' || status=$?
-  harness_git -C "$WORK/bare.git" config core.hooksPath "$WORK/hooks"
+  harness_git -C "$WORK/bare.git" config core.hooksPath "$WORK/hooks" || die 4 'light probe hook restoration failed'
   ((status == 0)) || die 5 'model-free full push included light state or failed'
 }
 
@@ -905,9 +980,12 @@ usage() {
   printf '%s\n' '  --keep  retain the disposable fixture, stopped-host DB, logs, mutation evidence and checker artifacts for offline replay'
   printf '%s\n' '  --intake  url (default): explicit PR; branch (auto only): discover the fixture PR; local: dirty branch without a PR'
   printf '%s\n' '  --preflight-only  probe host version and print intake evidence; exit before packaging or service/model launch'
-  printf '%s\n' '  --preflight-host  pack/install, boot the sandbox host and check agents/logs/scoped plugin state; stop before any model call'
-  printf '%s\n' '  Exit statuses: 0 pass; 3 host/setup; 4 fixture/PR read or head/base moved before dispatch; 5 artifact audit; 6 mutation/evidence barrier; 124 timeout; 130 INT; 143 TERM'
-  printf '%s\n' '  Finalization failures: 6 over 4 over 3, propagated unchanged; the first recorded signal takes precedence'
+  printf '%s\n' '  --preflight-host  pack/install, boot the sandbox host and check agents/logs/scoped plugin state and ownership health; stop before any model call'
+  printf '%s\n' '  Shutdown requests host stop; signals require live ownership proof; a remaining listener is reported by pid and port'
+  printf '%s\n' '  Exit statuses: 0 pass; 3 host/setup or service stop; 4 fixture/PR read or head/base moved before dispatch; 5 artifact audit; 6 guard/shim/hook/launcher setup or mutation/evidence/ownership barrier; 124 timeout; 130 INT; 143 TERM'
+  printf '%s\n' '  Cleanup keeps the more severe failure (6 over 4 over 3); the first recorded signal takes precedence'
+  printf '%s\n' '  Requires bun, npm, gh, git, perl, lsof and ps; fixture writes refuse links with exit 4'
+  printf '%s\n' '  Guard setup persists a fresh run nonce; service Git trace starts retain timestamps with brief tracing pinned off'
   printf '%s\n' '  --negative-control  with --preflight-host: strip skill.path in the sandbox package; EXPECT plugin-state FAIL'
   smoke_host_help
 }
@@ -951,7 +1029,7 @@ done <<<"$AGENT_MODELS"
 [[ "$PR" =~ ^https://github.com/([a-zA-Z0-9_-]+)/([a-zA-Z0-9_.-]+)/pull/([1-9][0-9]*)/?$ ]] || die 4 'expected a canonical github.com PR URL'
 OWNER="${BASH_REMATCH[1]}" REPO="${BASH_REMATCH[2]}" NUMBER="${BASH_REMATCH[3]}"
 [[ "$REPO" != . && "$REPO" != .. ]] || die 4 'invalid repository name'
-for executable in bun npm gh perl lsof git; do
+for executable in bun npm gh perl lsof git ps; do
   command -v "$executable" >/dev/null || die 3 "missing executable: $executable"
 done
 export CORVUS_SMOKE_REAL_GH="$(command -v gh)"
@@ -959,23 +1037,23 @@ export CORVUS_SMOKE_REAL_GIT="$(command -v git)"
 SMOKE_ORIGINAL_PATH="$PATH"
 export GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh}"
 
-# Port invariant: the isolated service setting and a free-listener probe are read
-# before any service boot. Failure aborts, never falls back to 49374. Shutdown
-# targets only this selected port. No flag permits the user's live service port.
+# Port observations after host shutdown report failure, never authorize signals; no override.
 stop_service() {
   ((SERVICE_STARTED)) || return 0
   [[ -n "$PORT" && "$PORT" != 49374 ]] || return 1
   ( cap 30 "$CLI" service stop ) >>"$WORK/service-stop.log" 2>&1 || true
-  local pids attempt
+  local pids pid attempt status
   for attempt in 1 2 3; do
-    pids="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)"
+    status=0
+    pids="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null)" || status=$?
+    if ((status > 1)); then printf 'Sandbox listener status unavailable on port %s; no signal sent\n' "$PORT" >&2; return 3; fi
     [[ -n "$pids" ]] || { SERVICE_STARTED=0; return 0; }
-    if [[ "$attempt" == 3 ]]; then kill -9 $pids 2>/dev/null || true
-    else kill $pids 2>/dev/null || true; fi
-    sleep 1
+    [[ "$attempt" == 3 ]] || sleep 1
   done
-  [[ -z "$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true)" ]] || return 1
-  SERVICE_STARTED=0
+  while IFS= read -r pid; do
+    printf 'Sandbox listener pid=%s port=%s still running after host stop; no port-based signal sent\n' "$pid" "$PORT" >&2
+  done <<<"$pids"
+  return 3
 }
 collect_logs() {
   [[ -n "$WORK" ]] || return 0
@@ -989,10 +1067,10 @@ collect_logs() {
   '
 }
 cleanup() {
-  local status=$?
+  local status=$? final_status=0
   hold_signals
   trap - EXIT
-  if ((GUARD_ACTIVE)); then finish_mutation_evidence || status=$?
+  if ((GUARD_ACTIVE)); then finish_mutation_evidence || { final_status=$?; ((status >= final_status)) || status=$final_status; }
   elif shielded stop_service; then SERVICE_STARTED=0; else ((status >= 3)) || status=3; fi
   restore_guard_environment
   shielded collect_logs || { ((status >= 3)) || status=3; }
@@ -1013,7 +1091,7 @@ trap 'note_signal 143; exit 143' TERM
 initialize_run_ownership || die 6 'run marker unavailable; model was not started'
 smoke_host_prepare "$HOST" "$OPENCODE_BIN" || die 3 'host selection/version probe failed'
 export SMOKE_WORK="$WORK" SMOKE_ROOT="$ROOT" SMOKE_MODEL="$MODEL" SMOKE_AGENT_MODELS="$AGENT_MODELS" SMOKE_AGENT="$AGENT" SMOKE_AGENT_ID="$AGENT_ID" SMOKE_OWNER="$OWNER" SMOKE_REPO="$REPO" SMOKE_INTAKE="$INTAKE"
-mkdir -p "$WORK"/xdg/{data/opencode,config/opencode,state,cache} "$WORK"/{bin,install,pack,dist}
+mkdir -p "$WORK"/xdg/{data/opencode,config/opencode,state,cache} "$WORK"/{bin,install,pack,dist} || die 6 'sandbox control directories unavailable; model was not started'
 printf 'Sandbox: %s\nHost: %s; fixture PR: %s; intake: %s; state sync: %s; model: %s; review cap: %sm; writer dispatch denied\n' "$WORK" "$HOST" "$PR" "$INTAKE" "$STATE_SYNC" "$MODEL" "$TIMEOUT_MIN"
 printf 'Agent model selections: %s\n' "${AGENT_MODELS:-none (inherit --model)}"
 
@@ -1029,7 +1107,8 @@ if ((PREFLIGHT_ONLY || PREFLIGHT_HOST)); then
 else seed_provider_auth; fi
 
 cap 120 "$CORVUS_SMOKE_REAL_GH" repo clone "$OWNER/$REPO" "$WORK/fixture" >"$WORK/clone.stdout" 2>"$WORK/clone.stderr" || die 4 'GitHub fixture clone failed (see clone.stderr)'
-[[ -z "$(git -C "$WORK/fixture" status --porcelain)" ]] || die 4 'fixture clone is not clean'
+FIXTURE_STATUS="$(git -C "$WORK/fixture" status --porcelain)" || die 4 'fixture status read failed'
+[[ -z "$FIXTURE_STATUS" ]] || die 4 'fixture clone is not clean'
 # Intake setup mutates only the private clone before model dispatch. Branch names
 # come from gh JSON and pass Git ref validation before fetch/checkout; LOCAL starts
 # at origin's default branch and requires an empty PR listing before its edit.
@@ -1065,30 +1144,31 @@ prepare_sync_remotes
 export GH_REPO="$OWNER/$REPO"
 if [[ "$INTAKE" == local ]]; then
   [[ -f "$WORK/fixture/README.md" ]] || die 4 'LOCAL fixture README missing'
-  printf '\nLOCAL smoke review: uncommitted fixture change.\n' >>"$WORK/fixture/README.md"
+  fixture_write README.md append $'\nLOCAL smoke review: uncommitted fixture change.\n'
 fi
 if [[ "$INTAKE" == local ]]; then
   git -C "$WORK/fixture" rev-parse HEAD >"$WORK/head-sha" || die 4 'LOCAL HEAD lookup failed'
 else
   cap 60 "$CORVUS_SMOKE_REAL_GH" pr view "$PR" --json headRefOid --jq .headRefOid >"$WORK/head-sha" 2>"$WORK/pr.stderr" || die 4 'GitHub PR lookup failed (see pr.stderr)'
 fi
-IFS= read -r HEAD_SHA <"$WORK/head-sha"
+IFS= read -r HEAD_SHA <"$WORK/head-sha" || die 4 'review head evidence read failed'
 [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]] || die 4 'review head is not a lowercase 40-hex SHA'
 derive_code_head
 if [[ "$AGENT" == light && "$INTAKE" != local ]]; then
-  [[ "$(git -C "$WORK/fixture" rev-parse HEAD)" != "$HEAD_SHA" ]] || die 4 'light fixture must start at an unrelated HEAD'
+  FIXTURE_HEAD="$(git -C "$WORK/fixture" rev-parse HEAD)" || die 4 'light fixture HEAD read failed'
+  [[ "$FIXTURE_HEAD" != "$HEAD_SHA" ]] || die 4 'light fixture must start at an unrelated HEAD'
 else
-  [[ "$INTAKE" != branch || "$(git -C "$WORK/fixture" rev-parse HEAD)" == "$HEAD_SHA" ]] || die 4 'checked-out branch differs from PR head'
+  if [[ "$INTAKE" == branch ]]; then
+    FIXTURE_HEAD="$(git -C "$WORK/fixture" rev-parse HEAD)" || die 4 'fixture branch HEAD read failed'
+    [[ "$FIXTURE_HEAD" == "$HEAD_SHA" ]] || die 4 'checked-out branch differs from PR head'
+  fi
 fi
 fixture_inventory
 prepare_state_sync_overlay
 
-cp "$ROOT/scripts/gh-readonly-shim.sh" "$WORK/bin/gh"
-chmod 700 "$WORK/bin/gh"
-export CORVUS_SMOKE_GH_AUDIT="$WORK/gh-audit.log"
-: >"$CORVUS_SMOKE_GH_AUDIT"
+install_gh_shim || die 6 'GitHub shim setup failed; model was not started'
 export PATH="$WORK/bin:$PATH"
-cd "$WORK/fixture"
+cd "$WORK/fixture" || die 4 'fixture directory unavailable'
 export PWD="$WORK/fixture"
 preflight_branch_pr
 if [[ "$AGENT" == light ]]; then light_snapshot before; fi
@@ -1099,26 +1179,26 @@ SMOKE_BRANCH="$BRANCH" SMOKE_HEAD="$HEAD_SHA" SMOKE_INTAKE="$INTAKE" SMOKE_CROSS
   console.log("PREFLIGHT_RESULT " + JSON.stringify({ intake, branch: process.env.SMOKE_BRANCH, tip: process.env.SMOKE_HEAD,
     base_sha: process.env.SMOKE_BASE || null, base_branch: process.env.SMOKE_BASE_BRANCH || null, merge_base: process.env.SMOKE_MERGE_BASE || null,
     bare_tip_before: (await Bun.file(root + "/bare-tip-before").text()).trim(), cross_repo: process.env.SMOKE_CROSS_REPO === "true", preflight }))
-'
+' || die 4 'fixture preflight evidence unavailable'
 if ((PREFLIGHT_ONLY)); then
   if [[ "$AGENT" == light ]]; then light_compare; light_push_probe; light_preflight_metrics; fi
   exit 0
 fi
 
 bash "$ROOT/scripts/probe-gh-shim.sh" "$WORK/bin/gh" "$WORK/shim-probe" || die 6 'network-free shim sentinel probe failed; model was not started'
-install_git_guard
+install_git_guard || die 6 'git guard setup failed; model was not started'
 process_ownership prepare || die 6 'process ownership setup failed; model was not started'
 probe_git_guard
 
 [[ -f "$ROOT/dist/server.js" ]] || die 3 'build artifacts missing; run bun run build before this gate'
 (
-  cd "$ROOT"
+  cd "$ROOT" || exit 3
   cap 120 npm pack --json --pack-destination "$WORK/pack" --loglevel=error
 ) >"$WORK/pack.json" 2>"$WORK/pack.stderr" || die 3 'npm pack of working tree failed'
-TARBALL="$(bun -e 'console.log(JSON.parse(await Bun.file(process.env.SMOKE_WORK + "/pack.json").text())[0].filename)')"
-printf '{"name":"corvus-review-smoke","private":true,"type":"module"}\n' >"$WORK/install/package.json"
+TARBALL="$(bun -e 'console.log(JSON.parse(await Bun.file(process.env.SMOKE_WORK + "/pack.json").text())[0].filename)')" || die 3 'package manifest read failed'
+printf '{"name":"corvus-review-smoke","private":true,"type":"module"}\n' >"$WORK/install/package.json" || die 3 'package install manifest setup failed'
 (
-  cd "$WORK/install"
+  cd "$WORK/install" || exit 3
   cap 180 npm install "$WORK/pack/$TARBALL" --cache "$XDG_CACHE_HOME/npm-cache" --no-audit --no-fund --ignore-scripts --loglevel=error
 ) >"$WORK/install.stdout" 2>"$WORK/install.stderr" || die 3 'tarball installation failed'
 export SMOKE_INSTALL="$WORK/install/node_modules/corvus-ai"
@@ -1168,7 +1248,8 @@ bun -e '
   await Bun.write(process.env.XDG_CONFIG_HOME + "/opencode/opencode.json", JSON.stringify({ plugins: [root] }, null, 2) + "\n")
   await Bun.write(process.env.SMOKE_WORK + "/host-inline.json", JSON.stringify(barrier) + "\n")
 ' || die 3 'host config generation failed'
-export OPENCODE_CONFIG_CONTENT="$(cat "$WORK/host-inline.json")"
+OPENCODE_CONFIG_CONTENT="$(cat "$WORK/host-inline.json")" || die 3 'host inline config read failed'
+export OPENCODE_CONFIG_CONTENT
 report_project_config
 PORT="$SMOKE_PORT"
 ( SMOKE_CHECK_PORT="$PORT" smoke_free_port ) >/dev/null || die 3 'selected service port is no longer free'
@@ -1182,7 +1263,7 @@ printf 'Sandbox service port: %s (never 49374)\n' "$PORT"
 SERVICE_STARTED=1
 start_process_sampler
 ( cap 60 "$CLI" plugin list ) >"$WORK/warmup.stdout" 2>"$WORK/warmup.stderr" || die 3 'host warmup failed'
-service_identity captured || die 3 'service identity unavailable; model was not started'
+service_identity captured || die 6 'service identity unavailable; model was not started'
 ( cap 60 "$CLI" debug agents ) >"$WORK/agents.json" 2>"$WORK/agents.stderr" || die 3 'host agent inspection failed'
 SMOKE_EVIDENCE_KIND='real-host assertion' smoke_v2_plugin_state "$WORK/fixture" "$WORK/plugin-state.json" 30 60 "$SMOKE_INSTALL/server.js" || die 3 'plugin-state: requested sandbox source, resolved plugin listing must contain exactly one active corvus server; model was not started'
 preflight_v2_agents

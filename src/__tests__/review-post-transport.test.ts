@@ -45,7 +45,8 @@ test.each([false, true])("long frozen body reaches the shim-blocked post unchang
     headSha: head, event: "COMMENT" }, { reviewStateRoot, exec })).toEqual({ outcome: "unknown", reason: "transport-error", tool_api_calls: 2 })
   expect(calls.map(argv => argv[3])).toEqual(["GET", "POST"])
   expect(readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line)))
-    .toEqual([{ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", argv: calls[1].slice(1) }])
+    .toEqual([expect.objectContaining({ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", decision: "blocked", reason_class: "write",
+      rule: expect.any(String), argv: calls[1].slice(1), redacted: [] })])
   expect(existsSync(forwarded)).toBe(false)
   expect(readFileSync(artifactPath)).toEqual(bytes)
 })
