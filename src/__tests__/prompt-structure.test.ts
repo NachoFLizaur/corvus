@@ -4,6 +4,7 @@ import { posix, resolve } from "node:path"
 import { evaluateRules } from "../evaluate-rules"
 import { parseFrontmatter } from "../parse-frontmatter"
 import { root } from "../paths"
+import { PLAN_REVIEW_MODELS_OP, PLAN_REVIEW_MODELS_REASONS, PLAN_REVIEW_MODELS_TOOL } from "../plan-review-models"
 import v2Plugin from "../server"
 import { toV2Permissions } from "../to-v2-permissions"
 import { createFakeContext } from "./fake-context"
@@ -378,43 +379,42 @@ function mutatePermission(corpus: Corpus, path: string, mutate: (permission: Rec
 }
 
 describe("prompt structure", () => {
-  test("plan-review model check keeps its shape and propagates uncertainty", () => {
+  test("plan-review model check calls the tool and propagates uncertainty", () => {
     const corpus = readCorpus(), owner = "skill/corvus-phase-0/SKILL.md"
     const check = requiredSection(corpus[owner], "Plan-Review Model Check")
     expect(check).toContain("review_mode: cross-model | same-model | unverified")
     expect(check).toContain("`WARNING: plan review will run on the same model as the planner (degraded — cross-model collision unavailable); set distinct models via agents.task-planner.model / agents.plan-reviewer.model`")
     expect(check).toContain("`WARNING: plan-review model selection unverified (<reason>); cross-model review is not confirmed`")
     for (const outcome of ["`same-model`", "`cross-model`", "`unverified`"])
-      expect(check).toContain(outcome)
-    const conditionTokens = [
-      [],
-      ["`description`"],
-      ["`agents`", "`{env:…}`", "`{file:…}`", "`provider/model[#variant]`"],
-      ["`agent.<name>`", "`mode.<name>`", "`disabled`", "`disable`"],
-      [],
-      ["`OPENCODE_CONFIG*`", "`OPENCODE_DISABLE_PROJECT_CONFIG`", "`OPENCODE_FLAGS`"],
-      ["`agent/`", "`agents/`", "`mode/`", "`modes/`"],
-      [],
-    ]
-    const bullets = lines(check).filter(line => line.startsWith("- "))
-    expect(bullets).toHaveLength(conditionTokens.length)
-    for (const tokens of conditionTokens.filter(tokens => tokens.length)) {
-      expect(bullets.filter(line => tokens.every(token => line.includes(token))), JSON.stringify(tokens)).toHaveLength(1)
-      for (const token of tokens)
-        expect(bullets.filter(line => line.includes(token)), token).toHaveLength(1)
+      expect(check, outcome).toContain(outcome)
+    const tool = `\`${PLAN_REVIEW_MODELS_TOOL}\``, input = `\`{op: "${PLAN_REVIEW_MODELS_OP}"}\``, degraded = "tool-unavailable"
+    const mentions = (text: string) => text.split(PLAN_REVIEW_MODELS_TOOL).length - 1
+    const callShape = (section: string) => {
+      const flat = section.replace(/\s+/g, " ")
+      return { tool: flat.includes(tool), input: flat.includes(input), mentions: mentions(section) }
     }
-    expect(check).not.toContain("replaces the legacy")
-    expect(check).not.toMatch(/alias/i)
+    expect(callShape(check)).toEqual({ tool: true, input: true, mentions: 1 })
+    expect(Object.entries(corpus).filter(([, text]) => mentions(text) > 0).map(([path]) => path)).toEqual([owner])
+    expect(mentions(check)).toBe(mentions(corpus[owner]))
+    expect(check).toContain(`\`${degraded}\``)
+    const toolReasons: readonly string[] = PLAN_REVIEW_MODELS_REASONS
+    expect(toolReasons.length).toBeGreaterThan(0)
+    expect(toolReasons).not.toContain(degraded)
+    for (const reason of toolReasons) expect(check, `reason meanings live only in README: ${reason}`).not.toContain(reason)
+    expect(lines(check).filter(line => /^\s*[-*+] /.test(line))).toEqual([])
     const handoff = requiredSection(corpus["skill/corvus-phase-2/SKILL.md"], "Phase 3.5: High Accuracy Plan Review")
     expect(handoff).toContain("`corvus-phase-0` §Plan-Review Model Check")
     expect(handoff).toMatch(/^\*\*Review Round\*\*: [^\n]*review_mode: <cross-model \| same-model \| unverified>[^\n]*reason: <unverified reason, or none>$/m)
     const pointers = orchestrators.map(path => corpus[path].split("\n").filter(line => line.includes("`corvus-phase-0` §Plan-Review Model Check")))
-    for (const found of pointers) expect(found).toHaveLength(1)
+    for (const found of pointers) expect(found, orchestrators[pointers.indexOf(found)]).toHaveLength(1)
     expect(new Set(pointers.flat()).size).toBe(1)
-    for (const path of orchestrators) {
-      expect(corpus[path], path).not.toContain("opencode.jsonc")
-      expect(corpus[path], path).not.toContain("WARNING: plan")
-    }
+    for (const path of orchestrators) expect(corpus[path], path).not.toContain("WARNING: plan")
+    const configTokens = ["opencode.json", "XDG_CONFIG_HOME", "OPENCODE_CONFIG", "OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_FLAGS", "{env:", "{file:", "agents.<name>"]
+    const planning = Object.keys(corpus).filter(path => orchestrators.includes(path) || path.startsWith("skill/corvus-phase-"))
+    for (const path of [...orchestrators, owner]) expect(planning, path).toContain(path)
+    expect(planning.filter(path => kindOf(path) === "reference").length).toBeGreaterThan(0)
+    for (const path of planning) for (const token of configTokens)
+      expect(corpus[path], `${path}: ${token}`).not.toContain(token)
     expect(Object.entries(corpus).filter(([, text]) => text.includes("WARNING: plan review will run"))
       .map(([path]) => path)).toEqual([owner])
     for (const path of ["agent/plan-reviewer.md", "skill/corvus-phase-2/SKILL.md"]) {

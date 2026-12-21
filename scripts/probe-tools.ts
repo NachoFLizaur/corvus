@@ -13,7 +13,7 @@ import { createFakeContext } from "../src/__tests__/fake-context"
  * but has no tool group, and `opencode2 debug` exposes only agents/config/paths.
  * There is no non-interactive host oracle for "which tools did a plugin add", so
  * this probe instantiates `dist/server.js`'s `setup()` with the same host double
- * the registration tests use, then asserts the complete eight-tool inventory.
+ * the registration tests use, then asserts the complete nine-tool inventory.
  * Every assertion throws; no flag bypasses inventory, schema, caller or
  * functional checks.
  *
@@ -26,9 +26,10 @@ import { createFakeContext } from "../src/__tests__/fake-context"
  * even if a broken post tool reports zero. The sentinel is not a general network sandbox.
  */
 
-const TOOLS = ["corvus_review_lock", "corvus_review_payload", "corvus_review_persist", "corvus_review_post", "corvus_review_pr", "corvus_review_sync", "corvus_review_verdict", "corvus_review_worktree"] as const
+const TOOLS = ["corvus_plan_review_models", "corvus_review_lock", "corvus_review_payload", "corvus_review_persist", "corvus_review_post", "corvus_review_pr", "corvus_review_sync", "corvus_review_verdict", "corvus_review_worktree"] as const
 type ToolName = (typeof TOOLS)[number]
 const CONTRACTS = {
+  corvus_plan_review_models: { ops: ["check"], required: ["op"], caller: "corvus" },
   corvus_review_lock: { ops: ["acquire", "release", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
   corvus_review_payload: { ops: ["measure", "freeze", "preview"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_persist: { ops: ["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
@@ -99,6 +100,7 @@ function checkToolSchema(host: string, name: ToolName, schema: unknown): void {
  * candidate writes. Reuses the registration tests' no-I/O caller probes, no bypass. */
 async function checkCallers(host: string, call: Call): Promise<void> {
   const inputs: Record<ToolName, Record<string, unknown>> = {
+    corvus_plan_review_models: { op: "check", extra: true },
     corvus_review_payload: { op: "measure", candidatePath: "" },
     corvus_review_post: {},
     corvus_review_persist: { op: "write_candidate", reviewRoot: "" },
@@ -219,7 +221,7 @@ export async function probeTools(installRoot: string): Promise<string[]> {
       checkToolSchema("v2", name, tool.input)
     }
     fake.replay()
-    check(fake.tools.size === 8 && sameStrings([...fake.tools.keys()], TOOLS), "v2: reload replay leaves exactly eight tools (upsert, no duplicates)")
+    check(fake.tools.size === 9 && sameStrings([...fake.tools.keys()], TOOLS), "v2: reload replay leaves exactly nine tools (upsert, no duplicates)")
     const callV2: Call = async (name, args, agent = CONTRACTS[name].caller) => {
       const tool = fake.tools.get(name)!
       const output = await tool.execute(args, { agent } as Parameters<typeof tool.execute>[1])
