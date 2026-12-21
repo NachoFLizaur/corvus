@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url"
 const REPO = resolve(import.meta.dir, "../..")
 const load = async <T>(name: string): Promise<T> => (await import(pathToFileURL(join(REPO, "bin", name)).href)) as T
 type Facade = Pick<typeof nodeFs, "lstatSync" | "statSync" | "readlinkSync" | "realpathSync" | "readFileSync" |
-  "readdirSync" | "openSync" | "writeSync" | "renameSync" | "linkSync" | "unlinkSync" | "mkdirSync" | "rmdirSync">
+  "readdirSync" | "openSync" | "writeSync" | "renameSync" | "linkSync" | "unlinkSync" | "mkdirSync" | "rmdirSync" | "ftruncateSync">
 interface Item {
   path: string
   label: string
@@ -23,7 +23,7 @@ interface Item {
   hidden?: string[]
   hiddenDetails?: { label: string; packaged: boolean }[]
   packagedName?: string
-  fingerprint: { dev: number; ino: number; size: number; mtimeMs: number; nlink: number } | null
+  identity?: { type: string; dev: number; ino: number; size: number; mtimeMs: number; target?: string; files?: { path: string; type: string }[] } | null
 }
 interface Scan {
   root: string | null
@@ -33,36 +33,37 @@ interface Scan {
   corpus: { status: string; reason?: string; path?: string; code?: string }
   items: Item[]
   mentions: Item[]
-  locations: { label: string; type: string; class: string; reason?: string }[]
+  locations: { label: string; type: string; class: string; reason?: string; path?: string; identity?: Item["identity"] }[]
 }
 interface ManualModule {
-  verifyRecoveredManualInstallItem(item: Item, stagedPath: string, options?: { corpusRoot?: string; fs?: Facade }): boolean
+  comparePackagedItems(found: { label: string; path: string }[], options?: { corpusRoot?: string; fs?: Facade }): string[]
   verifyManualInstallItem(item: Item, stagedPath: string, options?: { corpusRoot?: string; fs?: Facade }): boolean
+  proveManualInstallItem(item: Item, options?: { corpusRoot?: string; fs?: Facade }): { kind: string; identity: Item["identity"]; verify?: (path: string) => boolean } | undefined
   scanManualInstall(options: { configDir: string; corpusRoot?: string; fs?: Facade }): Scan
   selectManualInstallItems(scan: Scan, consent?: { differing?: boolean }): Item[]
   retainedManualInstallItems(scan: Scan, consent?: { differing?: boolean }): Item[]
 }
 const { fsFacade } = await load<{ fsFacade: Facade }>("fs-facade.mjs")
-const { scanManualInstall, selectManualInstallItems, retainedManualInstallItems, verifyManualInstallItem, verifyRecoveredManualInstallItem } = await load<ManualModule>("manual-install.mjs")
+const { scanManualInstall, selectManualInstallItems, retainedManualInstallItems, verifyManualInstallItem, proveManualInstallItem, comparePackagedItems } = await load<ManualModule>("manual-install.mjs")
 const { secondConsent } = await load<{ secondConsent(input: { inputTTY: boolean; outputTTY: boolean; answer?: string }): boolean }>("prompt.mjs")
 const roots: string[] = []
 const kinds = ["agent", "command", "skill"] as const
-const mutators = new Set(["openSync", "writeSync", "renameSync", "linkSync", "unlinkSync", "mkdirSync", "rmdirSync", "fchmodSync", "fsyncSync"])
+const mutators = new Set(["openSync", "writeSync", "ftruncateSync", "renameSync", "linkSync", "unlinkSync", "mkdirSync", "rmdirSync", "fchmodSync", "fsyncSync"])
 
 afterEach(() => {
   for (const root of roots.splice(0)) nodeFs.rmSync(root, { recursive: true, force: true })
 })
 
 describe("staged manual ownership", () => {
-  test.each(["empty", "reference-only", "skill-only", "extra", "changed", "link"])("recovery proves a packaged directory remainder from its present bytes only: %s", change => {
+  test.each(["unchanged", "empty", "reference-only", "skill-only", "extra", "changed", "link"])("a found skill directory is compared with the packaged skill from its present bytes only: %s", change => {
     const fx = fixture()
     nodeFs.cpSync(join(fx.corpus, "skill"), join(fx.config, "skill"), { recursive: true })
     const found = item(scan(fx), "skill/demo/")
-    const staged = join(fx.config, ".corvus-ai-migration/item-0")
-    nodeFs.mkdirSync(dirname(staged))
+    const staged = join(fx.config, ".corvus-ai-migration/skill/demo")
+    nodeFs.mkdirSync(dirname(staged), { recursive: true })
     nodeFs.renameSync(found.path, staged)
     if (change === "skill-only") nodeFs.rmSync(join(staged, "reference"), { recursive: true })
-    else nodeFs.unlinkSync(join(staged, "SKILL.md"))
+    else if (change !== "unchanged") nodeFs.unlinkSync(join(staged, "SKILL.md"))
     if (change === "empty") nodeFs.rmSync(join(staged, "reference"), { recursive: true })
     if (change === "extra") put(staged, "user.txt", "user data")
     if (change === "changed") put(staged, "reference/details.md", "detailX")
@@ -72,8 +73,32 @@ describe("staged manual ownership", () => {
     }
     const before = snapshot(fx.root)
     const { fs, calls } = wrapped()
-    expect(verifyRecoveredManualInstallItem(found, staged, { corpusRoot: fx.corpus, fs })).toBe(["empty", "reference-only", "skill-only"].includes(change))
-    expect(verifyManualInstallItem(found, staged, { corpusRoot: fx.corpus, fs })).toBe(false)
+    const expected = change === "unchanged" ? "identical" : ["empty", "reference-only", "skill-only"].includes(change) ? "partial" : "differs"
+    expect(comparePackagedItems([{ label: "skill/demo/", path: staged }, { label: "skills/demo", path: staged }], { corpusRoot: fx.corpus, fs })).toEqual([expected, expected])
+    expect(verifyManualInstallItem(found, staged, { corpusRoot: fx.corpus, fs })).toBe(change === "unchanged")
+    expect(calls.filter(call => mutators.has(call.method))).toEqual([])
+    expect(snapshot(fx.root)).toEqual(before)
+  })
+
+  test("found entries are compared by location and name, and nothing outside the packaged names counts as packaged", () => {
+    const fx = fixture()
+    const same = put(fx.root, "found/agents/beta.md", "beta")
+    const edited = put(fx.root, "found/agent/beta.md", "beta, edited")
+    const foreign = put(fx.root, "found/agent/mine.md", "beta")
+    const record = put(fx.root, "found/manifest.json", "{}")
+    nodeFs.mkdirSync(join(fx.root, "found/command/alpha.md"), { recursive: true })
+    const before = snapshot(fx.root)
+    const { fs, calls } = wrapped()
+    const found = [
+      { label: "agents/beta.md", path: same }, { label: "agent/beta.md", path: edited }, { label: "agent/mine.md", path: foreign },
+      { label: "manifest.json", path: record }, { label: "command/alpha.md/", path: join(fx.root, "found/command/alpha.md") },
+      { label: "agent/beta.md/extra", path: same }, { label: "plugins/beta.md", path: same }, { label: "agent", path: same },
+      { label: "agent/beta.md", path: join(fx.root, "found/missing") },
+    ]
+    expect(comparePackagedItems(found, { corpusRoot: fx.corpus, fs })).toEqual(
+      ["identical", "differs", "not-packaged", "not-packaged", "differs", "not-packaged", "not-packaged", "not-packaged", "unreadable"])
+    expect(comparePackagedItems(found, { corpusRoot: join(fx.root, "no-corpus"), fs })).toEqual(
+      ["unverifiable", "unverifiable", "unverifiable", "not-packaged", "unverifiable", "not-packaged", "not-packaged", "not-packaged", "unverifiable"])
     expect(calls.filter(call => mutators.has(call.method))).toEqual([])
     expect(snapshot(fx.root)).toEqual(before)
   })
@@ -95,13 +120,11 @@ describe("staged manual ownership", () => {
     expect(retainedManualInstallItems(result)).toEqual([found])
     expect(retainedManualInstallItems(result, { differing: false })).toEqual([found])
     expect(retainedManualInstallItems(result, { differing: true })).toEqual([])
-    expect(verifyRecoveredManualInstallItem({ ...found, class: "owned-copy" }, found.path, { corpusRoot: fx.corpus })).toBe(false)
-    const staged = join(fx.config, ".corvus-ai-migration/item-0")
-    nodeFs.mkdirSync(dirname(staged))
+    const staged = join(fx.config, ".corvus-ai-migration/skill/demo")
+    nodeFs.mkdirSync(dirname(staged), { recursive: true })
     nodeFs.renameSync(found.path, staged)
     const before = snapshot(fx.root)
     expect(verifyManualInstallItem({ ...found, class: "owned-copy" }, staged, { corpusRoot: fx.corpus })).toBe(false)
-    expect(verifyRecoveredManualInstallItem({ ...found, class: "owned-copy" }, staged, { corpusRoot: fx.corpus })).toBe(true)
     expect(verifyManualInstallItem(found, staged, { corpusRoot: fx.corpus })).toBe(true)
     expect(snapshot(fx.root)).toEqual(before)
   })
@@ -109,8 +132,8 @@ describe("staged manual ownership", () => {
     const fx = fixture()
     const original = put(fx.config, "agent/beta.md", "beta")
     const found = item(scan(fx), "agent/beta.md")
-    const staged = join(fx.config, ".corvus-ai-migration/item-0")
-    nodeFs.mkdirSync(dirname(staged))
+    const staged = join(fx.config, ".corvus-ai-migration/agent/beta.md")
+    nodeFs.mkdirSync(dirname(staged), { recursive: true })
     nodeFs.renameSync(original, staged)
     if (edited) nodeFs.writeFileSync(staged, "user-edit")
     const before = snapshot(fx.root)
@@ -124,8 +147,8 @@ describe("staged manual ownership", () => {
     const fx = fixture()
     nodeFs.cpSync(join(fx.corpus, "skill"), join(fx.config, "skill"), { recursive: true })
     const found = item(scan(fx), "skill/demo/")
-    const staged = join(fx.config, ".corvus-ai-migration/item-0")
-    nodeFs.mkdirSync(dirname(staged))
+    const staged = join(fx.config, ".corvus-ai-migration/skill/demo")
+    nodeFs.mkdirSync(dirname(staged), { recursive: true })
     nodeFs.renameSync(found.path, staged)
     const nested = join(staged, "reference/details.md")
     if (change === "edited-file") nodeFs.writeFileSync(nested, "changed")
@@ -152,7 +175,7 @@ describe("staged manual ownership", () => {
     const fx = fixture()
     nodeFs.symlinkSync("../checkout/agent", join(fx.config, "agent"))
     const found = item(scan(fx), "agent/")
-    const staged = join(fx.config, ".corvus-ai-migration/item-0")
+    const staged = join(fx.config, ".corvus-ai-migration/agent")
     nodeFs.mkdirSync(dirname(staged))
     nodeFs.renameSync(found.path, staged)
     if (change === "retargeted") { nodeFs.unlinkSync(staged); nodeFs.symlinkSync("../corpus/agent", staged) }
@@ -261,7 +284,11 @@ function classification(result: Scan, label: string, expected: string, reason?: 
   expect(found.class).toBe(expected)
   if (reason) expect(found.reason).toBe(reason)
   const stat = nodeFs.lstatSync(found.path)
-  expect(found.fingerprint).toEqual({ dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, nlink: stat.nlink })
+  if (["owned-link", "owned-copy", "differing"].includes(expected)) {
+    expect(found.identity).toMatchObject({ type: found.type, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs,
+      ...(found.type === "link" ? { target: nodeFs.readlinkSync(found.path) } : {}) })
+    expect(Array.isArray(found.identity?.files)).toBe(found.type === "dir")
+  } else expect("identity" in found).toBe(false)
   expect(found.path).toBe(join(result.root!, label.replace(/\/$/, "")))
   return found
 }
@@ -546,9 +573,57 @@ describe("manual install ownership", () => {
       expect(found.reason).toBe("unreadable")
       expect(found.code).toBe("EACCES")
       expect(JSON.stringify(result).includes("private contents")).toBe(false)
-      if (point === "item-stat" || point === "location-stat") expect(found.fingerprint).toBe(null)
+      if (point === "item-stat" || point === "location-stat") expect("identity" in found).toBe(false)
     })
   }
+
+  test("an owned item whose identity cannot be read after it was classified is kept instead of selected", () => {
+    const fx = fixture()
+    nodeFs.cpSync(join(fx.corpus, "agent"), join(fx.config, "agent"), { recursive: true })
+    const path = join(fx.config, "agent/beta.md")
+    let looked = 0
+    const { fs } = wrapped((called, args) => {
+      if (called === "lstatSync" && args[0] === path && ++looked === 2) throw Object.assign(new Error("private contents"), { code: "EACCES" })
+    })
+    const result = scan(fx, fs)
+    expect(looked).toBe(2)
+    expect(item(result, "agent/beta.md")).toMatchObject({ class: "not-owned", reason: "unreadable", code: "EACCES" })
+    expect(selectManualInstallItems(result).map(found => found.label)).toEqual(["agent/alpha.md"])
+  })
+
+  test("an unchanged copy, a verified link and an edited copy each offer their own proof, and other items offer none", () => {
+    const fx = fixture()
+    nodeFs.cpSync(join(fx.corpus, "skill"), join(fx.config, "skill"), { recursive: true })
+    put(fx.config, "agent/beta.md", "edited")
+    put(fx.config, "agent/mine.md", "personal")
+    nodeFs.symlinkSync(join(fx.checkout, "agent/alpha.md"), join(fx.config, "agent/alpha.md"))
+    const result = scan(fx)
+    const proof = (label: string) => proveManualInstallItem(item(result, label), { corpusRoot: fx.corpus })
+    const copy = proof("skill/demo/")!
+    expect(copy).toMatchObject({ kind: "corpus", identity: item(result, "skill/demo/").identity! })
+    expect(copy.identity?.files?.map(file => file.path)).toEqual(["SKILL.md", "reference", "reference/details.md"])
+    expect(copy.verify!(join(fx.config, "skill/demo"))).toBe(true)
+    put(fx.config, "skill/demo/SKILL.md", "DEMO")
+    expect(copy.verify!(join(fx.config, "skill/demo"))).toBe(false)
+    const linked = proof("agent/alpha.md")!
+    expect(linked).toMatchObject({ kind: "link", identity: { type: "link", target: join(fx.checkout, "agent/alpha.md") } })
+    expect(linked.verify!(join(fx.config, "agent/alpha.md"))).toBe(true)
+    expect(Object.keys(proof("agent/beta.md")!).sort()).toEqual(["identity", "kind"])
+    expect(proof("agent/beta.md")).toMatchObject({ kind: "consent", identity: { type: "file", size: 6 } })
+    expect(proof("agent/mine.md")).toBeUndefined()
+  })
+
+  test("listed location directories carry the identity the scan read, and a location that is a link carries none", () => {
+    const fx = fixture()
+    nodeFs.cpSync(join(fx.corpus, "agent"), join(fx.config, "agents"), { recursive: true })
+    nodeFs.symlinkSync(join(fx.checkout, "skill"), join(fx.config, "skill"))
+    const result = scan(fx)
+    const stat = nodeFs.lstatSync(join(fx.config, "agents"))
+    expect(result.locations).toEqual([
+      { label: "agents/", type: "dir", class: "container", path: join(fx.config, "agents"), identity: { type: "dir", dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs } },
+      { label: "skill/", type: "link", class: "owned-link", reason: "corvus-link" },
+    ])
+  })
 
   test("different file sizes are rejected without reading candidate bytes", () => {
     const fx = fixture()

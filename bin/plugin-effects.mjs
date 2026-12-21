@@ -240,26 +240,26 @@ function dropEmptiedKey(group, options) {
   if (!preview.refused && !readDocument(preview.text, { env: options.env }).plugins.hasComments) group.operations.push({ type: 'drop' });
 }
 
-/** Plan the install edit once per physical global document;
- * one unsafe global document or refused edit blocks the whole plan. */
+/** Plan the install edit once per physical global document, keeping the first entry the host would load and
+ * leaving entries it skips as written; one unsafe global document or refused edit blocks the whole plan. */
 export function planInstall(observations, spec, options = {}) {
   const { groups, blocked } = groupsFor(observations);
   if (!isCorvusSpec(spec) || !spec.startsWith('corvus-ai@') || spec.length === 'corvus-ai@'.length) {
     blocked.push({ code: 'invalid-pin' });
   }
+  const loadableEntries = group => group.document.plugins.entries.filter(entry => isCorvusEntry(entry, 'plugins')
+    && loadable(group.document, entry, 'plugins'));
   let first;
   for (const group of groups) {
-    for (const entry of group.document.plugins.entries.filter(entry => isCorvusEntry(entry, 'plugins'))) {
+    for (const entry of loadableEntries(group)) {
       if (!first) first = { group, entry };
     }
   }
   if (first) {
     first.group.operations.push({ type: 'replace', index: first.entry.index, spec });
     for (const group of groups) {
-      const others = group.document.plugins.entries.filter(entry => isCorvusEntry(entry, 'plugins')
-        && !(group === first.group && entry === first.entry));
+      const others = loadableEntries(group).filter(entry => !(group === first.group && entry === first.entry));
       for (const entry of [...others].reverse()) group.operations.push({ type: 'remove', index: entry.index });
-      dropEmptiedKey(group, options);
     }
   } else {
     const existing = groups.filter(group => group.document.status !== 'absent');

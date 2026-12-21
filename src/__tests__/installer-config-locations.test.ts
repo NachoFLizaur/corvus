@@ -21,18 +21,26 @@ describe("installer configuration locations", () => {
           expect(result.source).toBe(override !== undefined ? "OPENCODE_CONFIG_DIR" : xdg ? "XDG_CONFIG_HOME" : "home")
           expect(result.emptyOverride).toBe(override === "")
           expect(result.globalFiles).toEqual([resolve(cwd, directory, "opencode.json"), resolve(cwd, directory, "opencode.jsonc")])
-          expect(result.cacheHome).toBe(cache?.trim() || join(home, ".cache"))
+          expect(result.cacheHome).toBe(cache || join(home, ".cache"))
           expect(JSON.stringify(env)).toBe(before)
         }
       }
     }
   })
 
-  test("preserves whitespace in configuration values but keeps the existing cache-home trimming", () => {
+  test("uses configuration and cache values exactly as given, whitespace included", () => {
     const result = resolveConfigLocations({ env: { XDG_CONFIG_HOME: " config ", XDG_CACHE_HOME: " cache " }, home, cwd })
     expect(result.directory).toBe(" config /opencode")
-    expect(result.cacheHome).toBe("cache")
+    expect(result.cacheHome).toBe(" cache ")
     expect(resolveConfigLocations({ env: { OPENCODE_CONFIG_DIR: " config " }, home, cwd }).directory).toBe(" config ")
+    for (const cache of ["/cache ", " /cache", "/cache\t", "/ca che/"]) {
+      const absolute = resolveConfigLocations({ env: { XDG_CACHE_HOME: cache }, home, cwd })
+      expect(absolute.cacheHome).toBe(cache)
+      expect(absolute.relativeSources).toEqual(cache.startsWith("/") ? [] : ["XDG_CACHE_HOME"])
+    }
+    const blank = resolveConfigLocations({ env: { XDG_CACHE_HOME: "  " }, home, cwd })
+    expect(blank.cacheHome).toBe("  ")
+    expect(blank.relativeSources).toEqual(["XDG_CACHE_HOME"])
   })
 
   test("lists ancestor direct files before ancestor hidden-directory files in root-to-current order", () => {
@@ -73,6 +81,26 @@ describe("installer configuration locations", () => {
     expect(result.discoveryQualifications).toEqual([{ code: "version-dependent-project-discovery" }])
     const ordinary = resolveConfigLocations({ home, cwd })
     expect(ordinary.discoveryQualifications).toEqual([])
+  })
+
+  test("names the variable that disables project discovery, with the host's accepted values and precedence", () => {
+    const disabledBy = (env: Record<string, string | undefined>) => resolveConfigLocations({ env, home, cwd }).projectDiscoveryDisabledBy
+    expect(disabledBy({})).toBeNull()
+    for (const name of ["OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE"]) {
+      for (const value of ["1", "true", "TRUE", "True"]) expect(disabledBy({ [name]: value })).toBe(name)
+      for (const value of ["", "0", "false", "yes", "on", " 1", "true ", "2"]) expect(disabledBy({ [name]: value })).toBeNull()
+      expect(disabledBy({ [name]: undefined })).toBeNull()
+    }
+    expect(disabledBy({ OPENCODE_CONFIG_PROJECT_DISABLE: "true", OPENCODE_DISABLE_PROJECT_CONFIG: "1" })).toBe("OPENCODE_CONFIG_PROJECT_DISABLE")
+    expect(disabledBy({ OPENCODE_CONFIG_PROJECT_DISABLE: "false", OPENCODE_DISABLE_PROJECT_CONFIG: "1" })).toBeNull()
+    expect(disabledBy({ OPENCODE_CONFIG_PROJECT_DISABLE: "", OPENCODE_DISABLE_PROJECT_CONFIG: "1" })).toBeNull()
+    expect(disabledBy({ OPENCODE_CONFIG_PROJECT_DISABLE: undefined, OPENCODE_DISABLE_PROJECT_CONFIG: "1" })).toBe("OPENCODE_DISABLE_PROJECT_CONFIG")
+  })
+
+  test("still lists project candidates when discovery is disabled, without the variable's value", () => {
+    const result = resolveConfigLocations({ env: { OPENCODE_DISABLE_PROJECT_CONFIG: "true" }, home, cwd: "/a/b" })
+    expect(result.otherFiles).toEqual(resolveConfigLocations({ home, cwd: "/a/b" }).otherFiles)
+    expect(JSON.stringify(result)).not.toContain('"true"')
   })
 
   test("resolves relative and empty homes against the supplied cwd without consulting the process", () => {

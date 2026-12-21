@@ -77,16 +77,18 @@ function entries(state, key) {
     present: Boolean(property),
     hasComments: node?.type === 'array' && state.scanned.some((token) =>
       [jsonc.SyntaxKind.LineCommentTrivia, jsonc.SyntaxKind.BlockCommentTrivia].includes(token.kind)
-      && token.offset > node.offset && token.offset < end(node)),
+      && token.offset > property.offset && token.offset < end(property)),
     entries: node?.type === 'array'
       ? node.children.map((child, index) => entry(child, index, key === 'plugin', state.shift)) : [],
   }
 }
 
 function substitutionTokens(state) {
+  const strings = (state.scanned ?? []).filter((item) => item.kind === jsonc.SyntaxKind.StringLiteral)
   return [...state.body.matchAll(/\{(env|file):([^}]+)\}/g)].map((match) => {
     const offset = match.index
-    const token = { kind: match[1], raw: match[0], offset: offset + state.shift, site: 'other' }
+    const token = { kind: match[1], raw: match[0], offset: offset + state.shift, site: 'other',
+      quoted: strings.some((item) => offset > item.offset && offset < item.offset + item.length) }
     const contains = (node) => node && offset >= node.offset && offset < end(node)
     for (const property of state.root?.type === 'object' ? state.root.children : []) {
       if (contains(property.children[0])) return { ...token, site: 'property-name' }
@@ -106,15 +108,17 @@ const operations = (state) => propertyNodes(state.root)
   .filter((property) => ['plugins', 'plugin'].includes(property.children[0].value))
   .map((property) => [property.children[0].value, jsonc.getNodeValue(valueNode(property))])
 
+const structural = (token) => token.kind === 'file' && (token.site !== 'other' || !token.quoted)
+
 function certainty(state, tokens, env) {
-  if (state.refused || tokens.some((token) => token.kind === 'file' && token.site !== 'other')) return 'unresolved'
+  if (state.refused || tokens.some(structural)) return 'unresolved'
   const variables = tokens.filter((token) => token.kind === 'env')
   if (!variables.length) return 'resolved'
   if (variables.some((token) => !Object.hasOwn(env, token.raw.slice(5, -1))
     || typeof env[token.raw.slice(5, -1)] !== 'string')) return 'unresolved'
   const expanded = parseSource(state.body.replace(/\{env:([^}]+)\}/g, (_, name) => env[name]))
   if (expanded.refused || !same(names(state), names(expanded)) || !same(operations(state), operations(expanded))
-    || substitutionTokens(expanded).some((token) => token.kind === 'file' && token.site !== 'other')) return 'unresolved'
+    || substitutionTokens(expanded).some(structural)) return 'unresolved'
   return 'environment-dependent'
 }
 
@@ -157,6 +161,21 @@ function removeNode(state, parent, node) {
   const comma = after ?? before
   const edits = [{ ...span(node, state.shift), text: '' }]
   if (comma) edits.push({ offset: comma.offset + state.shift, length: 1, text: '' })
+  return splice(state.text, edits)
+}
+
+function removeProperty(state, property) {
+  const siblings = state.root.children
+  const index = siblings.indexOf(property)
+  const comma = commaBetween(state, end(property), siblings[index + 1]?.offset ?? end(state.root) - 1)
+    ?? (index ? commaBetween(state, end(siblings[index - 1]), property.offset) : undefined)
+  const lead = state.body.slice(0, property.offset).match(/(?:^|\r\n|\n|\r)([ \t]*)$/)?.[1]
+  const tail = state.body.slice(end(property)).match(/^[ \t]*,?[ \t]*(?:\r\n|\n|\r)/)?.[0]
+  const line = lead !== undefined && tail !== undefined
+  const from = property.offset - (line ? lead.length : 0)
+  const to = end(property) + (line ? tail.length : 0)
+  const edits = [{ offset: from + state.shift, length: to - from, text: '' }]
+  if (comma && (comma.offset < from || comma.offset >= to)) edits.push({ offset: comma.offset + state.shift, length: 1, text: '' })
   return splice(state.text, edits)
 }
 
@@ -227,7 +246,7 @@ export function planEdit(document, ops, { env = {} } = {}) {
       text = appendNode(state, array ?? state.root, array ? JSON.stringify(op.spec) : '"plugins": [' + JSON.stringify(op.spec) + ']')
       expected = [...(expected ?? []), op.spec]
     } else if (op.type === 'drop') {
-      if (property) text = removeNode(state, state.root, property)
+      if (property) text = removeProperty(state, property)
       expected = undefined
     } else {
       if (!Number.isInteger(op.index) || op.index < 0 || !array?.children[op.index]) return { refused: refusal('invalid-index') }

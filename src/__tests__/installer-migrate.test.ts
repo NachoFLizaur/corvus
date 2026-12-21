@@ -1,19 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { createHash } from "node:crypto"
-import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
-import { dirname, join, relative } from "node:path"
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { basename, dirname, join, relative } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
-  CLI, ENTRY, COMMAND, ROOT, RUN_MODES, cleanupSandboxes, configFile, createSandbox, fakeCheckout,
-  readRaw, run, runAfterPrompt, seed, seedInterruptedMigration, snapshot, stageInstaller, writeFixture, seedCommitRecord, COMMIT_ORIGINAL, COMMIT_INSTALLED, migrationCrashFixture,
-  localPluginFixture, type Sandbox,
+  CLI, ENTRY, COMMAND, ROOT, RUN_MODES, LOAD_CLAUSE, DUPLICATE, FINISH, resultLine, cleanupSandboxes, configFile, createSandbox, fakeCheckout,
+  readRaw, run, runAfterPrompt, seed, snapshot, stageInstaller, writeFixture, plantFormerRecord, backupOf, backupLines, COMMIT_ORIGINAL,
+  localPluginFixture, copyPackaged, interruptMigration, runKilledAtCall, runFailingAtCall, stateOf, EVERY_FLOW, MIGRATION_FOLDER, type Sandbox,
 } from "./fixtures/installer-sandbox"
 
 afterEach(cleanupSandboxes)
 const legacy = '"plugin" : [["corvus-ai@0.11.2", {"keep":true}]]'
 const initial = `{${legacy},"plugins":["corvus-ai@0.0.1"],"note":"keep"}`
 const installed = `{${legacy},"plugins":["${ENTRY}"],"note":"keep"}`
-const installedLine = "Corvus 0.12.0 installed for OpenCode 2."
 const expectOnly = (sandbox: Sandbox, before: Record<string, string>, edits: Record<string, string> = {}, removed: string[] = []): void => {
   const prefixes = removed.map(path => relative(sandbox.root, path))
   const expected = Object.fromEntries(Object.entries(before).filter(([path]) => !prefixes.some(prefix => path === prefix || path.startsWith(`${prefix}/`))))
@@ -42,10 +40,6 @@ const fixture = (sandbox: Sandbox, plural: boolean): string[] => {
     symlinkSync(join(checkout, kind), path)
     return path
   })
-}
-const inspection = async (sandbox: Sandbox) => {
-  const module = await import(pathToFileURL(join(ROOT, "bin/migration-transaction.mjs")).href)
-  return module.inspectStaging(sandbox.configDir)
 }
 const USER_CONTENT_CASES = ["edited skill", "nested foreign name", "nested packaged name", "top-level skill file", "unrelated nested skill", "incomplete with entry", "incomplete without entry", "edited agent", "edited command", "foreign link", "non-regular agent", "dangling link"] as const
 type UserContentCase = typeof USER_CONTENT_CASES[number]
@@ -99,41 +93,34 @@ function manualReportText(output: string): string {
   let manual = false
   for (const line of output.split("\n")) {
     if (/^\[info\]  Manual(?: install found|-install inspection):/.test(line)) manual = true
-    else if (manual && (/^\[info\]  (?:OpenCode 2 |Would (?:update|create)|Updated |Created |Removed )/.test(line) || /^  (?:Remove|Keep|Save) .*\[y\/N\]/.test(line) || /^\[(?:warn|ok|info)\]  (?:Corvus |Saved |"corvus-ai@)/.test(line))) manual = false
+    else if (manual && (/^\[info\]  (?:OpenCode 2 |Would (?:update|create)|Updated |Created |Removed )/.test(line) || /^  (?:Remove|Keep|Save) .*\[y\/N\]/.test(line) || /^\[(?:warn|ok|info)\]  (?:Would save |Saved |"corvus-ai@)/.test(line))) manual = false
     if (manual || line.includes("listed above")) text.push(line)
   }
   return text.join("\n")
 }
-const reasonWords = {
-  restore: "it puts these items back or finishes removing them", committed: "it puts these items back or finishes removing them", empty: "holds only bookkeeping from an interrupted migration",
-  ERECORD: "the recovery record is missing, unreadable or malformed", EVERSION: "the recovery record uses an unsupported version",
-  EENTRY: "the recorded manual-install items do not match their locations", EFOREIGN: "the migration folder contains unrecognized content",
-  ESTAGING: "the migration folder path is not a real directory",
-  ENOTDIR: "the recovery evidence could not be read safely",
+const folderReport = (output: string): string[] => {
+  const lines = output.split("\n")
+  const start = lines.findIndex(line => /^\[warn\]  (?:The migration folder |"[^"]*" exists but is not a directory|Cannot check for a migration folder )/.test(line))
+  if (start < 0) return []
+  let end = start
+  while (lines[end + 1]?.startsWith("[warn]  ")) end++
+  return lines.slice(start, end + 1)
 }
-const evidence = async (sandbox: Sandbox, reason: keyof typeof reasonWords) => {
-  const staging = join(sandbox.configDir, ".corvus-ai-migration")
-  const links = ["empty", "ESTAGING"].includes(reason) ? [] : reason === "ENOTDIR" ? ownedCopies(sandbox) : fixture(sandbox, false)
-  if (reason === "ESTAGING") writeFixture(join(sandbox.root, "user-staging/keep"), "user data")
-  const original = snapshot(sandbox)
-  if (reason === "empty") writeFixture(join(staging, ".manifest-01234567-89ab-4cde-8fab-0123456789ab.tmp"), "{")
-  else if (reason === "ESTAGING") symlinkSync(join(sandbox.root, "user-staging"), staging)
-  else {
-    await seedInterruptedMigration(sandbox, reason === "committed" ? "committed" : "not-committed")
-    const manifest = join(staging, "manifest.json")
-    const record = JSON.parse(readRaw(manifest)) as { version: number; entries: { original: string }[] }
-    if (reason === "ERECORD") writeFixture(manifest, "{")
-    if (reason === "EVERSION") { record.version = 99; writeFixture(manifest, JSON.stringify(record)) }
-    if (reason === "EENTRY") { record.entries[0]!.original = "AGENTS.md"; writeFixture(manifest, JSON.stringify(record)) }
-    if (reason === "EFOREIGN") writeFixture(join(staging, "foreign"), "user data")
-    if (reason === "ENOTDIR") {
-      rmSync(join(sandbox.configDir, "agent"), { recursive: true })
-      writeFixture(join(sandbox.root, "outside/keep"), "user data")
-      symlinkSync(join(sandbox.root, "outside"), join(sandbox.configDir, "agent"))
-    }
-  }
-  return { staging, original, links }
+const shellCommands = (output: string): string[] => output.split("\n").map(line => line.replace(/^\[\w+\]\s+/, "")).filter(line => /^(?:rm|rmdir|mv|cp|unlink|ln)\s/.test(line))
+const EARLIER_RUN_ACTIONS = /Put back|Finished removing|[Rr]ecover|Removed leftover|bookkeeping|set aside by an interrupted|finish it\. Depending/
+const UNIQUE_NOTE = "[warn]  Nothing in it is unique: every entry is a link, an empty directory or holds only files identical to packaged ones. To delete it:"
+const pinLine = (sandbox: Sandbox, name = "opencode.json"): string => existsSync(configFile(sandbox, name)) && readRaw(configFile(sandbox, name)).includes(`"${ENTRY}"`)
+  ? `[warn]  The global config currently has "${ENTRY}" in "plugins" ("${name}").` : `[warn]  The global config currently does not have "${ENTRY}" in "plugins".`
+const undoLine = (sandbox: Sandbox): string => `[warn]  The labels are the names found in the folder, not a verified record of where the entries came from. To undo the migration, move each entry back to the same relative path under ${JSON.stringify(sandbox.configDir)} without overwriting anything; to finish it, delete the folder. Then run '${COMMAND} --migrate' again.`
+const reviewLine = `[warn]  Review it by hand: move anything you want to keep out of it, then delete the folder. Then run '${COMMAND} --migrate' again.`
+const foundLine = (sandbox: Sandbox, count: number, shaped = true): string => {
+  const folder = JSON.stringify(join(sandbox.configDir, MIGRATION_FOLDER))
+  if (!count) return `[warn]  The migration folder ${folder} exists and is empty; an earlier migration may have been interrupted. This run leaves it as found.`
+  return `[warn]  The migration folder ${folder} ${shaped ? "exists; an earlier migration may have been interrupted." : "exists and holds content the installer does not recognize."} This run leaves it as found. It holds ${count} ${count === 1 ? "entry" : "entries"}, listed as found:`
 }
+const refusalLine = (sandbox: Sandbox): string => `[error] Migration refused. No files were changed. Resolve the migration folder ${JSON.stringify(join(sandbox.configDir, MIGRATION_FOLDER))} as described above (move its entries back or remove them, then delete it), then run '${COMMAND} --migrate' again.`
+const withoutConfigs = (state: Record<string, string>, sandbox: Sandbox, configs: readonly string[]): Record<string, string> =>
+  Object.fromEntries(Object.entries(state).filter(([name]) => !configs.some(config => relative(sandbox.root, config) === name)))
 
 describe("manual install migration", () => {
   test.each(USER_CONTENT_CASES.flatMap(kind => RUN_MODES.map(({ args }) => ({ kind, args }))))("keeps $kind and reports only packaged-name conflicts: %j", ({ kind, args }) => {
@@ -219,6 +206,21 @@ describe("manual install migration", () => {
     expectOnly(sandbox, before)
   })
 
+  test.each([null, [], "text"].flatMap(options => ["ignored first", "ignored last"].flatMap(order => RUN_MODES.map(({ args }) => ({ options, order, args })))))("removes manual items beside a pin the host loads and leaves an object with non-object options as written: %j", ({ options, order, args }) => {
+    const sandbox = createSandbox({ xdg: true })
+    const ignored = JSON.stringify({ package: "corvus-ai@0.11.2", options })
+    const entries = (spec: string): string => `{"plugins":[${order === "ignored first" ? `${ignored},"${spec}"` : `"${spec}",${ignored}`}]}`
+    const target = seed(sandbox, entries("corvus-ai@0.11.2"))
+    const items = ownedCopies(sandbox)
+    const before = snapshot(sandbox)
+    const result = run(sandbox, ["--migrate", "--force", ...args])
+    expect(result.status).toBe(0)
+    expect(result.output).toContain(args.length ? `[info]  ${resultLine("planned")} The manual install would be removed.` : `[ok]    ${resultLine()} The manual install is removed.`)
+    expect(result.output).toContain("malformed Corvus entry; expected to be ignored; left unchanged.")
+    expect(result.output).not.toMatch(/not expected to load|To finish/)
+    expectOnly(sandbox, before, args.length ? {} : { [target]: entries(ENTRY) }, args.length ? [] : items.map(dirname))
+  })
+
   test.each(RUN_MODES)("states one kept-item warning for incomplete copies regardless of entry-file layout: %j", ({ args }) => {
     const sandbox = createSandbox({ xdg: true })
     seed(sandbox, `{"plugins":["${ENTRY}"]}`)
@@ -230,7 +232,7 @@ describe("manual install migration", () => {
     const result = run(sandbox, ["--migrate", "--force", ...args])
     expect(result.status).toBe(0)
     const block = result.output.slice(result.output.lastIndexOf("\n\n[warn]"))
-    expect(block).toContain(`[warn]  Corvus 0.12.0 ${args.length ? "would be installed" : "installed"} for OpenCode 2.\n`)
+    expect(block).toContain(`[warn]  ${resultLine("kept")}\n`)
     expect(block.split(args.length ? '2 items listed above would be kept and may still load instead of, or alongside, packaged files.' : '2 kept items listed above may still load instead of, or alongside, packaged files.')).toHaveLength(2)
     expect(manualReportText(result.output)).not.toMatch(USER_CONTENT_FORBIDDEN)
     expect(block).not.toContain(", but 2 incomplete")
@@ -254,7 +256,7 @@ describe("manual install migration", () => {
     const predicted = result.output.slice(result.output.indexOf(args.length ? "OpenCode 2 would load after this change" : "OpenCode 2 loads after saving"))
     expect(predicted).toContain(`"plugins": ${JSON.stringify(spec)}`)
     expect(predicted).toContain(`"plugins": "${ENTRY}"`)
-    expect(predicted).toContain(args.length ? "would fail (Duplicate plugin ID: corvus)" : "fails (Duplicate plugin ID: corvus)")
+    expect(predicted).toContain(DUPLICATE)
     expectOnly(sandbox, before, args.length ? {} : { [file]: text.replace("corvus-ai@0.11.2", ENTRY) }, args.length ? [] : items.map(dirname))
   })
 
@@ -272,8 +274,8 @@ describe("manual install migration", () => {
     const result = run(sandbox, ["--migrate", "--force", ...args])
     expect(result.status).toBe(0)
     expect(result.output).toContain(`resolved path ${JSON.stringify(directory)}`)
-    expect(result.output).toContain(args.length ? "would fail (Duplicate plugin ID: corvus)" : "fails (Duplicate plugin ID: corvus)")
-    expect(result.output.split("To finish:")[1]).toContain(`${JSON.stringify(spec)} from ${JSON.stringify(key)} in ${JSON.stringify(file)} (line 1).`)
+    expect(result.output).toContain(DUPLICATE)
+    expect(result.output.split(FINISH)[1]).toContain(`${JSON.stringify(spec)} from ${JSON.stringify(key)} in ${JSON.stringify(file)} (line 1).`)
     expect(result.output).not.toMatch(/\[ok\]|rm (?:-rf )?--/)
     const next = scope === "project" ? `{"plugins":["${ENTRY}"]}` : key === "plugin" ? text.replace("corvus-ai@0.11.2", ENTRY) : text.replace("]}", `, "${ENTRY}"]}`)
     expectOnly(sandbox, before, args.length ? {} : { [target]: next }, args.length ? [] : items.map(dirname))
@@ -298,10 +300,14 @@ describe("manual install migration", () => {
     try { result = run(sandbox, ["--migrate", "--force", ...args]) } finally { if (kind === "unreadable") chmodSync(fixture.directory, 0o755) }
     expect(result.status).toBe(0)
     expect(result.output).toContain("local plugin entry the installer could not identify")
-    expect(result.output.split("To finish:")[1]).toContain(`Check whether ${JSON.stringify(spec)}`)
+    expect(result.output.split(FINISH)[1]).toContain(`Check whether ${JSON.stringify(spec)}`)
     expect(result.output).toContain("cannot be determined")
-    expect(result.output).not.toMatch(/\[ok\]|installed for OpenCode 2|PRIVATE_MANIFEST_CONTENT|rm (?:-rf )?--/)
-    expectOnly(sandbox, before, args.length ? {} : { [target]: kind === "substitution" ? `{"plugins":["${ENTRY}"]}` : text.replace("corvus-ai@0.11.2", ENTRY) }, args.length ? [] : items.map(dirname))
+    expect(result.output).not.toMatch(/\[ok\]|it is expected to load\.|PRIVATE_MANIFEST_CONTENT|rm (?:-rf )?--/)
+    const doubt = `[warn]  ${args.length ? "Would keep" : "Kept"} 3 items, each of which may be configured as a local plugin, because a plugin entry could not be resolved or identified (${JSON.stringify(spec)} in ${JSON.stringify(file)}):\n[warn]    "agent/corvus-review.md", "command/summary.md", "skill/corvus-review-r2/"\n`
+    expect(result.output.split(doubt)).toHaveLength(kind === "substitution" ? 2 : 1)
+    expect(result.output.includes("Kept 3 items") || result.output.includes("Would keep 3 items")).toBe(kind === "substitution")
+    expectOnly(sandbox, before, args.length ? {} : { [target]: kind === "substitution" ? `{"plugins":["${ENTRY}"]}` : text.replace("corvus-ai@0.11.2", ENTRY) },
+      args.length || kind === "substitution" ? [] : items.map(dirname))
   })
 
   test.each(["extra", "changed", "link"])("keeps an unproven same-name skill remainder with the uniform warning: %s", change => {
@@ -393,11 +399,11 @@ export async function confirm(question, { force = false } = {}) {
     expect(result.output).not.toMatch(/Removing |manual item|byte-identical|proven-owned/)
     if (mode === "prompted") expect(result.output).toContain(`Remove the ${counts.reduce((sum, count) => sum + count, 0)} manual-install items listed above and save "${ENTRY}" in "opencode.json"? [y/N]`)
     if (mode === "preview") {
-      expect(result.output.indexOf("Corvus 0.12.0 would be installed for OpenCode 2. The manual install would be removed.")).toBeLessThan(result.output.indexOf("Dry run complete."))
+      expect(result.output.indexOf(`[info]  ${resultLine("planned")} The manual install would be removed.`)).toBeLessThan(result.output.indexOf("Dry run complete."))
       expectOnly(sandbox, before)
     } else {
       expect(result.output.split(`[info]  Removed ${counts.reduce((sum, count) => sum + count, 0)} manual-install items:`)).toHaveLength(2)
-      expect(result.output).toContain("[ok]    Corvus 0.12.0 installed for OpenCode 2. The manual install is removed.")
+      expect(result.output).toContain(`[ok]    ${resultLine()} The manual install is removed.`)
       expect(result.output.indexOf("Removed ")).toBeGreaterThan(result.output.indexOf(mode === "forced" ? "To remove:" : "[y/N]"))
       expect(result.output).toContain("  Docs: https://github.com/NachoFLizaur/corvus\n")
       expectOnly(sandbox, before, { [configFile(sandbox)]: `{\n  "plugins": ["${ENTRY}"]\n}\n` }, ["agent", "command", "skill"].map(kind => join(sandbox.configDir, kind)))
@@ -426,7 +432,7 @@ export async function confirm(question, { force = false } = {}) {
     }
   })
 
-  test("migration delete commands name only proven installer artifacts and not retained manual items", () => {
+  test("migration prints no delete command for a retained manual item and does not mention a file shaped like a former config temporary", () => {
     const sandbox = createSandbox({ xdg: true })
     const target = seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
     const owned = copy(sandbox, "agent/corvus-review.md")
@@ -440,9 +446,8 @@ export async function confirm(question, { force = false } = {}) {
     const result = run(sandbox, ["--migrate", "--force"])
     expect(result.status).toBe(0)
     const commands = result.output.split("\n").map(line => line.replace(/^\[\w+\]\s+/, "")).filter(line => /^rm (?:-rf )?-- /.test(line))
-    const proofs = new Map([[`rm -- '${temporary}'`, "installer-artifact"]])
-    expect(commands.sort()).toEqual([...proofs.keys()].sort())
-    for (const command of commands) expect(["package-link", "corvus-package", "verified-staged", "installer-artifact"].includes(proofs.get(command) ?? "")).toBe(true)
+    expect(commands).toEqual([])
+    expect(result.output).not.toContain(temporary)
     expect(result.output).toContain("Review it and remove it by hand if you no longer need it")
     expect(result.output.split(`[warn]    ${JSON.stringify(differing)}\n`)).toHaveLength(2)
     expectOnly(sandbox, before, { [target]: `{"plugins":["${ENTRY}"]}` }, [owned])
@@ -462,7 +467,7 @@ export async function confirm(question, { force = false } = {}) {
     if (args.length) expect(result.output).not.toContain(review)
     else expect(result.output).toContain(review)
     expect(result.output).toContain(args.length ? '1 item listed above would be kept and may still load instead of, or alongside, packaged files.' : '1 kept item listed above may still load instead of, or alongside, packaged files.')
-    expect(result.output).toContain(`[warn]  Corvus 0.12.0 ${args.length ? 'would be installed' : 'installed'} for OpenCode 2.\n[warn]    ${args.length ? '1 item listed above would be kept and' : '1 kept item listed above'} may still load instead of, or alongside, packaged files.`)
+    expect(result.output).toContain(`[warn]  ${resultLine(args.length ? "planned" : "saved")}\n[warn]    ${args.length ? '1 item listed above would be kept and' : '1 kept item listed above'} may still load instead of, or alongside, packaged files.`)
     if (args.length) expect(result.output.indexOf('1 item listed above would be kept')).toBeLessThan(result.output.indexOf('Dry run complete.'))
     expect(result.output).not.toMatch(/Keeping differing|\[ok\]|name-not-packaged|content-differs|corpus-missing|dangling-link/)
     expectOnly(sandbox, before, args.length ? {} : { [target]: `{"plugins":["${ENTRY}"]}` }, args.length ? [] : [owned])
@@ -485,12 +490,12 @@ export async function confirm(question, { force = false } = {}) {
     expect(existsSync(join(sandbox.configDir, ".corvus-ai-migration"))).toBe(false)
     if (args.length) {
       expect(result.output).toContain("Would create")
-      expect(result.output).toContain("would load")
+      expect(result.output).toContain("OpenCode 2 would load after this change (predicted):")
       expectOnly(sandbox, before)
       expectOnly(control, otherBefore)
     } else {
-      expect(result.output).toContain(installedLine)
-      expect(installedResult.output).toContain(installedLine)
+      expect(result.output).toContain(`[ok]    ${resultLine()}\n`)
+      expect(installedResult.output).toContain(`[ok]    ${resultLine()}\n`)
       expect(readRaw(configFile(sandbox))).toBe(readRaw(configFile(control)))
       const parents = absent ? { [relative(sandbox.root, sandbox.configDir)]: "directory" } : {}
       const otherParents = absent ? { [relative(control.root, control.configDir)]: "directory" } : {}
@@ -512,9 +517,11 @@ export async function confirm(question, { force = false } = {}) {
     for (const name of [plural ? "agents/corvus.md" : "agent/corvus.md", plural ? "skills/user-extra/" : "skill/user-extra/"]) {
       expect(result.output).toContain(`${JSON.stringify(name)}${name.includes('corvus.md') ? ' in the checkout differs from the packaged version; after the link is removed this copy is no longer read from the config directory.' : ' exists only in the checkout; after the link is removed it is no longer read from the config directory.'}`)
     }
-    expect(result.output).toContain('"AGENTS.md" is left in place; the migration never removes AGENTS.md.')
-    expect(result.output).toContain(args.length ? "Would update" : withLegacy ? `Saved "${ENTRY}"` : installedLine)
-    if (withLegacy || args.length) expect(result.output).not.toContain("Corvus 0.12.0 installed for OpenCode 2")
+    expect(result.output).toContain('"AGENTS.md" is left in place; the migration never removes it.')
+    expect(result.output).toContain(args.length ? "Would update" : 'Updated "opencode.json".')
+    expect(result.output).toContain(withLegacy ? `${args.length ? "Would save" : "Saved"} "${ENTRY}" in "opencode.json", but OpenCode 2 is expected to load "corvus-ai@0.11.2" from the "plugin" key instead.`
+      : `${resultLine(args.length ? "planned" : "saved")}\n`)
+    if (withLegacy) expect(result.output).not.toContain(LOAD_CLAUSE)
     if (args.length) expectOnly(sandbox, before)
     else expectOnly(sandbox, before, { [configFile(sandbox)]: withLegacy ? installed : `{"plugins":["${ENTRY}"],"note":"keep"}` }, links)
     if (withLegacy) expect(readRaw(configFile(sandbox))).toContain(legacy)
@@ -570,7 +577,7 @@ export async function confirm(question, { force = false } = {}) {
     }
     expect(result.output.split(`Review them and remove them by hand if you no longer need them, or run '${COMMAND} --migrate' in a terminal without --force and answer yes to the second question.`)).toHaveLength(args.some(arg => arg === "--dry-run") ? 1 : 2)
     expect(result.output).not.toContain("Also remove these edited copies?")
-    expect(result.output).toContain("the migration never removes AGENTS.md")
+    expect(result.output).toContain("the migration never removes it.")
     const preview = args.some(arg => arg === "--dry-run")
     expectOnly(sandbox, before, preview ? {} : { [configFile(sandbox)]: installed }, preview ? [] : owned)
   })
@@ -600,7 +607,7 @@ export async function confirm(question, { force = false } = {}) {
     expect(result.output).toContain("The plugin's bundled files could not be read, so no manual-install item can be verified as a Corvus file.")
     expect(result.output).toContain("Nothing will be removed; the plugin entry can still be installed.")
     expect(result.output).not.toMatch(/Removed \d+ manual-install/)
-    if (!args.length) expect(result.output).toContain(installedLine)
+    expect(result.output).toContain(`${resultLine(args.length ? "planned" : "saved")}\n`)
     expectOnly(sandbox, before, args.length ? {} : { [configFile(sandbox)]: `{"plugins":["${ENTRY}"],"note":"keep"}` })
   })
 
@@ -611,7 +618,7 @@ export async function confirm(question, { force = false } = {}) {
     const before = snapshot(sandbox)
     const result = run(sandbox, ["--migrate", "--force"])
     expect(result.status).toBe(0)
-    expect(result.output).toContain(installedLine)
+    expect(result.output).toContain(`${resultLine()} The manual install is removed.`)
     expectOnly(sandbox, before, { [configFile(sandbox)]: `{\n  "plugins": ["${ENTRY}"]\n}\n` }, ["agent", "command", "skill"].map(name => join(sandbox.configDir, name)))
   })
 
@@ -712,8 +719,8 @@ describe("migration refusal and consent", () => {
     }
   })
 
-  const commonRefusals = ["malformed", "duplicate key", "root array", "comments only", "non-array", "invalid utf8", "too deep", "hardlink", "dangling", "directory", "loop", "unreadable config", "unreadable directory", "empty override", "record link", "record directory", "record hardlink", "record permission", "temporary hardlink", "unknown flag", "conflicting flags"]
-  const migrationRefusals = ["folder malformed", "folder foreign", "folder version", "folder entry", "folder phase", "folder missing record", "folder link", "folder file", "folder manifest link", "folder manifest hardlink", "folder manifest directory", "folder unreadable", "recovery occupied", "recovery occupied with retained", "recovery missing parent", "recovery filesystem", "manual filesystem", "global effect unresolved"]
+  const commonRefusals = ["malformed", "duplicate key", "root array", "comments only", "non-array", "invalid utf8", "too deep", "hardlink", "dangling", "directory", "loop", "unreadable config", "unreadable directory", "empty override", "unknown flag", "conflicting flags"]
+  const migrationRefusals = ["folder empty", "folder set-aside items", "folder set-aside items beside an occupied location", "folder written record", "folder foreign file", "folder link", "folder file", "folder record link", "folder record directory", "folder unlistable", "folder unreadable entry", "manual filesystem", "global effect unresolved"]
   const flows = [{ flow: "install", args: [] }, { flow: "uninstall", args: ["--uninstall", "--force"] }, { flow: "migrate", args: ["--migrate", "--force"] }]
   test.each(flows.flatMap(flow => [...commonRefusals, ...(flow.flow !== "uninstall" ? ["plugin substitution", "property substitution"] : []), ...(flow.flow === "migrate" ? migrationRefusals : [])].map(kind => ({ ...flow, kind }))))("read-only refusals have matching preview and real exits, final guidance and unchanged snapshots: $flow / $kind", async ({ flow, args, kind }) => {
     const base = createSandbox({ xdg: true })
@@ -736,76 +743,58 @@ describe("migration refusal and consent", () => {
     }
     if (kind === "empty override") sandbox.env.OPENCODE_CONFIG_DIR = ""
     let permission: string | undefined
-    let permissionMode = 0
     if (kind === "unreadable config") permission = config
     if (kind === "unreadable directory") permission = sandbox.configDir
-    if (kind.startsWith("record ") || kind === "temporary hardlink") {
-      COMMIT_INSTALLED.forEach((text, index) => seed(sandbox, text, index ? "opencode.jsonc" : "opencode.json"))
-      const record = seedCommitRecord(sandbox, COMMIT_ORIGINAL, COMMIT_INSTALLED)
-      if (kind === "record link") { rmSync(record); symlinkSync(config, record) }
-      if (kind === "record directory") { rmSync(record); mkdirSync(record); writeFixture(join(record, "user"), "keep") }
-      if (kind === "record hardlink") linkSync(record, join(sandbox.root, "record-copy"))
-      if (kind === "record permission") { permission = sandbox.configDir; permissionMode = 0o500 }
-      if (kind === "temporary hardlink") {
-        const temporary = join(sandbox.configDir, ".opencode.json.corvus-01234567-89ab-4cde-8fab-0123456789ab.tmp")
-        writeFixture(temporary, "private config copy")
-        linkSync(temporary, join(sandbox.root, "temporary-copy"))
-      }
-    }
     if (kind.startsWith("folder ")) {
-      const folder = join(sandbox.configDir, ".corvus-ai-migration")
-      const manifest = join(folder, "manifest.json")
-      const record = { version: kind === "folder version" ? 99 : 1, phase: kind === "folder phase" ? "invalid" : "staging", entries: kind === "folder entry" ? [{ original: "AGENTS.md" }] : [], emptiedParents: [] }
+      const folder = join(sandbox.configDir, MIGRATION_FOLDER)
+      const record = join(folder, "manifest.json")
       if (kind === "folder link") symlinkSync(sandbox.cwd, folder)
       else if (kind === "folder file") writeFixture(folder, "keep")
       else {
-        writeFixture(manifest, kind === "folder malformed" ? "{" : JSON.stringify(record))
-        if (kind === "folder foreign" || kind === "folder missing record") writeFixture(join(folder, "foreign"), "keep")
-        if (kind === "folder missing record") rmSync(manifest)
-        if (kind === "folder manifest hardlink") linkSync(manifest, join(sandbox.root, "manifest-copy"))
-        if (kind === "folder manifest link") { rmSync(manifest); symlinkSync(config, manifest) }
-        if (kind === "folder manifest directory") { rmSync(manifest); mkdirSync(manifest) }
-        if (kind === "folder unreadable") permission = manifest
+        mkdirSync(folder)
+        if (kind.startsWith("folder set-aside items")) copyPackaged(sandbox, ["agent/corvus.md", "skills/corvus-phase-7"], folder)
+        if (kind.endsWith("occupied location")) writeFixture(join(sandbox.configDir, "agent/corvus.md"), "new personal content")
+        if (kind === "folder written record") {
+          writeFixture(record, JSON.stringify({ version: 1, phase: "staging", entries: [{ original: "agent/corvus.md", staged: `${MIGRATION_FOLDER}/item-0`, type: "file", state: "verified" }], emptiedParents: [] }))
+          cpSync(join(ROOT, "agent/corvus.md"), join(folder, "item-0"))
+        }
+        if (kind === "folder foreign file") writeFixture(join(folder, "foreign"), "keep")
+        if (kind === "folder record link") symlinkSync(config, record)
+        if (kind === "folder record directory") mkdirSync(record)
+        if (kind === "folder unlistable") permission = folder
+        if (kind === "folder unreadable entry") { copyPackaged(sandbox, ["skill/corvus-phase-7"], folder); permission = join(folder, "skill/corvus-phase-7") }
       }
     }
-    if (kind.startsWith("recovery ")) {
-      seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
-      const partial = kind === "recovery occupied with retained"
-      const original = partial ? fixture(sandbox, false)[0]! : copy(sandbox, "agent/corvus.md")
-      await seedInterruptedMigration(sandbox, partial ? "some-items" : "not-committed")
-      if (kind.startsWith("recovery occupied")) writeFixture(original, "new personal content")
-      else if (kind === "recovery missing parent") rmSync(dirname(original), { recursive: true })
-    }
-    if (kind === "manual filesystem") copy(sandbox, "agent/corvus.md")
-    if (kind === "manual filesystem" || kind === "recovery filesystem") {
-      cli = stageInstaller(sandbox)
-      for (const name of ["agent", "command", "skill"]) cpSync(join(ROOT, name), join(dirname(dirname(cli)), name), { recursive: true })
+    if (kind === "manual filesystem") {
+      copy(sandbox, "agent/corvus.md")
+      cli = stageInstaller(sandbox, { corpus: true })
       const facade = join(dirname(cli), "fs-facade.mjs")
       const parent = join(sandbox.configDir, "agent")
-      writeFixture(facade, readRaw(facade) + `\nconst stat = fsFacade.lstatSync, rename = fsFacade.renameSync;
+      writeFixture(facade, readRaw(facade) + `\nconst stat = fsFacade.lstatSync;
 fsFacade.lstatSync = file => { const value = stat(file); return file === ${JSON.stringify(parent)} ? new Proxy(value, { get(target, key) { return key === 'dev' ? target.dev + 1 : Reflect.get(target, key); } }) : value; };
-fsFacade.renameSync = (from, to) => { if (from.includes('/.corvus-ai-migration/item-') && to.startsWith(${JSON.stringify(parent + "/")})) throw Object.assign(new Error('cross-device'), {code:'EXDEV'}); return rename(from, to); };
 `)
     }
     const before = snapshot(sandbox, { modes: true })
     const mode = permission ? lstatSync(permission).mode & 0o777 : 0
     const endings: string[] = []
+    const outputs: string[] = []
     for (const dry of [true, false]) {
-      if (permission) chmodSync(permission, permissionMode)
+      if (permission) chmodSync(permission, 0)
       let result
       try { result = run(sandbox, [...args, ...(kind === "unknown flag" ? ["--unknown"] : kind === "conflicting flags" ? ["--uninstall", "--migrate"] : []), ...(dry ? ["--dry-run"] : [])], cli) }
       finally { if (permission) chmodSync(permission, mode) }
       expect(result.status).toBe(1)
       expect(snapshot(sandbox, { modes: true })).toEqual(before)
-      expect(result.output).not.toMatch(/would be installed|\[ok\]|Dry run complete/)
-      if (kind === "recovery occupied with retained") {
-        expect(result.output).toContain('[info]  Not moved by the interrupted run (still in place): "command", "skill".')
-        expect(result.output).not.toContain('They are checked again below.')
-      }
+      expect(result.output).not.toMatch(/Would save|\[ok\]|Dry run complete/)
+      outputs.push(result.output)
       endings.push(result.output.trimEnd().split("\n").at(-1)!)
       expect(endings.at(-1)).toContain(COMMAND)
     }
     expect(endings[0]).toBe(endings[1])
+    if (kind.startsWith("folder ")) {
+      expect(outputs[0]).toBe(outputs[1])
+      expect(endings[0]).toContain(`Resolve the migration folder ${JSON.stringify(join(sandbox.configDir, MIGRATION_FOLDER))} as described above`)
+    }
   })
 
   test.each([false, true])("edited-copy questions name the planned pin and retain separate interactive consent: force=%j", force => {
@@ -843,6 +832,29 @@ export async function confirm(question, { force = false } = {}) {
     }
   })
 
+  test("a confirmed edited skill directory goes with the AGENTS.md inside it, and the screen promises to keep only the config directory's own", () => {
+    const sandbox = createSandbox({ xdg: true })
+    writeFixture(join(sandbox.configDir, "AGENTS.md"), "personal instructions\n")
+    const skill = copy(sandbox, "skill/web-search")
+    writeFixture(join(skill, "AGENTS.md"), "skill instructions\n")
+    const cli = stageInstaller(sandbox)
+    const installer = dirname(dirname(cli))
+    for (const kind of ["agent", "command", "skill"]) cpSync(join(ROOT, kind), join(installer, kind), { recursive: true })
+    writeFixture(cli, readRaw(cli).replace('const output = createOutput();', 'const output = createOutput({ color: false }); Object.defineProperty(process.stdin, "isTTY", { value: true }); Object.defineProperty(process.stdout, "isTTY", { value: true });'))
+    writeFixture(join(installer, "bin/prompt.mjs"), `export { secondConsent } from ${JSON.stringify(pathToFileURL(join(ROOT, "bin/prompt.mjs")).href)};
+export async function confirm(question) {
+  process.stdout.write("  " + question + " [y/N] ");
+  return { confirmed: true, reason: "answered" };
+}
+`)
+    const before = snapshot(sandbox)
+    const result = run(sandbox, ["--migrate"], cli)
+    expect(result.status).toBe(0)
+    expect(result.output.split('[info]  "AGENTS.md" is left in place; the migration never removes it.\n')).toHaveLength(2)
+    expect(result.output).not.toContain("never removes AGENTS.md")
+    expectOnly(sandbox, before, { [configFile(sandbox)]: `{\n  "plugins": ["${ENTRY}"]\n}\n` }, [dirname(skill)])
+  })
+
   test.each(["hardlink", "dangling", "directory"])("refuses a %s global referent before moving any manual item", kind => {
     const sandbox = setup()
     fixture(sandbox, false)
@@ -854,7 +866,7 @@ export async function confirm(question, { force = false } = {}) {
     const result = run(sandbox, ["--migrate", "--force"])
     expect(result.status).toBe(1)
     expect(result.output).toContain("Cannot inspect")
-    expect(result.output).not.toMatch(/installed for OpenCode 2|Removed \d+ manual-install/)
+    expect(result.output).not.toMatch(/it is expected to load\.|Removed \d+ manual-install/)
     expectOnly(sandbox, before)
   })
 
@@ -865,9 +877,9 @@ export async function confirm(question, { force = false } = {}) {
     const before = snapshot(sandbox)
     const result = run(sandbox, ["--migrate", "--force"])
     expect(result.status).toBe(0)
-    expect(result.output).toContain(`Saved "${ENTRY}", but what loads cannot be determined.`)
+    expect(result.output).toContain(`Saved "${ENTRY}" in "opencode.json", but what loads cannot be determined.`)
     expect(result.output).toContain("cannot be determined")
-    expect(result.output).not.toContain("installed for OpenCode 2")
+    expect(result.output).not.toContain(LOAD_CLAUSE)
     expectOnly(sandbox, before, { [configFile(sandbox)]: `{\n  "plugins": ["${ENTRY}"]\n}\n` }, link)
   })
 
@@ -880,9 +892,8 @@ export async function confirm(question, { force = false } = {}) {
     try { result = run(sandbox, ["--migrate", "--force"]) }
     finally { chmodSync(sandbox.configDir, 0o755) }
     expect(result.status).toBe(1)
-    expect(result.output).toContain("permission to read the record was denied")
-    expect(result.output).toContain("Cannot clear update record")
-    expect(result.output).not.toMatch(/installed for OpenCode 2|Removed \d+ manual-install/)
+    expect(result.output).toContain("[error] Migration refused. No files were changed.")
+    expect(result.output).not.toMatch(/it is expected to load\.|Removed \d+ manual-install|update record/)
     expectOnly(sandbox, before)
   })
   test.each([
@@ -903,7 +914,7 @@ export async function confirm(question, { force = false } = {}) {
     expect(result.status).toBe(1)
     expect(result.output).toContain(reason)
     expect(result.output).toMatch(/at line \d+, column \d+/)
-    expect(result.output).not.toMatch(/PRIVATE_VALUE|PRIVATE_ENV_VALUE|installed for OpenCode 2|Removed \d+ manual-install/)
+    expect(result.output).not.toMatch(/PRIVATE_VALUE|PRIVATE_ENV_VALUE|it is expected to load\.|Removed \d+ manual-install/)
     expectOnly(sandbox, before)
   })
 
@@ -950,7 +961,7 @@ export async function confirm(question, { force = false } = {}) {
     for (const value of ["PRIVATE_ENV_VALUE", ""]) {
       const result = run({ ...base, env: { ...base.env, UNSET_KEY: value } }, ["--migrate", "--force", "--dry-run"])
       expect(result.status).toBe(0)
-      expect(result.output).toContain("Corvus 0.12.0 would be installed for OpenCode 2.")
+      expect(result.output).toContain(resultLine("planned"))
       expect(result.output).not.toMatch(/Migration refused|leaves global plugin effects unresolved|PRIVATE_ENV_VALUE/)
     }
     expectOnly(base, before)
@@ -978,7 +989,7 @@ export async function confirm(question, { force = false } = {}) {
     const before = snapshot(sandbox)
     const result = run(sandbox, ["--migrate", "--force"])
     expect(result.status).toBe(0)
-    expect(result.output).toContain(installedLine)
+    expect(result.output).toContain(resultLine())
     expect(result.output.split("This prediction holds for the environment the installer ran in")).toHaveLength(2)
     expect(result.output).not.toContain(sandbox.env.KEY)
     expectOnly(sandbox, before, { [target]: `{"plugins":["${ENTRY}"],"note":"{env:KEY}"}` }, [owned])
@@ -1017,33 +1028,29 @@ export async function confirm(question, { force = false } = {}) {
 })
 
 describe("migration filesystem failures", () => {
-  test.each([false, true])("a failed temporary cleanup names its leftovers without claiming no files changed: migrate=%j", migrate => {
+  test.each([false, true])("a backup that cannot be removed after a write that never started is named without claiming no files changed: migrate=%j", migrate => {
     const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+    const config = seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
     copy(sandbox, "agent/corvus.md")
     const cli = stageInstaller(sandbox)
     for (const name of ["agent", "command", "skill"]) cpSync(join(ROOT, name), join(dirname(dirname(cli)), name), { recursive: true })
     const facade = join(dirname(cli), "fs-facade.mjs")
     writeFixture(facade, readRaw(facade) + `\nconst unlink = fsFacade.unlinkSync;
-fsFacade.writeSync = () => { throw Object.assign(new Error('write denied'), {code:'EIO'}); };
-fsFacade.unlinkSync = file => { if (file.endsWith('.tmp')) throw Object.assign(new Error('cleanup denied'), {code:'EACCES'}); return unlink(file); };
+const open = fsFacade.openSync;
+fsFacade.openSync = (file, ...rest) => { if (rest[0] === 'r+') throw Object.assign(new Error('write denied'), {code:'EIO'}); return open(file, ...rest); };
+fsFacade.unlinkSync = file => { if (file.endsWith('.corvus-backup')) throw Object.assign(new Error('cleanup denied'), {code:'EACCES'}); return unlink(file); };
 `)
     const before = snapshot(sandbox, { modes: true })
     const result = run(sandbox, migrate ? ["--migrate", "--force"] : [], cli)
     expect(result.status).toBe(1)
-    expect(result.output).toContain(migrate ? 'No config file was changed; migration leftovers are reported above.' : 'No config file was changed; cleanup problems are reported above.')
-    expect(result.output).not.toContain('No files were changed.')
+    expect(result.output).toContain(`[error] The backup ${JSON.stringify(backupOf(config))} was left in place; review it before making further changes. The installer reports it and refuses to run while it exists.`)
+    expect(result.output).toContain(migrate ? 'The manual-install items were put back; config files were left as found for this attempt.' : 'No config file was changed; cleanup problems are reported above.')
+    expect(result.output).not.toMatch(/No files were changed\.|restored in place/)
     expect(result.output.trimEnd()).toMatch(/(?:Install|Migration) failed\. .*then run 'npx corvus-ai@0\.12\.0(?: --migrate)?' again\.$/)
-    const directory = migrate ? join(sandbox.configDir, ".corvus-ai-migration") : sandbox.configDir
-    const temporaries = readdirSync(directory).filter(name => name.endsWith(".tmp"))
-    expect(temporaries).toHaveLength(1)
-    expect(readRaw(join(directory, temporaries[0]!))).toBe("")
-    const expected = { ...before, [relative(sandbox.root, join(directory, temporaries[0]!))]: "mode:600;file:" }
-    if (migrate) expected[relative(sandbox.root, directory)] = "mode:700;directory"
-    expect(snapshot(sandbox, { modes: true })).toEqual(expected)
+    expect(snapshot(sandbox, { modes: true })).toEqual({ ...before, [relative(sandbox.root, backupOf(config))]: `mode:600;file:${Buffer.from('{"plugins":["corvus-ai@0.11.2"]}').toString("base64")}` })
   })
 
-  test("an unfinished config rollback is not described as unchanged after the manual-install items are put back", () => {
+  test("a config that cannot be restored is not described as unchanged after the manual-install items are put back, and its backup is kept and named", () => {
     const sandbox = createSandbox({ xdg: true })
     const first = seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
     const second = seed(sandbox, '{"plugins":["corvus-ai@0.11.2"],"note":"keep"}', "opencode.jsonc")
@@ -1051,29 +1058,30 @@ fsFacade.unlinkSync = file => { if (file.endsWith('.tmp')) throw Object.assign(n
     const cli = stageInstaller(sandbox)
     for (const name of ["agent", "command", "skill"]) cpSync(join(ROOT, name), join(dirname(dirname(cli)), name), { recursive: true })
     const facade = join(dirname(cli), "fs-facade.mjs")
-    writeFixture(facade, readRaw(facade) + `\nconst rename = fsFacade.renameSync;
-fsFacade.renameSync = (from, to) => { if (to === ${JSON.stringify(second)} || (to === ${JSON.stringify(first)} && fs.readFileSync(to, 'utf8').includes(${JSON.stringify(ENTRY)}))) throw Object.assign(new Error('rollback denied'), { code:'EACCES' }); return rename(from,to); };
+    writeFixture(facade, readRaw(facade) + `\nconst open = fsFacade.openSync;
+fsFacade.openSync = (file, ...rest) => { if (rest[0] === 'r+' && (file === ${JSON.stringify(second)} || fs.readFileSync(file, 'utf8').includes(${JSON.stringify(ENTRY)}))) throw Object.assign(new Error('write denied'), { code:'EACCES' }); return open(file, ...rest); };
 `)
     const before = snapshot(sandbox)
     const result = run(sandbox, ["--migrate", "--force"], cli)
     expect(result.status).toBe(1)
     expect(result.output).toContain(`Config rollback is unfinished at ${JSON.stringify(first)}`)
+    expect(result.output).toContain(`[error] The backup ${JSON.stringify(backupOf(first))} was left in place; review it before making further changes.`)
     expect(result.output).toContain('The manual-install items were put back; unfinished config rollback paths are listed above.')
-    expect(result.output).not.toMatch(/config files were left as found for this attempt|No files were changed|\[ok\]/)
+    expect(result.output).not.toMatch(/config files were left as found for this attempt|No files were changed|restored in place|\[ok\]/)
     expect(result.output.trimEnd()).toMatch(/Migration failed\. .*then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
-    expectOnly(sandbox, before, { [first]: `{"plugins":["${ENTRY}"]}` })
+    expectOnly(sandbox, before, { [first]: `{"plugins":["${ENTRY}"]}`, [backupOf(first)]: '{"plugins":["corvus-ai@0.11.2"]}' })
   })
 
-  test("a hard-linked config is reported as a config-file problem, not a temporary-file problem", () => {
+  test.each(EVERY_FLOW)("a config with a second hard link is refused as a config-file problem and neither name is rewritten: %j", ({ args }) => {
     const sandbox = createSandbox({ xdg: true })
-    const config = seed(sandbox, `{"plugins":["${ENTRY}"]}`)
+    const config = seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
     linkSync(config, join(sandbox.root, "config-copy"))
     const before = snapshot(sandbox)
-    const result = run(sandbox, ["--migrate", "--force"])
+    const result = run(sandbox, args)
     expect(result.status).toBe(1)
-    expect(result.output).toContain(`Cannot inspect config file ${JSON.stringify(config)}: the file has more than one hard link; leftover temporary files were not inspected.`)
-    expect(result.output).not.toContain(`Cannot inspect leftover temporary files at ${JSON.stringify(config)}`)
-    expect(result.output).not.toContain("EMLINK")
+    expect(result.output).toContain(`[error] Cannot inspect ${JSON.stringify(config)}: the file has more than one hard link.`)
+    expect(result.output).toMatch(/refused\. No files were changed\. Make it a file with a single link, then run /)
+    expect(result.output).not.toMatch(/temporary|EMLINK|is taken/)
     expectOnly(sandbox, before)
   })
 
@@ -1094,7 +1102,7 @@ fsFacade.renameSync = (from, to) => { if (to === ${JSON.stringify(second)} || (t
     expect(result.output).toContain('as a Corvus file after inspection:')
     expect(result.output.trimEnd()).toMatch(/Migration failed\. The manual-install items were put back; .*then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
     expect(result.output).toContain("Nothing was removed. Configuration was left unchanged.")
-    expect(result.output).not.toMatch(/installed for OpenCode 2|Updated "opencode|Removed \d+ manual-install|rm -rf/)
+    expect(result.output).not.toMatch(/it is expected to load\.|Updated "opencode|Removed \d+ manual-install|rm -rf/)
     expectOnly(sandbox, before, { [nested]: "edited after inspection\n" })
   })
 
@@ -1109,7 +1117,7 @@ fsFacade.renameSync = (from, to) => { if (to === ${JSON.stringify(second)} || (t
       expect(result.output).toContain('failed while creating the migration folder')
       expect(result.output).toContain("[error] Migration refused. No files were changed. Fix the file access or filesystem problem reported above")
       expect(result.output.trimEnd()).toMatch(/then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
-      expect(result.output).not.toContain("installed for OpenCode 2")
+      expect(result.output).not.toContain(LOAD_CLAUSE)
       expectOnly(sandbox, before)
     } finally { chmodSync(sandbox.configDir, 0o755) }
   })
@@ -1131,7 +1139,7 @@ fsFacade.renameSync = (from, to) => { if (to === ${JSON.stringify(second)} || (t
       expect(result.output).toContain('failed while moving a manual-install item')
       expect(result.output).toContain(JSON.stringify(join(parent, "summary.md")))
       expect(result.output).toContain("The manual-install items were put back; config files were left as found for this attempt.")
-      expect(result.output).not.toMatch(/installed for OpenCode 2|Removed \d+ manual-install|Removing /)
+      expect(result.output).not.toMatch(/it is expected to load\.|Removed \d+ manual-install|Removing /)
       expectOnly(sandbox, before)
     } finally { chmodSync(parent, 0o755) }
   })
@@ -1153,14 +1161,14 @@ fsFacade.renameSync = (from, to) => { if (to === ${JSON.stringify(second)} || (t
       expect(result.output).toContain(`[error] Migration failed while saving configuration for ${JSON.stringify(physical)} (permission denied ("EACCES")).`)
       expect(result.output).toContain("The manual-install items were put back; config files were left as found for this attempt.")
       expect(result.output.trimEnd()).toMatch(/Migration failed\. The manual-install items were put back; .*then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
-      expect(result.output).not.toMatch(/installed for OpenCode 2|Removed \d+ manual-install|Removing /)
+      expect(result.output).not.toMatch(/it is expected to load\.|Removed \d+ manual-install|Removing /)
       expect(readlinkSync(target)).toBe(physical)
       expect(lstatSync(physical).mode & 0o777).toBe(0o640)
       expectOnly(sandbox, before)
     } finally { chmodSync(dirname(physical), 0o755) }
   })
 
-  test.each([false, true])("a post-commit purge failure keeps the saved config and reports recoverable staging leftovers: differing=%j", differing => {
+  test.each([false, true])("a purge failure after the config is saved keeps the config and reports what is left in the folder: differing=%j", differing => {
     const sandbox = setup()
     if (differing) {
       seed(sandbox, '{"plugins":["corvus-ai@0.0.1"],"note":"keep"}')
@@ -1170,635 +1178,777 @@ fsFacade.renameSync = (from, to) => { if (to === ${JSON.stringify(second)} || (t
     const skill = copy(sandbox, "skill/corvus-phase-4")
     const before = snapshot(sandbox)
     chmodSync(join(skill, "reference"), 0o500)
-    const staging = join(sandbox.configDir, ".corvus-ai-migration")
+    const staging = join(sandbox.configDir, MIGRATION_FOLDER)
+    const staged = join(staging, "skill/corvus-phase-4")
     try {
       const result = run(sandbox, ["--migrate", "--force"])
       expect(result.status).toBe(1)
       expect(result.output).toContain('[warn]  Migration failed while removing set-aside items')
       expect(result.output).toContain(`cleanup is incomplete in ${JSON.stringify(staging)}`)
-      expect(result.output.split("\n").filter(line => /rm (?:-rf )?--/.test(line) && line.includes(staging))).toEqual([])
+      expect(result.output).toContain(`[warn]  Migration leftover: ${JSON.stringify(staged)}.`)
+      const files = readdirSync(join(staged, "reference")).length
+      expect(folderReport(result.output)).toEqual([
+        `[warn]  The migration folder ${JSON.stringify(staging)} still holds 1 entry:`,
+        `[warn]    "skill/corvus-phase-4/": directory (${files} ${files === 1 ? "file" : "files"}), part of the packaged skill; every file present is identical to the packaged one`,
+        `[warn]  To finish the removal, delete the folder; to keep an entry instead, first move it back to the same relative path under ${JSON.stringify(sandbox.configDir)} without overwriting anything.`,
+        "[warn]  Nothing in it is unique: every entry is a link, an empty directory or holds only files identical to packaged ones. To delete it:",
+        `[warn]  rm -rf -- '${staging}'`,
+      ])
       expect(result.output).toContain('[warn]    Migration cleanup remains incomplete.')
       if (differing) expect(result.output.split(`[warn]    ${JSON.stringify(join(sandbox.configDir, "agent/corvus.md"))}\n`)).toHaveLength(2)
       expect(result.output).not.toContain("[ok]")
       expect(result.output).not.toContain("The manual install is removed.")
+      expect(result.output.trimEnd()).toMatch(/\[error\] Migration failed\. The saved config is left in place; remaining manual-install items are reported above\. Delete what remains in ".*" by hand to finish the removal, then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
       expect(readRaw(configFile(sandbox))).toBe(savedConfig)
-      const after = snapshot(sandbox)
       const stagedEntries = Object.fromEntries(Object.entries(before).filter(([path]) => path !== relative(sandbox.root, join(skill, "SKILL.md")) && (path === relative(sandbox.root, skill) || path.startsWith(`${relative(sandbox.root, skill)}/`)))
-        .map(([path, bytes]) => [path.replace(relative(sandbox.root, skill), relative(sandbox.root, join(staging, "item-0"))), bytes]))
+        .map(([path, bytes]) => [path.replace(relative(sandbox.root, skill), relative(sandbox.root, staged)), bytes]))
       const expected = { ...before, [relative(sandbox.root, configFile(sandbox))]: `file:${Buffer.from(savedConfig).toString("base64")}` }
       for (const path of Object.keys(expected)) if (path === relative(sandbox.root, skill) || path.startsWith(`${relative(sandbox.root, skill)}/`)) delete expected[path]
-      expect(after).toEqual({ ...expected, ...stagedEntries,
-        [relative(sandbox.root, staging)]: "directory",
-        [relative(sandbox.root, join(staging, "manifest.json"))]: after[relative(sandbox.root, join(staging, "manifest.json"))]!,
+      expect(snapshot(sandbox)).toEqual({ ...expected, ...stagedEntries,
+        [relative(sandbox.root, staging)]: "directory", [relative(sandbox.root, dirname(staged))]: "directory",
       })
-      const record = JSON.parse(readRaw(join(staging, "manifest.json"))) as { phase: string; entries: { original: string; staged: string }[]; configs?: unknown }
-      expect(record.configs).toBeUndefined()
-      expect(record.phase).toBe("purging")
-      expect(record.entries.map(item => [item.original, item.staged])).toEqual([["skill/corvus-phase-4", ".corvus-ai-migration/item-0"]])
       expect(readdirSync(sandbox.cwd)).toEqual([])
-    } finally { if (existsSync(join(staging, "item-0/reference"))) chmodSync(join(staging, "item-0/reference"), 0o755) }
+    } finally { if (existsSync(join(staged, "reference"))) chmodSync(join(staged, "reference"), 0o755) }
   })
+
+  test("an injected failure at each mutating call leaves items and configs as they were, or the config saved with only a reported leftover", () => {
+    const make = () => {
+      const sandbox = createSandbox({ xdg: true })
+      seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+      copyPackaged(sandbox, ["agent/corvus.md", "skills/corvus-phase-7"])
+      return sandbox
+    }
+    const control = make()
+    const uninterrupted = runFailingAtCall(control, ["--migrate", "--force"], 0)
+    expect(uninterrupted.status).toBe(0)
+    expect(uninterrupted.calls.map(call => call.method)).toEqual([
+      "mkdirSync", "mkdirSync", "mkdirSync", "renameSync", "renameSync", "openSync", "writeSync", "fsyncSync", "closeSync",
+      "openSync", "writeSync", "ftruncateSync", "fsyncSync", "closeSync", "unlinkSync",
+      "unlinkSync", "unlinkSync", "unlinkSync", "rmdirSync", "rmdirSync", "rmdirSync", "rmdirSync", "rmdirSync", "rmdirSync",
+    ])
+    const outcomes = new Set<string>()
+    for (let point = 1; point <= uninterrupted.calls.length; point++) {
+      const sandbox = make()
+      const before = stateOf(sandbox)
+      const result = runFailingAtCall(sandbox, ["--migrate", "--force"], point)
+      const after = stateOf(sandbox)
+      const staging = join(sandbox.configDir, MIGRATION_FOLDER)
+      expect(result.calls.length >= point).toBe(true)
+      expect(result.status).toBe(1)
+      expect(result.output).not.toContain("[ok]")
+      if (readRaw(configFile(sandbox)) === '{"plugins":["corvus-ai@0.11.2"]}') {
+        expect(after).toEqual(before)
+        expect(result.output).toMatch(point <= 3 ? /\[error\] Migration refused\. No files were changed\./ : point === 4 ? /\[error\] Migration failed\. No files were changed\./
+          : point <= 11 ? /\[error\] Migration failed\. The manual-install items were put back; config files were left as found for this attempt\./
+            : /\[error\] Migration failed\. The manual-install items were put back; "opencode\.json" was restored in place to its earlier content\./)
+        outcomes.add(point <= 3 ? "refused" : point === 4 ? "nothing moved" : point <= 11 ? "put back" : "put back and restored")
+        continue
+      }
+      expect(readRaw(configFile(sandbox))).toBe(`{"plugins":["${ENTRY}"]}`)
+      for (const name of ["agent/corvus.md", "skills/corvus-phase-7"]) expect(existsSync(join(sandbox.configDir, name))).toBe(false)
+      if (point === 15) {
+        expect(after).toEqual({ ...Object.fromEntries(Object.entries(before).filter(([name]) => !/\/(?:agent|skills)(?:\/|$)/.test(name))),
+          [relative(sandbox.root, configFile(sandbox))]: after[relative(sandbox.root, configFile(sandbox))]!, [relative(sandbox.root, backupOf(configFile(sandbox)))]: before[relative(sandbox.root, configFile(sandbox))]! })
+        expect(result.output).toContain(`[warn]  The config is saved, but its backup ${JSON.stringify(backupOf(configFile(sandbox)))} could not be removed; delete it by hand once you no longer need the earlier content.`)
+        expect(result.output).toContain("The manual install is removed.")
+        expect(result.output).not.toMatch(/\[error\]|put back|restored/)
+        outcomes.add("saved with its backup named")
+        continue
+      }
+      expect(existsSync(staging)).toBe(true)
+      const left = Object.keys(after).filter(name => name.startsWith(`${relative(sandbox.root, staging)}/`))
+      for (const name of left) expect(before[name.replace(`${MIGRATION_FOLDER}/`, "")]).toBe(after[name]!)
+      expect(result.output).toContain(`Configuration saved, but migration cleanup is incomplete in ${JSON.stringify(staging)}.`)
+      expect(result.output).toContain("[warn]  Migration leftover: ")
+      expect(folderReport(result.output)[0]).toMatch(left.length ? /still holds \d+ entr/ : /exists and is empty\.$/)
+      expect(folderReport(result.output).at(-1)).toBe(`[warn]  rm -rf -- '${staging}'`)
+      expect(result.output.trimEnd()).toMatch(/\[error\] Migration failed\. The saved config is left in place; remaining manual-install items are reported above\./)
+      outcomes.add("saved with a reported leftover")
+    }
+    expect(outcomes).toEqual(new Set(["refused", "nothing moved", "put back", "put back and restored", "saved with its backup named", "saved with a reported leftover"]))
+  }, 120000)
 })
 
-describe("interrupted migration reporting", () => {
-  test.each([false, true])("an interrupted skill purge preserves user content, finishes removable remainders or reports incomplete copies without host predictions: finishRemoval=%j", finishRemoval => {
-    const reference = migrationCrashFixture()
-    expect(reference.result.status).toBe(0)
-    const point = reference.calls.find(call => call.method === "unlinkSync" && call.path.endsWith("item-3/SKILL.md"))!
-    expect(point).toBeDefined()
-    const row = migrationCrashFixture(point.at, "after")
-    expect(row.result.status).toBeNull()
-    if (!finishRemoval) seed(row.sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
-    const before = snapshot(row.sandbox)
-    const result = run(row.sandbox, ["--migrate", "--force"])
-    expect(result.status).toBe(0)
-    expect(existsSync(row.staging)).toBe(false)
-    expect(existsSync(join(row.sandbox.configDir, "skill/corvus-phase-7"))).toBe(!finishRemoval)
-    expect(result.output).not.toMatch(/edited cop/)
-    expect(manualReportText(result.output)).not.toMatch(USER_CONTENT_FORBIDDEN)
-    expect(readRaw(configFile(row.sandbox))).toContain(ENTRY)
-    if (finishRemoval) expect(result.output).toContain('Finished removing "skill/corvus-phase-7", "skills".')
-    else {
-      expect(result.output).toContain('Put back "skill/corvus-phase-7", "skills".')
-      expect(result.output).toContain('Kept 1 incomplete copy')
-      expect(result.output).toContain('OpenCode may load it instead of, or alongside, the packaged skill of the same name until removed.')
-      expect(result.output).toContain('1 kept item listed above may still load instead of, or alongside, packaged files.')
-      expect(result.output).not.toMatch(/To remove: incomplete|Would remove incomplete|rm (?:-rf )?--/)
+describe("a migration folder left by an earlier run", () => {
+  test("a two-item migration killed at each mutating call leaves a folder that every later run reports as found and none changes", () => {
+    const make = () => {
+      const sandbox = createSandbox({ xdg: true })
+      seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+      copyPackaged(sandbox, ["agent/corvus.md", "skills/corvus-phase-7"])
+      return sandbox
     }
-    const after = snapshot(row.sandbox)
-    for (const [file, bytes] of Object.entries(before).filter(([file]) => file.startsWith("checkout/") || file.endsWith("AGENTS.md") || file.includes("skill/user/"))) expect(after[file]).toBe(bytes)
-  })
-
-  test("every interruption preserves user content, finishes removable remainders or reports incomplete copies without host predictions", () => {
-    const reference = migrationCrashFixture()
-    expect(reference.result.status).toBe(0)
-    expect(reference.calls.length > 75).toBe(true)
-    const distribution: Record<string, number> = {}
-    for (const allowFinish of [true, false]) for (const timing of ["before", "after"]) for (const point of reference.calls) {
-      const row = migrationCrashFixture(point.at, timing)
-      expect(row.result.status).toBeNull()
-      expect(row.calls.at(-1)?.at).toBe(point.at)
-      if (!allowFinish) seed(row.sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
-      const partial = ["corvus-phase-4", "corvus-phase-7"].filter((name, index) => {
-        const staged = join(row.staging, `item-${index + 2}`)
-        return existsSync(staged) && ["SKILL.md", name === "corvus-phase-4" ? "reference/dispatch-templates.md" : "remediation.md"].some(file => !existsSync(join(staged, file)))
-      })
-      const before = snapshot(row.sandbox)
-      const preview = run(row.sandbox, ["--migrate", "--dry-run"])
-      expect(preview.status).toBe(0)
-      expect(snapshot(row.sandbox)).toEqual(before)
-      const result = run(row.sandbox, ["--migrate", "--force"])
-      expect(result.status).toBe(0)
-      expect(readRaw(configFile(row.sandbox))).toContain(ENTRY)
-      expect(readRaw(configFile(row.sandbox, "opencode.jsonc"))).toBe('{"note":"keep"}')
-      expect(existsSync(row.staging)).toBe(false)
-      for (const name of ["agent", "command", "skills", "skill/corvus-phase-4", "skill/corvus-phase-7"]) expect(existsSync(join(row.sandbox.configDir, name))).toBe(!allowFinish && partial.some(skill => name === `skill/${skill}`))
-      expect([...preview.output.matchAll(/edited cop/g), ...result.output.matchAll(/edited cop/g)]).toEqual([])
-      expect(manualReportText(preview.output)).not.toMatch(USER_CONTENT_FORBIDDEN)
-      expect(manualReportText(result.output)).not.toMatch(USER_CONTENT_FORBIDDEN)
-      const after = snapshot(row.sandbox)
-      if (!allowFinish && partial.length) {
-        expect(result.output).toContain(`Kept ${partial.length} incomplete ${partial.length === 1 ? 'copy' : 'copies'}`)
-        for (const name of partial) {
-          const index = ["corvus-phase-4", "corvus-phase-7"].indexOf(name) + 2
-          const staged = relative(row.sandbox.root, join(row.staging, `item-${index}`))
-          const original = relative(row.sandbox.root, join(row.sandbox.configDir, "skill", name))
-          for (const [file, bytes] of Object.entries(before).filter(([file]) => file === staged || file.startsWith(`${staged}/`))) expect(after[file.replace(staged, original)]).toBe(bytes)
-          if (!existsSync(join(row.sandbox.configDir, "skill", name, "SKILL.md"))) {
-            expect(result.output).toContain('OpenCode may load')
-            expect(result.output).toContain('kept items listed above may still load instead of, or alongside, packaged files.'.replace('items', partial.length === 1 ? 'item' : 'items'))
-          }
+    const uninterrupted = runKilledAtCall(make(), ["--migrate", "--force"])
+    expect(uninterrupted.status).toBe(0)
+    expect(uninterrupted.calls.length).toBe(24)
+    const seen = new Set<string>()
+    const points = [...uninterrupted.calls.map(call => ({ point: call.at, timing: "before" as const })), { point: uninterrupted.calls.length, timing: "after" as const }]
+    for (const { point, timing } of points) {
+      const sandbox = make()
+      const original = stateOf(sandbox)
+      const killed = runKilledAtCall(sandbox, ["--migrate", "--force"], point, timing)
+      expect([killed.status, killed.signal, killed.calls.length]).toEqual([null, "SIGKILL", point])
+      const interrupted = stateOf(sandbox)
+      const staging = join(sandbox.configDir, MIGRATION_FOLDER)
+      const inFolder = (name: string) => interrupted[relative(sandbox.root, join(staging, name))]
+      const config = readRaw(configFile(sandbox))
+      expect([`{"plugins":["corvus-ai@0.11.2"]}`, `{"plugins":["${ENTRY}"]}`]).toContain(config)
+      const saved = config.includes(ENTRY)
+      const held = existsSync(backupOf(configFile(sandbox)))
+      if (held) expect('{"plugins":["corvus-ai@0.11.2"]}'.startsWith(readRaw(backupOf(configFile(sandbox))))).toBe(true)
+      if (held) seen.add("config backup left")
+      expect(held && !existsSync(staging)).toBe(false)
+      for (const name of Object.keys(interrupted).filter(name => name.startsWith(`${relative(sandbox.root, staging)}/`))) {
+        expect(interrupted[name]).toBe(original[name.replace(`${MIGRATION_FOLDER}/`, "")]!)
+      }
+      for (const name of ["agent/corvus.md", "skills/corvus-phase-7"]) {
+        const inPlace = interrupted[relative(sandbox.root, join(sandbox.configDir, name))]
+        expect(Boolean(inPlace) && Boolean(inFolder(name))).toBe(false)
+        if (!saved) expect(Boolean(inPlace) || Boolean(inFolder(name))).toBe(true)
+      }
+      if (!existsSync(staging)) {
+        seen.add(saved ? "finished" : "not started")
+        for (const args of [["--dry-run"], ["--uninstall", "--dry-run"], ["--migrate", "--dry-run"]]) {
+          const result = run(sandbox, args)
+          expect(result.status).toBe(0)
+          expect(result.output).not.toContain("migration folder")
+          expect(stateOf(sandbox)).toEqual(interrupted)
+        }
+        continue
+      }
+      const files = ["SKILL.md", "remediation.md"].filter(file => inFolder(`skills/corvus-phase-7/${file}`)).length
+      const entries = [
+        ...(inFolder("agent/corvus.md") ? ['[warn]    "agent/corvus.md": file, identical to the packaged agent'] : inFolder("agent") ? ['[warn]    "agent/": empty directory'] : []),
+        ...(!inFolder("skills/corvus-phase-7") ? inFolder("skills") ? ['[warn]    "skills/": empty directory'] : []
+          : [`[warn]    "skills/corvus-phase-7/": ${["empty directory", "directory (1 file), part of the packaged skill; every file present is identical to the packaged one", "directory (2 files), identical to the packaged skill"][files]}`]),
+      ]
+      seen.add(!entries.length ? "empty folder" : files === 1 ? "partial item" : entries.some(line => line.includes("identical to the packaged")) ? "complete items" : "empty directories")
+      seen.add(saved ? "config saved" : "config as before")
+      const expected = () => [foundLine(sandbox, entries.length), ...entries, pinLine(sandbox), ...(entries.length ? [undoLine(sandbox), UNIQUE_NOTE] : ["[warn]  To delete it:"]), `[warn]  rm -rf -- '${staging}'`]
+      const refusals: string[] = []
+      for (const args of [["--migrate", "--force", "--dry-run"], ["--migrate", "--force"], ["--migrate"], ["--dry-run"], ["--uninstall", "--force", "--dry-run"], [], ["--uninstall", "--force"]]) {
+        const report = expected()
+        const result = run(sandbox, args)
+        expect(folderReport(result.output)).toEqual(report)
+        expect(result.output).not.toMatch(EARLIER_RUN_ACTIONS)
+        if (held) {
+          expect(result.status).toBe(1)
+          expect(backupLines(result.output)).toHaveLength(1)
+          expect(result.output.indexOf("is taken:")).toBeLessThan(result.output.indexOf("The migration folder"))
+          expect(result.output.trimEnd().split("\n").at(-1)).toMatch(/^\[error\] \w+ refused\. No files were changed\. Resolve ".*opencode\.json\.corvus-backup" as described above, then run /)
+          expect(stateOf(sandbox)).toEqual(interrupted)
+          continue
+        }
+        expect(shellCommands(result.output)).toEqual([`rm -rf -- '${staging}'`])
+        if (args.includes("--migrate")) {
+          expect(result.status).toBe(1)
+          expect(result.output.trimEnd().split("\n").at(-1)).toBe(refusalLine(sandbox))
+          refusals.push(result.output)
+          expect(stateOf(sandbox)).toEqual(interrupted)
+        } else {
+          expect(result.status).toBe(0)
+          expect(result.output).toContain(`[warn]  The migration folder reported above was left as found; '${COMMAND} --migrate' refuses to run while it exists.`)
+          expect(withoutConfigs(stateOf(sandbox), sandbox, [configFile(sandbox)])).toEqual(withoutConfigs(interrupted, sandbox, [configFile(sandbox)]))
+          if (args.includes("--dry-run")) expect(stateOf(sandbox)).toEqual(interrupted)
+          else expect(readRaw(configFile(sandbox))).toBe(args.includes("--uninstall") ? "{}" : `{"plugins":["${ENTRY}"]}`)
         }
       }
-      for (const [file, bytes] of Object.entries(before).filter(([file]) => file.startsWith("checkout/") || file.endsWith("AGENTS.md") || file.includes("skill/user/"))) expect(after[file]).toBe(bytes)
-      const outcome = result.output.includes("Put back ") ? "put-back" : result.output.includes("Finished removing ") ? "finished-removal" : result.output.includes("Removed leftover migration bookkeeping") ? "bookkeeping" : "fresh";
-      const key = `${allowFinish ? 'original-config' : 'changed-config'}:${timing}:${!allowFinish && partial.length ? 'kept-incomplete' : outcome}`
-      distribution[key] = (distribution[key] ?? 0) + 1
+      expect(new Set(refusals).size).toBe(held ? 0 : 1)
     }
-    console.log("Migration call-boundary interruption states:", distribution, "calls:", reference.calls.length)
+    expect(seen).toEqual(new Set(["not started", "finished", "empty folder", "empty directories", "complete items", "partial item", "config saved", "config as before", "config backup left"]))
   }, 300000)
 
-  test.each([[], ["--dry-run"], ["--uninstall", "--force"], ["--uninstall", "--force", "--dry-run"], ["--migrate", "--force"], ["--migrate", "--dry-run"]])("permission-denied recovery evidence gives hand-restoration guidance without attempting recovery: %j", (...args: string[]) => {
-    const sandbox = createSandbox({ xdg: true })
-    const config = seed(sandbox, `{"plugins":["${ENTRY}"]}`)
-    const manifest = join(sandbox.configDir, ".corvus-ai-migration/manifest.json")
-    writeFixture(manifest, '{"version":1,"phase":"staging","entries":[],"emptiedParents":[]}')
-    const before = snapshot(sandbox)
-    chmodSync(manifest, 0)
-    let result
-    try { result = run(sandbox, args) }
-    finally { chmodSync(manifest, 0o644) }
-    const recovering = args.includes("--migrate") && !args.includes("--dry-run")
-    expect(result.status).toBe(args.includes("--migrate") ? 1 : 0)
-    expect(result.output).toContain("permission to inspect the recovery evidence was denied. Corvus will not change it.")
-    expect(result.output).toContain(`To restore by hand, move the items inside it back into ${JSON.stringify(sandbox.configDir)}. Keep the folder until you have.`)
-    expect(result.output).not.toMatch(/Run '.*--migrate'|to recover it|Migration recovery failed|rm (?:-rf )?--|To finish:/)
-    if (args.includes("--migrate")) expect(result.output.trimEnd()).toMatch(/\[error\] Migration refused\. .*resolve the migration folder contents, then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
-    expectOnly(sandbox, before, args.includes("--uninstall") && !args.includes("--dry-run") ? { [config]: "{}" } : {})
+  const written = (entries: { original: string; type: string; state?: string }[], phase = "staging", more: Record<string, unknown> = {}) => JSON.stringify({
+    version: 1, phase, emptiedParents: [], ...more,
+    entries: entries.map((entry, index) => ({ state: "verified", ...entry, staged: `${MIGRATION_FOLDER}/item-${index}` })),
   })
-
-  test.each(["not-committed", "some-items"].flatMap(decision => ["n\n", undefined].map(input => ({ decision, input }))))("cancelled and unanswered prompts describe preceding recovery changes without claiming no writes: %j", async ({ decision, input }) => {
+  const handBuilt: Record<string, (sandbox: Sandbox, folder: string) => { entries: string[]; shaped?: boolean; unique?: boolean; configs?: string[]; refuses?: boolean; inside?: string[] }> = {
+    "a written record naming two files": (sandbox, folder) => {
+      seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+      writeFixture(join(folder, "manifest.json"), written([{ original: "command/planted.md", type: "file" }, { original: "agent/planted.md", type: "file" }]))
+      writeFixture(join(folder, "item-0"), "planted command")
+      writeFixture(join(folder, "item-1"), "planted agent")
+      return { shaped: false, entries: ['"item-0": file, not a packaged name', '"item-1": file, not a packaged name', '"manifest.json": file, not a packaged name'] }
+    },
+    "a written record naming a location link and a directory": (sandbox, folder) => {
+      seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+      writeFixture(join(sandbox.root, "outside/planted.md"), "outside")
+      writeFixture(join(folder, "manifest.json"), written([{ original: "agents", type: "link" }, { original: "skill/planted", type: "dir" }]))
+      symlinkSync(join(sandbox.root, "outside"), join(folder, "item-0"))
+      writeFixture(join(folder, "item-1/SKILL.md"), "planted skill")
+      return { shaped: false, entries: [`"item-0": link to ${JSON.stringify(join(sandbox.root, "outside"))}`, '"item-1/": directory (1 file), not a packaged name', '"manifest.json": file, not a packaged name'] }
+    },
+    "a one-file remainder recorded under a packaged skill name": (sandbox, folder) => {
+      seed(sandbox, `{"plugins":["${ENTRY}"]}`)
+      writeFixture(join(folder, "manifest.json"), written([{ original: "skill/corvus-review-extras", type: "dir", state: "pending" }]))
+      cpSync(join(ROOT, "skill/corvus-review-extras/SKILL.md"), join(folder, "item-0/SKILL.md"), { recursive: true })
+      return { shaped: false, entries: ['"item-0/": directory (1 file), not a packaged name', '"manifest.json": file, not a packaged name'] }
+    },
+    "an empty remainder recorded under a packaged skill name": (sandbox, folder) => {
+      seed(sandbox, `{"plugins":["${ENTRY}"]}`)
+      writeFixture(join(folder, "manifest.json"), written([{ original: "skill/corvus-review-extras", type: "dir", state: "pending" }]))
+      mkdirSync(join(folder, "item-0"))
+      return { shaped: false, entries: ['"item-0/": empty directory', '"manifest.json": file, not a packaged name'] }
+    },
+    "a recorded partial remainder beside a config with another pin": (sandbox, folder) => {
+      seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+      writeFixture(join(folder, "manifest.json"), written([{ original: "skill/corvus-review-extras", type: "dir" }], "purging"))
+      cpSync(join(ROOT, "skill/corvus-review-extras/SKILL.md"), join(folder, "item-0/SKILL.md"), { recursive: true })
+      return { shaped: false, entries: ['"item-0/": directory (1 file), not a packaged name', '"manifest.json": file, not a packaged name'] }
+    },
+    "a recorded partial remainder beside a config that cannot be parsed": (sandbox, folder) => {
+      seed(sandbox, "{invalid")
+      writeFixture(join(folder, "manifest.json"), written([{ original: "skill/corvus-review-extras", type: "dir" }], "purging"))
+      cpSync(join(ROOT, "skill/corvus-review-extras/SKILL.md"), join(folder, "item-0/SKILL.md"), { recursive: true })
+      return { shaped: false, refuses: true, entries: ['"item-0/": directory (1 file), not a packaged name', '"manifest.json": file, not a packaged name'] }
+    },
+    "a recorded packaged copy beside a directive that disables the pin": (sandbox, folder) => {
+      seed(sandbox, `{"plugins":["${ENTRY}","-corvus"]}`)
+      writeFixture(join(folder, "manifest.json"), written([{ original: "command/readme.md", type: "file" }], "committed"))
+      cpSync(join(ROOT, "command/readme.md"), join(folder, "item-0"))
+      return { shaped: false, entries: ['"item-0": file, not a packaged name', '"manifest.json": file, not a packaged name'] }
+    },
+    "a written record that is also the file a config links to": (sandbox, folder) => {
+      const record = join(folder, "manifest.json")
+      writeFixture(record, written([], "staging", { plugins: [ENTRY] }))
+      symlinkSync(record, configFile(sandbox))
+      return { shaped: false, configs: [record], inside: ["opencode.json"], entries: ['"manifest.json": file, not a packaged name'] }
+    },
+    "two recorded items of which one has an occupied location": (sandbox, folder) => {
+      seed(sandbox, `{"plugins":["${ENTRY}"]}`)
+      writeFixture(join(folder, "manifest.json"), written([{ original: "command/readme.md", type: "file" }, { original: "agent/corvus.md", type: "file" }]))
+      cpSync(join(ROOT, "command/readme.md"), join(folder, "item-0"))
+      cpSync(join(ROOT, "agent/corvus.md"), join(folder, "item-1"))
+      writeFixture(join(sandbox.configDir, "agent/corvus.md"), "new personal agent")
+      return { shaped: false, entries: ['"item-0": file, not a packaged name', '"item-1": file, not a packaged name', '"manifest.json": file, not a packaged name'] }
+    },
+    "a location-level link": (sandbox, folder) => {
+      seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+      writeFixture(join(sandbox.root, "outside/planted.md"), "outside")
+      mkdirSync(folder)
+      symlinkSync(join(sandbox.root, "outside"), join(folder, "agents"))
+      return { unique: false, entries: [`"agents": link to ${JSON.stringify(join(sandbox.root, "outside"))}`] }
+    },
+    "an incomplete skill directory under its own name": (sandbox, folder) => {
+      seed(sandbox, `{"plugins":["${ENTRY}"]}`)
+      copyPackaged(sandbox, ["skill/corvus-review-extras/SKILL.md"], folder)
+      return { unique: false, entries: ['"skill/corvus-review-extras/": directory (1 file), part of the packaged skill; every file present is identical to the packaged one'] }
+    },
+    "a partial remainder beside an edited copy": (sandbox, folder) => {
+      seed(sandbox, `{"plugins":["${ENTRY}"]}`)
+      copyPackaged(sandbox, ["skills/corvus-phase-7/remediation.md"], folder)
+      writeFixture(join(folder, "agent/corvus.md"), "personal agent with unique content")
+      return { entries: ['"agent/corvus.md": file, differs from the packaged agent', '"skills/corvus-phase-7/": directory (1 file), part of the packaged skill; every file present is identical to the packaged one'] }
+    },
+    "a set-aside file that a config links to": (sandbox, folder) => {
+      const referent = join(folder, "command/settings.json")
+      writeFixture(referent, `{"plugins":["${ENTRY}"]}`)
+      symlinkSync(referent, configFile(sandbox, "opencode.jsonc"))
+      return { configs: [referent], inside: ["opencode.jsonc"], entries: ['"command/settings.json": file, not a packaged name'] }
+    },
+  }
+  test.each(Object.keys(handBuilt))("a hand-built folder is left byte-identical and reported as found by every flow: %s", kind => {
     const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, `{"plugins":["${decision === "some-items" ? ENTRY : "corvus-ai@0.11.2"}"]}`)
-    const links = fixture(sandbox, false)
-    const original = snapshot(sandbox)
-    const staging = await seedInterruptedMigration(sandbox, decision)
-    const result = run(sandbox, ["--migrate"], CLI, input)
-    expect(result.status).toBe(input === undefined ? 1 : 0)
-    expect(result.output).toContain(decision === "some-items" ? 'Recovery finished removing "agent".' : 'Recovery put back "agent", "command", "skill".')
-    expect(result.output).toContain("Config files were not changed by the recovery. Nothing else was changed.")
-    expect(result.output).toContain(input === undefined ? "[error] Migration refused." : "[info]  Migration cancelled.")
-    expect(result.output).not.toMatch(/No files were changed|rm (?:-rf )?--|To finish:/)
-    expect(result.output.indexOf("Recovery finished; continuing with the migration.")).toBeLessThan(result.output.indexOf("[y/N]"))
-    expect(existsSync(staging)).toBe(false)
-    expectOnly(sandbox, original, {}, decision === "some-items" ? links.slice(0, 1) : [])
-  })
-
-  test.each(["not-committed", "committed"])("a preview discloses set-aside inventory and an incomplete migration outcome: %s", async decision => {
-    const sandbox = createSandbox({ xdg: true })
-    fixture(sandbox, false)
-    const staging = await seedInterruptedMigration(sandbox, decision)
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--migrate", "--dry-run"])
-    expect(result.status).toBe(0)
-    expect(result.output).toContain(`[warn]  A previous migration was interrupted. 3 items are set aside in the migration folder ${JSON.stringify(staging)}:`)
-    expect(result.output).toContain('[warn]    "agent", "command", "skill"')
-    expect(result.output).toContain("3 items are set aside by an interrupted migration. A real run first puts them back or finishes removing them, then inspects the manual install. This preview cannot list those items.")
-    expect(result.output).toContain("[warn]    3 set-aside items need recovery before the manual install can be inspected; this preview cannot determine its removal or the edited-copy count among those items.")
-    expect(result.output.indexOf("3 set-aside items need recovery")).toBeLessThan(result.output.indexOf("Dry run complete."))
-    expect(result.output).not.toMatch(/No removable|No .*manual-install items found|Nothing to change|0 items|0 manual|rm (?:-rf )?--|To finish:/)
-    expectOnly(sandbox, before)
-  })
-
-  test.each(["malformed", "foreign", "unsupported version", "bad entry", "link", "empty"])("an unrecoverable migration folder is never passed to recovery and keeps the complete sandbox: %s", kind => {
-    const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, `{"plugins":["${ENTRY}"]}`)
-    const folder = join(sandbox.configDir, ".corvus-ai-migration")
-    const manifest = join(folder, "manifest.json")
-    const record = { version: kind === "unsupported version" ? 99 : 1, phase: "staging", entries: kind === "bad entry" ? [{ original: "AGENTS.md" }] : [], emptiedParents: [] }
-    if (kind === "link") {
-      writeFixture(join(sandbox.root, "outside/keep"), "private")
-      symlinkSync(join(sandbox.root, "outside"), folder)
-    } else {
-      writeFixture(manifest, kind === "malformed" ? "{" : JSON.stringify(record))
-      if (kind === "foreign" || kind === "empty") writeFixture(join(folder, kind === "empty" ? "item-0" : "foreign"), "private")
-      if (kind === "empty") rmSync(manifest)
+    const folder = join(sandbox.configDir, MIGRATION_FOLDER)
+    const { entries, shaped = true, unique = true, configs = [], refuses = false, inside = [] } = handBuilt[kind]!(sandbox, folder)
+    const globals = [configFile(sandbox), configFile(sandbox, "opencode.jsonc"), ...configs]
+    const planted = snapshot(sandbox)
+    let before = planted
+    const refusals: string[] = []
+    for (const { args } of EVERY_FLOW) {
+      const pinned = [configFile(sandbox), configFile(sandbox, "opencode.jsonc")].find(file => existsSync(file) && readRaw(file).includes(`"${ENTRY}"`))
+      const result = run(sandbox, args)
+      const migrating = args.includes("--migrate")
+      expect(result.status).toBe(migrating || refuses ? 1 : 0)
+      expect(folderReport(result.output)).toEqual([
+        foundLine(sandbox, entries.length, shaped), ...entries.map(entry => `[warn]    ${entry}`),
+        ...inside.map(name => `[warn]  The config file ${JSON.stringify(configFile(sandbox, name))} resolves to ${JSON.stringify(configs[0])} inside this folder; moving or deleting that entry changes the config OpenCode reads.`),
+        refuses ? `[warn]  Whether the global config has "${ENTRY}" in "plugins" could not be determined: a global config file could not be inspected.`
+          : pinned ? `[warn]  The global config currently has "${ENTRY}" in "plugins" ("${relative(sandbox.configDir, pinned)}").` : `[warn]  The global config currently does not have "${ENTRY}" in "plugins".`,
+        shaped ? undoLine(sandbox) : reviewLine,
+        ...(unique ? [] : [UNIQUE_NOTE, `[warn]  rm -rf -- '${folder}'`]),
+      ])
+      expect(shellCommands(result.output)).toEqual(unique ? [] : [`rm -rf -- '${folder}'`])
+      expect(result.output).not.toMatch(EARLIER_RUN_ACTIONS)
+      const after = snapshot(sandbox)
+      if (migrating || args.includes("--dry-run") || refuses) expect(after).toEqual(before)
+      else expect(withoutConfigs(after, sandbox, globals)).toEqual(withoutConfigs(before, sandbox, globals))
+      before = after
+      for (const config of configs) expect(lstatSync(config).isFile()).toBe(true)
+      for (const name of inside) expect(readlinkSync(configFile(sandbox, name))).toBe(configs[0]!)
+      if (migrating) {
+        expect(result.output.trimEnd().split("\n").at(-1)).toBe(refusalLine(sandbox))
+        refusals.push(result.output)
+      }
     }
-    const cli = stageInstaller(sandbox)
-    const module = join(dirname(cli), "migration-transaction.mjs")
-    writeFixture(module, readRaw(module).replace('export function recoverStaging({ configDir, verify, finishRemoval = false, fs = fsFacade }) {', 'export function recoverStaging({ configDir, verify, finishRemoval = false, fs = fsFacade }) { throw new Error("unexpected recovery call");'))
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--migrate", "--force"], cli)
-    expect(result.status).toBe(1)
-    expect(result.output).toContain("Corvus will not change it.")
-    expect(result.output).toContain(`To restore by hand, move the items inside it back into ${JSON.stringify(sandbox.configDir)}. Keep the folder until you have.`)
-    expect(result.output.trimEnd()).toMatch(/\[error\] Migration refused\. No files were changed\. Restore the items by hand as described above and resolve the migration folder contents, then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
-    expect(result.output).not.toMatch(/unexpected recovery call|Operation failed|Migration recovery failed|Run '.*--migrate'|to recover it|rm (?:-rf )?--|To finish:/)
-    expectOnly(sandbox, before)
+    expect(refusals).toHaveLength(2)
+    expect(refusals[0]).toBe(refusals[1]!)
+    expect(withoutConfigs(before, sandbox, globals)).toEqual(withoutConfigs(planted, sandbox, globals))
   })
 
-  test.each([[], ["--dry-run"]])("an already-installed pin still warns about a recoverable migration pending: %j", async (...args: string[]) => {
+  test.each([
+    { kind: "an empty folder", deletable: true }, { kind: "identical copies", deletable: true }, { kind: "a link", deletable: true },
+    { kind: "an incomplete skill", deletable: true }, { kind: "an empty holding directory", deletable: true },
+    { kind: "one edited copy among identical ones", deletable: false }, { kind: "one extra file inside a packaged skill", deletable: false },
+    { kind: "a file whose name is not packaged", deletable: false }, { kind: "an entry that cannot be read", deletable: false },
+    { kind: "a config file that resolves into the folder", deletable: false }, { kind: "a local plugin entry that points into the folder", deletable: false },
+  ])("a delete command for the folder is printed only when the run proves nothing in it is unique: $kind", ({ kind, deletable }) => {
     const sandbox = createSandbox({ xdg: true })
+    const folder = join(sandbox.configDir, MIGRATION_FOLDER)
     seed(sandbox, `{"plugins":["${ENTRY}"]}`)
-    fixture(sandbox, false)
-    await seedInterruptedMigration(sandbox)
+    mkdirSync(folder)
+    if (kind !== "an empty folder" && kind !== "a link" && kind !== "an empty holding directory") copyPackaged(sandbox, ["agent/corvus.md", "agents/corvus-auto.md", "command/summary.md", "skill/corvus-phase-7"], folder)
+    if (kind === "a link") symlinkSync(join(sandbox.root, "anywhere"), join(folder, "skills"))
+    if (kind === "an incomplete skill") rmSync(join(folder, "skill/corvus-phase-7/SKILL.md"))
+    if (kind === "an empty holding directory") mkdirSync(join(folder, "command"))
+    if (kind === "one edited copy among identical ones") writeFixture(join(folder, "agents/corvus-auto.md"), "personal edit")
+    if (kind === "one extra file inside a packaged skill") writeFixture(join(folder, "skill/corvus-phase-7/notes.md"), "personal notes")
+    if (kind === "a file whose name is not packaged") writeFixture(join(folder, "agent/mine.md"), readRaw(join(ROOT, "agent/corvus.md")))
+    if (kind === "a config file that resolves into the folder") symlinkSync(join(folder, "agent/corvus.md"), configFile(sandbox, "opencode.jsonc"))
+    if (kind === "a local plugin entry that points into the folder") seed(sandbox, `{"plugins":["${ENTRY}","./${MIGRATION_FOLDER}/skill/corvus-phase-7"]}`)
+    const locked = kind === "an entry that cannot be read" ? join(folder, "skill/corvus-phase-7") : undefined
     const before = snapshot(sandbox)
-    const result = run(sandbox, args)
-    expect(result.status).toBe(0)
-    expect(result.output).toContain(`[ok]    "${ENTRY}" is already installed and is the only Corvus entry that loads. Nothing to change.`)
-    expect(result.output.split(`[warn]  The interrupted migration above still needs '${COMMAND} --migrate'.`)).toHaveLength(2)
-    expect(result.output.indexOf("still needs")).toBeGreaterThan(result.output.indexOf("Nothing to change."))
+    if (locked) chmodSync(locked, 0)
+    try {
+      for (const { args } of EVERY_FLOW) {
+        const result = run(sandbox, [...args.filter(arg => arg !== "--dry-run"), "--dry-run"])
+        const report = folderReport(result.output)
+        expect(report.length > 0).toBe(true)
+        expect(shellCommands(result.output)).toEqual(deletable ? [`rm -rf -- '${folder}'`] : [])
+        expect(report.includes(kind === "an empty folder" ? "[warn]  To delete it:" : UNIQUE_NOTE)).toBe(deletable)
+        if (kind === "an entry that cannot be read") expect(report).toContain('[warn]    "skill/corvus-phase-7": cannot be read (permission denied ("EACCES"))')
+        if (kind === "one extra file inside a packaged skill") expect(report).toContain('[warn]    "skill/corvus-phase-7/": directory (3 files), differs from the packaged skill')
+      }
+    } finally { if (locked) chmodSync(locked, 0o755) }
     expectOnly(sandbox, before)
   })
 
-  test.each([[], ["--dry-run"]])("an uninstall with no Corvus entry still names the pending migration after its result: %j", async (...args: string[]) => {
+  test("an interrupted migration that set aside an edited file, links and items from singular and plural locations is reported label by label", () => {
     const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, '{"plugins":["other"]}')
-    fixture(sandbox, false)
-    await seedInterruptedMigration(sandbox)
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--uninstall", "--force", ...args])
-    expect(result.status).toBe(0)
-    expect(result.output).toContain('Nothing to remove from global Corvus entries in "plugins".')
-    expect(result.output.split(`[warn]  The interrupted migration above still needs '${COMMAND} --migrate'.`)).toHaveLength(2)
-    expect(result.output.indexOf("still needs")).toBeGreaterThan(result.output.indexOf("Nothing to remove"))
-    expect(result.output).not.toMatch(/rm (?:-rf )?--|Put back |Finished removing|To finish:/)
-    expectOnly(sandbox, before)
+    seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+    const checkout = fakeCheckout(sandbox)
+    const edited = join(sandbox.configDir, "agent/corvus.md")
+    writeFixture(edited, "personal agent with unique content\n")
+    copyPackaged(sandbox, ["agents/corvus-auto.md", "skill/corvus-phase-7"])
+    symlinkSync(join(checkout, "command"), join(sandbox.configDir, "command"))
+    mkdirSync(join(sandbox.configDir, "skills"))
+    symlinkSync(join(checkout, "skill/corvus-phase-1"), join(sandbox.configDir, "skills/corvus-phase-1"))
+    const original = stateOf(sandbox)
+    const cli = stageInstaller(sandbox, { corpus: true })
+    writeFixture(cli, readRaw(cli).replace('const output = createOutput();', 'const output = createOutput({ color: false }); Object.defineProperty(process.stdin, "isTTY", { value: true }); Object.defineProperty(process.stdout, "isTTY", { value: true });'))
+    writeFixture(join(dirname(cli), "prompt.mjs"), `export { secondConsent } from ${JSON.stringify(pathToFileURL(join(ROOT, "bin/prompt.mjs")).href)};
+export async function confirm(question) {
+  process.stdout.write("  " + question + " [y/N] ");
+  return { confirmed: true, reason: "answered" };
+}
+`)
+    const killed = runKilledAtCall(sandbox, ["--migrate"], "openSync")
+    expect(killed.signal).toBe("SIGKILL")
+    expect(killed.output).toContain("Also remove these edited copies?")
+    const staging = join(sandbox.configDir, MIGRATION_FOLDER)
+    const interrupted = stateOf(sandbox)
+    const labels = ["agent/corvus.md", "agents/corvus-auto.md", "command", "skill/corvus-phase-7", "skills/corvus-phase-1"]
+    for (const label of labels) {
+      const from = relative(sandbox.root, join(sandbox.configDir, label))
+      const to = relative(sandbox.root, join(staging, label))
+      expect(Object.entries(interrupted).filter(([name]) => name === to || name.startsWith(`${to}/`)).map(([name, value]) => [name.replace(to, from), value]))
+        .toEqual(Object.entries(original).filter(([name]) => name === from || name.startsWith(`${from}/`)))
+      expect(interrupted[from]).toBeUndefined()
+    }
+    expect(readRaw(join(staging, "agent/corvus.md"))).toBe("personal agent with unique content\n")
+    expect(readdirSync(staging).sort()).toEqual(["agent", "agents", "command", "skill", "skills"])
+    for (const { args } of EVERY_FLOW) {
+      const result = run(sandbox, [...args.filter(arg => arg !== "--dry-run"), "--dry-run"])
+      expect(folderReport(result.output)).toEqual([
+        foundLine(sandbox, 5),
+        '[warn]    "agent/corvus.md": file, differs from the packaged agent',
+        '[warn]    "agents/corvus-auto.md": file, identical to the packaged agent',
+        `[warn]    "command": link to ${JSON.stringify(join(checkout, "command"))}`,
+        '[warn]    "skill/corvus-phase-7/": directory (2 files), identical to the packaged skill',
+        `[warn]    "skills/corvus-phase-1": link to ${JSON.stringify(join(checkout, "skill/corvus-phase-1"))}`,
+        pinLine(sandbox), undoLine(sandbox),
+      ])
+      expect(shellCommands(result.output)).toEqual([])
+      expect(result.output).not.toMatch(EARLIER_RUN_ACTIONS)
+      expect(result.output).not.toMatch(/originally|was (?:moved|taken) from|came from "|restore it to/)
+      expect(stateOf(sandbox)).toEqual(interrupted)
+    }
   })
 
-  test("recovery preserves an occupied original and explains why its unproven staged item was kept", async () => {
-    const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, `{"plugins":["${ENTRY}"]}`)
-    const original = copy(sandbox, "agent/corvus.md")
-    const staging = await seedInterruptedMigration(sandbox, "committed")
-    writeFixture(join(staging, "item-0"), "unproven staged content")
-    writeFixture(original, "occupied original content")
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--migrate", "--force"])
-    expect(result.status).toBe(1)
-    expect(result.output).toContain(`Kept in the migration folder at ${JSON.stringify(join(staging, "item-0"))} because its original location is occupied.`)
-    expect(result.output).not.toMatch(/Finished removing|rm (?:-rf )?--/)
-    expectOnly(sandbox, before)
+  test.each(EVERY_FLOW)("a folder path that is a link or a file is reported as unrecognized and left alone: %j", ({ args }) => {
+    for (const kind of ["link", "file"]) {
+      const sandbox = setup()
+      const folder = join(sandbox.configDir, MIGRATION_FOLDER)
+      writeFixture(join(sandbox.root, "outside/keep"), "private")
+      if (kind === "link") symlinkSync(join(sandbox.root, "outside"), folder)
+      else writeFixture(folder, "private")
+      const before = snapshot(sandbox)
+      const pin = pinLine(sandbox)
+      const result = run(sandbox, args)
+      const migrating = args.includes("--migrate")
+      expect(result.status).toBe(migrating ? 1 : 0)
+      expect(folderReport(result.output)).toEqual([
+        `[warn]  ${JSON.stringify(folder)} exists but is not a directory (it is a ${kind === "link" ? `link to ${JSON.stringify(join(sandbox.root, "outside"))}` : "file"}); the installer does not recognize it. This run leaves it as found.`,
+        pin,
+        `[warn]  Review ${JSON.stringify(folder)} by hand and move or remove it; '${COMMAND} --migrate' refuses to run while it exists.`,
+      ])
+      expect(shellCommands(result.output)).toEqual([])
+      const next = args.includes("--uninstall") ? `{${legacy},"note":"keep"}` : installed
+      expectOnly(sandbox, before, args.includes("--dry-run") || migrating ? {} : { [configFile(sandbox)]: next })
+    }
   })
 
-  test("a migration preview says an unproven set-aside item would be kept where the real run keeps it", async () => {
+  test.each(EVERY_FLOW)("a file with the former record name authorizes nothing inside a migration folder: %j", ({ args }) => {
     const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, `{"plugins":["${ENTRY}"]}`)
-    const original = copy(sandbox, "agent/corvus.md")
-    const item = join(await seedInterruptedMigration(sandbox, "committed"), "item-0")
-    writeFixture(item, "unproven staged content")
-    writeFixture(original, "occupied original content")
-    const before = snapshot(sandbox)
-    const preview = run(sandbox, ["--migrate", "--force", "--dry-run"])
-    expect(preview.status).toBe(1)
-    expect(preview.output).toContain(`[warn]  Would keep in the migration folder at ${JSON.stringify(item)} because its original location is occupied.`)
-    expect(preview.output).not.toContain("[warn]  Kept in the migration folder")
-    expectOnly(sandbox, before)
-    const result = run(sandbox, ["--migrate", "--force"])
-    expect(result.status).toBe(1)
-    expect(result.output).toContain(`[warn]  Kept in the migration folder at ${JSON.stringify(item)} because its original location is occupied.`)
-    expect(result.output).not.toContain("Would keep in the migration folder")
-    expectOnly(sandbox, before)
-  })
-
-  test.each([[], ["--uninstall", "--force"], ["--migrate", "--force"]])("a commit record cannot authorize cleanup inside unsafe migration staging: %j", (...args: string[]) => {
-    const sandbox = createSandbox({ xdg: true })
-    const staging = join(sandbox.configDir, ".corvus-ai-migration")
+    const staging = join(sandbox.configDir, MIGRATION_FOLDER)
     const referent = join(staging, "config-0.bak")
     writeFixture(referent, "{invalid")
     writeFixture(join(staging, "manifest.json"), "{invalid")
     symlinkSync(referent, configFile(sandbox))
     seed(sandbox, COMMIT_ORIGINAL[1], "opencode.jsonc")
-    const record = seedCommitRecord(sandbox, COMMIT_ORIGINAL, COMMIT_INSTALLED)
+    const record = plantFormerRecord(sandbox)
     const value = JSON.parse(readRaw(record))
-    value.documents[0].referent = ".corvus-ai-migration/config-0.bak"
+    value.documents[0].referent = `${MIGRATION_FOLDER}/config-0.bak`
     writeFixture(record, JSON.stringify(value))
     const temporary = join(staging, ".config-0.bak.corvus-01234567-89ab-4cde-8fab-0123456789ab.tmp")
     writeFixture(temporary, "private staged content")
     const before = snapshot(sandbox)
     const result = run(sandbox, args)
     expect(result.status).toBe(1)
-    expect(result.output).toContain("Files changed after an earlier, unfinished config update")
-    expect(result.output).toContain(`Leftover temporary file from an interrupted config write: ${JSON.stringify(temporary)}`)
-    expect(result.output).not.toContain("Removed leftover temporary file")
-    expect(result.output).not.toContain("No files were changed.")
-    expect(result.output.split("\n").filter(line => /rm (?:-rf )?--/.test(line) && line.includes(staging))).toEqual([])
-    expectOnly(sandbox, before, {}, [record])
-  })
-
-  test.each(RUN_MODES)("an interruption before the commit is reported or put back then migrated in the same run: %j", async ({ args }) => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
-    const items = fixture(sandbox, false)
-    const original = snapshot(sandbox)
-    const staging = await seedInterruptedMigration(sandbox)
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--migrate", "--force", ...args])
-    expect(result.status).toBe(0)
-    for (const item of items) expect(result.output).toContain(JSON.stringify(relative(sandbox.configDir, item)))
-    if (args.length) {
-      expect(result.output).toContain("it puts these items back or finishes removing them. This run leaves that folder alone.")
-      expect(result.output).not.toContain("Put back ")
-      expectOnly(sandbox, before)
-    } else {
-      expect(result.output).toContain('[info]    Put back "agent", "command", "skill". Config files were not changed by the recovery.')
-      expect(result.output.indexOf('Put back "')).toBeLessThan(result.output.indexOf("To remove:"))
-      expect(result.output).toContain(installedLine)
-      expect(existsSync(staging)).toBe(false)
-      expectOnly(sandbox, original, { [target]: `{"plugins":["${ENTRY}"]}` }, items)
-    }
-  })
-
-  test("a forged committed marker on user content puts it back instead of granting removal", async () => {
-    const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, `{"plugins":["${ENTRY}"]}`)
-    copy(sandbox, "agent/corvus.md")
-    const staging = await seedInterruptedMigration(sandbox, "committed")
-    writeFixture(join(staging, "item-0"), "personal instructions")
-    const manifest = join(staging, "manifest.json")
-    const record = JSON.parse(readRaw(manifest))
-    record.entries[0].state = "verified"
-    record.entries[0].consented = true
-    record.entries[0].class = "differing"
-    writeFixture(manifest, JSON.stringify(record))
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--migrate", "--force"])
-    expect(result.status).toBe(0)
-    expect(result.output).toContain('Put back "agent/corvus.md". Config files were not changed by the recovery.')
-    expect(result.output).toContain("Kept 1 edited copy")
-    expect(result.output).not.toMatch(/Finished removing|rm (?:-rf )?--/)
-    const original = join(sandbox.configDir, "agent/corvus.md")
-    expectOnly(sandbox, before, { [original]: "personal instructions" }, [staging])
-  })
-
-  test.each(["invalid", "missing pin with failing commit", "unresolved", "not editable"])("a forged committed marker cannot purge proven copies with %s configuration", async kind => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
-    const items = ownedCopies(sandbox)
-    const original = snapshot(sandbox)
-    const staging = await seedInterruptedMigration(sandbox)
-    const manifest = join(staging, "manifest.json")
-    const record = JSON.parse(readRaw(manifest))
-    record.phase = "committed"
-    for (const entry of record.entries) entry.state = "verified"
-    writeFixture(manifest, JSON.stringify(record))
-    let physical = target
-    let current = "{invalid"
-    if (kind === "unresolved") current = '{"plugins":["corvus-ai@0.11.2"],"note":"{env:MISSING}"}'
-    if (kind === "not editable") current = '{"plugins":["{file:SPEC}"]}'
-    if (kind === "missing pin with failing commit") {
-      current = '{"plugins":["corvus-ai@0.11.2"]}'
-      rmSync(target)
-      physical = join(sandbox.root, "dotfiles/config.json")
-      writeFixture(physical, current)
-      symlinkSync(physical, target)
-    } else seed(sandbox, current)
-    const before = snapshot(sandbox)
-    if (physical !== target) chmodSync(dirname(physical), 0o500)
-    try {
-      const result = run(sandbox, ["--migrate", "--force"])
-      expect(result.status).toBe(1)
-      expect(result.output).toContain('Put back "agent/corvus-review.md", "command/summary.md", "skill/corvus-review-r2".')
-      expect(result.output).not.toMatch(/Finished removing|installed for OpenCode 2|rm (?:-rf )?--|Removing |Removed \d+ manual-install/)
-      expect(readRaw(physical)).toBe(current)
-      for (const item of items) expect(existsSync(item)).toBe(true)
-      const expected = { ...before }
-      for (const [file, bytes] of Object.entries(original)) if (items.some(item => file === relative(sandbox.root, item) || file.startsWith(`${relative(sandbox.root, item)}/`))) expected[file] = bytes
-      expectOnly(sandbox, expected, {}, [staging])
-    } finally { if (physical !== target) chmodSync(dirname(physical), 0o755) }
-  })
-
-  const recordedConfigClaims = async (sandbox: Sandbox) => {
-    const target = seed(sandbox, `{"plugins":["${ENTRY}"]}`)
-    const item = copy(sandbox, "agent/corvus.md")
-    const original = snapshot(sandbox)
-    const staging = await seedInterruptedMigration(sandbox, "committed")
-    rmSync(target)
-    const external = join(sandbox.root, "dotfiles/config.json")
-    writeFixture(external, `{"plugins":["${ENTRY}"]}`)
-    symlinkSync(external, target)
-    const unrelated = join(sandbox.root, "private/config.json")
-    writeFixture(unrelated, "private referent bytes")
-    const manifest = join(staging, "manifest.json")
-    const record = JSON.parse(readRaw(manifest))
-    record.configs = [external, unrelated].map((referent, index) => ({ referent, existed: false, originalSha256: null,
-      plannedSha256: createHash("sha256").update(readRaw(referent)).digest("hex"), backup: `config-${index}.bak` }))
-    writeFixture(manifest, JSON.stringify(record))
-    expect(original[relative(sandbox.root, item)]).toBeDefined()
-    return { target, item, staging, external, unrelated }
-  }
-
-  test("config referents, digests and backup names recorded in a recovery record are ignored while owned items are recovered", async () => {
-    const sandbox = createSandbox({ xdg: true })
-    const { target, item, staging, external, unrelated } = await recordedConfigClaims(sandbox)
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--migrate", "--force"])
-    expect(result.status).toBe(0)
-    expect(result.output).toContain('[info]    Finished removing "agent/corvus.md". Config files were not changed by the recovery.')
-    expect(readRaw(external)).toBe(`{"plugins":["${ENTRY}"]}`)
-    expect(readRaw(unrelated)).toBe("private referent bytes")
-    expect(readlinkSync(target)).toBe(external)
-    expect(existsSync(item)).toBe(false)
-    expectOnly(sandbox, before, {}, [staging, dirname(item)])
-  })
-
-  test("files named like config backups beside a recovery record stop recovery, so nothing is removed and the set-aside item stays in the migration folder", async () => {
-    const sandbox = createSandbox({ xdg: true })
-    const { target, item, staging, external, unrelated } = await recordedConfigClaims(sandbox)
-    writeFixture(join(staging, "config-0.bak"), "forged backup")
-    writeFixture(join(staging, "config-1.bak"), "another forged backup")
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--migrate", "--force"])
-    expect(result.status).toBe(1)
-    expect(result.output).toContain(`[warn]  An interrupted migration left ${JSON.stringify(staging)}, but it cannot be recovered automatically: ${reasonWords.EFOREIGN}. Corvus will not change it.`)
-    expect(result.output).toContain(`[warn]  To restore by hand, move the items inside it back into ${JSON.stringify(sandbox.configDir)}. Keep the folder until you have.`)
-    expect(result.output).not.toMatch(/Finished removing|Put back |recovering it first|rm (?:-rf )?--/)
-    expect(readRaw(external)).toBe(`{"plugins":["${ENTRY}"]}`)
-    expect(readRaw(unrelated)).toBe("private referent bytes")
-    expect(readlinkSync(target)).toBe(external)
-    expect(existsSync(item)).toBe(false)
-    expect(before[relative(sandbox.root, join(staging, "item-0"))]).toBeDefined()
+    expect(result.output).not.toMatch(/[Ll]eftover temporary|interrupted config write/)
+    expect(folderReport(result.output)[0]).toBe(foundLine(sandbox, 3, false))
+    expect(result.output).not.toMatch(/update record|earlier,? (?:unfinished )?config|[Cc]leared|Removed leftover/)
+    expect(shellCommands(result.output)).toEqual([])
+    expect(result.output).toContain("No files were changed.")
     expectOnly(sandbox, before)
   })
 
-  const everyFlow = [[], ["--dry-run"], ["--uninstall", "--force"], ["--uninstall", "--force", "--dry-run"], ["--migrate", "--force"], ["--migrate", "--force", "--dry-run"]].map(args => ({ args }))
-  const runBesideUnwrittenName = async (name: string, record: string | undefined, args: string[]) => {
-    const sandbox = setup()
-    const staging = join(sandbox.configDir, ".corvus-ai-migration")
-    if (record) {
-      fixture(sandbox, false)
-      await seedInterruptedMigration(sandbox, record)
-    }
-    writeFixture(join(staging, name), "personal config backup")
-    const inFolder = (files: Record<string, string>) => Object.entries(files).filter(([file]) => file.startsWith(relative(sandbox.root, staging)))
-    const before = snapshot(sandbox)
-    const folder = inFolder(snapshot(sandbox, { modes: true }))
-    const result = run(sandbox, args)
-    return { sandbox, staging, before, result, folderKept: () => expect(inFolder(snapshot(sandbox, { modes: true }))).toEqual(folder),
-      text: result.output.split(sandbox.root).join("<root>").split(name).join("<name>") }
-  }
-  const expectBackupNameKept = async (record: string | undefined, args: string[]) => {
-    const { sandbox, staging, before, result, folderKept, text } = await runBesideUnwrittenName("config-0.bak", record, args)
-    const migrating = args.includes("--migrate")
-    for (const name of record ? ["item-0", "item-1", "item-2"] : []) expect(before[relative(sandbox.root, join(staging, name))]).toBeDefined()
-    expect(result.status).toBe(migrating ? 1 : 0)
-    expect(result.output).toContain(`[warn]  An interrupted migration left ${JSON.stringify(staging)}, but it cannot be recovered automatically: ${reasonWords.EFOREIGN}. Corvus will not change it.`)
-    expect(result.output).toContain(`[warn]  To restore by hand, move the items inside it back into ${JSON.stringify(sandbox.configDir)}. Keep the folder until you have.`)
-    expect(result.output).not.toMatch(/rm (?:-rf )?--|holds only bookkeeping|[Rr]emoved leftover migration bookkeeping|Put back |Finished removing|recovering it first/)
-    if (migrating) expect(result.output.trimEnd()).toMatch(/\[error\] Migration refused\. No files were changed\. .*resolve the migration folder contents, then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
-    folderKept()
-    const next = args.includes("--uninstall") ? `{${legacy},"note":"keep"}` : installed
-    expectOnly(sandbox, before, args.includes("--dry-run") || migrating ? {} : { [configFile(sandbox)]: next })
-    expect(text).toBe((await runBesideUnwrittenName("notes.txt", record, args)).text)
-  }
-
-  test.each(everyFlow)("a migration folder holding only a file named like a config backup is reported as unrecognized content, kept unchanged and given no delete command, like any other file the installer did not write: %j", async ({ args }) => {
-    await expectBackupNameKept(undefined, args)
-  })
-
-  test.each(["not-committed", "committed"].flatMap(record => everyFlow.map(({ args }) => ({ record, args }))))("a file named like a config backup beside a valid recovery record keeps the migration folder and its set-aside items unchanged, reported as unrecognized content with no delete command: %j", async ({ record, args }) => {
-    await expectBackupNameKept(record, args)
-  })
-
-  test("recorded verification does not grant deletion hints for items set aside", async () => {
-    for (const committed of [false, true]) {
-      const sandbox = setup()
-      fixture(sandbox, false)
-      const staging = await seedInterruptedMigration(sandbox, committed ? "committed" : "not-committed")
-      const temporary = join(sandbox.configDir, ".opencode.json.corvus-01234567-89ab-4cde-8fab-0123456789ab.tmp")
-      writeFixture(temporary, "private config copy")
-      const proof = await inspection(sandbox)
-      expect(proof.safeToDelete).toBe(false)
-      const before = snapshot(sandbox)
-        const result = run(sandbox, ["--migrate", "--dry-run"])
-        expect(result.status).toBe(0)
-        const commands = result.output.split("\n").map(line => line.replace(/^\[\w+\]\s+/, "")).filter(line => /^rm (?:-rf )?-- /.test(line))
-        const proofs = new Map([[`rm -- '${temporary}'`, "installer-artifact"]])
-        expect(commands.sort()).toEqual([...proofs.keys()].sort())
-        for (const command of commands) expect(["package-link", "corvus-package", "verified-staged", "installer-artifact"].includes(proofs.get(command) ?? "")).toBe(true)
-        expect(result.output).toContain(`Run '${COMMAND} --migrate' to finish it.`)
-        expect(result.output).toContain(JSON.stringify(staging))
-        expectOnly(sandbox, before)
-    }
-  })
-
-  test("an unsafe staging path does not gain a deletion hint through config temporary reporting", async () => {
-    const sandbox = setup()
-    fixture(sandbox, false)
-    const staging = await seedInterruptedMigration(sandbox)
+  test("a file shaped like a former config temporary inside a folder with set-aside items is listed as found, without a delete command for either", () => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+    copyPackaged(sandbox, ["agent/corvus.md"])
+    const staging = interruptMigration(sandbox)
     const backup = join(staging, "config-0.bak")
     writeFixture(backup, "{}")
     symlinkSync(backup, configFile(sandbox, "opencode.jsonc"))
     const temporary = join(staging, ".config-0.bak.corvus-01234567-89ab-4cde-8fab-0123456789ab.tmp")
     writeFixture(temporary, "PRIVATE_COPY")
-    const before = snapshot(sandbox)
+    const before = stateOf(sandbox)
     const result = run(sandbox, ["--migrate", "--dry-run"])
     expect(result.status).toBe(1)
-    expect(result.output).toContain(`Leftover temporary file from an interrupted config write: ${JSON.stringify(temporary)}.`)
-    expect(result.output).toContain("Corvus will not change it")
-    expect(result.output.split("\n").filter(line => /rm (?:-rf )?--/.test(line) && line.includes(staging))).toEqual([])
+    expect(result.output).not.toMatch(/[Ll]eftover temporary|interrupted config write/)
+    expect(folderReport(result.output)).toContain(`[warn]    ${JSON.stringify(basename(temporary))}: file, not a packaged name`)
+    expect(folderReport(result.output)).toContain('[warn]    "agent/corvus.md": file, identical to the packaged agent')
+    expect(folderReport(result.output)).toContain(`[warn]  The config file ${JSON.stringify(configFile(sandbox, "opencode.jsonc"))} resolves to ${JSON.stringify(backup)} inside this folder; moving or deleting that entry changes the config OpenCode reads.`)
+    expect(shellCommands(result.output)).toEqual([])
     expect(result.output).not.toContain("PRIVATE_COPY")
-    expectOnly(sandbox, before)
+    expect(stateOf(sandbox)).toEqual(before)
   })
 
-  test.each((Object.keys(reasonWords) as (keyof typeof reasonWords)[]).flatMap(reason => [
-    ["--migrate"], ["--migrate", "--dry-run"], [], ["--dry-run"], ["--uninstall", "--force"], ["--uninstall", "--dry-run", "--force"],
-  ].map(args => ({ reason, args }))))("describes recovery evidence plainly and offers deletion only when safe: %j", async ({ reason, args }) => {
-    const sandbox = setup()
-    const { staging, original, links } = await evidence(sandbox, reason)
-    const inspected = await inspection(sandbox)
-    const before = snapshot(sandbox)
-    const result = run(sandbox, args, CLI, "n\n")
-    const recovering = args.includes("--migrate") && !args.includes("--dry-run")
-    const refused = reason.startsWith("E")
-    expect(result.status).toBe(args.includes("--migrate") && refused ? 1 : 0)
-    expect(result.output.toLowerCase()).toContain(recovering && !refused
-      ? reason === "empty" ? "removed leftover migration bookkeeping" : reason === "restore" ? 'put back "agent", "command", "skill".' : 'finished removing "agent", "command", "skill".'
-      : reasonWords[reason])
-    expect(result.output).toContain(JSON.stringify(!recovering || refused || reason === 'empty' ? staging : sandbox.configDir))
-    expect(result.output).not.toMatch(/ERECORD|EVERSION|EENTRY|EREFERENT|EBACKUP|EFOREIGN|ESTAGING|ECONFIGCHANGED|decision:|Migration "|corpus-missing|name-not-packaged/)
-    if (inspected.safeToDelete && !inspected.staged.length && !args.includes('--dry-run') && !recovering) expect(result.output).toContain(`rm -rf -- '${staging}'`)
-    else {
-      expect(result.output.split("\n").filter(line => /rm (?:-rf )?--/.test(line) && line.includes(staging))).toEqual([])
-      if (refused) expect(result.output).toContain(`To restore by hand, move the items inside it back into ${JSON.stringify(sandbox.configDir)}. Keep the folder until you have.`)
-    }
-    if (refused) {
-      expect(result.output).toContain("Corvus will not change it")
-      expect(result.output).not.toMatch(/Run '.*--migrate'|to recover it|Migration recovery failed/)
-      if (recovering) expect(result.output).not.toContain('To finish:')
-      if (args.includes("--migrate")) expect(result.output.trimEnd()).toMatch(/\[error\] Migration refused\. .*resolve the migration folder contents, then run 'npx corvus-ai@0\.12\.0 --migrate' again\.$/)
-    }
-    if (!recovering || refused) {
-      const next = args.includes("--uninstall") ? `{${legacy},"note":"keep"}` : installed
-      expectOnly(sandbox, before, args.includes("--dry-run") || recovering ? {} : { [configFile(sandbox)]: next })
-    } else if (reason === "committed") expectOnly(sandbox, original, { [configFile(sandbox)]: installed }, links)
-    else if (reason === "empty") expectOnly(sandbox, original, { [configFile(sandbox)]: installed })
-    else expectOnly(sandbox, original)
-  })
-
-  test("a later install can commit recorded bytes without removing never-staged manual items during recovery", async () => {
-    const sandbox = setup()
-    const links = fixture(sandbox, false)
-    const original = snapshot(sandbox)
-    const staging = await seedInterruptedMigration(sandbox, "some-items")
-    const pending = links.slice(1)
-    const installedRun = run(sandbox, [])
-    expect(installedRun.status).toBe(0)
-    expect(installedRun.output).toContain("it puts these items back or finishes removing them")
-    const interrupted = await inspection(sandbox)
-    expect(interrupted.readable).toBe(true)
-    expect(interrupted.staged).toEqual(links.slice(0, 1))
-    expect(interrupted.retained).toEqual(pending)
-    const result = run(sandbox, ["--migrate"], CLI, "n\n")
-    expect(result.status).toBe(0)
-    expect(result.output).toContain(`[info]  Not moved by the interrupted run (still in place): ${pending.map(path => JSON.stringify(relative(sandbox.configDir, path))).join(', ')}. They are checked again below.`)
-    expect(result.output.split('Not moved by the interrupted run')).toHaveLength(2)
-    expect(existsSync(staging)).toBe(false)
-    expectOnly(sandbox, original, { [configFile(sandbox)]: installed }, links.slice(0, 1))
-  })
-
-  test("a recovery purge failure puts the remaining item back and reports the incomplete removal", async () => {
-    const sandbox = setup()
-    copy(sandbox, "skill/corvus-phase-4")
-    const staging = await seedInterruptedMigration(sandbox, "committed")
-    const parent = join(staging, "item-0/reference")
-    const before = snapshot(sandbox)
-    chmodSync(parent, 0o500)
-    try {
-      const result = run(sandbox, ["--migrate", "--force"])
-      expect(result.status).toBe(1)
-      expect(result.output).toContain('[warn]  Migration recovery failed while removing set-aside items')
-      expect(result.output).toContain('Put back "skill/corvus-phase-4".')
-      expect(result.output).not.toMatch(/Manual install found:|Manual-install inspection:/)
-      expect(result.output.trimEnd()).toMatch(/Migration refused\. Recovery put back .*Nothing else was changed\..*again\.$/)
-      expect(result.output).not.toMatch(/Finished removing|installed for OpenCode 2|No files were changed/)
-      expect(readRaw(configFile(sandbox))).toBe(installed)
-      const after = snapshot(sandbox)
-      const expected = Object.fromEntries(Object.entries(before).filter(([file]) => file !== relative(sandbox.root, join(staging, "manifest.json")) && file !== relative(sandbox.root, staging) && file !== relative(sandbox.root, join(staging, "item-0/SKILL.md")))
-        .map(([file, bytes]) => [file.replace(relative(sandbox.root, join(staging, "item-0")), relative(sandbox.root, join(sandbox.configDir, "skill/corvus-phase-4"))), bytes]))
-      expect(after).toEqual(expected)
-    } finally { chmodSync(join(sandbox.configDir, "skill/corvus-phase-4/reference"), 0o755) }
-  })
-
-  test.each(["not-committed", "committed", "interrupted"])("recovers a %s previous run and scans afresh", async decision => {
-    const sandbox = setup()
-    const links = fixture(sandbox, false)
-    const before = snapshot(sandbox)
-    const staging = await seedInterruptedMigration(sandbox, decision)
+  test("a migration interrupted after the config was saved is finished by deleting the folder by hand and then migrates nothing more", () => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+    copyPackaged(sandbox, ["agent/corvus.md", "skills/corvus-phase-7"])
+    const staging = interruptMigration(sandbox, "saved")
+    expect(readRaw(configFile(sandbox))).toBe(`{"plugins":["${ENTRY}"]}`)
+    expect(run(sandbox, ["--migrate", "--force"]).status).toBe(1)
+    rmSync(staging, { recursive: true })
+    const before = stateOf(sandbox)
     const result = run(sandbox, ["--migrate", "--force"])
     expect(result.status).toBe(0)
-    expect(result.output).toContain('[warn]  A previous migration was interrupted; recovering it first.')
-    expect(result.output).toContain(decision === "committed" ? 'Finished removing "agent", "command", "skill".' : 'Put back "agent", "command", "skill".')
-    expect(result.output).toContain('[info]  Recovery finished; continuing with the migration.')
-    expect(existsSync(staging)).toBe(false)
-    expect(readRaw(configFile(sandbox))).toContain(legacy)
-    expectOnly(sandbox, before, { [configFile(sandbox)]: installed, ...(decision === "interrupted" ? { [configFile(sandbox, "opencode.jsonc")]: '{}' } : {}) }, links)
+    expect(folderReport(result.output)).toEqual([])
+    expect(stateOf(sandbox)).toEqual(before)
   })
 
-  test.each([
-    ["--migrate", "--dry-run", "--force"], ["--dry-run"], ["--uninstall", "--dry-run", "--force"], [], ["--uninstall", "--force"],
-  ])("only reports an interrupted migration while completing the requested flow: %j", async (...args: string[]) => {
-    const sandbox = setup()
-    fixture(sandbox, false)
-    const staging = await seedInterruptedMigration(sandbox)
-    const before = snapshot(sandbox)
-    const result = run(sandbox, args)
-    expect(result.status).toBe(0)
-    expect(result.output).toContain(`[warn]  A previous migration was interrupted. 3 items are set aside in the migration folder ${JSON.stringify(staging)}:`)
-    expect(result.output).toContain('it puts these items back or finishes removing them')
-    expect(result.output).not.toContain(`rm -rf -- '${staging}'`)
-    expect(result.output).toContain(`Run '${COMMAND} --migrate' to finish it.`)
-    expect(result.output).not.toMatch(/Put back |Finished removing|recovering it first/)
-    const next = args.includes("--uninstall") ? `{${legacy},"note":"keep"}` : installed
-    expectOnly(sandbox, before, args.includes("--dry-run") ? {} : { [configFile(sandbox)]: next })
-  })
-
-  test("refuses unrecoverable staging and leaves every item and config for inspection", () => {
-    const sandbox = setup()
-    fixture(sandbox, false)
-    writeFixture(join(sandbox.configDir, ".corvus-ai-migration/manifest.json"), "{")
-    const before = snapshot(sandbox)
+  test("a migration interrupted before the config was saved is undone by moving the entries back by hand and then migrates as a fresh run", () => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, '{"plugins":["corvus-ai@0.11.2"]}')
+    copyPackaged(sandbox, ["agent/corvus.md", "skills/corvus-phase-7"])
+    const original = stateOf(sandbox)
+    const staging = interruptMigration(sandbox)
+    for (const label of ["agent/corvus.md", "skills/corvus-phase-7"]) renameSync(join(staging, label), join(sandbox.configDir, label))
+    rmSync(staging, { recursive: true })
+    expect(stateOf(sandbox)).toEqual(original)
     const result = run(sandbox, ["--migrate", "--force"])
-    expect(result.status).toBe(1)
-    expect(result.output).toContain('the recovery record is missing, unreadable or malformed')
-    expect(result.output).toContain("Corvus will not change it")
-    expect(result.output).not.toContain("rm -rf")
-    expect(result.output).not.toContain("installed for OpenCode 2")
-    expectOnly(sandbox, before)
+    expect(result.status).toBe(0)
+    expect(result.output).toContain("[info]  Removed 2 manual-install items:")
+    expect(readRaw(configFile(sandbox))).toBe(`{"plugins":["${ENTRY}"]}`)
+    expect(readdirSync(sandbox.configDir)).toEqual(["opencode.json"])
   })
 
-  test.each([[], ["--dry-run"], ["--uninstall", "--force"], ["--uninstall", "--dry-run", "--force"], ["--migrate", "--force"], ["--migrate", "--dry-run", "--force"]])("reports but retains a leftover config temporary in every flow: %j", (...args: string[]) => {
+  test.each([[], ["--dry-run"], ["--uninstall", "--force"], ["--uninstall", "--dry-run", "--force"], ["--migrate", "--force"], ["--migrate", "--dry-run", "--force"]])("leaves a file shaped like a former config temporary untouched and unmentioned in every flow: %j", (...args: string[]) => {
     const sandbox = setup()
     const temporary = join(sandbox.configDir, ".opencode.json.corvus-01234567-89ab-4cde-8fab-0123456789ab.tmp")
     writeFixture(temporary, "PRIVATE_CONFIG_COPY")
     const before = snapshot(sandbox)
     const result = run(sandbox, args)
     expect(result.status).toBe(0)
-    expect(result.output).toContain(`[warn]  Leftover temporary file from an interrupted config write: ${JSON.stringify(temporary)}.`)
-    expect(result.output).toContain("OpenCode does not read it; it may contain a copy of your config.")
-    expect(result.output).toContain(`rm -- '${temporary}'`)
-    expect(result.output).not.toContain("PRIVATE_CONFIG_COPY")
+    expect(result.output).not.toContain(temporary)
+    expect(result.output).not.toMatch(/PRIVATE_CONFIG_COPY|rm (?:-rf )?-- |[Ll]eftover temporary|interrupted|OpenCode does not read it/)
     const next = args.includes("--uninstall") ? `{${legacy},"note":"keep"}` : installed
     expectOnly(sandbox, before, args.includes("--dry-run") ? {} : { [configFile(sandbox)]: next })
+  })
+})
+
+describe("manual items that the protected set covers", () => {
+  const MODES = [
+    { mode: "forced", args: ["--migrate", "--force"], input: undefined, dry: false },
+    { mode: "answered prompt", args: ["--migrate"], input: "y\n", dry: false },
+    { mode: "dry-run", args: ["--migrate", "--force", "--dry-run"], input: undefined, dry: true },
+  ] as const
+  type Mode = typeof MODES[number]
+  const oldPin = '{"plugins":["corvus-ai@0.0.1"]}'
+  const currentPin = `{"plugins":["${ENTRY}"]}`
+  const packaged = ["agent", "command", "skill"].flatMap(kind => readdirSync(join(ROOT, kind)).sort().map(name => `${kind}/${name}${kind === "skill" ? "/" : ""}`))
+  const REMOVAL = /Removed \d+ manual-install|To remove|Would remove|Removed emptied directory|is kept\)|The manual install (?:is|would be) removed|rm (?:-rf )?-- /
+  const checkoutAt = (root: string, name = "corvus-ai"): string => {
+    for (const kind of ["agent", "command", "skill"]) cpSync(join(ROOT, kind), join(root, kind), { recursive: true })
+    writeFixture(join(root, "package.json"), JSON.stringify({ name, version: ENTRY.split("@")[1] }))
+    return root
+  }
+  const configuredAt = (base: Sandbox, configDir: string): Sandbox => ({ ...base, configDir, env: { ...base.env, OPENCODE_CONFIG_DIR: configDir } })
+  const keptBlock = (dry: boolean, names: readonly string[], reason: string): string => {
+    const lines: string[] = []
+    let line = "  "
+    for (const name of names.map(name => JSON.stringify(name))) {
+      if (line.length > 2 && line.length + name.length + 2 > 92) { lines.push(`${line},`); line = "  " }
+      line += `${line.length > 2 ? ", " : ""}${name}`
+    }
+    lines.push(line)
+    return [`[warn]  ${dry ? "Would keep" : "Kept"} ${names.length} ${names.length === 1 ? "item, which" : "items, each of which"} ${reason}:`, ...lines.map(text => `[warn]  ${text}`)].join("\n") + "\n"
+  }
+  const runMode = (sandbox: Sandbox, { args, input }: Mode): ReturnType<typeof run> => run(sandbox, args, CLI, input)
+  const expectState = (sandbox: Sandbox, before: Record<string, string>, edits: Record<string, string> = {}): void => {
+    const expected = { ...before }
+    for (const [path, text] of Object.entries(edits)) expected[relative(sandbox.root, path)] = `file:${Buffer.from(text).toString("base64")}`
+    expect(snapshot(sandbox)).toEqual(expected)
+  }
+  const keptLines = (output: string): string[] => output.split("\n").filter(line => /^\[warn\]  (?:Kept|Would keep) \d+ item|^\[warn\]    "/.test(line)).map(line => line.replace("Would keep", "Kept"))
+  const runBoth = (sandbox: Sandbox, mode: Mode, readable = true): ReturnType<typeof run> => {
+    if (mode.dry) return runMode(sandbox, mode)
+    const before = readable ? snapshot(sandbox) : undefined
+    const preview = runMode(sandbox, MODES[2])
+    if (before) expect(snapshot(sandbox)).toEqual(before)
+    const result = runMode(sandbox, mode)
+    expect(keptLines(result.output)).toEqual(keptLines(preview.output))
+    expect(keptLines(result.output).length > 1).toBe(true)
+    expect(result.status).toBe(preview.status)
+    return result
+  }
+
+  test.each([false, true].flatMap(linked => [oldPin, currentPin].flatMap(pin => MODES.map(run => ({ linked, pin: pin === oldPin ? "an older" : "the current", text: pin, mode: run.mode, run })))))(
+    "a Corvus checkout used as the config directory keeps every file and is not reported as a removed manual install: agents link $linked, $pin pin, $mode", ({ linked, text, run: mode }) => {
+      const base = createSandbox({ xdg: true })
+      const sandbox = configuredAt(base, checkoutAt(join(base.root, "checkout")))
+      const config = seed(sandbox, text)
+      if (linked) symlinkSync("agent", join(sandbox.configDir, "agents"))
+      const before = snapshot(sandbox)
+      const result = runBoth(sandbox, mode)
+      expect(result.status).toBe(0)
+      const names = linked ? [...packaged.filter(name => name.startsWith("agent/")), "agents/", ...packaged.filter(name => !name.startsWith("agent/"))] : packaged
+      expect(result.output.split(keptBlock(mode.dry, names, `is inside the Corvus checkout or package directory ${JSON.stringify(sandbox.configDir)}, whose files are source, not a manual install`))).toHaveLength(2)
+      expect(result.output).not.toMatch(REMOVAL)
+      expect(result.output).not.toContain("[y/N]")
+      expect(result.output).toContain("[info]  No removable Corvus files found.")
+      expect(result.output).toContain(`${packaged.length} ${mode.dry ? "items listed above would be kept" : "kept items listed above"}`)
+      expectState(sandbox, before, mode.dry || text === currentPin ? {} : { [config]: currentPin })
+    })
+
+  test.each(MODES)("a location link whose target is another location of the same Corvus checkout is kept together with everything in its target: $mode", mode => {
+    const base = createSandbox({ xdg: true })
+    const sandbox = configuredAt(base, checkoutAt(join(base.root, "checkout")))
+    seed(sandbox, currentPin)
+    symlinkSync("agent", join(sandbox.configDir, "agents"))
+    const before = snapshot(sandbox)
+    const result = runMode(sandbox, mode)
+    expect(result.status).toBe(0)
+    for (const name of ["agents/", ...packaged.filter(name => name.startsWith("agent/"))]) expect(result.output.split(JSON.stringify(name))).toHaveLength(2)
+    expect(result.output).not.toMatch(REMOVAL)
+    expect(readlinkSync(join(sandbox.configDir, "agents"))).toBe("agent")
+    expectState(sandbox, before)
+  })
+
+  test.each([oldPin, currentPin].flatMap(pin => MODES.map(run => ({ pin: pin === oldPin ? "an older" : "the current", text: pin, mode: run.mode, run }))))(
+    "a location link that the global config file resolves through is kept and the config stays readable: $pin pin, $mode", ({ text, run: mode }) => {
+      const sandbox = createSandbox({ xdg: true })
+      const checkout = checkoutAt(join(sandbox.root, "checkout"))
+      const referent = join(checkout, "agent/config.json")
+      writeFixture(referent, text)
+      symlinkSync(join(checkout, "agent"), join(sandbox.configDir, "agent"))
+      symlinkSync("agent/config.json", configFile(sandbox))
+      const before = snapshot(sandbox)
+      const result = runBoth(sandbox, mode)
+      expect(result.status).toBe(0)
+      expect(result.output.split(keptBlock(mode.dry, ["agent/"], `is the config file ${JSON.stringify(configFile(sandbox))} or a link it resolves through`))).toHaveLength(2)
+      expect(result.output).not.toMatch(REMOVAL)
+      expect(result.output).not.toMatch(/Cannot inspect|points to nothing|could not be verified|\[y\/N\]/)
+      expect(readlinkSync(join(sandbox.configDir, "agent"))).toBe(join(checkout, "agent"))
+      expect(readlinkSync(configFile(sandbox))).toBe("agent/config.json")
+      expect(readRaw(configFile(sandbox))).toBe(mode.dry ? text : currentPin)
+      expectState(sandbox, before, mode.dry || text === currentPin ? {} : { [referent]: currentPin })
+      if (text === oldPin) expect(result.output).toContain(mode.dry ? '[info]  Would update "opencode.json".' : '[info]  Updated "opencode.json".')
+    })
+
+  test.each(["the plugin directory itself, named by ./", "a directory inside the plugin directory, named by an absolute path"].flatMap(shape => MODES.map(run => ({ shape, mode: run.mode, run }))))(
+    "manual items are kept when the config directory is $shape: $mode", ({ shape, run: mode }) => {
+      const base = createSandbox({ xdg: true })
+      const plugin = join(base.root, "plug")
+      writeFixture(join(plugin, "package.json"), '{"name":"my-plugin"}')
+      const self = shape.startsWith("the plugin directory itself")
+      const sandbox = configuredAt(base, self ? plugin : join(plugin, "devcfg"))
+      const names = ["agent/corvus.md", "command/summary.md", "skill/corvus-extras/"]
+      copyPackaged(sandbox, names.map(name => name.replace(/\/$/, "")))
+      const spec = self ? "./" : plugin
+      const config = seed(sandbox, JSON.stringify({ plugins: [spec, "corvus-ai@0.0.1"] }))
+      const before = snapshot(sandbox)
+      const result = runBoth(sandbox, mode)
+      expect(result.status).toBe(0)
+      expect(result.output.split(keptBlock(mode.dry, names, `is inside a directory configured as a local plugin by ${JSON.stringify(spec)} in ${JSON.stringify(config)}`))).toHaveLength(2)
+      expect(result.output).not.toMatch(REMOVAL)
+      expect(result.output).not.toContain("[y/N]")
+      expectState(sandbox, before, mode.dry ? {} : { [config]: JSON.stringify({ plugins: [spec, ENTRY] }) })
+    })
+
+  test.each([false, true])("a project entry still protects its directory when project configs are left out of the prediction: dry=%j", dry => {
+    const base = createSandbox({ xdg: true })
+    const sandbox = { ...base, env: { ...base.env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" } }
+    const removed = copyPackaged(sandbox, ["agent/corvus.md"])
+    const [kept] = copyPackaged(sandbox, ["skill/corvus-extras"])
+    const config = seed(sandbox, '{"plugins":["corvus-ai@0.0.1"]}')
+    const project = join(sandbox.cwd, "opencode.json")
+    writeFixture(project, JSON.stringify({ plugins: [kept, "-corvus"] }))
+    const before = snapshot(sandbox)
+    const result = run(sandbox, ["--migrate", "--force", ...(dry ? ["--dry-run"] : [])])
+    expect(result.status).toBe(0)
+    expect(result.output.split(keptBlock(dry, ["skill/corvus-extras/"], `is a directory configured as a local plugin by ${JSON.stringify(kept)} in ${JSON.stringify(project)}`))).toHaveLength(2)
+    expect(result.output.split("Project config files are left out: OPENCODE_DISABLE_PROJECT_CONFIG is set")).toHaveLength(2)
+    expect(result.output).not.toMatch(/project file; not edited by the installer|not expected to load/)
+    const expected = { ...before }
+    if (!dry) for (const name of Object.keys(expected)) if ([removed[0]!, dirname(removed[0]!)].some(path => name === relative(sandbox.root, path))) delete expected[name]
+    if (!dry) expected[relative(sandbox.root, config)] = `file:${Buffer.from(`{"plugins":["${ENTRY}"]}`).toString("base64")}`
+    expect(snapshot(sandbox)).toEqual(expected)
+  })
+
+  test.each(MODES)("an item that is itself a configured local plugin is kept with its location while the other items are removed: $mode", mode => {
+    const sandbox = createSandbox({ xdg: true })
+    const removed = copyPackaged(sandbox, ["agent/corvus.md", "skill/corvus-phase-7"])
+    copyPackaged(sandbox, ["skill/corvus-extras"])
+    const config = seed(sandbox, '{"plugins":["./skill/corvus-extras","corvus-ai@0.0.1"]}')
+    const before = snapshot(sandbox)
+    const result = runMode(sandbox, mode)
+    expect(result.status).toBe(0)
+    expect(result.output.split(keptBlock(mode.dry, ["skill/corvus-extras/"], `is a directory configured as a local plugin by "./skill/corvus-extras" in ${JSON.stringify(config)}`))).toHaveLength(2)
+    expect(result.output.includes("[y/N]")).toBe(mode.mode === "answered prompt")
+    if (mode.dry) { expectState(sandbox, before); return }
+    expect(result.output).toContain('[info]  Removed 2 manual-install items:\n[info]    "agent/corvus.md", "skill/corvus-phase-7/"\n')
+    expect(result.output.split("Removed emptied directory")).toHaveLength(2)
+    expect(result.output).toContain(`[info]  Removed emptied directory ${JSON.stringify(join(sandbox.configDir, "agent"))}.`)
+    const expected = Object.fromEntries(Object.entries(before).filter(([name]) => ![...removed, join(sandbox.configDir, "agent")].some(path => name === relative(sandbox.root, path) || name.startsWith(`${relative(sandbox.root, path)}/`))))
+    expectState(sandbox, expected, { [config]: `{"plugins":["./skill/corvus-extras","${ENTRY}"]}` })
+  })
+
+  const doubts: readonly { kind: string; reason: (sandbox: Sandbox) => string; arrange: (sandbox: Sandbox) => Sandbox; lock?: (sandbox: Sandbox) => string; global?: string }[] = [
+    { kind: "a local plugin entry holds an environment token that is set", arrange: sandbox => {
+      writeFixture(join(sandbox.cwd, "opencode.json"), '{"plugins":["{env:PLUGROOT}/plugin"]}')
+      return { ...sandbox, env: { ...sandbox.env, PLUGROOT: join(sandbox.root, "elsewhere") } }
+    }, reason: sandbox => `a plugin entry could not be resolved or identified ("{env:PLUGROOT}/plugin" in ${JSON.stringify(join(sandbox.cwd, "opencode.json"))})` },
+    { kind: "a local plugin entry cannot be resolved", arrange: sandbox => sandbox, global: '{"plugins":["corvus-ai@0.0.1","~someone/plugin"]}',
+      reason: sandbox => `a plugin entry could not be resolved or identified ("~someone/plugin" in ${JSON.stringify(configFile(sandbox))})` },
+    { kind: "OPENCODE_CONFIG names a file that is not inspected", arrange: sandbox => {
+      writeFixture(join(sandbox.root, "explicit.json"), "{}")
+      return { ...sandbox, env: { ...sandbox.env, OPENCODE_CONFIG: join(sandbox.root, "explicit.json") } }
+    }, reason: () => "OPENCODE_CONFIG is set and not inspected" },
+    { kind: "OPENCODE_CONFIG_CONTENT is set", arrange: sandbox => ({ ...sandbox, env: { ...sandbox.env, OPENCODE_CONFIG_CONTENT: "{}" } }),
+      reason: () => "OPENCODE_CONFIG_CONTENT is set and not inspected" },
+    { kind: "a project config cannot be read", arrange: sandbox => { writeFixture(join(sandbox.cwd, "opencode.json"), "{}"); return sandbox },
+      lock: sandbox => join(sandbox.cwd, "opencode.json"), reason: sandbox => `a config file could not be inspected (${JSON.stringify(join(sandbox.cwd, "opencode.json"))})` },
+    { kind: "a project config cannot be parsed", arrange: sandbox => { writeFixture(join(sandbox.cwd, "opencode.json"), '{"plugins":['); return sandbox },
+      reason: sandbox => `a config file could not be inspected (${JSON.stringify(join(sandbox.cwd, "opencode.json"))})` },
+  ]
+  test.each(doubts.flatMap(doubt => MODES.map(run => ({ kind: doubt.kind, mode: run.mode, doubt, run }))))(
+    "manual items are kept with the reason named and the pin is still saved when $kind: $mode", ({ doubt, run: mode }) => {
+      const sandbox = doubt.arrange(createSandbox({ xdg: true }))
+      const text = doubt.global ?? oldPin
+      const config = seed(sandbox, text)
+      const names = ["agent/corvus.md", "skill/corvus-extras/"]
+      copyPackaged(sandbox, names.map(name => name.replace(/\/$/, "")))
+      const before = snapshot(sandbox)
+      const locked = doubt.lock?.(sandbox)
+      if (locked) chmodSync(locked, 0)
+      let result
+      try { result = runBoth(sandbox, mode, !locked) } finally { if (locked) chmodSync(locked, 0o644) }
+      expect(result.status).toBe(0)
+      expect(result.output.split(keptBlock(mode.dry, names, `may be configured as a local plugin, because ${doubt.reason(sandbox)}`))).toHaveLength(2)
+      expect(result.output).not.toMatch(REMOVAL)
+      expect(result.output).not.toContain("[y/N]")
+      expect(result.output).toContain(mode.dry ? '[info]  Would update "opencode.json".' : '[info]  Updated "opencode.json".')
+      expect(existsSync(join(sandbox.configDir, MIGRATION_FOLDER))).toBe(false)
+      expectState(sandbox, before, mode.dry ? {} : { [config]: text.replace("corvus-ai@0.0.1", ENTRY) })
+    })
+
+  test.each(MODES)("a relative local entry is also resolved against a project file that is the same file as the global config: $mode", mode => {
+    const sandbox = createSandbox({ xdg: false })
+    const [named, other] = copyPackaged(sandbox, ["skill/corvus-extras", "skill/corvus-phase-7"])
+    const spec = join(relative(join(sandbox.cwd, ".opencode"), named!))
+    const config = seed(sandbox, JSON.stringify({ plugins: [spec, "corvus-ai@0.0.1"] }))
+    const alias = join(sandbox.cwd, ".opencode/opencode.json")
+    mkdirSync(dirname(alias))
+    symlinkSync(config, alias)
+    expect(existsSync(join(sandbox.configDir, spec))).toBe(false)
+    const before = snapshot(sandbox)
+    const result = runMode(sandbox, mode)
+    expect(result.status).toBe(0)
+    expect(result.output.split(keptBlock(mode.dry, ["skill/corvus-extras/"], `is a directory configured as a local plugin by ${JSON.stringify(spec)} in ${JSON.stringify(alias)}`))).toHaveLength(2)
+    expect(existsSync(other!)).toBe(mode.dry)
+    const expected = mode.dry ? before : Object.fromEntries(Object.entries(before).filter(([name]) => !name.startsWith(relative(sandbox.root, other!))))
+    expectState(sandbox, expected, mode.dry ? {} : { [config]: JSON.stringify({ plugins: [spec, ENTRY] }) })
+  })
+
+  test.each(EVERY_FLOW)("a found migration folder that holds nothing unique gets no delete command while a source was not inspected: %j", ({ args }) => {
+    const base = createSandbox({ xdg: true })
+    const sandbox: Sandbox = { ...base, env: { ...base.env, OPENCODE_CONFIG: join(base.root, "explicit.json") } }
+    writeFixture(sandbox.env.OPENCODE_CONFIG!, "{}")
+    seed(sandbox, currentPin)
+    const folder = join(sandbox.configDir, MIGRATION_FOLDER)
+    copyPackaged(sandbox, ["agent/corvus.md", "skill/corvus-phase-7"], folder)
+    const before = snapshot(sandbox)
+    const control = run({ ...sandbox, env: base.env }, [...args.filter(arg => arg !== "--dry-run"), "--dry-run"])
+    expect(shellCommands(control.output)).toEqual([`rm -rf -- '${folder}'`])
+    const result = run(sandbox, [...args.filter(arg => arg !== "--dry-run"), "--dry-run"])
+    expect(folderReport(result.output).length > 0).toBe(true)
+    expect(shellCommands(result.output)).toEqual([])
+    expect(folderReport(result.output)).not.toContain(UNIQUE_NOTE)
+    expectState(sandbox, before)
+  })
+
+  test("a set-aside copy edited before it is deleted is kept in the folder and reported, with the pin saved", () => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, oldPin)
+    copyPackaged(sandbox, ["agent/corvus.md", "skill/corvus-phase-7"])
+    const cli = stageInstaller(sandbox, { corpus: true })
+    const facade = join(dirname(cli), "fs-facade.mjs")
+    const staged = join(sandbox.configDir, MIGRATION_FOLDER, "skill/corvus-phase-7")
+    writeFixture(facade, `${readRaw(facade)}
+const unlink = fsFacade.unlinkSync;
+fsFacade.unlinkSync = file => {
+  if (file.endsWith('opencode.json.corvus-backup')) fs.appendFileSync(${JSON.stringify(join(staged, "SKILL.md"))}, 'edited while set aside');
+  return unlink(file);
+};
+`)
+    const result = run(sandbox, ["--migrate", "--force"], cli)
+    expect(result.status).toBe(1)
+    expect(result.output).toContain(`[warn]  Migration failed while removing set-aside items for ${JSON.stringify(staged)}`)
+    expect(result.output).toContain('[info]  Removed 1 manual-install item:\n[info]    "agent/corvus.md"\n')
+    expect(folderReport(result.output)).toEqual([
+      `[warn]  The migration folder ${JSON.stringify(dirname(dirname(staged)))} still holds 2 entries:`,
+      '[warn]    "agent/": empty directory',
+      '[warn]    "skill/corvus-phase-7/": directory (2 files), differs from the packaged skill',
+      `[warn]  To finish the removal, delete the folder; to keep an entry instead, first move it back to the same relative path under ${JSON.stringify(sandbox.configDir)} without overwriting anything.`,
+    ])
+    expect(shellCommands(result.output)).toEqual([])
+    expect(readRaw(join(staged, "SKILL.md")).endsWith("edited while set aside")).toBe(true)
+    expect(readRaw(join(staged, "remediation.md"))).toBe(readRaw(join(ROOT, "skill/corvus-phase-7/remediation.md")))
+    expect(readRaw(configFile(sandbox))).toBe(currentPin)
+    expect(readdirSync(join(sandbox.configDir, "agent"))).toEqual([])
+    expect(existsSync(join(sandbox.configDir, "skill/corvus-phase-7"))).toBe(false)
   })
 })

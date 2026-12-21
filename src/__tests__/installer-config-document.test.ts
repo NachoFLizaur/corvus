@@ -5,7 +5,7 @@ import jsonc from "jsonc-parser"
 
 type Span = { offset: number; length: number }
 type Entry = { index: number; form: "string" | "object" | "tuple" | "other"; spec?: string; span: Span; packageSpan?: Span }
-type Token = { kind: "env" | "file"; raw: string; offset: number; site: "plugins" | "plugin" | "property-name" | "other"; index?: number }
+type Token = { kind: "env" | "file"; raw: string; offset: number; site: "plugins" | "plugin" | "property-name" | "other"; quoted: boolean; index?: number }
 type Refusal = Span & { code: string }
 type Certainty = "resolved" | "environment-dependent" | "unresolved"
 interface Document {
@@ -45,10 +45,12 @@ const edit = (text: string | null, ops: Operation[], env: Record<string, string 
 }
 
 describe("configuration documents", () => {
-  test("distinguishes comments inside native arrays from lookalikes and outside trivia", () => {
+  test("distinguishes comments the native property carries from lookalikes and trivia outside it", () => {
     for (const [text, comments] of [
       ['{"plugins":[/* keep */"old"]}', true], ['{"plugins":["old"// keep\n]}', true],
-      ['{/* outside */"plugins":["old"]}', false], ['{"plugins":["/* not a comment */"]}', false],
+      ['{"plugins" /* keep */:["old"]}', true], ['{"plugins": // keep\n["old"]}', true], ['{"plugins":/* keep */[]}', true],
+      ['{/* outside */"plugins":["old"]}', false], ['{"plugins":["old"]/* outside */,"note":1}', false], ['{"plugins":["old"] // outside\n}', false],
+      ['{"plugins":["/* not a comment */"]}', false], ['{"plugin" /* legacy */:["old"],"plugins":["old"]}', false],
       ['{"plugins":[{"package":"old","options":{"note":"// string"}}]}', false],
     ] as const) {
       const doc = readDocument(text)
@@ -187,6 +189,30 @@ describe("configuration documents", () => {
     expect(edit(text!, [{ type: "drop" }]).text).toBe(expected!)
   })
 
+  test.each([
+    ["the only property", '{\n  "plugins": []\n}\n', '{\n}\n'],
+    ["the first property", '{\n  "plugins": [],\n  "note": 1\n}\n', '{\n  "note": 1\n}\n'],
+    ["a middle property", '{\n  "note": 1,\n  "plugins": [],\n  "theme": "x"\n}\n', '{\n  "note": 1,\n  "theme": "x"\n}\n'],
+    ["the last property", '{\n  "note": 1,\n  "plugins": []\n}\n', '{\n  "note": 1\n}\n'],
+    ["the last property before a trailing comma", '{\n  "note": 1,\n  "plugins": [],\n}\n', '{\n  "note": 1,\n}\n'],
+    ["a property spread over several lines", '{\n  "note": 1,\n  "plugins": [\n  ]\n}\n', '{\n  "note": 1\n}\n'],
+    ["a property in a file with carriage returns", '{\r\n  "note": 1,\r\n  "plugins": [\r\n  ],\r\n  "theme": "x"\r\n}\r\n', '{\r\n  "note": 1,\r\n  "theme": "x"\r\n}\r\n'],
+    ["a property after a byte-order mark", '\uFEFF{\n\t"plugins": [],\n\t"note": 1\n}\n', '\uFEFF{\n\t"note": 1\n}\n'],
+    ["a property after a commented line", '{\n  "note": 1, // why\n  "plugins": []\n}\n', '{\n  "note": 1 // why\n}\n'],
+    ["a property whose comma follows on the next line", '{\n  "plugins": []\n  , "note": 1\n}\n', '{\n   "note": 1\n}\n'],
+  ])("dropping %s takes its own line and its comma and nothing else", (_name, text, expected) => {
+    expect(edit(text, [{ type: "drop" }]).text).toBe(expected)
+  })
+
+  test.each([
+    ["a comment before it on its line", '{\n  /* a */ "plugins": [],\n  "note": 1\n}\n', '{\n  /* a */ \n  "note": 1\n}\n'],
+    ["a comment after its comma", '{\n  "plugins": [], // b\n  "note": 1\n}\n', '{\n   // b\n  "note": 1\n}\n'],
+    ["a comment between its value and its comma", '{\n  "plugins": [] /* c */,\n  "note": 1\n}\n', '{\n   /* c */\n  "note": 1\n}\n'],
+    ["another property", '{\n  "note": 1, "plugins": []\n}\n', '{\n  "note": 1 \n}\n'],
+  ])("dropping a property that shares its line with %s leaves the line and every byte outside the property", (_name, text, expected) => {
+    expect(edit(text, [{ type: "drop" }]).text).toBe(expected)
+  })
+
   test("keeps legacy bytes, duplicate unrelated keys and their original order", () => {
     const text = '{"note":1,"plugin" : [ [ "legacy", {"x": [1,2]} ] ],"plugins":["old"],"note":2}'
     const result = edit(text, [{ type: "replace", index: 0, spec: "new" }, append, { type: "remove", index: 0 }])
@@ -238,7 +264,7 @@ describe("configuration substitutions", () => {
         const doc = readDocument(text, { env })
         expect(doc.status).toBe("unresolved")
         expect(doc.certainty).toBe("unresolved")
-        expect(doc.tokens).toEqual([{ kind, raw: token, offset: text.indexOf(token), site, ...(index === undefined ? {} : { index }) }])
+        expect(doc.tokens).toEqual([{ kind, raw: token, offset: text.indexOf(token), site, quoted: true, ...(index === undefined ? {} : { index }) }])
         expect(planEdit(doc, [append], { env })).toEqual({ refused: { code: "substitution", offset: text.indexOf(token), length: token.length } })
         expect(JSON.stringify(doc)).not.toContain(env.SPEC)
       })
@@ -292,12 +318,37 @@ describe("configuration substitutions", () => {
     expect(edit(text, [append], { COMMENT: "*/ invalid /*" }).certainty).toBe("unresolved")
   })
 
-  test.each(['{"plugins":[],"note":"{file:secret}"}', '{/* {file:secret} */"plugins":[]}'])("leaves unrelated file tokens untouched without reading files %s", (text) => {
-    expect(readDocument(text).status).toBe("editable")
-    expect(readDocument(text).certainty).toBe("resolved")
+  test.each(['{"plugins":[],"note":"{file:secret}"}', '{"plugins":["other"],"provider":{"key":"{file:secret}","list":["{file:other}"]}}'])("leaves file tokens inside unrelated string values resolved without reading files %s", (text) => {
+    const doc = readDocument(text)
+    expect(doc.status).toBe("editable")
+    expect(doc.certainty).toBe("resolved")
+    expect(doc.tokens.every(token => token.site === "other" && token.quoted)).toBe(true)
     const result = edit(text, [append])
     expect(result.text).toContain("{file:secret}")
     expect(result.certainty).toBe("resolved")
+  })
+
+  test.each([
+    '{\n  "plugins": [\n    "corvus-ai@0.12.0" /* {file:close.txt} , "-corvus" /* */\n  ]\n}\n',
+    '{\n  "plugins": [\n    "corvus-ai@0.12.0" // {file:break.txt}\n  ]\n}\n',
+    '{/* {file:secret} */"plugins":["corvus-ai@0.12.0"]}',
+    '{"plugins":["corvus-ai@0.12.0"]}\n// {file:secret}\n',
+  ])("leaves plugin effects unresolved for a file token outside a string, as for an unset variable %s", (text) => {
+    const doc = readDocument(text)
+    const twin = readDocument(text.replace(/\{file:[^}]+\}/, "{env:UNSET}"))
+    expect(doc.status).toBe("editable")
+    expect(doc.certainty).toBe("unresolved")
+    expect([twin.status, twin.certainty]).toEqual([doc.status, doc.certainty])
+    expect(doc.tokens).toEqual([expect.objectContaining({ kind: "file", site: "other", quoted: false })])
+    const result = edit(text, [{ type: "replace", index: 0, spec: "corvus-ai@0.13.0" }])
+    expect(result.text).toBe(text.replace("0.12.0", "0.13.0"))
+    expect(result.certainty).toBe("unresolved")
+  })
+
+  test("leaves plugin effects unresolved when an expanded variable places a file token outside a string", () => {
+    const text = '{"plugins":["corvus-ai@0.12.0"],"note":"x" /* {env:KEY} */}'
+    expect(readDocument(text, { env: { KEY: "plain" } }).certainty).toBe("environment-dependent")
+    expect(readDocument(text, { env: { KEY: "{file:secret}" } }).certainty).toBe("unresolved")
   })
 
   test("reports all token positions and matches the host nonempty token grammar", () => {

@@ -6,16 +6,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createOutput, lineColumn, message, parseFailure, quote, removalHint } from './output.mjs';
+import { createOutput, lineColumn, message, parseFailure, quote, removalHint, shellWord } from './output.mjs';
 import { resolveConfigLocations } from './config-locations.mjs';
 import { readDocument } from './config-document.mjs';
-import { COMMIT_RECORD_NAME, clearCommitRecord, commitReplacements, inspectCommitRecord, listConfigTemporaries, resolveReferent } from './config-commit.mjs';
+import { commitReplacements, findConfigBackups, resolveReferent } from './config-commit.mjs';
 import { fsFacade } from './fs-facade.mjs';
 import { identifyEntry, isCorvusSpec, localPluginPath, modelPluginEffects, planInstall, planUninstall } from './plugin-effects.mjs';
-import { cleanupPackages, inspectPackage, packageLeftovers } from './package-cleanup.mjs';
+import { inspectPackage, inspectPackageLocation } from './package-report.mjs';
 import { confirm, secondConsent } from './prompt.mjs';
-import { scanManualInstall, selectManualInstallItems, retainedManualInstallItems, verifyManualInstallItem, verifyRecoveredManualInstallItem } from './manual-install.mjs';
-import { inspectStaging, recoverStaging, stageAndCommit } from './migration-transaction.mjs';
+import { comparePackagedItems, proveManualInstallItem, scanManualInstall, selectManualInstallItems, retainedManualInstallItems } from './manual-install.mjs';
+import { inspectMigrationFolder, stageAndCommit } from './migration-transaction.mjs';
+import { createOwnershipGate } from './ownership-gate.mjs';
 
 // ---------------------------------------------------------------------------
 // Color helpers (disabled when stdout is not a terminal)
@@ -42,16 +43,15 @@ const SCREEN = {
   planned: 'OpenCode 2 would load after this change (predicted):',
   saved: 'OpenCode 2 loads after saving (predicted):',
   environment: 'This prediction holds for the environment the installer ran in; OpenCode may start in a different environment.',
+  scope: 'Predictions go by package name in the config files inspected; OpenCode decides by the plugin id a package exports, so a plugin under another name can change the result.',
 };
 const VERBS = { remove: ['Removed', 'Would remove'], update: ['Updated', 'Would update'], create: ['Created', 'Would create'] };
-const artifactChanges = [];
-const reportedTemporaries = new Set();
-let migrationRecoveryRan = false;
-let migrationRecoverySummary;
-let recoveredRemovals = 0;
-let pendingMigration;
-const configuredLocalPaths = new Set();
+const MANUAL_LOCATIONS = ['agent', 'agents', 'command', 'commands', 'skill', 'skills'];
+let migrationFolderFound = false;
+let backupLeft = false;
+let gate;
 let finishStepsShown = false;
+let scopeShown = false;
 
 function verb(action, planned = dryRun) {
   return VERBS[action][Number(planned)];
@@ -62,46 +62,48 @@ function displayPath(file) {
   return quote(relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) ? relative : file);
 }
 
+function printScope() {
+  if (!scopeShown) info(SCREEN.scope);
+  scopeShown = true;
+}
+
 function printSteps(heading, steps) {
   if (!steps.length) return;
-  if (heading === 'To finish') finishStepsShown = true;
+  if (heading.startsWith('To finish')) finishStepsShown = true;
   process.stdout.write(`\n${BOLD}  ${heading}:${RESET}\n`);
   steps.forEach((step, index) => process.stdout.write(`  ${index + 1}. ${step}\n`));
 }
 
 function printResult(level, headline, reasons = [], steps = []) {
+  if (backupLeft && level === 'ok') level = 'warn';
   output.result(level, headline);
   for (const reason of reasons) output[level === 'ok' ? 'warn' : level](`  ${reason}`);
-  printSteps('To finish', steps);
+  printSteps('To finish, if the predictions above hold', steps);
 }
 
 function unchangedSummary() {
-  const artifacts = artifactChanges.map(file => `${path.basename(file) === COMMIT_RECORD_NAME ? 'update record' : 'leftover temporary file'} ${quote(file)}`).join(' and ');
-  if (migrationRecoverySummary) return `${migrationRecoverySummary}${artifacts ? ` Also removed ${artifacts}.` : ''} Nothing else was changed.`;
-  return artifacts ? `No config file was changed. Removed ${artifacts}.` : 'No files were changed.';
+  return 'No files were changed.';
 }
 
 function refusalFix(code, file) {
   return {
     malformed: 'Fix the JSON syntax at that position', 'duplicate-plugins': 'Keep a single "plugins" key',
     'non-object-root': 'Make the file a JSON object, such as {}', 'comments-only': 'Add a JSON object such as {} after the comments',
-    substitution: 'Replace each substitution that is in a plugin entry or property name with a literal value', 'unresolved-substitution': 'Set every environment variable named in those substitutions, in the environment the installer runs in, to a value that keeps the file valid with the same top-level keys and plugin entries, or replace those substitutions with literal values',
+    substitution: 'Replace each substitution that is in a plugin entry or property name with a literal value',
+    'unquoted-file-substitution': 'Remove each "{file:...}" substitution named above, or move it into a string value',
+    'unresolved-substitution': 'Set every environment variable named in those substitutions, in the environment the installer runs in, to a value that keeps the file valid with the same top-level keys and plugin entries, or replace those substitutions with literal values',
     'invalid-utf8': 'Save the file as UTF-8', 'too-deep': 'Reduce the nesting in that file', hardlink: 'Make it a file with a single link',
     dangling: 'Fix or remove that symlink', 'non-regular': 'Replace it with a regular file', unresolvable: 'Fix the symlink chain or file access',
     'non-array-plugins': 'Fix the "plugins" key manually', unanswered: 'Answer the confirmation prompt, or use --force',
-    record: `Make sure ${quote(getV2ConfigDir())} is a directory the installer can read and write${file === getV2ConfigDir() ? '' : ` so it can remove ${quote(file)}; if the installer did not write that file, or it is not a regular file with a single link, move it out of the directory`}`,
-    temporary: `Review ${quote(file)} and make sure the installer can remove it`,
     empty: 'Unset OPENCODE_CONFIG_DIR or give it a directory',
     unreadable: 'Restore read access to the file',
-    'migration-folder': 'Restore the items by hand as described above and resolve the migration folder contents',
-    'recovery-location': `Make room at the original location ${quote(file)} so the set-aside item can be put back`,
-    'recovery-parent': `Restore the original parent directory ${quote(file)} so the set-aside item can be put back`,
-    'recovery-device': `Restore the set-aside item to ${quote(file)} by hand without overwriting anything and resolve the cross-filesystem manual install`,
+    'migration-folder': `Resolve the migration folder ${quote(file)} as described above (move its entries back or remove them, then delete it)`,
+    'config-backup': `Resolve ${quote(file)} as described above`,
     device: `Move the manual-install items at ${quote(file)} onto the config directory's filesystem or review their removal by hand`,
     filesystem: `Fix the file access or filesystem problem reported above for ${quote(file)}`,
     verification: 'Review the changed manual-install items and keep any edits you need before retrying',
     'saved-effect': 'Review the saved config file and correct the inspection problem reported above',
-    'migration-cleanup': `Restore access to the remaining items in ${quote(file)} so their removal can finish`,
+    'migration-cleanup': `Delete what remains in ${quote(file)} by hand to finish the removal`,
   }[code] ?? 'Review the file and correct the problem reported above';
 }
 
@@ -198,11 +200,11 @@ ${BOLD}Options:${RESET}
   ${BOLD}--migrate${RESET}      Replace a manual install (Corvus files copied or linked into the config
                  directory) with the plugin. Removes unchanged copies and links. Edited or
                  incomplete copies are kept unless you confirm them separately in a terminal.
-                 Also finishes an interrupted migration.
-  ${BOLD}--uninstall${RESET}    Remove Corvus from "plugins" in the global config files and delete the
-                 corvus-ai package from the config directory and $XDG_CACHE_HOME/opencode
-                 (default ~/.cache/opencode). Project files and the OpenCode 1 "plugin" key
-                 are reported, never edited.
+                 Refuses while a migration folder left by an earlier run exists.
+  ${BOLD}--uninstall${RESET}    Remove Corvus from "plugins" in the global config files. A corvus-ai package
+                 left in the config directory or $XDG_CACHE_HOME/opencode (default
+                 ~/.cache/opencode) is reported, never deleted. Project files and the
+                 OpenCode 1 "plugin" key are reported, never edited.
   ${BOLD}--dry-run${RESET}      Show what would change; change nothing.
   ${BOLD}--force${RESET}        Answer yes to the confirmation prompt. Edited copies are still kept.
   ${BOLD}--help, -h${RESET}     Show this help.
@@ -247,6 +249,7 @@ function printV2Header(title, targetPath) {
   if (uninstallMode) process.stdout.write(`  Package cache: ${quote(path.resolve(getXdgCacheHome(), 'opencode'))}\n`);
   if (migrate) process.stdout.write('  Manual-install files are looked for in the same directory.\n');
   if (configLocations.uninspectedSources.length) info(`Sources not inspected: ${configLocations.uninspectedSources.map(variableName).join(', ')}.`);
+  if (configLocations.projectDiscoveryDisabledBy) info(`Project config files are left out: ${configLocations.projectDiscoveryDisabledBy} is set in the environment the installer ran in; OpenCode may start in a different environment.`);
   printLocationWarnings();
   process.stdout.write('\n');
 }
@@ -270,8 +273,8 @@ function printV2XdgTip() {
   );
 }
 
-function printV2CompatibilityNotice(targetPath) {
-  info(message`This installer writes the OpenCode 2 "plugins" key into ${targetPath}.`);
+function printV2CompatibilityNotice(targetPath, writes = true) {
+  if (writes) info(message`This installer writes the OpenCode 2 "plugins" key into ${targetPath}.`);
   warn('OpenCode 1 users: 1.18.15 and older reject a config containing "plugins"; later 1.x ignore it.');
   warn('Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1; remove the "plugins" key if the installer added it.');
 }
@@ -290,6 +293,8 @@ function printDocs() {
 function inspectInstallConfigs({ leaveUnresolved = false } = {}) {
   const observations = [];
   const diagnostics = [];
+  const uninspected = [];
+  const aliases = [];
   let refused = false;
   const globals = new Set();
   for (const [scope, files] of [['global', configLocations.globalFiles], ['other', configLocations.otherFiles]]) {
@@ -297,11 +302,13 @@ function inspectInstallConfigs({ leaveUnresolved = false } = {}) {
       const level = scope === 'global' ? 'error' : 'warn';
       const resolved = resolveReferent(filePath, fsFacade);
       if (resolved.refused) {
+        uninspected.push({ source: filePath, reason: 'unreadable' });
         diagnostics.push({ level, path: filePath, code: resolved.refused, errorCode: resolved.code });
         if (scope === 'global') refused = true;
         else observations.push({ path: filePath, scope, physicalId: filePath, document: readDocument('!') });
         continue;
       }
+      if (scope === 'other' && globals.has(resolved.referent)) aliases.push({ path: filePath, referent: resolved.referent });
       if (scope === 'other' && (resolved.kind === 'absent' || globals.has(resolved.referent))) continue;
       if (scope === 'global') globals.add(resolved.referent);
       let bytes;
@@ -310,6 +317,7 @@ function inspectInstallConfigs({ leaveUnresolved = false } = {}) {
         fileState = configFileState(filePath, resolved);
         bytes = resolved.kind === 'absent' ? null : fsFacade.readFileSync(filePath);
       } catch (error) {
+        uninspected.push({ source: filePath, reason: 'unreadable' });
         diagnostics.push({ level, path: filePath, code: 'unreadable', errorCode: error.code ?? 'EIO' });
         if (scope === 'global') refused = true;
         else observations.push({ path: filePath, scope, physicalId: resolved.referent, document: readDocument('!') });
@@ -329,13 +337,13 @@ function inspectInstallConfigs({ leaveUnresolved = false } = {}) {
       const localIdentities = Object.create(null);
       for (const entry of [...document.legacy.entries, ...document.plugins.entries]) {
         const local = localPluginPath(entry.spec, filePath);
-        if (local) {
-          localIdentities[entry.spec] = inspectLocalIdentity(local);
-          if (local.path) configuredLocalPaths.add(safeRealpath(local.path));
-        }
+        if (local) localIdentities[entry.spec] = inspectLocalIdentity(local);
       }
+      if (document.status === 'unresolved' || (document.status !== 'refused' && document.certainty === 'unresolved' &&
+          document.tokens.some(token => token.kind === 'env' ? typeof process.env[token.raw.slice(5, -1)] === 'string' : !token.quoted))) uninspected.push({ source: filePath, reason: 'unresolved' });
       observations.push({ path: filePath, scope, physicalId: resolved.referent, bytes, fileState, document, localIdentities });
       if (failure || document.status === 'refused') {
+        uninspected.push({ source: filePath, reason: 'unreadable' });
         diagnostics.push({ level, path: filePath, text, ...(failure ?? document.refusal) });
         if (scope === 'global') refused = true;
       }
@@ -348,7 +356,47 @@ function inspectInstallConfigs({ leaveUnresolved = false } = {}) {
       }
     }
   }
-  return { observations, refused, diagnostics };
+  const plugins = observations.flatMap(observation => [observation.path, ...aliases.filter(alias => alias.referent === observation.physicalId).map(alias => alias.path)]
+    .flatMap(from => [...observation.document.legacy.entries, ...observation.document.plugins.entries].map(entry => ({ spec: entry.spec, from }))));
+  const projects = !configLocations.projectDiscoveryDisabledBy;
+  return { observations: observations.filter(item => projects || item.scope === 'global'), refused, uninspected, plugins,
+    diagnostics: diagnostics.filter(item => projects || configLocations.globalFiles.includes(item.path)),
+    projectFiles: observations.filter(item => item.scope !== 'global').map(item => item.path) };
+}
+
+function buildGate(inspected, scan) {
+  const root = scan?.root ?? safeRealpath(getV2ConfigDir());
+  gate = createOwnershipGate({
+    configDir: getV2ConfigDir(),
+    documents: [...configLocations.globalFiles.map(file => ({ path: file, global: true })),
+      ...inspected.projectFiles.map(file => ({ path: file, global: false }))],
+    plugins: inspected.plugins,
+    uninspected: [...configLocations.uninspectedSources.map(source => ({ source, reason: 'variable' })), ...inspected.uninspected],
+    locations: MANUAL_LOCATIONS.map(name => path.join(root, name)),
+    plan: { links: (scan?.items ?? []).filter(item => item.class === 'owned-link').map(item => item.path),
+      directories: (scan?.locations ?? []).filter(location => location.identity).map(location => location.path) },
+    home: os.homedir(), env: process.env,
+  });
+}
+
+function doubtReasons(named = false) {
+  const entries = new Set(gate.doubts.filter(doubt => doubt.entry !== undefined).map(doubt => doubt.source));
+  return [...new Set(gate.doubts.filter(doubt => !named || doubt.reason !== 'unresolved' || !entries.has(doubt.source)).map(doubt => doubt.reason === 'variable' ? `${variableName(doubt.source)} is set and not inspected`
+    : doubt.reason === 'unreadable' ? `a config file could not be inspected${named ? ` (${quote(doubt.source)})` : ''}`
+      : doubt.code === 'unresolvable' && doubt.entry === undefined ? `the path ${quote(String(doubt.source))} could not be resolved`
+        : `a plugin entry could not be resolved or identified${named ? ` (${typeof doubt.entry === 'string' ? `${quote(doubt.entry)} in ` : ''}${quote(String(doubt.source))})` : ''}`))];
+}
+
+function protectionText(found) {
+  if (found.code === 'doubt') return `may be configured as a local plugin, because ${doubtReasons(true).join(' and ')}`;
+  if (found.code === 'unresolved') return `is at a location that could not be resolved (${failureCode(found.cause)})`;
+  const relation = { equal: 'is', contains: 'contains', inside: 'is inside' }[found.relation];
+  return `${relation} ${{
+    plugin: `a directory configured as a local plugin by ${quote(String(found.entry))} in ${quote(String(found.source))}`,
+    document: `the config file ${quote(String(found.source))} or a link it resolves through`,
+    'link-target': `the directory that the link ${quote(String(found.source))} points to`,
+    'package-root': `the Corvus checkout or package directory ${quote(found.protected)}, whose files are source, not a manual install`,
+  }[found.member]}`;
 }
 
 function inspectLocalIdentity(local) {
@@ -386,7 +434,7 @@ function revalidateConfigs(observations) {
       if (bytes === null ? observation.bytes !== null : !observation.bytes?.equals(bytes)) throw new Error();
     } catch {
       closeRefusal(undefined, observation.path, { fix: 'The configuration changed while the installer was waiting. Review it',
-        summary: artifactChanges.length || migrationRecoveryRan ? unchangedSummary() : 'The installer did not move or write any files.' });
+        summary: 'The installer did not move or write any files.' });
       return false;
     }
   }
@@ -477,23 +525,23 @@ function unresolvedReason(model, observations, physicalId) {
   return [...new Set(reasons)].join('; ') || 'a dependency cannot be established';
 }
 
-function effectText(entry, model, observations, planned = false) {
-  const find = id => model.entries.find(item => item.id === id);
+function effectText(entry, model, observations) {
+  if (entry.reason?.code === 'malformed-entry') return 'malformed Corvus entry; expected to be ignored';
   if (entry.kind === 'local-unidentified') return 'local plugin entry the installer could not identify';
-  if (entry.kind === 'local-ignored') return `the host ${planned ? 'would ignore' : 'ignores'} a configured path to a file; it requires a directory`;
+  if (entry.kind === 'local-ignored') return 'expected to be ignored: the path is a file, and OpenCode requires a directory';
   if (entry.effect === 'unresolved') return `cannot be determined because ${unresolvedReason(model, observations, entry.physicalId)}`;
   if (entry.kind === 'selector') return entry.action === 'remove'
-    ? `${planned ? 'would disable' : 'disables'} matching earlier Corvus loads; later loads can re-enable them`
-    : `${planned ? 'would re-enable' : 're-enables'} matching earlier Corvus loads`;
-  if (entry.effect === 'active') return planned ? 'would load' : 'loads';
+    ? 'expected to disable matching earlier Corvus loads; later loads can re-enable them'
+    : 'expected to re-enable matching earlier Corvus loads';
+  if (entry.effect === 'active') return 'expected to load';
   if (entry.effect === 'deduplicated') {
     const winner = finalWinner(entry, model);
-    if (winner?.effect === 'disabled') return `${planned ? 'would be ' : ''}skipped as a duplicate; the final entry ${planned ? 'would be' : 'is'} ${effectText(winner, model, observations)}`;
-    return `${planned ? 'would be ' : ''}skipped as a duplicate; ${entryLabel(winner, entry, observations)} ${planned ? 'would load' : 'loads'}`;
+    return `expected to be skipped as a duplicate; ${winner?.effect === 'disabled' ? `the final entry is ${effectText(winner, model, observations)}`
+      : `${entryLabel(winner, entry, observations)} is expected to load`}`;
   }
-  if (entry.effect === 'failed-duplicate') return `${planned ? 'would fail' : 'fails'} (Duplicate plugin ID: corvus); ${entryLabel(finalWinner(entry, model), entry, observations)} ${planned ? 'would load' : 'loads'} instead`;
-  const directive = find(entry.reason.directive);
-  return directive ? `${planned ? 'would be ' : ''}disabled by ${entryLabel(directive, entry, observations)}` : 'not loadable: malformed entry';
+  if (entry.effect === 'failed-duplicate') return `expected to fail as a duplicate (Duplicate plugin ID: corvus); ${entryLabel(finalWinner(entry, model), entry, observations)} is expected to load instead`;
+  const directive = model.entries.find(item => item.id === entry.reason.directive);
+  return directive ? `expected to be disabled by ${entryLabel(directive, entry, observations)}` : 'not expected to load';
 }
 
 function configGroups(observations) {
@@ -514,7 +562,7 @@ function reportConfigModel(model, observations, phase = 'current') {
   const groups = configGroups(observations).filter(group => model.entries.some(entry => entry.physicalId === group.physicalId)
     || group.document.legacy.present || group.document.plugins.entries.length);
   if (!groups.length) return;
-  const planned = phase === 'planned';
+  printScope();
   info(SCREEN[phase]);
   for (const group of groups) {
     info(`${group.scope === 'other' ? quote(group.path) : displayPath(group.path)}${group.scope === 'other' ? ' (project file; not edited by the installer)' : ''}:`);
@@ -525,11 +573,12 @@ function reportConfigModel(model, observations, phase = 'current') {
     const others = [...group.document.legacy.entries.map(entry => ['plugin', entry]), ...group.document.plugins.entries.map(entry => ['plugins', entry])]
       .filter(([key, entry]) => !rows.has(`${key}:${entry.index}`)).length;
     for (const entry of rows.values()) {
-      const effect = entry.reason.code === 'malformed-entry' ? `malformed Corvus entry; the host ${planned ? 'would ignore' : 'ignores'} it${entry.form === 'tuple' && entry.key === 'plugins' ? '; left unchanged' : ''}` : effectText(entry, model, observations, planned);
-      const text = entryRow(entry, observations, effect);
-      (['active', 'deduplicated'].includes(entry.effect) ? info : warn)(text);
+      const kept = entry.reason.code === 'malformed-entry' && entry.key === 'plugins' && (entry.form === 'tuple' || !uninstallMode);
+      const legacyPin = entry.scope === 'global' && entry.key === 'plugin' && entry.kind === 'corvus' && entry.spec === V2_PLUGIN_ENTRY;
+      const text = entryRow(entry, observations, `${effectText(entry, model, observations)}${kept ? '; left unchanged' : legacyPin ? '; the installer never edits the OpenCode 1 "plugin" key' : ''}`);
+      (['active', 'deduplicated'].includes(entry.effect) && !legacyPin ? info : warn)(text);
     }
-    if (others) info(`  ${others} other plugin ${others === 1 ? 'entry (not Corvus) is' : 'entries (not Corvus) are'} left unchanged.`);
+    if (others) info(`  ${others} other plugin ${others === 1 ? 'entry (not named corvus-ai) is' : 'entries (not named corvus-ai) are'} left unchanged.`);
   }
 }
 
@@ -540,7 +589,7 @@ function finishEntry(entry, observations, directive = false) {
 
 function unidentifiedSteps(model, observations) {
   return distinctEntries(model.entries.filter(entry => entry.kind === 'local-unidentified')).map(entry =>
-    `Check whether ${entryLabel(entry, undefined, observations)} is Corvus; if it is, remove that config entry or accept that it loads instead. The installer leaves local-path entries unchanged.`);
+    `Check whether ${entryLabel(entry, undefined, observations)} is Corvus; if it is, remove that config entry or accept that it may load instead. The installer leaves local-path entries unchanged.`);
 }
 
 function reportUnidentifiedLocals(observations) {
@@ -559,36 +608,42 @@ function distinctEntries(entries) {
   return [...new Map(entries.map(entry => [`${entry.physicalId}:${entry.key}:${entry.index}`, entry])).values()];
 }
 
+function pinEntry(model) {
+  const ignored = new Set(model.skipped.map(entry => entry.id));
+  return model.entries.find(entry => entry.scope === 'global' && entry.key === 'plugins' && entry.kind === 'corvus'
+    && entry.spec === V2_PLUGIN_ENTRY && !ignored.has(entry.id));
+}
+
 function reportInstallResult(model, observations, changed, planned = false, qualifications = {}) {
   const reasons = [...(qualifications.reasons ?? [])];
   const steps = [];
   let level = planned ? 'info' : 'ok';
   let headline;
   const pin = quote(V2_PLUGIN_ENTRY);
+  const saved = pinEntry(model);
+  const where = saved ? ` in ${displayPath(saved.path)}` : '';
+  const write = changed ? `${planned ? 'Would save' : 'Saved'} ${pin}${where}` : `${pin} is already saved${where}`;
+  const untouched = !changed && !qualifications.acted;
   if (model.loaded.effect === 'active' && model.loaded.spec === V2_PLUGIN_ENTRY) {
-    headline = changed ? `Corvus ${OWN_VERSION ?? '(latest)'} ${planned ? 'would be installed' : 'installed'} for OpenCode 2.`
-      : `${pin} is already installed and is the only Corvus entry that loads. Nothing to change.`;
+    headline = `${write}; it is expected to load.${untouched && !qualifications.warning ? ' Nothing to change.' : ''}`;
     if (qualifications.suffix) headline = headline.replace(/\.$/, qualifications.suffix);
-    if (qualifications.pending && !changed) headline = `${pin} is already installed for OpenCode 2, but the migration preview is incomplete.`;
     if (qualifications.warning) level = 'warn';
   } else {
     level = 'warn';
-    const saved = changed ? planned ? `${pin} would be saved` : `Saved ${pin}` : `${pin} is already saved`;
-    headline = `${saved}, but what ${planned ? 'would load' : 'loads'} cannot be determined.`;
-    if (model.loaded.effect === 'unresolved') reasons.push(`What ${planned ? 'would load' : 'loads'} cannot be determined because ${unresolvedReason(model, observations)}.`);
+    headline = `${write}, but what loads cannot be determined.`;
+    if (model.loaded.effect === 'unresolved') reasons.push(`What loads cannot be determined because ${unresolvedReason(model, observations)}.`);
     else if (model.loaded.effect === 'active') {
       const winner = model.entries.find(entry => entry.id === model.loaded.entry);
-      headline = `${saved}, but OpenCode 2 ${planned ? 'would still load' : 'is expected to load'} ${quote(winner.spec)} from the ${quote(winner.key)} key instead.`;
+      headline = `${write}, but OpenCode 2 is expected to load ${quote(winner.spec)} from the ${quote(winner.key)} key instead.`;
       steps.push(...distinctEntries(model.entries.filter(entry => entry.kind === 'corvus'
         && !(entry.scope === 'global' && entry.key === 'plugins' && entry.spec === V2_PLUGIN_ENTRY))).map(entry => finishEntry(entry, observations)), 'Restart opencode.');
     } else {
-      const entry = model.entries.find(entry => entry.kind === 'corvus' && entry.spec === V2_PLUGIN_ENTRY && entry.effect === 'disabled');
-      headline = `${saved}, but the pin ${planned ? 'would not be' : 'is not'} expected to load.`;
-      reasons.push(entry ? `The saved pin is ${effectText(entry, model, observations)}.` : 'The saved entry is not predicted to load.');
-      const directive = model.entries.find(item => item.id === entry?.reason.directive);
+      headline = `${write}, but the pin is not expected to load.`;
+      reasons.push(saved?.effect === 'disabled' ? `The saved pin is ${effectText(saved, model, observations)}.` : 'The saved entry is not predicted to load.');
+      const directive = model.entries.find(item => item.id === saved?.reason.directive);
       if (directive) steps.push(finishEntry(directive, observations, true), 'Restart opencode.');
     }
-    if (!changed) headline += artifactChanges.length ? ' No config file was written.' : ' Nothing was written.';
+    if (untouched) headline += ' Nothing was written.';
   }
   if (model.certainty === 'environment-dependent') reasons.push(SCREEN.environment);
   if (model.loaded.effect === 'active' && model.loaded.spec === V2_PLUGIN_ENTRY) {
@@ -597,12 +652,11 @@ function reportInstallResult(model, observations, changed, planned = false, qual
     if (duplicates.length) {
       level = 'warn';
       headline = headline.replace('Nothing to change.', 'The saved pin needs no change.');
-      if (duplicates.every(entry => entry.effect === 'failed-duplicate')) reasons.push(`${duplicates.length} other Corvus ${duplicates.length === 1 ? 'entry is' : 'entries are'} still configured but ${planned ? 'would fail' : duplicates.length === 1 ? 'fails' : 'fail'} as ${duplicates.length === 1 ? 'a duplicate' : 'duplicates'}.`);
-      else for (const entry of duplicates) reasons.push(`${entryLabel(entry, undefined, observations)} is still configured: ${effectText(entry, model, observations, planned)}.`);
+      if (duplicates.every(entry => entry.effect === 'failed-duplicate')) reasons.push(`${duplicates.length} other Corvus ${duplicates.length === 1 ? 'entry is' : 'entries are'} still configured and expected to fail as ${duplicates.length === 1 ? 'a duplicate' : 'duplicates'}.`);
+      else for (const entry of duplicates) reasons.push(`${entryLabel(entry, undefined, observations)} is still configured: ${effectText(entry, model, observations)}.`);
       steps.push(...duplicates.map(entry => finishEntry(entry, observations)));
       if (!steps.includes('Restart opencode.')) steps.push('Restart opencode.');
     }
-    if (recoveredRemovals) reasons.push(`The interrupted migration's ${recoveredRemovals} set-aside ${recoveredRemovals === 1 ? 'item was' : 'items were'} removed above.`);
   }
   if (model.loaded.effect !== 'active') {
     for (const entry of distinctEntries(model.entries.filter(entry => entry.kind === 'corvus' && entry.spec !== V2_PLUGIN_ENTRY))) {
@@ -615,130 +669,97 @@ function reportInstallResult(model, observations, changed, planned = false, qual
     steps.splice(steps.indexOf('Restart opencode.'), 1);
     steps.push('Restart opencode.');
   }
+  printScope();
   printResult(level, headline, reasons, steps);
   reportPendingMigration();
 }
 
 function reportPendingMigration() {
-  if (pendingMigration?.readable && !migrate) warn(`The interrupted migration above still needs '${INSTALLER_COMMAND} --migrate'.`);
+  if (migrationFolderFound && !migrate) warn(`The migration folder reported above was left as found; '${INSTALLER_COMMAND} --migrate' refuses to run while it exists.`);
 }
 
 function interruptedState() {
   const configDir = safeRealpath(getV2ConfigDir());
-  return { configDir, staging: inspectStaging(configDir), temporaries: listConfigTemporaries(configLocations.globalFiles) };
+  return { configDir, folder: inspectMigrationFolder(configDir), backups: findConfigBackups(configLocations.globalFiles) };
 }
 
-function commitRecordPath() {
-  return path.join(getV2ConfigDir(), COMMIT_RECORD_NAME);
+function reportRemovalHint(filePath, kind, proven = false) {
+  const blocker = proven ? deleteCommandBlocker(filePath) : null;
+  if (proven && !blocker) info(removalHint(filePath, kind));
+  else info(`${quote(filePath)}: review it; remove it by hand if you no longer need it.${blocker ? ` No delete command is printed because ${blocker}.` : ''}`);
 }
 
-function insideMigrationStaging(file, configDir) {
-  const relative = path.relative(path.join(configDir, '.corvus-ai-migration'), file);
-  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+function deleteCommandBlocker(filePath) {
+  const covered = [filePath, safeRealpath(filePath)].map(candidate => gate.covers(candidate)).find(found => found && found.code !== 'doubt');
+  if (covered) return covered.member === 'plugin' ? 'it is, contains or is inside a directory configured as a local plugin' : `it ${protectionText(covered)}`;
+  const doubts = doubtReasons();
+  return doubts.length ? `${doubts.join(' and ')}, so this path may be configured as a local plugin` : null;
 }
 
-function commitRecordReason(reason) {
-  return { ERECORD: 'the record is malformed or is not a private regular file', EVERSION: 'the record uses an unsupported version',
-    EREFERENT: 'the record does not describe the current global config files', ESTALE: 'the record changed while it was inspected',
-    EACCES: 'permission to read the record was denied', EPERM: 'permission to read the record was denied',
-  }[reason] ?? 'the record could not be read safely';
+function folderEntryText(entry, status) {
+  const kind = entry.label.split('/')[0].replace(/s$/, '');
+  if (entry.type === 'unreadable') return `cannot be read (${failureCode(entry.code)})`;
+  if (entry.type === 'link') return `link to ${quote(entry.linkTarget)}`;
+  if (entry.type === 'dir' && entry.files === 0) return 'empty directory';
+  const shape = entry.type === 'dir' ? `directory (${entry.files} ${entry.files === 1 ? 'file' : 'files'})` : entry.type === 'file' ? 'file' : 'not a file, directory or link';
+  return `${shape}, ${{
+    identical: `identical to the packaged ${kind}`, partial: `part of the packaged ${kind}; every file present is identical to the packaged one`,
+    differs: `differs from the packaged ${kind}`, 'not-packaged': 'not a packaged name',
+    unreadable: 'could not be read for comparison', unverifiable: 'not compared because the packaged files could not be read',
+  }[status]}`;
 }
 
-function reportCommitRecord() {
-  const recordPath = commitRecordPath();
-  const inspection = inspectCommitRecord(recordPath, { configPaths: configLocations.globalFiles, fs: fsFacade });
-  if (inspection.present) {
-    if (!inspection.valid) warn(`Not using update record ${quote(recordPath)} (${commitRecordReason(inspection.reason)}).`);
-    else if (inspection.state === 'completed' && dryRun) info('An earlier config update had finished.');
-    else if (inspection.state === 'not-applied') info('An earlier configuration update did not apply; nothing was changed by it.');
-    else if (inspection.state === 'mixed') {
-      warn('An earlier config update was interrupted after writing some files:');
-      for (const document of inspection.documents) warn(`  ${displayPath(document.path)}: ${document.state === 'planned' ? 'new content' : 'old content'}.`);
-    } else if (inspection.state === 'changed') {
-      warn('Files changed after an earlier, unfinished config update:');
-      for (const document of inspection.documents.filter(document => ['changed', 'missing'].includes(document.state))) warn(`  ${displayPath(document.path)}: ${document.state === 'missing' ? 'missing' : 'changed since then'}.`);
-    }
+function configsInside(folder) {
+  return [...configLocations.globalFiles, ...configLocations.otherFiles].flatMap(file => {
+    const resolved = resolveReferent(file, fsFacade);
+    const relative = resolved.refused || resolved.kind === 'absent' ? '..' : path.relative(folder, resolved.referent);
+    return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ? [] : [{ file, referent: resolved.referent }];
+  });
+}
+
+function pinFact(inspected) {
+  const pin = quote(V2_PLUGIN_ENTRY);
+  const holder = inspected.observations.find(item => item.scope === 'global' && item.document.plugins.entries.some(entry => entry.spec === V2_PLUGIN_ENTRY));
+  if (holder) return `The global config currently has ${pin} in "plugins" (${displayPath(holder.path)}).`;
+  return inspected.refused ? `Whether the global config has ${pin} in "plugins" could not be determined: a global config file could not be inspected.`
+    : `The global config currently does not have ${pin} in "plugins".`;
+}
+
+function reportMigrationFolder(folder, configDir, { inspected, own = false } = {}) {
+  if (folder.state === 'absent') return;
+  const where = quote(folder.path);
+  if (folder.state === 'unknown') {
+    warn(`Cannot check for a migration folder at ${where}: ${failureCode(folder.code)}.`);
+    return;
   }
-  const cleanupFs = dryRun ? new Proxy(fsFacade, { get(target, key) {
-    if (key === 'unlinkSync') return file => fs.accessSync(path.dirname(file), fs.constants.W_OK | fs.constants.X_OK);
-    return target[key];
-  } }) : fsFacade;
-  if (inspection.present && inspection.valid) {
-    const temporaries = listConfigTemporaries(configLocations.globalFiles, fsFacade);
-    for (const file of temporaries.files) {
-      if (insideMigrationStaging(file, safeRealpath(getV2ConfigDir()))) continue;
-      try {
-        const stat = fsFacade.lstatSync(file);
-        if (!stat.isFile() || stat.nlink !== 1) throw new Error('unverified temporary');
-        cleanupFs.unlinkSync(file);
-        if (dryRun) {
-          reportedTemporaries.add(file);
-          warn(message`Leftover temporary file from an interrupted config write: ${file}. OpenCode does not read it; it may contain a copy of your config.`);
-          info('A real run removes it.');
-        } else {
-          artifactChanges.push(file);
-          info(message`Removed leftover temporary file ${file}.`);
-        }
-      } catch {
-        err(message`Cannot remove leftover temporary file ${file}.`);
-        closeRefusal('temporary', file);
-        return false;
-      }
-    }
+  migrationFolderFound = true;
+  const untouched = own ? '' : ' This run leaves it as found.';
+  if (folder.state === 'not-directory') warn(`${where} exists but is not a directory${folder.type === 'link' ? ` (it is a link to ${quote(folder.linkTarget ?? '')})` : folder.type === 'file' ? ' (it is a file)' : ''}; the installer does not recognize it.${untouched}`);
+  else if (folder.state === 'unreadable') warn(`The migration folder ${where} exists but cannot be listed: ${failureCode(folder.code)}.${untouched}`);
+  else if (!folder.entries.length) warn(`The migration folder ${where} exists and is empty${own ? '.' : '; an earlier migration may have been interrupted.'}${untouched}`);
+  else if (own) warn(`The migration folder ${where} still holds ${folder.entries.length} ${folder.entries.length === 1 ? 'entry' : 'entries'}:`);
+  else if (folder.shaped) warn(`The migration folder ${where} exists; an earlier migration may have been interrupted.${untouched} It holds ${folder.entries.length} ${folder.entries.length === 1 ? 'entry' : 'entries'}, listed as found:`);
+  else warn(`The migration folder ${where} exists and holds content the installer does not recognize.${untouched} It holds ${folder.entries.length} ${folder.entries.length === 1 ? 'entry' : 'entries'}, listed as found:`);
+  const entries = folder.entries ?? [];
+  const hollow = entry => entry.type === 'dir' && entry.files === 0;
+  const compared = entries.filter(entry => ['file', 'dir'].includes(entry.type) && !hollow(entry));
+  const statuses = new Map(comparePackagedItems(compared).map((status, index) => [compared[index], status]));
+  for (const entry of entries) warn(`  ${quote(entry.label)}: ${folderEntryText(entry, statuses.get(entry) ?? 'not-packaged')}`);
+  const linked = folder.state === 'listed' ? configsInside(folder.path) : [];
+  for (const { file, referent } of linked) warn(`The config file ${quote(file)} resolves to ${quote(referent)} inside this folder; moving or deleting that entry changes the config OpenCode reads.`);
+  if (inspected) warn(pinFact(inspected));
+  if (folder.state !== 'listed') {
+    warn(`Review ${where} by hand and move or remove it${own ? '' : `; '${INSTALLER_COMMAND} --migrate' refuses to run while it exists`}.`);
+    return;
   }
-  const cleared = clearCommitRecord(recordPath, { fs: cleanupFs });
-  if (!dryRun) artifactChanges.push(...cleared.removed);
-  if (!cleared.cleared) {
-    for (const file of cleared.remaining) err(message`Cannot clear update record at ${file}.`);
-    closeRefusal('record', cleared.remaining[0] ?? recordPath);
-    return false;
+  const duplicate = !deleteCommandBlocker(folder.path) && entries.every(entry => entry.type === 'link' || hollow(entry) || ['identical', 'partial'].includes(statuses.get(entry)));
+  if (entries.length && folder.shaped && own) warn(`To finish the removal, delete the folder; to keep an entry instead, first move it back to the same relative path under ${quote(configDir)} without overwriting anything.`);
+  else if (entries.length && folder.shaped) warn(`The labels are the names found in the folder, not a verified record of where the entries came from. To undo the migration, move each entry back to the same relative path under ${quote(configDir)} without overwriting anything; to finish it, delete the folder. Then run '${INSTALLER_COMMAND} --migrate' again.`);
+  else if (entries.length) warn(`Review it by hand: move anything you want to keep out of it, then delete the folder.${own ? '' : ` Then run '${INSTALLER_COMMAND} --migrate' again.`}`);
+  if (duplicate) {
+    warn(entries.length ? 'Nothing in it is unique: every entry is a link, an empty directory or holds only files identical to packaged ones. To delete it:' : 'To delete it:');
+    warn(removalHint(folder.path, 'directory'));
   }
-  if (inspection.present || cleared.removed.length) {
-    const subject = inspection.present ? inspection.valid ? 'its update record' : 'that record' : `${cleared.removed.length === 1 ? 'a leftover partial update record' : 'leftover partial update records'} from the config directory`;
-    if (dryRun) info(`A real run first clears ${subject}${inspection.valid ? ` ${quote(recordPath)}` : ''}; config files are not changed by that.`);
-    else info(inspection.valid && inspection.state === 'completed' ? 'Cleared a leftover record from an earlier, completed config update. Config files were not changed by this.' : `Cleared ${subject}. Config files were not changed by this.`);
-    if (!inspection.valid || ['mixed', 'changed'].includes(inspection.state)) info('This run works from the config files as they are.');
-  }
-  return true;
-}
-
-function reportCommitLeftover(result) {
-  if (!result.committed || !result.record?.present) return;
-  warn(message`Config saved. Its update record ${result.record.path} could not be removed; it is safe to delete:`);
-  reportRemovalHint(result.record.path, 'file', 'installer-artifact', { print: warn });
-}
-
-function reportRemovalHint(filePath, kind, proof, { print = info, listed = false } = {}) {
-  if (isConfiguredLocalPath(filePath)) proof = undefined;
-  if (['package-link', 'corvus-package', 'verified-staged', 'installer-artifact'].includes(proof)) print(removalHint(filePath, kind));
-  else print(listed ? 'Review the items above; remove them by hand if you no longer need them.'
-    : `${quote(filePath)}: review it; remove it by hand if you no longer need it.`);
-}
-
-function stagingReason(reason) {
-  return { ERECORD: 'the recovery record is missing, unreadable or malformed', EVERSION: 'the recovery record uses an unsupported version',
-    EENTRY: 'the recorded manual-install items do not match their locations', EFOREIGN: 'the migration folder contains unrecognized content',
-    ESTAGING: 'the migration folder path is not a real directory',
-    EACCES: 'permission to inspect the recovery evidence was denied', EPERM: 'permission to inspect the recovery evidence was denied',
-  }[reason] ?? 'the recovery evidence could not be read safely';
-}
-
-function reportStaging(inspection, configDir) {
-  const staging = path.join(configDir, '.corvus-ai-migration');
-  if (!inspection.readable) {
-    warn(`An interrupted migration left ${quote(staging)}, but it cannot be recovered automatically: ${stagingReason(inspection.reason)}. Corvus will not change it.`);
-    warn(`To restore by hand, move the items inside it back into ${quote(configDir)}. Keep the folder until you have.`);
-  }
-  else if (inspection.staged.length) {
-    warn(`A previous migration was interrupted. ${inspection.staged.length} ${inspection.staged.length === 1 ? 'item is' : 'items are'} set aside in the migration folder ${quote(staging)}:`);
-    printNames(inspection.staged.map(original => path.relative(configDir, original)), warn);
-    warn(`Run '${INSTALLER_COMMAND} --migrate' to finish it. Depending on the configuration it finds, it puts these items back or finishes removing them. This run leaves that folder alone.`);
-  } else {
-    warn(`${quote(staging)} holds only bookkeeping from an interrupted migration. '${INSTALLER_COMMAND} --migrate' removes it. This run leaves that folder alone.`);
-    if (dryRun) info('A real migration run removes it.');
-    else if (inspection.safeToDelete) reportRemovalHint(staging, 'directory', 'installer-artifact', { print: warn });
-  }
-  reportNotMoved(inspection.retained ?? [], configDir, false);
 }
 
 function printNames(names, print = info) {
@@ -754,144 +775,71 @@ function printNames(names, print = info) {
   if (line.length > 2) print(line);
 }
 
-function reportNotMoved(originals, configDir, checkedAgain = migrate) {
-  if (originals.length) info(`Not moved by the interrupted run (still in place): ${originals.map(original => quote(path.relative(configDir, original))).join(', ')}.${checkedAgain ? ' They are checked again below.' : ''}`);
-}
-
 function migrationStep(step) {
   return { staging: 'creating the migration folder', move: 'moving a manual-install item', recheck: 'rechecking a manual-install item',
     verify: 'checking a set-aside Corvus file', commit: 'saving configuration', purge: 'removing set-aside items', parents: 'removing an emptied directory',
-    manifest: 'saving the recovery record', mark: 'saving recovery progress', cleanup: 'removing recovery bookkeeping', validate: 'validating migration inputs',
-  }[step] ?? 'processing migration evidence';
+    cleanup: 'removing the migration folder', validate: 'validating migration inputs',
+  }[step] ?? 'processing manual-install items';
 }
 
-function reportMigrationOutcome(result, configDir, recovery = false, previous) {
+function reportMigrationOutcome(result, configDir) {
   const staging = path.join(configDir, '.corvus-ai-migration');
   if (result.failure) {
-    const print = result.outcome === 'committed' || recovery ? warn : err;
+    const print = result.outcome === 'committed' ? warn : err;
     if (result.failure.step === 'verify') print(`Could not verify manual-install item ${quote(result.failure.path)} as a Corvus file after inspection: ${failureCode(result.failure.code)}.`);
-    else print(`${recovery ? 'Migration recovery' : 'Migration'} failed while ${recovery && result.outcome === 'unrecoverable' ? 'reading the recovery record' : migrationStep(result.failure.step)} for ${quote(result.failure.path)} (${failureCode(result.failure.code)}).`);
-  }
-  if (recovery) {
-    const purged = result.entries.filter(entry => entry.action === 'purged').sort((a, b) => a.original.localeCompare(b.original));
-    const restored = result.entries.filter(entry => entry.action === 'restored').sort((a, b) => a.original.localeCompare(b.original));
-    recoveredRemovals += purged.length;
-    const actions = [];
-    if (purged.length) actions.push(`Finished removing ${purged.map(entry => quote(path.relative(configDir, entry.original))).join(', ')}`);
-    if (restored.length) actions.push(`Put back ${restored.map(entry => quote(path.relative(configDir, entry.original))).join(', ')}`);
-    if (actions.length) info(`  ${actions.join('. ')}. Config files were not changed by the recovery.`);
-    migrationRecoverySummary = actions.length ? `Recovery ${actions.join('. ').replace(/^./, char => char.toLowerCase())}. Config files were not changed by the recovery.`
-      : result.leftovers.length ? 'Recovery could not finish; its outcome is reported above. Config files were not changed by the recovery.'
-        : 'Recovery removed leftover migration bookkeeping. Config files were not changed by the recovery.';
-    for (const entry of result.entries) {
-      if (entry.action !== 'kept') continue;
-      if (!['not-staged', 'absent'].includes(entry.reason)) warn(`Kept in the migration folder at ${quote(entry.staged)} because ${recoveryReason(entry.reason)}.`);
-      else if (entry.reason === 'absent') warn(message`No item was found at the original location or in the migration folder for ${entry.original}.`);
-    }
+    else print(`Migration failed while ${migrationStep(result.failure.step)} for ${quote(result.failure.path)} (${failureCode(result.failure.code)}).`);
   }
   if (result.outcome === 'restored') {
-    if (recovery && !result.moved.length && !result.leftovers.length) info(message`Removed leftover migration bookkeeping ${staging}. Config files were not changed by the recovery.`);
-    else if (!recovery && result.failure?.step === 'verify') err('Nothing was removed. Configuration was left unchanged.');
+    if (result.failure?.step === 'verify') err('Nothing was removed. Configuration was left unchanged.');
   } else if (result.outcome === 'committed') {
-    if (result.leftovers.length) warn(`${recovery ? 'Migration recovery' : 'Configuration saved, but migration'} cleanup is incomplete in ${quote(staging)}.`);
-  } else if (result.outcome !== 'refused') err(message`Migration could not finish; inspect the items and recovery record in ${staging} before making further changes.`);
+    if (result.leftovers.length) warn(`Configuration saved, but migration cleanup is incomplete in ${quote(staging)}.`);
+  } else if (result.outcome !== 'refused') err(message`Migration could not finish; inspect the items in ${staging} before making further changes.`);
   for (const file of result.remaining) err(message`Config rollback is unfinished at ${file}; review this file before making further changes.`);
-  const inspection = inspectStaging(configDir);
-  for (const leftover of result.leftovers) {
-    warn(message`Migration leftover: ${leftover}.`);
-    if (inspection.safeToDelete) {
-      try {
-        const entry = inspection.entries?.find(entry => path.join(configDir, entry.staged) === leftover);
-        const proof = entry ? undefined : 'installer-artifact';
-        reportRemovalHint(leftover, fsFacade.lstatSync(leftover).isDirectory() ? 'directory' : 'file', proof, { print: warn });
-      } catch {}
-    }
-  }
-  reportNotMoved(recovery ? result.retained : result.retained.filter(original => !previous?.retained?.includes(original)), configDir, !result.failure && !result.leftovers.length);
-  if (inspection.present && !inspection.safeToDelete) {
-    if (!inspection.readable) reportStaging({ ...inspection, retained: [] }, configDir);
-    else warn(`Items remain set aside in the migration folder ${quote(staging)}. To restore by hand, move them back into ${quote(configDir)}; keep the folder until then.`);
-  }
-  if (['partial', 'unrecoverable'].includes(result.outcome)) {
-    for (const entry of inspection.entries ?? []) {
-      for (const name of ['original', 'staged']) {
-        const file = path.join(configDir, entry[name]);
-        try {
-          fsFacade.lstatSync(file);
-          err(`Item remains at ${quote(file)} (${name === 'original' ? 'original location' : 'in the migration folder'}).`);
-        } catch (error) { if (error.code !== 'ENOENT') err(`Cannot inspect item ${quote(file)}: ${failureCode(error.code)}.`); }
-      }
-    }
-  }
-  return ['committed', ...(recovery ? ['restored'] : [])].includes(result.outcome) && !result.leftovers.length && !result.failure;
+  reportLeftoverBackups(result.backups, result.outcome === 'committed');
+  for (const leftover of result.leftovers) warn(message`Migration leftover: ${leftover}.`);
+  for (const entry of result.entries.filter(entry => entry.action === 'kept')) err(`Could not put ${quote(entry.original)} back (${failureCode(entry.reason)}); it remains at ${quote(entry.staged)}.`);
+  if (result.leftovers.length) reportMigrationFolder(inspectMigrationFolder(configDir), configDir, { own: true });
+  return result.outcome === 'committed' && !result.leftovers.length && !result.failure;
 }
 
-function recoveryReason(reason) {
-  return { EEXIST: 'its original location is occupied', ENOENT: 'its original parent directory is missing',
-    EACCES: 'permission to put it back was denied', EPERM: 'permission to put it back was denied',
-    ENOTDIR: 'its original parent is not a real directory',
-    EXDEV: 'its original location is on another filesystem',
-  }[reason] ?? 'it could not be put back safely';
+function fileFacts(file, name) {
+  if (file.kind === 'absent') return `the ${name} does not exist`;
+  if (file.kind === 'unreadable') return `the ${name} cannot be checked (${failureCode(file.code)})`;
+  if (file.kind !== 'file') return `the ${name} is ${{ link: 'a symbolic link', dir: 'a directory' }[file.kind] ?? 'not a regular file'}`;
+  return `the ${name} is ${file.size} ${file.size === 1 ? 'byte' : 'bytes'}, modified ${new Date(file.mtimeMs).toISOString()}${file.nlink > 1 ? ', and has more than one hard link' : ''}`;
 }
 
-function verifyRecoveredItem(item, stagedPath) {
-  if (isConfiguredLocalPath(item.path)) return false;
-  if (item.class === 'owned-link') {
-    try {
-      const resolvedTarget = fsFacade.realpathSync(item.resolvedTarget);
-      item = { ...item, resolvedTarget, checkoutRoot: path.dirname(item.name ? path.dirname(resolvedTarget) : resolvedTarget) };
-    } catch { return false; }
+function reportConfigBackup({ path: file, referent, backup, config, identical }) {
+  const single = item => item.kind === 'file' && item.nlink === 1;
+  const covered = gate.covers(backup.path);
+  warn(`The name the installer uses for the backup of ${quote(file)}${referent === file ? '' : `, which resolves to ${quote(referent)},`} is taken: ${quote(backup.path)}.`);
+  if (covered?.member === 'document') {
+    warn(`  That path ${protectionText(covered)}, so it is not treated as a backup and no command is printed. The installer needs the name free before it writes: give that config file another name or location.`);
+    return;
   }
-  return verifyRecoveredManualInstallItem(item, stagedPath);
+  const blocker = covered?.code === 'unresolved' ? `the backup ${protectionText(covered)}`
+    : !single(backup) ? 'the backup is not a regular file with a single link'
+      : !single(config) ? `the config file ${config.kind === 'absent' ? 'does not exist' : 'is not a regular file with a single link'}`
+        : [backup.path, referent].some(item => shellWord(item) === null) ? 'a path holds characters that cannot be written safely in a command' : null;
+  warn('  The installer makes this backup before it rewrites a config file in place and removes it afterwards, so an earlier run may have been interrupted. This run leaves both files as found.');
+  warn(`  Observed: ${fileFacts(config, 'config file')}; ${fileFacts(backup, 'backup')}${identical === null ? '' : `; their bytes ${identical ? 'are identical' : 'differ'}`}.`);
+  warn('  The installer cannot verify that the backup is the complete earlier config.');
+  if (blocker) {
+    warn(`  No command is printed because ${blocker}. Review both by hand: put the content you want into the config file, then delete or move ${quote(backup.path)}.`);
+    return;
+  }
+  warn('  To keep the current config, delete the backup:');
+  warn(`    ${removalHint(backup.path, 'file')}`);
+  if (identical) return;
+  warn('  To go back to the backup, copy its bytes onto the config file in place, then delete the backup:');
+  warn(`    cat -- ${shellWord(backup.path)} > ${shellWord(referent)} && ${removalHint(backup.path, 'file')}`);
 }
 
-function recoveryBlocker(inspection, configDir, finishRemoval) {
-  for (const entry of inspection.entries ?? []) {
-    const original = path.join(configDir, entry.original);
-    if (!inspection.staged.includes(original)) continue;
-    const staged = path.join(configDir, entry.staged);
-    try {
-      const stat = fsFacade.lstatSync(staged);
-      const type = stat.isSymbolicLink() ? 'link' : stat.isDirectory() ? 'dir' : 'file';
-      const [location, name = ''] = entry.original.split(path.sep);
-      const item = { path: original, type, location, name, label: entry.original + (type === 'dir' ? '/' : ''), class: type === 'link' ? 'owned-link' : 'owned-copy' };
-      if (type === 'link') {
-        item.linkTarget = fsFacade.readlinkSync(staged);
-        item.resolvedTarget = path.resolve(path.dirname(original), item.linkTarget);
-      }
-      if (finishRemoval && verifyRecoveredItem(item, staged)) continue;
-      try {
-        fsFacade.lstatSync(original);
-        return { original, staged, reason: 'EEXIST' };
-      } catch (error) { if (error.code !== 'ENOENT') continue; }
-      try {
-        const parent = fsFacade.lstatSync(path.dirname(original));
-        if (!parent.isDirectory()) return { original, staged, reason: 'ENOTDIR' };
-        if (parent.dev !== fsFacade.lstatSync(path.dirname(staged)).dev) return { original, staged, reason: 'EXDEV' };
-      } catch (error) { if (error.code === 'ENOENT') return { original, staged, reason: 'ENOENT' }; }
-    } catch {}
-  }
-}
-
-function closeRecoveryBlocker(blocker) {
-  const code = blocker.reason === 'EEXIST' ? 'recovery-location' : blocker.reason === 'EXDEV' ? 'recovery-device' : 'recovery-parent';
-  closeRefusal(code, code === 'recovery-parent' ? path.dirname(blocker.original) : blocker.original, { summary: 'Config files were left as found; the interrupted migration is unfinished.' });
-}
-
-function reportInterruptedState(state, reportOnly = true) {
-  for (const file of state.temporaries.files) {
-    if (!fs.existsSync(file) || reportedTemporaries.has(file)) continue;
-    const staged = insideMigrationStaging(file, state.configDir);
-    warn(`Leftover temporary file from an interrupted config write: ${quote(file)}. OpenCode does not read it; it may contain a copy of your config.${staged && !state.staging.safeToDelete ? ' Review it by hand; this run leaves it alone.' : ' Delete it when you no longer need it:'}`);
-    reportRemovalHint(file, 'file', !staged || state.staging.safeToDelete ? 'installer-artifact' : undefined, { print: warn });
-  }
-  for (const failure of state.temporaries.failures) {
-    if (failure.step === 'resolve' && resolveReferent(failure.path, fsFacade).refused === 'hardlink') warn(`Cannot inspect config file ${quote(failure.path)}: the file has more than one hard link; leftover temporary files were not inspected.`);
-    else warn(`Cannot inspect leftover temporary files at ${quote(failure.path)}: ${failureCode(failure.code)}.`);
-  }
-  if (!state.staging.present) return true;
-  pendingMigration = state.staging;
-  if (reportOnly || !state.staging.readable) reportStaging(state.staging, state.configDir);
+function reportInterruptedState(state, inspected) {
+  for (const found of state.backups) reportConfigBackup(found);
+  reportMigrationFolder(state.folder, state.configDir, { inspected });
+  if (!state.backups.length) return false;
+  closeRefusal('config-backup', state.backups[0].backup.path);
   return true;
 }
 
@@ -914,18 +862,14 @@ function reportConfigWrites(changes, planned = false) {
 }
 
 function installTarget(plan, observations) {
-  return plan?.predicted.entries.find(entry => entry.scope === 'global' && entry.key === 'plugins' && entry.kind === 'corvus' && entry.spec === V2_PLUGIN_ENTRY)?.path
+  return (plan && pinEntry(plan.predicted)?.path)
     ?? observations.find(item => item.scope === 'global' && item.document.status !== 'absent')?.path ?? configLocations.globalFiles[0];
 }
 
 function failureStep(step) {
-  return { temp: 'creating a temporary file', write: 'writing it', rename: 'replacing the file', read: 'reading it',
-    unlink: 'removing it', rmdir: 'removing a directory', record: 'saving the update record', 'record-remove': 'removing the update record',
-    'record-clear': 'clearing the update record', mode: 'preserving its permissions', sync: 'syncing it to disk', close: 'closing it',
-    stat: 'checking it', check: 'checking for changes', resolve: 'following the file path', mkdir: 'creating its directory',
-    link: 'placing the new file', aliases: 'checking file aliases', validate: 'checking the proposed change', parse: 'reading the JSON syntax',
-    verify: 'verifying the proposed change', 'package-name': 'reading the package name', lstat: 'checking the file', readdir: 'reading the directory',
-    cleanup: 'removing leftover files',
+  return { backup: 'making its backup', create: 'creating it', write: 'writing it', restore: 'restoring it', read: 'reading it',
+    unlink: 'removing it', rmdir: 'removing a directory', check: 'checking for changes', resolve: 'following the file path', mkdir: 'creating its directory',
+    aliases: 'checking file aliases', validate: 'checking the proposed change',
   }[step] ?? 'checking it';
 }
 
@@ -934,17 +878,29 @@ function failureCode(code) {
     EINVAL: 'invalid value', ENOENT: 'file or directory not found', EEXIST: 'the destination already exists', EISDIR: 'is a directory',
     ELOOP: 'too many symbolic links', ENOTEMPTY: 'directory is not empty', EROFS: 'read-only filesystem', ENOSPC: 'no space left',
     EXDEV: 'the paths are on different filesystems', EIO: 'input/output error', EBADF: 'invalid file descriptor', EBUSY: 'item is in use',
+    EPROTECTED: 'the path is protected',
   }[code];
   return phrase ? `${phrase} (${quote(code)})` : 'the file operation could not finish';
 }
 
+function restoredText(files) {
+  return `${files.map(displayPath).join(' and ')} ${files.length === 1 ? 'was' : 'were'} restored in place to ${files.length === 1 ? 'its' : 'their'} earlier content`;
+}
+
+function reportLeftoverBackups(backups, saved) {
+  for (const backup of backups) (saved ? warn : err)(`${saved ? 'The config is saved, but its backup' : 'The backup'} ${quote(backup)} ${saved ? 'could not be removed; delete it by hand once you no longer need the earlier content' : 'was left in place; review it before making further changes'}. The installer reports it and refuses to run while it exists.`);
+  if (backups.length) process.exitCode = 1;
+  backupLeft ||= saved && backups.length > 0;
+}
+
 function reportCommitFailure(committed) {
-  const changedConfig = committed.remaining.some(file => committed.written.includes(file));
   err(`Could not save ${quote(committed.failure.path)} while ${failureStep(committed.failure.step)} (${failureCode(committed.failure.code)}).`);
-  if (committed.changed) for (const filePath of committed.remaining) err(message`Remains changed: ${filePath}.`);
+  for (const filePath of committed.remaining) err(message`Remains changed: ${filePath}.`);
   for (const failure of [...committed.restoreFailures, ...committed.cleanupFailures]) err(`Could not recover ${quote(failure.path)} while ${failureStep(failure.step)} (${failureCode(failure.code)}).`);
-  closeRefusal('filesystem', committed.failure.path, { failure: true, summary: changedConfig ? 'Config rollback has unfinished paths listed above.'
-    : committed.cleanupFailures.length ? 'No config file was changed; cleanup problems are reported above.' : unchangedSummary() });
+  reportLeftoverBackups(committed.backups, false);
+  closeRefusal('filesystem', committed.failure.path, { failure: true, summary: committed.remaining.length ? 'Config rollback has unfinished paths listed above.'
+    : committed.restored.length ? `${restoredText(committed.restored)}; no other file was changed.${committed.backups.length ? ' Cleanup problems are reported above.' : ''}`
+      : committed.cleanupFailures.length ? 'No config file was changed; cleanup problems are reported above.' : unchangedSummary() });
 }
 
 function reportBlocked(plan, observations, targetPath) {
@@ -957,19 +913,21 @@ function reportBlocked(plan, observations, targetPath) {
 }
 
 function commitInstallPlan(plan, observations) {
-  const committed = commitReplacements(replacementsFor(plan, observations), { fs: fsFacade, record: commitRecordPath() });
+  const committed = commitReplacements(replacementsFor(plan, observations), { fs: fsFacade, gate });
   if (!committed.committed) {
     reportCommitFailure(committed);
     return false;
   }
   reportConfigWrites(plan.changes);
-  reportCommitLeftover(committed);
+  reportLeftoverBackups(committed.backups, true);
   return true;
 }
 
 async function installV2() {
   const interrupted = interruptedState();
-  const { observations, refused, diagnostics } = inspectInstallConfigs();
+  const inspected = inspectInstallConfigs();
+  buildGate(inspected);
+  const { observations, refused, diagnostics } = inspected;
   const options = { env: process.env, uninspectedSources: configLocations.uninspectedSources, discoveryQualifications: configLocations.discoveryQualifications };
   let plan;
   if (!refused) {
@@ -980,8 +938,7 @@ async function installV2() {
   }
   const targetPath = installTarget(plan, observations);
   printV2Header('Plugin Installer', targetPath);
-  if (!reportCommitRecord()) return;
-  reportInterruptedState(interrupted);
+  if (reportInterruptedState(interrupted, inspected)) return;
   if (refused || !plan || plan.blocked.length) {
     reportDiagnostics(diagnostics);
     if (!refused) reportBlocked(plan, observations, targetPath);
@@ -1037,14 +994,12 @@ async function installV2() {
 async function uninstall() {
   const interrupted = interruptedState();
   const inspected = inspectInstallConfigs({ leaveUnresolved: true });
+  buildGate(inspected);
   const { observations, diagnostics } = inspected;
   const options = { env: process.env, uninspectedSources: configLocations.uninspectedSources, discoveryQualifications: configLocations.discoveryQualifications };
   printV2Header('Plugin Uninstaller', getV2ConfigDir());
-  if (!reportCommitRecord()) return;
-  reportInterruptedState(interrupted);
+  if (reportInterruptedState(interrupted, inspected)) return;
   const seenDiagnostics = new Set();
-  const roots = [...new Set([path.resolve(getXdgCacheHome(), 'opencode'), getV2ConfigDir()])];
-  const cleanupPreview = uninstallPackageCleanup(roots, true);
   let plan;
   try { plan = planUninstall(observations, options); } catch (error) {
     if (!(error instanceof RangeError)) throw error;
@@ -1060,7 +1015,7 @@ async function uninstall() {
     return;
   }
   reportUninstallDiagnostics(diagnostics, observations, seenDiagnostics);
-  reportPackageLeftovers(roots);
+  const leftovers = reportPackages();
   reportAliases(observations);
   reportConfigModel(plan.current, observations);
   const removed = [];
@@ -1071,11 +1026,11 @@ async function uninstall() {
   }
   for (const document of plan.unchanged) warn(message`Config file ${document.path} is left unchanged because of a substitution in a plugin entry or property name.`);
   const predicted = predictedObservations(plan, observations);
-  const prompting = !force && (plan.changes.length || cleanupPreview.some(location => location.items.some(item => item.ok)));
+  const prompting = !force && plan.changes.length > 0;
   if (dryRun || prompting) {
-    if (removed.length || cleanupPreview.some(location => location.items.some(item => item.ok))) info('Would remove:');
+    if (removed.length) info('Would remove:');
     for (const entry of removed) info(`  ${quote(entry.spec)} from ${quote(entry.key)} in ${displayPath(entry.path)}.`);
-    reportPackageCleanup(cleanupPreview, true);
+    reportEmptiedKeys(plan.changes, true);
   }
   if (plan.changes.length && (dryRun || prompting)) reportConfigModel(plan.predicted, predicted, 'planned');
   if (!(plan.predicted.loaded.effect === 'active' && plan.predicted.entries.find(entry => entry.id === plan.predicted.loaded.entry)?.scope === 'other')
@@ -1083,13 +1038,13 @@ async function uninstall() {
     warn('Project files keep their Corvus entries; those can load once the global entry is removed.');
   }
   if (dryRun) {
-    reportUninstallResult(plan.predicted, predicted, removed, true, cleanupPreview.some(location => location.items.some(item => item.failure)));
+    reportUninstallResult(plan.predicted, predicted, removed, true, leftovers);
     printDocs();
     info('Dry run complete. No files were changed.');
     return;
   }
-  if (plan.changes.length || cleanupPreview.some(location => location.items.some(item => item.ok))) {
-    const consent = await confirm(uninstallPrompt(removed, cleanupPreview), { force });
+  if (plan.changes.length) {
+    const consent = await confirm(`Remove ${removed.length} Corvus ${removed.length === 1 ? 'entry' : 'entries'} from ${[...new Set(removed.map(entry => entry.path))].map(displayPath).join(' and ')}?`, { force });
     if (consent.reason !== 'forced') process.stdout.write('\n');
     if (!consent.confirmed) {
       if (consent.reason === 'unanswered') {
@@ -1100,84 +1055,38 @@ async function uninstall() {
     }
     if (consent.reason !== 'forced' && !revalidateConfigs(observations)) return;
   }
-  const committed = commitReplacements(replacementsFor(plan, observations), { fs: fsFacade, record: commitRecordPath() });
+  const committed = commitReplacements(replacementsFor(plan, observations), { fs: fsFacade, gate });
   if (!committed.committed) {
     reportCommitFailure(committed);
     return;
   }
   for (const entry of removed) info(`Removed ${quote(entry.spec)} from ${quote(entry.key)} in ${displayPath(entry.path)}.`);
+  reportEmptiedKeys(plan.changes);
   reportConfigWrites(plan.changes);
-  reportCommitLeftover(committed);
-  const cleanup = uninstallPackageCleanup(roots, false);
-  reportPackageCleanup(cleanup, false, dryRun || prompting);
+  reportLeftoverBackups(committed.backups, true);
   const reread = inspectInstallConfigs({ leaveUnresolved: true });
   reportUninstallDiagnostics(reread.diagnostics, reread.observations, seenDiagnostics);
   const model = modelPluginEffects(reread.observations, options);
   if (plan.changes.length && (!prompting || JSON.stringify(model) !== JSON.stringify(plan.predicted))) reportConfigModel(model, reread.observations, 'saved');
-  reportUninstallResult(model, reread.observations, removed, false, cleanup.some(location => location.items.some(item => item.failure)));
+  reportUninstallResult(model, reread.observations, removed, false, leftovers);
   printDocs();
-  if (reread.refused) closeRefusal('saved-effect', getV2ConfigDir(), { failure: true, summary: 'Config changes and package cleanup are reported above; the config could not be fully inspected afterward.' });
-  else if (cleanup.some(location => location.items.some(item => item.failure))) closeRefusal(undefined, undefined, {
-    warning: true, summary: 'The config outcome is reported above; package cleanup has reported leftovers.',
-    fix: 'Review the package paths reported above and remove unwanted leftovers by hand',
-  });
+  if (reread.refused) closeRefusal('saved-effect', getV2ConfigDir(), { failure: true, summary: 'Config changes are reported above; the config could not be fully inspected afterward.' });
 }
 
-function uninstallPackageCleanup(roots, planned) {
-  const physical = new Map();
-  return roots.map(root => {
-    const target = safeRealpath(root);
-    const packagePath = path.join(target, 'node_modules/corvus-ai');
-    if (isConfiguredLocalPath(packagePath) || configuredLocalPaths.has(target)) return { root, items: [
-      { path: packagePath, kept: true },
-    ] };
-    if (!physical.has(target)) physical.set(target, cleanupPackages([target], { dryRun: planned }));
-    return { root, items: physical.get(target) };
-  });
-}
-
-function isConfiguredLocalPath(file) {
-  const target = safeRealpath(file);
-  return [...configuredLocalPaths].some(local => {
-    const relative = path.relative(target, local);
-    return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-  });
-}
-
-function uninstallPrompt(removed, cleanup) {
-  const parts = [];
-  if (removed.length) parts.push(`${removed.length} Corvus ${removed.length === 1 ? 'entry' : 'entries'} from ${[...new Set(removed.map(entry => entry.path))].map(displayPath).join(' and ')}`);
-  for (const { root, items } of cleanup) {
-    if (!items.some(item => item.ok)) continue;
-    parts.push(`${items.some(item => item.ok && item.action !== 'remove-dependency') ? 'the corvus-ai package' : 'the corvus-ai dependency'} from ${quote(root)}`);
+function reportEmptiedKeys(changes, planned = false) {
+  for (const change of changes) {
+    const after = readDocument(change.next).plugins;
+    if (!after.present) info(`The emptied "plugins" key ${planned ? 'would be' : 'was'} removed from ${displayPath(change.path)}.`);
+    else if (!after.entries.length) warn(`"plugins" in ${displayPath(change.path)} ${planned ? 'would stay' : 'stays'} as an empty array because the property carries a comment; OpenCode 1.18.15 and older reject a config containing "plugins".`);
   }
-  return `Remove ${parts.join(' and ')}?`;
 }
 
-function packageFailure(item) {
-  return item.failure.step === 'classify-node-modules' ? 'it is not a real directory'
-    : item.failure.step === 'package-name' ? 'its package name could not be read as corvus-ai'
-      : `could not finish ${failureStep(item.failure.step)}`;
-}
-
-function reportPackageCleanup(locations, planned, previewed = false) {
-  const isSkipped = item => item.failure.step.startsWith('classify-') || ['package-name', 'parse', 'verify'].includes(item.failure.step);
-  for (const { root, items } of locations.filter(location => location.items.length)) {
-    const failures = items.filter(item => item.failure);
-    const successful = items.filter(item => item.ok);
-    for (const item of items) {
-      if (item.kept) {
-        warn(`${dryRun ? 'Would keep' : 'Kept'} package cleanup location ${quote(root)} because ${quote(item.path)} is configured by a local-path plugin entry. Its files and dependency manifest ${dryRun ? 'would be' : 'are'} left unchanged.`);
-      } else if (item.failure) {
-        const skipped = isSkipped(item);
-        warn(`${planned ? skipped ? 'Would skip' : 'Could not remove' : skipped ? 'Skipped' : 'Could not remove'} ${quote(item.path)}: ${packageFailure(item)} (${failureCode(item.failure.code)}).`);
-      } else if (item.action === 'remove-dependency') info(`${planned ? '  ' : 'Removed '}corvus-ai from dependencies in ${quote(item.path)}.`);
-      else info(`${planned ? '  ' : 'Removed '}${quote(item.path)}${item.action === 'unlink-package' ? ' (link only)' : ''}.`);
-    }
-    const actions = [...new Set(successful.map(item => item.action === 'remove-dependency' ? 'corvus-ai dependency' : item.action === 'unlink-package' ? 'package link' : 'package directory'))].join(' and ');
-    if (failures.length) warn(`Package cleanup in ${quote(root)} ${planned ? 'would be' : 'is'} incomplete: ${successful.length ? `${planned ? 'would remove' : 'removed'} ${actions}; ` : ''}${failures.map(item => `${quote(item.path)}: ${packageFailure(item)} (${failureCode(item.failure.code)})`).join('; ')}.`);
-  }
-  if (!previewed) for (const { root } of locations.filter(location => !location.items.length)) info(message`Nothing to clean in ${root} (no corvus-ai package there).`);
+function inspectionFailure({ step, code }) {
+  const reason = { 'classify-root': 'it is not a directory', 'classify-node-modules': 'it is not a real directory', 'classify-manifest': 'it is not a regular file',
+    'classify-package': 'it is not a directory or a link', 'classify-package-manifest': 'it has no regular package.json of its own',
+    'package-name': 'its package name could not be read as corvus-ai', parse: 'it is not valid JSON', read: 'it could not be read',
+  }[step] ?? 'it could not be checked';
+  return `${reason} (${failureCode(code)})`;
 }
 
 function reportUninstallDiagnostics(diagnostics, observations, seen) {
@@ -1194,30 +1103,49 @@ function safeRealpath(filePath) {
   try { return fsFacade.realpathSync(filePath); } catch { return path.resolve(filePath); }
 }
 
-function reportPackageLeftovers(cleanupRoots) {
-  const globalRoots = new Set(cleanupRoots.map(safeRealpath));
-  const local = path.join(process.cwd(), '.opencode');
-  for (const item of globalRoots.has(safeRealpath(local)) ? [] : packageLeftovers(local)) {
-    warn(message`Project package leftover at ${item.path} is left unchanged.`);
-    if (item.failure) warn(`  ${packageFailure(item)} (${failureCode(item.failure.code)}), so it is not treated as Corvus.`);
-    if (item.action === 'remove-dependency') info(message`Remove corvus-ai from dependencies in ${item.path} by hand.`);
-    else reportRemovalHint(item.path, item.action === 'unlink-package' ? 'link' : 'directory', item.failure ? undefined
-      : item.action === 'unlink-package' ? 'package-link' : item.action === 'remove-package' ? 'corvus-package' : undefined);
+function reportPackageItem(item, label) {
+  const where = quote(item.path);
+  if (item.kind === 'location') warn(`${label} location ${where} was not inspected: ${inspectionFailure(item.failure)}.`);
+  else if (item.kind === 'modules') warn(`${where} was not inspected: ${inspectionFailure(item.failure)}.`);
+  else if (item.kind === 'manifest' && item.failure) warn(`${label} manifest ${where} was not inspected: ${inspectionFailure(item.failure)}. Whether it lists corvus-ai is unknown.`);
+  else if (item.kind === 'manifest') {
+    warn(`${label} manifest ${where} lists corvus-ai in "dependencies" (${item.lines.length === 1 ? 'line' : 'lines'} ${item.lines.join(', ')}) and is left unchanged.`);
+    info(`Remove that "corvus-ai" entry from ${where} by hand if you no longer need it.`);
+  } else {
+    warn(`${label} leftover at ${where} is left unchanged.${item.kind === 'link' ? ` It is a link to ${quote(item.target)}; the installer does not follow it.` : ''}`);
+    if (item.failure) warn(`  ${inspectionFailure(item.failure)}, so it is not treated as Corvus.`);
+    reportRemovalHint(item.path, item.kind === 'link' ? 'link' : 'directory', !item.failure);
+  }
+}
+
+function reportPackages() {
+  const reported = new Set();
+  let found = 0;
+  for (const [root, label] of [[path.resolve(getXdgCacheHome(), 'opencode'), 'Package'], [getV2ConfigDir(), 'Package'], [path.join(process.cwd(), '.opencode'), 'Project package']]) {
+    const physical = safeRealpath(root);
+    if (reported.has(physical)) continue;
+    reported.add(physical);
+    const items = inspectPackageLocation(label === 'Package' ? physical : root);
+    for (const item of items) reportPackageItem(item, label);
+    found += items.filter(item => !item.failure || item.kind === 'package').length;
+    if (label === 'Package' && !items.length) info(message`No corvus-ai package or dependency found in ${root}.`);
   }
   for (let current = process.cwd();; current = path.dirname(current)) {
-    if (!globalRoots.has(safeRealpath(current))) {
+    if (!reported.has(safeRealpath(current))) {
       const modules = path.join(current, 'node_modules');
       try {
         const stat = fsFacade.lstatSync(modules);
         if (stat.isDirectory()) {
           const packagePath = path.join(modules, 'corvus-ai');
           try {
-            const action = inspectPackage(packagePath);
-            if (action) {
+            const entry = inspectPackage(packagePath);
+            if (entry) {
+              found++;
               warn(message`Stale package ${packagePath} is left unchanged.`);
-              reportRemovalHint(packagePath, action === 'unlink-package' ? 'link' : 'directory', action === 'unlink-package' ? 'package-link' : 'corvus-package');
+              reportRemovalHint(packagePath, entry.kind === 'link' ? 'link' : 'directory', true);
             }
           } catch {
+            found++;
             warn(message`${packagePath} was not verified as the Corvus package and is left unchanged.`);
             reportRemovalHint(packagePath, 'directory');
           }
@@ -1226,6 +1154,7 @@ function reportPackageLeftovers(cleanupRoots) {
     }
     if (path.dirname(current) === current) break;
   }
+  return found > 0;
 }
 
 function remainingGlobalCorvus(model, observations) {
@@ -1248,36 +1177,37 @@ function remainingGlobalCorvus(model, observations) {
   return [...remaining.values()];
 }
 
-function reportUninstallResult(model, observations, removed, planned, cleanupFailed = false) {
+function reportUninstallResult(model, observations, removed, planned, leftovers) {
   const remaining = remainingGlobalCorvus(model, observations);
   const complete = !remaining.length && model.certainty === 'resolved' && !model.loaded.qualified && model.loaded.effect !== 'active' && model.loaded.effect !== 'unresolved';
-  const level = complete && !cleanupFailed ? planned ? 'info' : 'ok' : 'warn';
+  const level = complete ? planned ? 'info' : 'ok' : 'warn';
   const files = [...new Set(removed.map(entry => entry.path))].map(displayPath).join(' and ');
   let headline = removed.length ? `${verb('remove', planned)} ${removed.length} Corvus ${removed.length === 1 ? 'entry' : 'entries'} from ${files}.`
-    : 'Nothing to remove from global Corvus entries in "plugins".';
-  if (removed.length && complete && !cleanupFailed) headline += ` No inspected config file ${planned ? 'would load' : 'loads'} Corvus ${planned ? 'after this change' : 'now'}.`;
+    : remaining.some(entry => entry.key === 'plugins' && entry.scope !== 'other') ? `No Corvus entry ${planned ? 'would be' : 'was'} removed from "plugins" in the global config files.` : 'Nothing to remove from global Corvus entries in "plugins".';
+  if (removed.length && complete) headline += ' No inspected config file is expected to load Corvus.';
   else if (remaining.length || model.loaded.effect === 'active') headline = headline.replace(/\.$/, `, but Corvus ${planned ? 'would still be' : 'is still'} configured:`);
   const reasons = [];
   const steps = [];
   for (const entry of remaining) {
     const winner = finalWinner(entry, model);
     const directive = model.entries.find(item => item.id === winner?.reason?.directive);
-    reasons.push(`${entryLabel(entry, undefined, observations)} is still configured: ${entry.reason?.code === 'malformed-entry' ? 'malformed Corvus entry; the host ignores it' : effectText(entry, model, observations, planned)}${directive?.scope === 'other' ? '; it still loads in projects without that directive' : ''}.`);
+    reasons.push(`${entryLabel(entry, undefined, observations)} is still configured: ${effectText(entry, model, observations)}${directive?.scope === 'other' ? '; it is still expected to load in projects without that directive' : ''}.`);
     if (entry.reason?.code !== 'malformed-entry') steps.push(finishEntry(entry, observations));
   }
-  if (model.loaded.effect === 'unresolved') reasons.push(`What ${planned ? 'would load' : 'loads'} cannot be determined because ${unresolvedReason(model, observations)}.`);
+  if (model.loaded.effect === 'unresolved') reasons.push(`What loads cannot be determined because ${unresolvedReason(model, observations)}.`);
   steps.push(...unidentifiedSteps(model, observations));
   if (model.certainty === 'environment-dependent') reasons.push(SCREEN.environment);
-  if (cleanupFailed) reasons.push(planned ? 'Package cleanup has reported items it cannot safely remove.' : removed.length ? 'Config changes completed; package cleanup has reported leftovers.' : 'No config entries were removed; package cleanup has reported leftovers.');
   if (steps.length) steps.push('Restart opencode.');
+  if (removed.length || remaining.length) printScope();
   printResult(level, headline, reasons, steps);
+  if (leftovers) info('The corvus-ai package items reported above are left in place; the installer never deletes packages or edits package.json.');
   reportPendingMigration();
 }
 
 // ---------------------------------------------------------------------------
 // Migrate flow
 // ---------------------------------------------------------------------------
-function reportManualScan(scan, preview, setAside = 0) {
+function reportManualScan(scan, preview) {
   info(scan.items.length || scan.mentions.length ? 'Manual install found:' : 'Manual-install inspection:');
   if (scan.corpus.status !== 'readable') warn("The plugin's bundled files could not be read, so no manual-install item can be verified as a Corvus file. Nothing will be removed; the plugin entry can still be installed.");
   const owned = selectManualInstallItems(scan);
@@ -1310,7 +1240,13 @@ function reportManualScan(scan, preview, setAside = 0) {
     if (!asking && !dryRun) reportCopyReview(differing);
   }
   if (asking) info('You will be asked about these copies separately.');
-  const kept = retainedManualInstallItems(scan).filter(item => item.class === 'not-owned');
+  const guarded = scan.items.filter(item => item.protection);
+  for (const protection of new Set(guarded.map(item => item.protection))) {
+    const items = guarded.filter(item => item.protection === protection);
+    warn(`${dryRun ? 'Would keep' : 'Kept'} ${items.length} ${items.length === 1 ? 'item, which' : 'items, each of which'} ${protection}:`);
+    printNames(items.map(item => item.label), warn);
+  }
+  const kept = retainedManualInstallItems(scan).filter(item => item.class === 'not-owned' && !item.protection);
   for (const location of new Set(kept.map(item => item.location))) {
     const items = kept.filter(item => item.location === location);
     const unrelated = items.filter(item => !isNamedKeptItem(item) && ['name-not-packaged', 'unsupported-entry'].includes(item.reason) && item.type !== 'link');
@@ -1325,15 +1261,13 @@ function reportManualScan(scan, preview, setAside = 0) {
         'non-regular': 'not a Corvus file; left unchanged', 'unverified-checkout': 'not a verified Corvus checkout',
         'unexpected-link-target': 'the link points outside the expected Corvus location', 'dangling-link': 'the link has no target',
         unreadable: 'the item could not be read',
-        'configured-local-plugin': 'configured by a local-path plugin entry',
       }[item.reason] ?? 'it could not be verified as a Corvus file';
       (sameName ? warn : info)(`${dryRun ? 'Would keep' : 'Kept'} ${quote(sameName ? item.path : item.label)} (${reason})${item.linkTarget ? `; link target ${quote(item.linkTarget)}` : ''}${sameName ? `; OpenCode may load it instead of, or alongside, the packaged ${kind} of the same name until it is removed` : ''}.`);
     }
   }
   if (kept.some(isNamedKeptItem)) info('Review the kept items above and remove them by hand if you no longer need them. The installer leaves them unchanged.');
-  for (const item of scan.mentions) info(`${displayPath(item.path)} is left in place; the migration never removes AGENTS.md.`);
-  if (setAside) warn(`${setAside} ${setAside === 1 ? 'item is' : 'items are'} set aside by an interrupted migration. A real run first puts them back or finishes removing them, then inspects the manual install. This preview cannot list those items.`);
-  else if (!owned.length && !differing.length && !incomplete.length) info('No removable Corvus files found.');
+  for (const item of scan.mentions) info(`${displayPath(item.path)} is left in place; the migration never removes it.`);
+  if (!owned.length && !differing.length && !incomplete.length) info('No removable Corvus files found.');
 }
 
 function reportCopyReview(items) {
@@ -1348,18 +1282,15 @@ function retainedNameItems(scan, consent = {}) {
   return retainedManualInstallItems(scan, consent).filter(item => item.class === 'differing' || isNamedKeptItem(item));
 }
 
-function reportMigrationResult(model, observations, changed, retained, complete = true, planned = false, removed = false, setAside = 0) {
-  const active = model.loaded.effect === 'active' && model.loaded.spec === V2_PLUGIN_ENTRY;
+function reportMigrationResult(model, observations, changed, retained, { complete = true, planned = false, removed = false, acted = removed } = {}) {
   const reasons = [];
   if (retained.length) reasons.push(planned
     ? `${retained.length} ${retained.length === 1 ? 'item' : 'items'} listed above would be kept and may still load instead of, or alongside, packaged files.`
     : `${retained.length} kept ${retained.length === 1 ? 'item' : 'items'} listed above may still load instead of, or alongside, packaged files.`);
   if (!complete) reasons.push('Migration cleanup remains incomplete.');
-  if (setAside) reasons.push(`${setAside} set-aside ${setAside === 1 ? 'item needs' : 'items need'} recovery before the manual install can be inspected; this preview cannot determine its removal or the edited-copy count among those items.`);
-  reportInstallResult(model, observations, changed || removed || (active && retained.length > 0), planned, {
-    warning: retained.length > 0 || !complete || setAside > 0,
-    pending: setAside > 0,
-    suffix: removed && !setAside ? `. The manual install ${planned ? 'would be' : 'is'} removed.` : undefined,
+  reportInstallResult(model, observations, changed, planned, {
+    warning: retained.length > 0 || !complete, acted,
+    suffix: removed ? `. The manual install ${planned ? 'would be' : 'is'} removed.` : undefined,
     reasons,
   });
 }
@@ -1381,73 +1312,50 @@ async function differingConsent(scan) {
 
 async function migrateFlow() {
   const interrupted = interruptedState();
-  let inspected = inspectInstallConfigs();
+  const inspected = inspectInstallConfigs();
+  const scan = scanManualInstall({ configDir: getV2ConfigDir() });
+  buildGate(inspected, scan);
   const options = { env: process.env, uninspectedSources: configLocations.uninspectedSources, discoveryQualifications: configLocations.discoveryQualifications };
   let plan;
-  const prepare = () => {
-    plan = undefined;
-    if (!inspected.refused) {
-      try { plan = planInstall(inspected.observations, V2_PLUGIN_ENTRY, options); } catch (error) {
-        if (!(error instanceof RangeError)) throw error;
-        inspected.diagnostics.push({ level: 'error', path: configLocations.globalFiles[0], code: 'too-deep' });
-      }
+  if (!inspected.refused) {
+    try { plan = planInstall(inspected.observations, V2_PLUGIN_ENTRY, options); } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      inspected.diagnostics.push({ level: 'error', path: configLocations.globalFiles[0], code: 'too-deep' });
     }
-  };
-  const target = () => installTarget(plan, inspected.observations);
-  prepare();
-  const headerTarget = target();
-  printV2Header('Migration Tool', headerTarget);
-  if (!reportCommitRecord()) return;
-  reportInterruptedState(interrupted, dryRun);
-  let recovered = true;
-  if (interrupted.staging.present && !interrupted.staging.readable) {
-    closeRefusal('migration-folder', path.join(interrupted.configDir, '.corvus-ai-migration'));
-    return;
   }
-  const finishRemoval = !inspected.refused && plan !== undefined && !plan.blocked.length && !plan.changes.length
-    && inspected.observations.filter(item => item.scope === 'global').every(item => ['editable', 'empty', 'absent'].includes(item.document.status) && item.document.certainty !== 'unresolved')
-    && plan.predicted.loaded.effect !== 'unresolved';
-  const blocker = interrupted.staging.present ? recoveryBlocker(interrupted.staging, interrupted.configDir, finishRemoval) : undefined;
-  if (blocker && dryRun) {
-    warn(`Would keep in the migration folder at ${quote(blocker.staged)} because ${recoveryReason(blocker.reason)}.`);
-    closeRecoveryBlocker(blocker);
+  const targetPath = installTarget(plan, inspected.observations);
+  printV2Header('Migration Tool', targetPath);
+  if (reportInterruptedState(interrupted, inspected)) return;
+  if (migrationFolderFound) {
+    closeRefusal('migration-folder', interrupted.folder.path);
     return;
-  }
-  if (interrupted.staging.present && !dryRun) {
-    if (interrupted.staging.staged.length) warn('A previous migration was interrupted; recovering it first.');
-    recovered = reportMigrationOutcome(recoverStaging({ configDir: interrupted.configDir, verify: verifyRecoveredItem, finishRemoval }), interrupted.configDir, true, interrupted.staging);
-    migrationRecoveryRan = true;
-    inspected = inspectInstallConfigs();
-    prepare();
-    if (recovered) info('Recovery finished; continuing with the migration.');
   }
   const { observations, diagnostics } = inspected;
-  const scan = scanManualInstall({ configDir: getV2ConfigDir() });
-  scan.items = scan.items.map(item => isConfiguredLocalPath(item.path) ? { ...item, class: 'not-owned', reason: 'configured-local-plugin' } : item);
-  const targetPath = target();
-  if (targetPath !== headerTarget) info(message`Plugin target after recovery: ${targetPath}.`);
+  scan.items = scan.items.map(item => {
+    const protection = item.identity ? gate.covers(item.path) : null;
+    return protection ? { ...item, class: 'not-owned', reason: 'protected', protection: protectionText(protection) } : item;
+  });
   const owned = selectManualInstallItems(scan);
   const reportedKept = retainedNameItems(scan);
   const preview = dryRun || (!force && (owned.length > 0 || canAskDiffering(scan)));
   const predicted = plan ? predictedObservations(plan, observations) : observations;
   reportDiagnostics(diagnostics);
   let unresolved = false;
+  let unquotedFile = false;
   for (const observation of inspected.refused ? [] : predicted.filter(item => item.scope === 'global' && item.document.certainty === 'unresolved')) {
     unresolved = true;
-    for (const token of observation.document.tokens.filter(token => token.kind === 'env')) {
+    const unquoted = observation.document.tokens.filter(token => token.kind === 'file' && !token.quoted);
+    unquotedFile ||= unquoted.length > 0;
+    for (const token of unquoted.length ? unquoted : observation.document.tokens.filter(token => token.kind === 'env')) {
       const position = lineColumn(observation.document.text, token.offset);
       err(`Cannot migrate ${quote(observation.path)}${position ? ` at line ${position.line}, column ${position.column}` : ''}: substitution ${quote(token.raw)} leaves global plugin effects unresolved.`);
     }
   }
   if (scan.rootStatus === 'unreadable') err(message`Cannot inspect config directory ${getV2ConfigDir()}; it is not a readable directory.`);
-  if (!recovered || inspected.refused || !plan || plan.blocked.length || unresolved || scan.rootStatus === 'unreadable') {
+  if (inspected.refused || !plan || plan.blocked.length || unresolved || scan.rootStatus === 'unreadable') {
     if (!inspected.refused) reportBlocked(plan, observations, targetPath);
     reportUnidentifiedLocals(observations);
-    if (!recovered && blocker) {
-      closeRecoveryBlocker(blocker);
-      return;
-    }
-    closeRefusal(diagnostics.find(item => item.level === 'error')?.code ?? (unresolved ? 'unresolved-substitution' : undefined), targetPath);
+    closeRefusal(diagnostics.find(item => item.level === 'error')?.code ?? (unquotedFile ? 'unquoted-file-substitution' : unresolved ? 'unresolved-substitution' : undefined), targetPath);
     return;
   }
   if (dryRun && owned.length) {
@@ -1459,20 +1367,19 @@ async function migrateFlow() {
       return;
     }
   }
-  if (plan.changes.length || owned.length) printV2CompatibilityNotice(targetPath);
+  if (plan.changes.length || owned.length) printV2CompatibilityNotice(targetPath, plan.changes.length > 0);
   reportAliases(observations);
   reportConfigModel(plan.current, observations);
-  const setAside = dryRun && interrupted.staging.readable ? interrupted.staging.staged.length : 0;
-  reportManualScan(scan, preview, setAside);
+  reportManualScan(scan, preview);
   if (preview) reportConfigWrites(plan.changes, true);
   if (preview && plan.changes.length) reportConfigModel(plan.predicted, predicted, 'planned');
   if (dryRun) {
-    if (!plan.changes.length && !owned.length && !reportedKept.length && !setAside && (scan.items.length || scan.mentions.length)) {
+    if (!plan.changes.length && !owned.length && !reportedKept.length && (scan.items.length || scan.mentions.length)) {
       printResult('info', 'Retained items are left in place; the plugin entry is unchanged.');
       if (plan.current.certainty === 'environment-dependent') warn(SCREEN.environment);
-    } else reportMigrationResult(plan.predicted, predicted, Boolean(plan.changes.length), reportedKept, true,
-      Boolean(plan.changes.length || owned.length || reportedKept.length || setAside),
-      owned.length > 0 && retainedManualInstallItems(scan).length === 0, setAside);
+    } else reportMigrationResult(plan.predicted, predicted, plan.changes.length > 0, reportedKept, {
+      planned: Boolean(plan.changes.length || owned.length || reportedKept.length), acted: owned.length > 0,
+      removed: owned.length > 0 && retainedManualInstallItems(scan).length === 0 });
     printDocs();
     info('Dry run complete. No files were changed.');
     return;
@@ -1506,13 +1413,14 @@ async function migrateFlow() {
   if (canAskDiffering(scan) && retained.length) reportCopyReview(retained);
   let complete = true;
   if (selected.length) {
-    const result = stageAndCommit({ configDir: scan.root, items: selected, replacements: replacementsFor(plan, observations), verify: verifyManualInstallItem });
+    const result = stageAndCommit({ configDir: scan.root, items: selected.map(item => ({ ...item, proof: proveManualInstallItem(item) })),
+      replacements: replacementsFor(plan, observations), directories: scan.locations.filter(location => location.identity), gate });
     complete = reportMigrationOutcome(result, scan.root);
     if (result.outcome !== 'committed') {
       const restored = result.entries.some(entry => entry.action === 'restored');
       const summary = result.outcome === 'partial' ? 'Unfinished restoration paths are reported above; inspect them before changing files.'
         : restored && result.remaining.length ? 'The manual-install items were put back; unfinished config rollback paths are listed above.'
-          : restored ? 'The manual-install items were put back; config files were left as found for this attempt.'
+          : restored ? `The manual-install items were put back; ${result.restoredConfigs.length ? restoredText(result.restoredConfigs) : 'config files were left as found for this attempt'}.`
             : result.leftovers.length ? 'No config file was changed; migration leftovers are reported above.' : unchangedSummary();
       closeRefusal(result.failure?.step === 'verify' ? 'verification' : result.failure?.code === 'EXDEV' ? 'device' : 'filesystem', result.failure?.path ?? scan.root, {
         failure: result.outcome !== 'refused',
@@ -1543,9 +1451,9 @@ async function migrateFlow() {
     closeRefusal('saved-effect', targetPath, { failure: true, summary: 'The config entry was saved, but its effect could not be verified.' });
     return;
   }
-  if (!preview || JSON.stringify(model) !== JSON.stringify(plan.predicted)) reportConfigModel(model, reread.observations, 'saved');
-  reportMigrationResult(model, reread.observations, true, retainedNameItems(scan, consent), complete, false,
-    complete && selected.length > 0 && retainedManualInstallItems(scan, consent).length === 0);
+  if (!preview || JSON.stringify(model) !== JSON.stringify(plan.predicted)) reportConfigModel(model, reread.observations, plan.changes.length ? 'saved' : 'current');
+  reportMigrationResult(model, reread.observations, plan.changes.length > 0, retainedNameItems(scan, consent), { complete, acted: selected.length > 0,
+    removed: complete && selected.length > 0 && retainedManualInstallItems(scan, consent).length === 0 });
   if (complete && !retained.length && model.loaded.effect === 'active' && model.loaded.spec === V2_PLUGIN_ENTRY) printV2NextSteps();
   else printDocs();
   if (!complete) closeRefusal('migration-cleanup', path.join(scan.root, '.corvus-ai-migration'), { failure: true, summary: 'The saved config is left in place; remaining manual-install items are reported above.' });

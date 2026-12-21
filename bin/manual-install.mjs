@@ -1,11 +1,12 @@
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fsFacade } from './fs-facade.mjs';
+import { capture } from './ownership-gate.mjs';
 
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 const kinds = ['agent', 'command', 'skill'];
 const codeOf = error => typeof error?.code === 'string' && /^E[A-Z0-9_]+$/.test(error.code) ? error.code : 'EIO';
-const fingerprint = stat => ({ dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, nlink: stat.nlink });
+const selectable = ['owned-link', 'owned-copy', 'differing'];
 const typeOf = stat => stat.isSymbolicLink() ? 'link' : stat.isDirectory() ? 'dir' : stat.isFile() ? 'file' : 'other';
 const entries = (path, fs) => fs.readdirSync(path, { withFileTypes: true }).map(entry => entry.name).sort();
 const reject = (reason, path, code) => { throw { reason, path, ...(code ? { code } : {}) }; };
@@ -150,13 +151,17 @@ function classify(item, stat, kind, corpus, fs, locationLink = false) {
   }
 }
 
+function identify(path, fs) {
+  try { return capture(path, { fs }); } catch { return null; }
+}
+
 function describe(path, root, location, name, stat) {
   const type = stat ? typeOf(stat) : 'unknown';
-  return { path, label: relative(root, path).split(sep).join('/') + (type === 'dir' ? '/' : ''), location, name, type, fingerprint: stat ? fingerprint(stat) : null };
+  return { path, label: relative(root, path).split(sep).join('/') + (type === 'dir' ? '/' : ''), location, name, type };
 }
 
 /** Return classifications from corpus bytes, checkout metadata and lstat snapshots read during this scan.
- * Unreadable evidence yields kept items; corpus failure disables ownership. Callers recheck fingerprints before moves. */
+ * Unreadable evidence yields kept items; corpus failure disables ownership. Removable items and listed location directories carry the identity read here. */
 export function scanManualInstall({ configDir, corpusRoot = packageRoot, fs = fsFacade }) {
   const corpus = readCorpus(resolve(corpusRoot), fs);
   const { inventory, ...corpusStatus } = corpus;
@@ -198,7 +203,7 @@ export function scanManualInstall({ configDir, corpusRoot = packageRoot, fs = fs
         result.locations.push({ label: item.label, type: item.type, class: item.class, reason: item.reason });
         continue;
       }
-      result.locations.push({ label: `${location}/`, type: 'dir', class: 'container' });
+      result.locations.push({ label: `${location}/`, type: 'dir', class: 'container', path, identity: identify(path, fs) });
       for (const name of names) {
         const itemPath = join(path, name);
         const packaged = inventory?.get(kind);
@@ -215,6 +220,11 @@ export function scanManualInstall({ configDir, corpusRoot = packageRoot, fs = fs
           : classify(item, itemStat, kind, corpus, fs));
         result.items.push(item);
       }
+    }
+  }
+  for (const item of result.items.filter(item => selectable.includes(item.class))) {
+    try { item.identity = capture(item.path, { fs, files: true }); } catch (error) {
+      Object.assign(item, { class: 'not-owned', reason: 'unreadable', code: codeOf(error) });
     }
   }
   const path = join(result.root, 'AGENTS.md');
@@ -239,7 +249,7 @@ export function retainedManualInstallItems(scan, consent = {}) {
 }
 
 /** Return ownership from packaged bytes or bounded checkout metadata; unreadable evidence returns false.
- * Requires a staged entry; separately consented differing items return true. */
+ * The item is read where it currently lies; separately consented differing items return true. */
 export function verifyManualInstallItem(item, stagedPath, { corpusRoot = packageRoot, fs = fsFacade } = {}) {
   if (item.class === 'differing') return true;
   try {
@@ -260,17 +270,32 @@ export function verifyManualInstallItem(item, stagedPath, { corpusRoot = package
   } catch { return false; }
 }
 
-/** Compare a recovered directory's remaining files with packaged bytes; other items use exact verification. */
-export function verifyRecoveredManualInstallItem(item, stagedPath, { corpusRoot = packageRoot, fs = fsFacade } = {}) {
-  if (!['owned-copy', 'owned-link'].includes(item.class)) return false;
-  if (item.type !== 'dir') return verifyManualInstallItem(item, stagedPath, { corpusRoot, fs });
-  try {
-    const staging = join(dirname(dirname(item.path)), '.corvus-ai-migration');
-    if (dirname(resolve(stagedPath)) !== staging || !/^item-\d+$/.test(basename(stagedPath)) || !fs.lstatSync(staging).isDirectory()) return false;
-    const stat = fs.lstatSync(stagedPath);
-    const kind = kinds.find(kind => item.location === kind || item.location === `${kind}s`);
-    const corpus = readCorpus(resolve(corpusRoot), fs);
-    const packaged = corpus.inventory?.get(kind)?.get(item.name);
-    return Boolean(stat.isDirectory() && packaged?.type === 'dir' && sameTree(readTree(stagedPath, fs, false, packaged.tree), packaged.tree, true));
-  } catch { return false; }
+/** Return the ownership proof a scanned item can offer: packaged bytes, a verified link, or the separately confirmed file list.
+ * The verifier re-reads the item at the path it is given; an item with no removable class has no proof. */
+export function proveManualInstallItem(item, options) {
+  const verify = path => verifyManualInstallItem(item, path, options);
+  return item.class === 'owned-copy' ? { kind: 'corpus', identity: item.identity, verify }
+    : item.class === 'owned-link' ? { kind: 'link', identity: item.identity, verify }
+      : item.class === 'differing' ? { kind: 'consent', identity: item.identity } : undefined;
+}
+
+/** Compare found entries, each `{ label, path }`, with the packaged item of the same location and name; reads only.
+ * Returns one of identical, partial (a directory whose every file is a packaged one), differs, not-packaged, unreadable or unverifiable per entry. */
+export function comparePackagedItems(found, { corpusRoot = packageRoot, fs = fsFacade } = {}) {
+  const corpus = readCorpus(resolve(corpusRoot), fs);
+  return found.map(({ label, path }) => {
+    const [location, name, ...deeper] = label.replace(/\/$/, '').split('/');
+    const kind = kinds.find(kind => location === kind || location === `${kind}s`);
+    if (!kind || !name || deeper.length) return 'not-packaged';
+    if (corpus.status !== 'readable') return 'unverifiable';
+    const packaged = corpus.inventory.get(kind).get(name);
+    if (!packaged) return 'not-packaged';
+    try {
+      const stat = fs.lstatSync(path);
+      if (typeOf(stat) !== packaged.type) return 'differs';
+      if (packaged.type === 'file') return matches(path, stat, packaged, fs) ? 'identical' : 'differs';
+      const tree = readTree(path, fs, false, packaged.tree);
+      return sameTree(tree, packaged.tree) ? 'identical' : sameTree(tree, packaged.tree, true) ? 'partial' : 'differs';
+    } catch { return 'unreadable'; }
+  });
 }

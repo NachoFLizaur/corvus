@@ -383,6 +383,39 @@ describe("native global edit planning", () => {
     expect(plan.installed).toBe(true)
   })
 
+  for (const options of [null, [], "text", 5]) {
+    const ignored = JSON.stringify({ package: old, options })
+    test.each([
+      [`{"plugins":[${ignored},"${old}"]}`, `{"plugins":[${ignored},"${pin}"]}`],
+      [`{"plugins":["${old}",${ignored}]}`, `{"plugins":["${pin}",${ignored}]}`],
+      [`{"plugins":[${ignored},"${old}","corvus-ai"]}`, `{"plugins":[${ignored},"${pin}"]}`],
+      [`{"plugins":[${ignored}]}`, `{"plugins":[${ignored}, "${pin}"]}`],
+    ])(`keeps the first entry the host loads and leaves an object with options ${JSON.stringify(options)} as written %s`, (text, next) => {
+      const plan = planInstall([observation(text)], pin)
+      expect(plan.blocked).toEqual([])
+      expect(plan.changes.map(change => change.next)).toEqual([next])
+      expect(plan.changes[0]!.next).toContain(ignored)
+      expect(effects(plan.predicted).filter(effect => effect === "active")).toEqual(["active"])
+      expect(plan.predicted.loaded.spec).toBe(pin)
+      expect(plan.predicted.skipped.map(row => [row.form, row.spec, row.reason.code])).toEqual([["object", old, "malformed-entry"]])
+      expect(plan.installed).toBe(true)
+    })
+  }
+
+  test("keeps the loadable entry of a later global file ahead of an ignored object in the first", () => {
+    const ignored = native([{ package: pin, options: null }])
+    const plan = planInstall(pair(ignored, native([old])), pin)
+    expect(plan.changes.map(change => [change.path, change.next])).toEqual([["/config/opencode.jsonc", native([pin])]])
+    expect(plan.predicted.loaded.entry).toBe("1:plugins:0")
+    expect(plan.installed).toBe(true)
+  })
+
+  test("a pin beside an ignored object needs no change and removes nothing", () => {
+    const plan = planInstall([observation(native([{ package: old, options: null }, pin]))], pin)
+    expect(plan.changes).toEqual([])
+    expect(plan.installed).toBe(true)
+  })
+
   test("saves before a later disabling directive without claiming installation and re-enables by a later load", () => {
     for (const selector of ["-corvus", "-*"]) {
       for (const docs of [[observation(native([old, selector]))], pair(native([old]), native([selector]))]) {
@@ -453,14 +486,39 @@ describe("native global edit planning", () => {
     expect(JSON.stringify(docs)).toBe(before)
   })
 
-  test.each(["uninstall", "install"])("%s drops an emptied key only when no array comments remain", operation => {
-    for (const comment of ["", "/* keep */"]) {
-      const docs = pair(native([old]), `{"plugins":[${comment}"${old}"],"note":1}`)
-      const plan = operation === "uninstall" ? planUninstall(docs) : planInstall(docs, pin)
+  test.each([
+    ["no comment", '{"plugins":["OLD"],"note":1}', '{"note":1}'],
+    ["a comment before the property", '{/* keep */"plugins":["OLD"],"note":1}', '{/* keep */"note":1}'],
+    ["a comment after the value", '{"plugins":["OLD"]/* keep */,"note":1}', '{/* keep */"note":1}'],
+    ["a comment between the key and the colon", '{"plugins" /* keep */: ["OLD"],"note":1}', '{"plugins" /* keep */: [],"note":1}'],
+    ["a comment between the colon and the bracket", '{"plugins": // keep\n ["OLD"],"note":1}', '{"plugins": // keep\n [],"note":1}'],
+    ["a comment inside the array", '{"plugins":[/* keep */"OLD"],"note":1}', '{"plugins":[/* keep */],"note":1}'],
+    ["a comment after the last entry", '{"plugins":["OLD" // keep\n],"note":1}', '{"plugins":[ // keep\n],"note":1}'],
+  ])("uninstall drops an emptied key with %s in the property and otherwise leaves an empty array with every comment", (name, source, expected) => {
+    const docs = pair(native([old]), source.replace("OLD", old))
+    const plan = planUninstall(docs)
+    const second = plan.changes.find(change => change.path === docs[1]!.path)!
+    const kept = expected.includes("plugins")
+    expect(second.next).toBe(expected)
+    expect(second.operations).toEqual([{ type: "remove", index: 0 }, ...(kept ? [] : [{ type: "drop" }])])
+    expect(data(second)).toEqual(kept ? { plugins: [], note: 1 } : { note: 1 })
+    expect(kept).toBe(/between|inside|after the last/.test(name))
+  })
+
+  test("uninstall keeps a key that still holds another entry", () => {
+    const plan = planUninstall(pair(native(["other", old]), null))
+    expect(plan.changes.map(change => [change.next, change.operations])).toEqual([[native(["other"]), [{ type: "remove", index: 1 }]]])
+  })
+
+  test.each(["", "/* keep */"])("install never drops a key: an array it empties in a second file stays an empty array %s", comment => {
+    for (const source of [`{"plugins":[${comment}"${old}"],"note":1}`, `{"plugins" ${comment}: ["${old}"],"note":1}`]) {
+      const docs = pair(native([old]), source)
+      const plan = planInstall(docs, pin)
       const second = plan.changes.find(change => change.path === docs[1]!.path)!
-      expect(second.next).toBe(comment ? `{"plugins":[${comment}],"note":1}` : '{"note":1}')
-      expect(second.operations).toEqual([{ type: "remove", index: 0 }, ...(comment ? [] : [{ type: "drop" }])])
-      expect(data(second)).toEqual(comment ? { plugins: [], note: 1 } : { note: 1 })
+      expect(second.next).toBe(source.replace(`"${old}"`, ""))
+      expect(second.operations).toEqual([{ type: "remove", index: 0 }])
+      expect(data(second)).toEqual({ plugins: [], note: 1 })
+      expect(plan.changes.find(change => change.path === docs[0]!.path)!.next).toBe(native([pin]))
     }
   })
 
