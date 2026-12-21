@@ -2389,7 +2389,6 @@ const bookkeepingCases = [
   ["review-state tools", "document checkpoint", "document"],
   ["continuation note", "history verdict", "history"],
   ["metadata", "meta.yaml", "metadata"],
-  ["sync metadata", "meta.yaml", "metadata"],
 ] as const
 
 test.each(bookkeepingCases)("%s evidence precedence: PASS / disclosed N/A-PASS / undisclosed FAIL / forged FAIL", async (check, op, source) => {
@@ -2457,7 +2456,7 @@ test.each([true, false])("failed metadata recorded with terminal disclosure=%s p
   saveTrace(data.input, data.events)
   const result = await checkReviewArtifacts(data.input)
   expect(result.exitCode).toBe(5)
-  for (const check of ["metadata", "artifacts", "verdict persisted", "sync metadata", "sync.push"]) {
+  for (const check of ["metadata", "artifacts", "verdict persisted"]) {
     expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: false,
       detail: expect.stringContaining("unrecorded:") })
   }
@@ -5311,15 +5310,14 @@ test.each(["pull", "push"])("duplicate sync %s calls cannot be publicly labelled
   expect(row.detail).not.toContain(`sync.${op}: established`)
 })
 
-test("failed metadata is publicly distinguished from a successful mismatched result", async () => {
+test.each(["sync metadata", "sync.push"])("%s reports its own result when metadata fails", async check => {
   const data = await publicSyncFixture("healthy")
   failMetadata(data)
   saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input), row = publicRows(result.rows).find(row => row.check === "sync metadata")!
-  expect(row.status).toBe("FAIL")
-  expect(row.detail).toStartWith("sync metadata: dependency failed; own result: established; own evidence: call failed")
-  expect(row.detail).not.toContain("result mismatch")
-  expect(row.detail).toContain("metadata: unrecorded")
+  const result = await checkReviewArtifacts(data.input), rows = publicRows(result.rows)
+  expect(rows.find(row => row.check === check)?.status).toBe("PASS")
+  expect(rows.find(row => row.check === "metadata")?.status).toBe("FAIL")
+  expect(rows.find(row => row.check === "artifacts")).toMatchObject({ status: "FAIL", detail: expect.stringContaining("metadata: unrecorded") })
 })
 
 test.each(["audit", "release"])("non-post delivery reports missing %s proof rather than inventing a dispatch failure", async kind => {

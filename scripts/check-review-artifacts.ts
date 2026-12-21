@@ -867,10 +867,10 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     && meta.head_sha === (sourceDB?.output.head_sha ?? sourceDB?.output.headRefOid) && /^[a-f0-9]{40}$/.test(text(meta.head_sha))
     && !Object.hasOwn(meta, "state_commit"))
     && tools.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta").every(tool => !Object.hasOwn(record(tool.input.meta), "state_commit")))
-  rows.push(aggregateRow("sync metadata", [metaRow, bookkeepingRow("sync metadata", { op: "meta.yaml", aliases: ["write_meta", "metadata"], summary,
+  rows.push(bookkeepingRow("sync metadata", { op: "meta.yaml", aliases: ["write_meta", "metadata"], summary,
     calls: metaWrite ? [metaWrite] : [], category: syncMetaOK ? "established" : !metaWrite ? "call missing" : !metaDB ? "not correlated" : !completedOK(metaWrite) ? "call failed" : "result mismatch",
     consistent: syncMetaOK || !completedOK(metaWrite), contradiction: completedOK(metaWrite) && !syncMetaOK ? "sync metadata contradicts code_head/observed head_sha or contains state_commit" : undefined,
-    detail: "meta.yaml and write_meta carry code_head + observed head_sha, never state_commit" })], "sync metadata consistent"))
+    detail: "meta.yaml and write_meta carry code_head + observed head_sha, never state_commit" }))
   let noUpstream = false, tip = "", tipBefore = "", subjects: string[] = [], localSubjects: string[] = [], paths: string[] = [], stat = "", gitError = ""
   const explicitOff = disabled && input.stateSync !== undefined
   try {
@@ -923,7 +923,7 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
          ? "sync.push refusal result contradicts invocation fork/upstream decision" : undefined,
      outcome: persistenceOutcome(pushed, Boolean(pushedDB), Boolean(pushedDB && pushedDB.output.synced === false && diagnostic(pushedDB))),
      detail: disabled ? "state_sync:false: zero pull/push calls" : `final write_meta=${finalMeta?.index ?? "unavailable"} → release=${released?.index ?? "missing"} → push=${pushed?.index ?? "missing"}; ${JSON.stringify(pushedDB?.output ?? {})}` })
-  rows.push(aggregateRow("sync.push", [pushRow, metaRow], pushRow.detail))
+  rows.push(pushRow)
   const pushUnavailable = !disabled && !unchanged && !pushOK && !pushRow.detail.startsWith("forged:")
   const stateCommit = text(pushedDB?.output.state_commit)
   if (crossRepo) {
