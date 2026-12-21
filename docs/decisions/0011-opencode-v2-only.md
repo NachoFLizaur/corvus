@@ -131,11 +131,14 @@ Host facts that bound the options:
   `corvus-ai@0.11.2` in `plugin` and remove the `plugins` key if the run added it,
   because that restores a config their host can read.
 - Uninstall and migrate edit only the `plugins` config key and use
-  `$XDG_CONFIG_HOME/opencode` as their global config home, because the legacy key may
+  the global config directory OpenCode reads (`OPENCODE_CONFIG_DIR`, else
+  `$XDG_CONFIG_HOME/opencode`) as their global config home, because the legacy key may
   still serve OpenCode 1. Migration validates parsing and the `plugins` array shape
   before removing manual-install files, because a refusal should precede that destructive
-  step. The guard against an edit producing invalid JSON still runs after cleanup,
-  because it validates the rendered edit rather than the original config.
+  step. Migration also validates the rendered edit and writes the config before deleting
+  any manual-install file, restoring set-aside files if the config commit fails,
+  because the original config alone cannot establish a safe replacement
+  ([ADR-0015](0015-installer-ownership-and-config-editing.md)).
 - Keep the authored-frontmatter translation and the `corvus-review v1` review marker,
   because the first is how the corpus is authored and the second is a marker-format
   version, not an OpenCode host version.
