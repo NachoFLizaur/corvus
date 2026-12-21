@@ -290,14 +290,14 @@ describe("tool-owned review worktree", () => {
 })
 
 describe("worktree host boundary", () => {
-  test("exposes eight tools, light-only lifecycle and ask-free protected detector reads", async () => {
+  test("exposes nine tools, light-only lifecycle and ask-free protected detector reads", async () => {
     const f = fixture()
     let cleanup: (() => Promise<void> | void) | void = undefined
     try {
       const fake = createFakeContext(f.repo)
       cleanup = await registerTools(fake.ctx)
       await registerAgents(fake.ctx)
-      expect(fake.tools.size).toBe(8)
+      expect(fake.tools.size).toBe(9)
       const tool = fake.tools.get("corvus_review_worktree")!
       const call = async (args: unknown, agent?: string): Promise<string> => (await tool.execute(args, { agent } as Parameters<typeof tool.execute>[1])).content as string
       // The real v2 host baseline asks for external directories before Corvus

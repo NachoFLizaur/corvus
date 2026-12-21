@@ -146,7 +146,7 @@ describe("plugin.setup", () => {
     expect([...fake.commands.keys()].sort()).toEqual(COMMANDS)
     expect(fake.skills.size).toBe(19)
     expect([...fake.mcp.keys()]).toEqual(["web-research"])
-    expect([...fake.tools.keys()]).toEqual(["corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync", "corvus_review_worktree"])
+    expect([...fake.tools.keys()]).toEqual(["corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync", "corvus_review_worktree", "corvus_plan_review_models"])
     for (const tool of fake.tools.values()) {
       expect(tool.options).toEqual({ codemode: false })
       expect(tool.input).toMatchObject({ type: "object", additionalProperties: ["corvus_review_persist", "corvus_review_lock", "corvus_review_pr"].includes(tool.name) })
@@ -258,7 +258,7 @@ describe("plugin.setup", () => {
     expect(fake.commands.size).toBe(4)
     expect(fake.skills.size).toBe(19)
     expect(fake.mcp.size).toBe(1)
-    expect(fake.tools.size).toBe(8)
+    expect(fake.tools.size).toBe(9)
   })
 
   test.each(["tool.transform", "mcp.transform"])("unwinds earlier cleanups in reverse when %s throws", async (failAt) => {

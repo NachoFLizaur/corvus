@@ -332,15 +332,26 @@ The single plan holds immutable user requirements, acceptance criteria, decision
 
 ### Cross-model plan review (recommended)
 
-Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. [Phase 0's model check](skill/corvus-phase-0/SKILL.md#plan-review-model-check) compares their models from OpenCode's JSON config files and reports one of:
+Assign different models to `task-planner` and `plan-reviewer` through host configuration, not packaged prompt frontmatter. [Phase 0's model check](skill/corvus-phase-0/SKILL.md#plan-review-model-check) calls the `corvus_plan_review_models` tool, which asks OpenCode for the models it resolved for the two agents and opens no config file, and reports one of:
 
 - `review_mode: cross-model` — the models differ (models that differ only in their `#variant` suffix count as the same model);
 - `review_mode: same-model` — the models are equal, or neither agent sets one;
-- `review_mode: unverified` — a config file cannot be read or parsed; a `task-planner` or `plan-reviewer` entry is malformed; the `agents` object contains an `{env:…}` or `{file:…}` placeholder anywhere, or a model value is not of the form `provider/model[#variant]`; a legacy `agent` or `mode` entry sets a model for either agent, or a native or legacy entry has a `disabled` or `disable` setting for either agent; OpenCode runs in its global config directory; an `OPENCODE_CONFIG*` variable, `OPENCODE_DISABLE_PROJECT_CONFIG` or `OPENCODE_FLAGS` is set; an agent file sets a model; or only one agent sets a model.
+- `review_mode: unverified` — the comparison could not be made; a reason code says why:
+  - `caller-not-allowed` — an agent other than `corvus` or `corvus-auto` called the tool;
+  - `invalid-input` — the call's input was not exactly `{op: "check"}`;
+  - `host-read-failed` — OpenCode's agent list could not be read or had an unexpected shape;
+  - `agent-unavailable` — `task-planner` or `plan-reviewer` is disabled or not registered;
+  - `model-malformed` — a model is set but is not an accepted reference (below);
+  - `one-model-unset` — exactly one agent has a model; the other runs on the session's model, which the check does not resolve;
+  - `tool-unavailable` — recorded by the workflow, never by the tool, when the tool cannot be called or returns no usable result, as on manual installs, which have no tool.
 
-`same-model` (labelled degraded) and `unverified` each print one warning line and review proceeds. System, managed, remote and integration configuration, models set by other plugins and other sources the check does not read cannot be detected. To reach `cross-model`, set `agents.task-planner.model` and `agents.plan-reviewer.model` to distinct literal `provider/model` values in a config file the check reads, and clear the condition the warning names.
+Accepted model references are `provider/model[#variant]` of at most 192 characters: ASCII letters, digits and `_ . : -` in the provider, model ID and variant, plus `/`, `@` and one leading `~` in the model ID.
 
-Use `agents.<name>.model` in `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`), the same file that holds `plugins`; see [Agent Overrides](#agent-overrides):
+`same-model` (labelled degraded) and `unverified` (with its reason code) each print one warning line and review proceeds. The result is what OpenCode had resolved when the check ran; a model chosen at dispatch time is not seen. [ADR-0016](docs/decisions/0016-plan-review-models-from-host.md) records the design and its full limits.
+
+What clears `unverified` depends on the reason. `agent-unavailable`, `model-malformed` and `one-model-unset` clear once both agents are enabled and each has an accepted model; the mode is then `cross-model` if the two models differ and `same-model` if not. `tool-unavailable` needs the plugin install, with no permission rule denying the tool. `caller-not-allowed`, `invalid-input` and `host-read-failed` are returned without the tool comparing the two models, so they say nothing about which models are set.
+
+Set `agents.<name>.model` for both agents in `$XDG_CONFIG_HOME/opencode/opencode.json` (default `~/.config/opencode/opencode.json`), the same file that holds `plugins`; a project config that sets the same key takes precedence over it. See [Agent Overrides](#agent-overrides):
 
 ```json
 {"agents":{"task-planner":{"model":"<provider/model-a>"},"plan-reviewer":{"model":"<provider/model-b>"}}}

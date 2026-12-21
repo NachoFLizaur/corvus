@@ -6,6 +6,7 @@ import { createLockExecutor } from "../review-lock"
 import { createPrExecutor, isPrCallerAllowed } from "../review-pr"
 import { createVerdictExecutor } from "../review-verdict"
 import { createSyncExecutor } from "../review-sync"
+import { createPlanReviewModelsExecutor, PLAN_REVIEW_MODELS_OP, PLAN_REVIEW_MODELS_TOOL } from "../plan-review-models"
 import { createWorktreeExecutor, lightPrDirectory } from "../review-worktree"
 import { isReviewCallerAllowed } from "../review-callers"
 import { reviewStateDirectory, reviewStorageDirectory } from "../review-state-root"
@@ -14,7 +15,7 @@ import type { Registrar, SetupContext } from "./types"
 type ToolDraft = Parameters<Parameters<SetupContext["tool"]["transform"]>[0]>[0]
 
 /**
- * One transform contributes eight name-keyed tools. The host's draft.add upserts
+ * One transform contributes nine name-keyed tools. The host's draft.add upserts
  * by name, so replay replaces rather than duplicates them. codemode:false keeps
  * all directly callable under their own permission keys, even when execute is
  * denied. Host location is captured before registration; the shared executors
@@ -271,6 +272,22 @@ export const registerTools: Registrar = async (ctx) => {
       options: { codemode: false },
       /** Host ctx.agent is checked before I/O by the shared executor; no input bypasses light-only admission. */
       execute: async (args: unknown, ctx) => ({ content: await worktree(args, ctx?.agent) }),
+    })
+    const planReviewModels = createPlanReviewModelsExecutor(() => ctx.agent.list())
+    draft.add({
+      name: PLAN_REVIEW_MODELS_TOOL,
+      description: "Report whether the planner (task-planner) and plan reviewer (plan-reviewer) resolve to different models, by reading the host's resolved agents at call time; it opens no files. Supply { op: \"check\" }; returns JSON that always has review_mode (cross-model | same-model | unverified), has reason only with unverified, and has planner_model / reviewer_model as provider/model[#variant] only for a model that is set and valid, never for a rejected caller, an invalid input or a failed host read. Any caller other than corvus and corvus-auto gets unverified with reason caller-not-allowed.",
+      input: {
+        type: "object",
+        properties: {
+          op: { type: "string", enum: [PLAN_REVIEW_MODELS_OP] },
+        },
+        required: ["op"],
+        additionalProperties: false,
+      },
+      options: { codemode: false },
+      /** Host ctx.agent is checked against the module's own roster before the input and before the one host agent read each call makes; no argument widens it. */
+      execute: async (args: unknown, ctx) => ({ content: await planReviewModels(args, ctx?.agent) }),
     })
   })
   return async () => {
