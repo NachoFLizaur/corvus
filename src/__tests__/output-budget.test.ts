@@ -54,6 +54,8 @@ describe("v2 session context output budget", () => {
     ["preserves a higher seeded Corvus budget", "corvus-review-auto", 64_000, { maxTokens: 64_000 }],
     ["preserves a lower seeded Corvus budget", "corvus-review-auto", 1_000, { maxTokens: 1_000 }],
     ["preserves a defined zero Corvus budget", "corvus-review-auto", 0, { maxTokens: 0 }],
+    ["preserves a configured Standards detector budget", "pr-code-reviewer", 48_000, { maxTokens: 48_000 }],
+    ["preserves a configured Spec detector budget", "security-reviewer", 48_000, { maxTokens: 48_000 }],
     ["leaves a non-Corvus agent untouched", "custom-agent", undefined, {}],
   ] as const)("%s", async (_name, agent, current, expected) => {
     const fake = createFakeContext()

@@ -10,6 +10,7 @@ import { createWorktreeExecutor, type WorktreeExec } from "../review-worktree"
 import { enforceProtected } from "../v2/enforce-protected"
 import { registerTools } from "../v2/register-tools"
 import { createFakeContext } from "./fake-context"
+import { postReadBodies } from "./fixtures/review-post-reads"
 
 const light = "corvus-review-light", identity = { owner: "Example", name: "Project", pr: 42 }
 const realExec: WorktreeExec = async (argv, options) => {
@@ -118,9 +119,11 @@ describe("located roots and state routing", () => {
       // A PATH-owned transport double logs every call and never forwards to gh.
       const bin = join(f.parent, "bin"), gh = join(bin, "gh"), url = "https://github.com/example/project/pull/42#pullrequestreview-123"
       mkdirSync(bin)
-      writeFileSync(gh + ".head", JSON.stringify([[{ sha: f.head, commit: { message: "Product change" } }]]))
+      const responses = postReadBodies(f.head)
+      writeFileSync(gh + ".head", responses.head)
+      writeFileSync(gh + ".commit", responses.commit)
       writeFileSync(gh + ".posted", JSON.stringify({ html_url: url }))
-      writeFileSync(gh, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$0.calls"\ncase "$3" in GET) exec /bin/cat "$0.head";; POST) exec /bin/cat "$0.posted";; *) exit 91;; esac\n', { mode: 0o755 })
+      writeFileSync(gh, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$0.calls"\ncase "$3:$4" in GET:repos/*/pulls/*) exec /bin/cat "$0.head";; GET:--paginate) exec /bin/cat "$0.commit";; POST:repos/*/pulls/*/reviews) exec /bin/cat "$0.posted";; *) exit 91;; esac\n', { mode: 0o755 })
       process.env.PATH = `${bin}:${beforePath ?? ""}`
       const calls = () => existsSync(gh + ".calls") ? readFileSync(gh + ".calls", "utf8").trim().split("\n") : []
       const request = { commit_id: f.head, event: "COMMENT" as const, body: "## Review of #42 — Fixture", comments: [] }
@@ -146,8 +149,9 @@ describe("located roots and state routing", () => {
         const path = artifact(f.repo, namespace + "/.light")
         const count = calls().length
         expect(await call("corvus_review_post", { ...descriptor, artifactPath: path }, "pr-comment-writer"))
-          .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 2 })
-        expect(calls()).toHaveLength(count + 2)
+          .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 3 })
+        expect(calls()).toHaveLength(count + 3)
+        expect(calls().slice(count).map(call => call.split(" ")[2])).toEqual(["GET", "GET", "POST"])
         expect(calls().at(-1)).toContain(`--input ${path}`)
         expect(readFileSync(path, "utf8")).toBe(bytes)
         await rejectPost(artifact(outside, namespace + "/.light"))
@@ -159,7 +163,7 @@ describe("located roots and state routing", () => {
       // The integrity executor itself owns receipt selection, not adapter routing.
       const executor = createPostExecutor(join(f.workspace, ".corvus"), f.workspace)
       expect(JSON.parse(await executor({ ...descriptor, artifactPath: locatedArtifact }, "pr-comment-writer")))
-        .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 2 })
+        .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 3 })
       const otherSession = join(f.parent, "other-session")
       mkdirSync(join(otherSession, ".corvus"), { recursive: true })
       expect(JSON.parse(await createPostExecutor(join(otherSession, ".corvus"), otherSession)({ ...descriptor, artifactPath: locatedArtifact }, "pr-comment-writer")))
@@ -168,11 +172,11 @@ describe("located roots and state routing", () => {
       for (const namespace of namespaces) {
         const path = artifact(f.workspace, namespace + "/.light")
         expect(await call("corvus_review_post", { ...descriptor, artifactPath: path.slice(f.workspace.length + 1) }, "pr-comment-writer"))
-          .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 2 })
+          .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 3 })
         const fullBytes = canonicalize({ ...request, event: "APPROVE" }), fullPath = artifact(f.workspace, namespace, fullBytes)
         for (const artifactPath of [fullPath, fullPath.slice(f.workspace.length + 1)])
           expect(await call("corvus_review_post", { ...descriptor, artifactPath, event: "APPROVE", expectedSha256: createHash("sha256").update(fullBytes).digest("hex") }, "pr-comment-writer"))
-            .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 2 })
+            .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 3 })
       }
       const rejectState = async (repo: string) => {
         const reviewRoot = join(repo, ".corvus/reviews/pr42"), candidatePath = join(reviewRoot, ".light/candidate.json"), artifactPath = join(reviewRoot, ".light/post-request.json")

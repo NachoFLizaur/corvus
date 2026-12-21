@@ -117,6 +117,8 @@ const INTERPOLATION_SITES = 7
 
 const LEAF_REVIEWERS: readonly string[] = ["pr-code-reviewer", "security-reviewer", "pr-context-gatherer", "pr-comment-writer", "pr-light-reviewer"]
 const DESTRUCTIVE_BASH = ["git init*", "git reset --hard*", "git push --force*", "git push -f*", "git rebase*", "rm -rf *", "rm -rf /*", "rm -fr *", "rm -r *", "sudo *"]
+const REVIEW_SHELL_MAPS = loadAgents(resolve(import.meta.dir, "fixtures/shell-profile-corpus"))
+const reviewShell = (name: string) => REVIEW_SHELL_MAPS[name]?.permission?.bash as Record<string, string> | undefined
 
 /* ------------------------------------------------------------------ *
  * Helpers                                                            *
@@ -171,6 +173,7 @@ describe("agent corpus frontmatter", () => {
         ...(["corvus", "corvus-auto"].includes(name) ? DESTRUCTIVE_BASH.map(pattern => `bash:${pattern}`) : []),
         ...(name === "corvus-review-light" ? LIGHT_BASH_DENIES.map(pattern => `bash:${pattern}`) : []),
         ...(name === "corvus-review-light" ? ["task:*"] : []),
+        ...(reviewShell(name) ? ["bash:*"] : []),
       ]
       expect(permission["*"], file).toBe(name === "corvus-review-light" ? "deny" : "allow")
       expect(Object.keys(permission)[0], file).toBe("*")
@@ -182,13 +185,14 @@ describe("agent corpus frontmatter", () => {
         ...(["corvus", "corvus-auto"].includes(name) ? [["bash:*", "allow"] as [string, string]] : []),
         ...(name === "corvus-review-light" ? [...LIGHT_BASH_ALLOWS.map((pattern): [string, string] => [`bash:${pattern}`, "allow"]),
           ...LIGHT_CHILDREN.map((name): [string, string] => [`task:${name}`, "allow"])] : []),
+        ...Object.entries(reviewShell(name) ?? {}).filter(([, effect]) => effect === "allow").map(([pattern, effect]): [string, string] => [`bash:${pattern}`, effect]),
       ]
       expect(entries.filter(([, effect]) => effect !== "deny").sort(), file).toEqual(expectedAllows.sort())
       expect(Object.keys(permission).sort(), file).toEqual([
         "*", ...(LEAF_REVIEWERS.includes(name) ? ["edit", "write"] : []),
         ...(name === "corvus-review-light" ? ["edit", "write", "patch"] : []),
         ...(["corvus-auto", "corvus-review-auto", "corvus-review-light"].includes(name) ? ["question"] : []),
-        ...(["corvus", "corvus-auto", "corvus-review-light"].includes(name) ? ["bash"] : []),
+        ...(["corvus", "corvus-auto", "corvus-review-light"].includes(name) || reviewShell(name) ? ["bash"] : []),
         ...(name === "corvus-review-light" ? ["task", ...LIGHT_TOOLS] : []),
       ].sort())
     }
@@ -374,7 +378,7 @@ describe("skill corpus identity", () => {
  * ------------------------------------------------------------------ */
 
 describe("protected agent coverage", () => {
-  test("every protected agent ships, and leaf reviewers deny edit/write but default-allow shell", () => {
+  test("every protected agent ships and leaf reviewers retain their authored shell policies", () => {
     const agents = loadAgents(agentDir)
 
     const missing = PROTECTED_AGENTS.filter(
@@ -389,7 +393,7 @@ describe("protected agent coverage", () => {
     const widened: string[] = []
     for (const agent of LEAF_REVIEWERS) {
       const rules = toV2Permissions(agents[agent].permission)
-      for (const command of ["git log --oneline", "git show HEAD", "ls src"]) expect(evaluateRules(rules, "shell", command)).toBe("allow")
+      for (const command of ["git log --oneline", "git show HEAD", "ls src"]) expect(evaluateRules(rules, "shell", command)).toBe(reviewShell(agent) && command.startsWith("git ") ? "deny" : "allow")
 
       for (const action of ["edit"])
         for (const resource of ["src/index.ts", "rm -rf /", "*"]) {
@@ -403,7 +407,7 @@ describe("protected agent coverage", () => {
 })
 
 /** Packaged permissions and v2 registration are read before comparison; drift fails unconditionally without mutation or a bypass. */
-test("only workflow orchestrators and light retain their distinct ordered bash denies through v2 registration", async () => {
+test("only profiled agents, workflow orchestrators and light carry ordered shell maps through registration", async () => {
   const fake = createFakeContext()
   const cleanup = await registerAgents(fake.ctx)
   const loaded = loadAgents(agentDir)
@@ -413,20 +417,20 @@ test("only workflow orchestrators and light retain their distinct ordered bash d
       const permission = parseFrontmatter(raw).frontmatter.permission
       if (!isRecord(permission)) throw new Error(`Missing permission: ${name}`)
       for (const bash of [permission.bash, loaded[name].permission?.bash]) {
-        if (!["corvus", "corvus-auto", "corvus-review-light"].includes(name)) {
+        if (!["corvus", "corvus-auto", "corvus-review-light"].includes(name) && !reviewShell(name)) {
           expect(bash, name).toBeUndefined()
           continue
         }
         if (!isRecord(bash)) throw new Error(`Missing bash map: ${name}`)
         const denies = name === "corvus-review-light" ? LIGHT_BASH_DENIES : DESTRUCTIVE_BASH
-        expect(Object.entries(bash), name).toEqual(name === "corvus-review-light" ? Object.entries(LIGHT_BASH_MAP)
+        expect(Object.entries(bash), name).toEqual(reviewShell(name) ? Object.entries(reviewShell(name)!) : name === "corvus-review-light" ? Object.entries(LIGHT_BASH_MAP)
           : [["*", "allow"], ...denies.map((pattern): [string, string] => [pattern, "deny"])])
       }
       const hostRules = fake.agents.get(name)!.permissions.filter(rule => rule.action === "shell")
-      const entries = name === "corvus-review-light" ? Object.entries(LIGHT_BASH_MAP)
+      const entries = reviewShell(name) ? Object.entries(reviewShell(name)!) : name === "corvus-review-light" ? Object.entries(LIGHT_BASH_MAP)
         : ["corvus", "corvus-auto"].includes(name) ? [["*", "allow"], ...DESTRUCTIVE_BASH.map(pattern => [pattern, "deny"])] : []
       expect(hostRules.map(rule => [rule.resource, rule.effect]), name).toEqual(entries)
-      expect(hostRules, name).toHaveLength(name === "corvus-review-light" ? Object.keys(LIGHT_BASH_MAP).length : ["corvus", "corvus-auto"].includes(name) ? 11 : 0)
+      expect(hostRules, name).toHaveLength(entries.length)
     }
   } finally { await cleanup?.() }
 })

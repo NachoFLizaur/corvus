@@ -13,7 +13,7 @@ Use literal Task targets from this closed table; R0, R3, and R4 execute in the c
 
 | Phase | Child | Role |
 |-------|-------|------|
-| R1 | `pr-context-gatherer` | Diff-first file context, callers, tests, conventions |
+| R1 | `pr-context-gatherer` | Capture-coordinate maps, callers, tests, conventions |
 | R1 | `researcher` | Issues, advisories, CI, verified upstream answers |
 | R2 | `pr-code-reviewer` | Standards across enabled non-security dimensions |
 | R2 | `security-reviewer` | Spec across eligible dimensions plus independent security |
@@ -23,7 +23,7 @@ Use literal Task targets from this closed table; R0, R3, and R4 execute in the c
 
 ## Default Full Review
 
-Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module/contract units, distinguished by trusted `pass_style`, feed one distinct-defect synthesis and one publication flow. Load [Dual-Pass Review Contracts](dual-pass.md) when producing decomposition, probes, coverage, provenance or merge logs; R2 owns lossless isolated detection, R3 same-axis merging before filters and cross-axis sharing after filters, before budgets. [ADR-0010](../../docs/decisions/0010-full-review-distinct-defect-presentation.md) governs presented findings only. Light keeps its separate contract; the Delivery Principle is unchanged. Done when both paths feed the shared full-review contract without adding delivery conditions.
+Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module/contract units, distinguished by trusted `pass_style`, feed one distinct-defect synthesis and one publication flow. R0 uses `corvus_review_pr` capture then `corvus_review_worktree` acquire; [Workspace Lifecycle](state.md#workspace-lifecycle) owns rechecks/release. Load [Dual-Pass Review Contracts](dual-pass.md) for decomposition/probes/coverage/provenance; R2 owns lossless isolated detection, R3 same-axis merging before filters and cross-axis sharing after filters, before budgets. [ADR-0010](../../docs/decisions/0010-full-review-distinct-defect-presentation.md) governs presentation only. Light keeps its separate contract. Done when both full paths share captured evidence without adding delivery conditions.
 
 ## Instruction/Data Boundary
 
@@ -39,8 +39,8 @@ Delivery is the default. Once R3 synthesis exists, the review IS posted in auton
 Do not re-run the verdict over unchanged checkpoint bytes; reuse the recorded result. Such a re-run is never a progress-making retry. Interactive posting still requires the user's authorization; failures never switch invocation mode. R3's [single checkpoint repair](../corvus-review-r3/SKILL.md#checkpoint-repair) and R5's ambiguous-POST recovery are exceptions to the general retry policy; R4 artifact repair remains progress-based.
 
 Apply the foreground/terminal-result rule in [Prepare Dispatch Inputs](../corvus-phase-4/reference/dispatch-templates.md#prepare-dispatch-inputs); its build-plan input requirements do not apply to PR review. Recovery remains owned by R0–R5 below.
-Full-review orchestrator shell forms are exactly `gh auth status`, `gh pr checkout <pr_number> --repo <owner>/<repo> --detach`, `git rev-parse HEAD`, `date -u +%Y-%m-%dT%H:%M:%SZ`, and `shasum -a 256 <review_root>/post-request.json`, with validated substitutions only. Use one form per call, without composition (`;`, `&&`, pipes, `2>&1`), command substitutions or wrappers. Take exit status/output from the tool result. PR transport and line/anchor reads use review tools or the owning detector, not other orchestrator shell commands; posting stays writer-tool-only. Light follows its own shell policy.
-Only `corvus_review_persist`, `corvus_review_lock`, payload freeze and verdict persistence write validated review state; `corvus_review_sync` owns its Git synchronization per [state](state.md). Models use no edit/write/patch tools there. Successful tool writes are accepted regardless of argument size; failures follow their owning phase, never a manual-write fallback.
+Full-review orchestrator shell forms are exactly `gh auth status`, `git rev-parse HEAD`, `date -u +%Y-%m-%dT%H:%M:%SZ`, and `shasum -a 256 <review_root>/post-request.json`, with validated substitutions only. Use one form per call, without composition (`;`, `&&`, pipes, `2>&1`), command substitutions or wrappers. Take exit status/output from the tool result. PR transport and line/anchor reads use review tools or the owning detector; readers use capture-bound object/history operations, not shell Git beyond the HEAD check. Posting stays writer-tool-only; light follows its own shell policy.
+Only `corvus_review_persist`, `corvus_review_lock`, payload freeze and verdict persistence write validated review state; `corvus_review_sync` owns namespace resolution and the safe sync refusal per [state](state.md). Models use no edit/write/patch tools there. Successful tool writes are accepted regardless of argument size; failures follow their owning phase, never a manual-write fallback.
 <!-- Posting changes remote state; only R4 authorization followed by R5 revalidation can open this route. -->
 You MUST NOT post directly, change an event to bypass rejection, or use another agent, endpoint, or fallback posting route. [R5](../corvus-review-r5/SKILL.md) owns verified-state recovery through the same writer.
 

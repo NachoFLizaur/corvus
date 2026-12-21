@@ -67,6 +67,8 @@ describe("package.json", () => {
     expect(pkg.files).toContain("agent")
     expect(pkg.files).toContain("command")
     expect(pkg.files).toContain("skill")
+    expect(pkg.files).toContain("docs/decisions")
+    expect(pkg.files).toContain("docs/CORVUS-REVIEW-SKILL-SET.md")
   })
 
   test("files field ships the root server.js shim", () => {

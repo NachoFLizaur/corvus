@@ -13,12 +13,17 @@ const callers = (names: readonly string[], ops: Operations): Record<string, Oper
 const full = callers(REVIEW_CALLERS.fullOrchestrators, "*")
 const orchestrators = { ...full, [REVIEW_CALLERS.lightOrchestrator]: "*" as const }
 const prOps = ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local"]
+const detectorOps = ["metadata", "head", "files", "diff", "reviews", "checks"]
+const capturedReads = ["inventory", "evidence", "content", "history", "blame", "lineage"]
 
 /** Per-tool subsets. A wildcard delegates operation validation to the executor. */
 export const REVIEW_CALLER_POLICY = {
   corvus_review_pr: {
-    ...callers([...REVIEW_CALLERS.fullOrchestrators, REVIEW_CALLERS.lightOrchestrator, REVIEW_CALLERS.gatherer], prOps),
-    ...callers(REVIEW_CALLERS.detectors, ["metadata", "head", "files", "diff", "reviews", "checks"]),
+    ...callers(REVIEW_CALLERS.fullOrchestrators, [...prOps, "capture", "coverage", ...capturedReads]),
+    [REVIEW_CALLERS.lightOrchestrator]: prOps,
+    [REVIEW_CALLERS.gatherer]: [...prOps, ...capturedReads],
+    ...callers(REVIEW_CALLERS.detectors.filter(caller => caller !== "pr-light-reviewer"), [...detectorOps, ...capturedReads]),
+    "pr-light-reviewer": detectorOps,
     [REVIEW_CALLERS.writer]: ["head", "diff", "files", "reviews"],
   },
   corvus_review_payload: orchestrators,
@@ -30,7 +35,10 @@ export const REVIEW_CALLER_POLICY = {
   },
   corvus_review_sync: { ...full, [REVIEW_CALLERS.lightOrchestrator]: ["resolve"] },
   corvus_review_post: { [REVIEW_CALLERS.writer]: "*" },
-  corvus_review_worktree: { [REVIEW_CALLERS.lightOrchestrator]: "*" },
+  corvus_review_worktree: {
+    [REVIEW_CALLERS.lightOrchestrator]: "*",
+    ...callers([...REVIEW_CALLERS.fullOrchestrators, "corvus", "corvus-auto", "code-explorer", "code-implementer", "code-quality", "task-planner", "plan-reviewer", "requirements-analyst", "researcher", "ux-dx-quality"], ["acquire", "release"]),
+  },
 } satisfies Record<string, Record<string, Operations>>
 
 export type ReviewToolName = keyof typeof REVIEW_CALLER_POLICY

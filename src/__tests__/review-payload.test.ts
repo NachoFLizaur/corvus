@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { postReadBodies } from "./fixtures/review-post-reads"
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
@@ -705,19 +706,19 @@ describe("review payload result hygiene", () => {
       const artifactPath = join(root, "artifact.json")
       fs.writeFileSync(artifactPath, bytes)
       const input = { artifactPath, expectedSha256: sha256(bytes), repo: { owner: "o", name: "r" }, prNumber: 1, headSha: req.commit_id, event: req.event }
-      const calls: string[][] = []
+      const calls: string[][] = [], responses = postReadBodies(req.commit_id)
       const opts = { reviewStateRoot: root, exec: async (argv: string[]) => {
         calls.push(argv)
         return argv[3] === "GET"
-          ? { code: 0, stdout: JSON.stringify([[{ sha: req.commit_id, commit: { message: "Change" } }]]), stderr: "" }
+          ? { code: 0, stdout: argv.includes(`repos/o/r/commits/${req.commit_id}`) ? responses.commit : responses.head, stderr: "" }
           : { code: 1, stdout: JSON.stringify({ status: 422, message: sentinel + inline, body: sentinel, comments: req.comments }), stderr: "" }
       } }
       const verificationFailure = await post({ ...input, expectedSha256: sha256(bytes + "x") }, opts)
       expect(verificationFailure).toEqual({ outcome: "rejected", reason: "artifact-verify-failed:sha256-mismatch", tool_api_calls: 0 })
       expect(calls).toEqual([])
       const transportFailure = await post(input, opts)
-      expect(transportFailure).toEqual({ outcome: "rejected", http_status: 422, reason: "HTTP 422: remote message redacted", tool_api_calls: 2 })
-      expect(calls.map(argv => argv[3])).toEqual(["GET", "POST"])
+      expect(transportFailure).toEqual({ outcome: "rejected", http_status: 422, reason: "HTTP 422: remote message redacted", tool_api_calls: 3 })
+      expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST"])
       for (const result of [verificationFailure, transportFailure]) {
         expect(JSON.stringify(result)).not.toContain(sentinel)
         expect(JSON.stringify(result)).not.toContain(inline)

@@ -4,12 +4,13 @@ import * as fs from "node:fs"
 import { basename, dirname, isAbsolute, resolve } from "node:path"
 import { isReviewCallerAllowed } from "./review-callers"
 import { isLightClassPath } from "./review-storage-class"
+import type { WorkspaceInput } from "./review-workspace"
 
 export type WorktreeInput = { op: "create" | "remove"; repo_root: string; owner: string; name: string; pr: number; code_head: string; runId: string }
 type LocateInput = { op: "locate"; owner: string; name: string; pr: number; code_head?: string; runId?: string }
 export type WorktreeExecResult = { code: number; stdout: Buffer; stderr: string }
 export type WorktreeExec = (argv: string[], options: { cwd: string; env: NodeJS.ProcessEnv; input?: Buffer; timeoutMs: number; maxBytes: number }) => Promise<WorktreeExecResult>
-export type WorktreeOptions = { cwd?: string; exec?: WorktreeExec; timeoutMs?: number }
+export type WorktreeOptions = { cwd?: string; exec?: WorktreeExec; timeoutMs?: number; stateDirectory?: string }
 type Failure = { ok: false; reason: string; path?: string; command?: string[]; message?: string; cleanup?: Failure; candidates_considered?: number }
 type Registration = { path: string; head?: string; detached: boolean }
 type Entry = { path: string; mode: string; type: string; sha: string; size: number }
@@ -92,15 +93,25 @@ function exists(path: string): boolean {
  * lock's nonempty-string grammar; hashing the full UTF-8 value makes its path
  * fragment safe without trimming or conflating whitespace. No argument bypasses
  * validation or supplies host dependencies. Invalid controls fail closed. */
-function argumentsObject(value: unknown): WorktreeInput | LocateInput {
+function argumentsObject(value: unknown): WorktreeInput | LocateInput | WorkspaceInput {
   if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value)) || Object.getOwnPropertySymbols(value).length) fail("invalid-arguments")
   const args: Record<string, unknown> = {}
   for (const key of Object.getOwnPropertyNames(value)) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key)!
-    if (!("value" in descriptor) || !["op", "repo_root", "owner", "name", "pr", "code_head", "runId"].includes(key)) fail("invalid-arguments")
+    if (!("value" in descriptor) || !["op", "repo_root", "owner", "name", "pr", "code_head", "runId", "evidence_id", "commit", "mode"].includes(key)) fail("invalid-arguments")
     args[key] = descriptor.value
   }
+  if (args.op === "acquire" || args.op === "release") {
+    const allowed = args.op === "release" ? ["op", "runId"] : ["op", "runId", "evidence_id", "commit", "mode"]
+    if (Object.keys(args).some(key => !allowed.includes(key)) || typeof args.runId !== "string" || !args.runId.trim()) fail("invalid-arguments")
+    if (args.op === "acquire" && ((args.evidence_id === undefined) === (args.commit === undefined)
+      || args.evidence_id !== undefined && (typeof args.evidence_id !== "string" || /^[a-f0-9]{64}$/.exec(args.evidence_id)?.[0] !== args.evidence_id)
+      || args.commit !== undefined && (typeof args.commit !== "string" || SHA.exec(args.commit)?.[0] !== args.commit)
+      || args.mode !== undefined && (typeof args.mode !== "string" || !["auto", "isolated"].includes(args.mode)))) fail("invalid-arguments")
+    return args as WorkspaceInput
+  }
   if (!["locate", "create", "remove"].includes(String(args.op))) fail("invalid-op")
+  if (["evidence_id", "commit", "mode"].some(key => Object.hasOwn(args, key))) fail("invalid-arguments")
   if (typeof args.pr !== "number" || !Number.isSafeInteger(args.pr) || args.pr <= 0
     || typeof args.owner !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(args.owner)
     || typeof args.name !== "string" || !/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/.test(args.name)
@@ -246,7 +257,7 @@ const list = async (root: string, ctx: Context) => registrations(await ctx.read(
  * symlink blobs are bytes, never links, and gitlinks are reported/skipped. No
  * caller disables this guard. External concurrent directory replacement is not
  * prevented by these preflight checks (the same limit as other review tools). */
-function treeEntries(bytes: Buffer): Entry[] {
+export function treeEntries(bytes: Buffer): Entry[] {
   const entries: Entry[] = []
   let start = 0
   while (start < bytes.length) {
@@ -275,7 +286,7 @@ function treeEntries(bytes: Buffer): Entry[] {
  * batch including its SHA/type/size header and trailing newline. Oversized blobs
  * fail explicitly for disclosed object-read fallback; tree size remains bounded.
  * Actual batch headers must match these sizes before writes. No bypass exists. */
-function blobBatches(entries: Entry[]): Entry[][] {
+export function blobBatches(entries: Entry[]): Entry[][] {
   const batches: Entry[][] = []
   let batch: Entry[] = [], bytes = 0, total = 0
   for (const entry of entries.filter(entry => entry.type === "blob")) {
@@ -413,13 +424,16 @@ function readFileBacklink(admin: string): string {
 }
 
 /** Host identity is checked before argument inspection or I/O, independently of
- * adapter gating. Only light owns this lifecycle; no argument/config can grant
+ * adapter gating. The roster owns operation admission; no argument/config can grant
  * another caller ownership. Failures are JSON diagnostics, never PR file bytes. */
 export function createWorktreeExecutor(options: WorktreeOptions = {}): (input: unknown, caller?: string) => Promise<string> {
   const opts = { ...options }
   return async (input, caller) => {
     if (!isReviewCallerAllowed("corvus_review_worktree", caller, input)) return JSON.stringify({ ok: false, reason: "caller-not-allowed" })
-    try { return JSON.stringify(await worktree(argumentsObject(input), opts)) }
+    try {
+      const args = argumentsObject(input)
+      return JSON.stringify(await (args.op === "acquire" || args.op === "release" ? (await import("./review-workspace")).runWorkspace(args, opts) : worktree(args, opts)))
+    }
     catch (error) { return JSON.stringify(error instanceof WorktreeFailure ? error.result : { ok: false, reason: "path-resolution-error", message: error instanceof Error ? error.message : String(error) }) }
   }
 }

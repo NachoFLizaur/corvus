@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import yaml from "js-yaml"
 import { acquire } from "../review-lock"
-import { localReviewNamespace, read_document, write_document, write_input, write_meta } from "../review-persist"
+import { localReviewNamespace, read_document, write_document, write_meta } from "../review-persist"
 import type { PrData, PrResult } from "../review-pr"
 import { parseReviewMarker, reviews } from "../review-pr"
 import { compute, createVerdictExecutor, type DocumentVerdict, type LabelCounts, type VerdictInput, type VerdictOptions } from "../review-verdict"
@@ -722,9 +722,10 @@ describe("dual-pass unit settlement verdicts", () => {
     if (scenario === "other head") plan.push(["v3", "q002", "spec", "correctness"])
     if (scenario !== "absent plan" && scenario !== "legacy input") expect(write_meta({ reviewRoot: fixture.reviewRoot,
       headSha: headSha(scenario === "other head" ? 99 : 1), name: "unit-plan.yaml", meta: { unit_plan: plan } }, fixture.opts)).toMatchObject({ ok: true })
-    if (scenario === "legacy input") expect(write_input({ reviewRoot: fixture.reviewRoot, input: { head_sha: headSha(1),
-      unit_plan: [["v3", "q999", "spec", "correctness"]] } }, fixture.opts)).toMatchObject({ ok: true })
-    if (scenario === "input head differs") expect(write_input({ reviewRoot: fixture.reviewRoot, input: { head_sha: headSha(99) } }, fixture.opts)).toMatchObject({ ok: true })
+    if (scenario === "legacy input") fs.mkdirSync(join(fixture.workspace, fixture.reviewRoot), { recursive: true })
+    if (scenario === "legacy input") fs.writeFileSync(join(fixture.workspace, fixture.reviewRoot, "review-input.json"), JSON.stringify({ head_sha: headSha(1),
+      unit_plan: [["v3", "q999", "spec", "correctness"]] }))
+    if (scenario === "input head differs") fs.writeFileSync(join(fixture.workspace, fixture.reviewRoot, "review-input.json"), JSON.stringify({ head_sha: headSha(99) }))
     const path = join(fixture.workspace, fixture.reviewRoot, headSha(1), "unit-plan.yaml")
     if (scenario === "malformed plan") fs.writeFileSync(path, "unit_plan: not-an-array\n")
     if (scenario === "missing payload") fs.writeFileSync(path, "{}\n")

@@ -6,6 +6,7 @@ import { verify, type CandidateRequest, type ReviewPayloadFs } from "./review-pa
 import { isReviewCallerAllowed } from "./review-callers"
 import { hostRelativePath, isLightClassPath, LIGHT_REVIEW_DIRECTORY, reviewNamespaceOf } from "./review-storage-class"
 import { lightReviewDirectory } from "./review-worktree"
+import { githubCommitReader, resolveCodeHead } from "./review-code-head"
 
 export type PostInput = {
   artifactPath: string
@@ -172,23 +173,6 @@ function jsonRecord(text: string): Record<string, unknown> | undefined {
   }
 }
 
-function codeHead(text: string): string | undefined {
-  try {
-    const pages: unknown = JSON.parse(text)
-    if (!Array.isArray(pages) || !pages.every(Array.isArray)) return undefined
-    const commits: unknown[] = pages.flat()
-    let head: string | undefined
-    for (const item of commits) {
-      if (!isRecord(item) || !matches(item.sha, /^[a-fA-F0-9]{40}$/)
-        || !isRecord(item.commit) || typeof item.commit.message !== "string") return undefined
-      if (!item.commit.message.startsWith("corvus(review-state):")) head = item.sha.toLowerCase()
-    }
-    return head
-  } catch {
-    return undefined
-  }
-}
-
 function httpStatus(result: PostExecResult): number | undefined {
   for (const text of [result.stderr, result.stdout]) {
     const match = /\bHTTP\s+([45][0-9]{2})\b/.exec(text)
@@ -259,9 +243,8 @@ function reviewUrl(stdout: string): string | undefined {
  * No body-only path or option disables these checks. Exec attempts are counted
  * before dispatch, including failures. Verification and gh's file read are not
  * atomic, and the GET head is not a lock against later head movement.
- * The paginated commit messages select the newest non-state commit before POST;
- * state-only tips therefore preserve identity. Slurped pages are parsed in TypeScript;
- * missing or malformed identity fails closed as unknown/transport-error without POST.
+ * Exact-tip commit headers and complete namespace-only paths preserve state-only identity;
+ * incomplete verification rejects as code-head-unverified without POST.
  */
 export async function post(input: PostInput, opts: PostOptions): Promise<TransportResult> {
   const invalid = invalidInput(input)
@@ -281,11 +264,13 @@ export async function post(input: PostInput, opts: PostOptions): Promise<Transpo
     return execute(argv, options.exec, timeoutMs)
   }
   try {
-    const head = await run(["gh", "api", "--method", "GET", "--paginate", "--slurp", `${endpoint}/commits`, ...accept])
+    const head = await run(["gh", "api", "--method", "GET", endpoint, ...accept])
     if (head.code !== 0) return failure(head, artifact.request, calls)
-    const currentHead = codeHead(head.stdout)
-    if (!currentHead) return { outcome: "unknown", reason: "transport-error", tool_api_calls: calls }
-    if (currentHead !== descriptor.headSha) return rejected("head-moved", calls)
+    const tip = jsonRecord(head.stdout)?.head
+    if (!isRecord(tip) || !matches(tip.sha, /^[a-fA-F0-9]{40}$/)) return { outcome: "unknown", reason: "transport-error", tool_api_calls: calls }
+    const currentHead = await resolveCodeHead(tip.sha.toLowerCase(), githubCommitReader(run, descriptor.repo))
+    if (!currentHead.ok) return { ...rejected("code-head-unverified", calls), ...(currentHead.http_status === undefined ? {} : { http_status: currentHead.http_status }) }
+    if (currentHead.code_head !== descriptor.headSha) return rejected("head-moved", calls)
     let retried = false
     for (;;) {
       artifact = readArtifact(descriptor, options)

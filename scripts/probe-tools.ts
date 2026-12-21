@@ -34,10 +34,10 @@ const CONTRACTS = {
   corvus_review_payload: { ops: ["measure", "freeze", "preview"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_persist: { ops: ["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
   corvus_review_post: { ops: [], required: ["artifactPath", "expectedSha256", "repo", "prNumber", "headSha", "event"], caller: "pr-comment-writer" },
-  corvus_review_pr: { ops: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local"], required: ["op"], caller: "corvus-review-auto" },
+  corvus_review_pr: { ops: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_sync: { ops: ["resolve", "pull", "push"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_verdict: { ops: ["compute"], required: ["op", "reviewRoot", "config"], caller: "corvus-review-auto" },
-  corvus_review_worktree: { ops: ["locate", "create", "remove"], required: ["op", "owner", "name", "pr"], caller: "corvus-review-light" },
+  corvus_review_worktree: { ops: ["locate", "create", "remove", "acquire", "release"], required: ["op"], caller: "corvus-review-light" },
 } as const
 const LIMIT_BODY = 24000
 const LIMIT_TOTAL = 48000
@@ -117,12 +117,39 @@ async function checkCallers(host: string, call: Call): Promise<void> {
     const rejected = await call(name, inputs[name], "unknown")
     check(rejected.reason === "caller-not-allowed", `${host}: ${name} unknown caller rejects before argument validation`)
   }
+  for (const op of ["capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"]) {
+    for (const caller of ["corvus-review", "corvus-review-auto", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "corvus-review-light", "pr-comment-writer"]) {
+      const allowed = ["corvus-review", "corvus-review-auto"].includes(caller) || !["capture", "coverage"].includes(op) && ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer"].includes(caller)
+      const result = await call("corvus_review_pr", { op }, caller)
+      check(allowed ? result.reason !== "caller-not-allowed" : result.reason === "caller-not-allowed", `${host}: ${caller} ${op} ${allowed ? "reaches validation" : "denied"}`)
+    }
+  }
+  for (const op of ["locate", "create", "remove", "acquire", "release"]) {
+    for (const caller of ["corvus-review-light", "corvus-review", "corvus-review-auto", "corvus", "corvus-auto", "code-explorer", "code-implementer", "code-quality", "task-planner", "plan-reviewer", "requirements-analyst", "researcher", "ux-dx-quality", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "pr-comment-writer"]) {
+      const allowed = caller === "corvus-review-light" || ["acquire", "release"].includes(op) && !["pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "pr-comment-writer"].includes(caller)
+      const result = await call("corvus_review_worktree", { op }, caller)
+      check(allowed ? result.reason === "invalid-arguments" : result.reason === "caller-not-allowed", `${host}: ${caller} worktree ${op} ${allowed ? "reaches validation" : "denied"}`)
+    }
+  }
 }
 
 async function functionalProbe(host: string, workspace: string, call: Call): Promise<void> {
   const relative = ".corvus/reviews/probe"
   const dir = join(workspace, relative)
   mkdirSync(dir, { recursive: true })
+  const referenceInput = { schema: "review-input/1", mode: "local", repo: "probe", pr_number: null,
+    evidence: { unavailable: "repository-unavailable" }, description: { source: "local" } }
+  const reference = await call("corvus_review_persist", { op: "write_input", reviewRoot: relative, input: referenceInput })
+  check(reference.ok === true, `${host}: closed reference input persists`)
+  for (const input of [{ files: [{ diff_hunks: ["@@ -1 +1 @@\n-old\n+new\n"] }] }, { ...referenceInput, patch_chunks: ["+copied"] }]) {
+    const rejected = await call("corvus_review_persist", { op: "write_input", reviewRoot: relative, input })
+    check(rejected.reason === "input-schema" && typeof rejected.pointer === "string", `${host}: legacy input rejects with a field pointer`)
+    const started = await call("corvus_review_persist", { op: "begin", reviewRoot: relative, target: "input" })
+    const key = Object.hasOwn(input, "files") ? "files" : "patch_chunks"
+    const appended = await call("corvus_review_persist", { op: "append", reviewRoot: relative, staging_id: started.staging_id, key, value: [] })
+    check(appended.reason === "input-schema" && appended.pointer === `/${key}`, `${host}: staged transport rejects on its first append`)
+    await call("corvus_review_persist", { op: "abort", reviewRoot: relative, staging_id: started.staging_id })
+  }
   const candidate = {
     commit_id: "a".repeat(40),
     event: "COMMENT",

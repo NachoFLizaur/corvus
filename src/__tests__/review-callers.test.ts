@@ -6,16 +6,18 @@ const light = "corvus-review-light"
 const detectors = ["pr-code-reviewer", "security-reviewer", "pr-light-reviewer"]
 const writer = "pr-comment-writer"
 const gatherer = "pr-context-gatherer"
+const workspaceCallers = [...full, "corvus", "corvus-auto", "code-explorer", "code-implementer", "code-quality", "task-planner", "plan-reviewer", "requirements-analyst", "researcher", "ux-dx-quality"]
 const unknown = ["unknown", "", "toString", "__proto__", undefined, null, { agent: light }]
 const identities = [...full, light, ...detectors, writer, gatherer, ...unknown]
 
 describe("shared review caller roster", () => {
   test("PR matrix pins all operations independently of the policy table", () => {
     for (const caller of identities) {
-      for (const op of ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "post", "toString", undefined]) {
+      for (const op of ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage", "post", "toString", undefined]) {
         const knownOp = typeof op === "string" && !["post", "toString"].includes(op)
-        const allowed = knownOp && (full.includes(caller as string) || caller === light || caller === gatherer
-          || (detectors.includes(caller as string) && ["metadata", "head", "files", "diff", "reviews", "checks"].includes(op!))
+        const evidenceOp = ["inventory", "evidence", "content", "history", "blame", "lineage"].includes(op!)
+        const allowed = knownOp && (full.includes(caller as string) || caller === light && !["capture", "coverage"].includes(op!) && !evidenceOp || caller === gatherer && !["capture", "coverage"].includes(op!)
+          || (detectors.includes(caller as string) && (["metadata", "head", "files", "diff", "reviews", "checks"].includes(op!) || caller !== "pr-light-reviewer" && evidenceOp))
           || (caller === writer && ["head", "diff", "files", "reviews"].includes(op!)))
         expect(isReviewCallerAllowed("corvus_review_pr", caller, { op })).toBe(allowed)
       }
@@ -55,9 +57,10 @@ describe("shared review caller roster", () => {
     }
   })
 
-  test("worktree lifecycle belongs only to the light orchestrator, never argument identities", () => {
-    for (const caller of identities) for (const op of ["create", "remove", "invalid", undefined])
-      expect(isReviewCallerAllowed("corvus_review_worktree", caller, { op, caller: light, agent: light })).toBe(caller === light)
+  test("only trusted common callers acquire and release while light retains its lifecycle", () => {
+    for (const caller of [...identities, ...workspaceCallers]) for (const op of ["locate", "create", "remove", "acquire", "release", "invalid", undefined])
+      expect(isReviewCallerAllowed("corvus_review_worktree", caller, { op, caller: light, agent: light }))
+        .toBe(caller === light || workspaceCallers.includes(caller as string) && ["acquire", "release"].includes(op!))
   })
 
   test("restricted gates do not read argument accessors; non-writer post does not inspect arguments", () => {
