@@ -123,6 +123,30 @@ for (const scenario of projectionCases) test(`v2 CLI projection: ${scenario.name
   expect(stored[0].state.content).toEqual(scenario.tool.storedContent)
 })
 
+test.each<[string, string, [string, number | null][] | null]>([
+  ["finished children", "", [["completed", 7], ["completed", 8]]],
+  ["inline content after stored parts", `update session_message set data = json_set(data, '$.content', json('[{"type":"text","text":"later"}]')) where seq = 49`, [["completed", 7], ["completed", 9]]],
+  ["a failed child", "update session_message set data = replace(data, 'completed', 'error') where seq = 58", [["completed", 7], ["error", 8]]],
+  ["no result yet", "delete from session_message where seq = 58", [["completed", 7], ["running", null]]],
+  ["a partial result", `update session_message set data = replace(data, 'state=\\"completed', 'state=\\"running') where seq = 58`, [["completed", 7], ["running", null]]],
+  ["a result of another dispatch", "update session_message set data = json_set(data, '$.description', 'A follow-up') where seq = 58", [["completed", 7], ["running", null]]],
+  ["a missing part", "delete from session_part where ordinal = 1", null],
+  ["a part owned by another session", "update session_part set session_id = 'ses_d619d54bbffezA6rupJJRmCXvv' where message_id = 'msg_29e6352de0016EiOv1ud3tlQGq'", null],
+  ["content in neither place", "drop table session_part", null],
+])("OpenCode 2.6.7 capture with %s", (_, edit, children) => {
+  const { db } = sessionFixture(), root = join(import.meta.dirname, "fixtures/session-store"), parent = "ses_d619d6212ffevArPT4kCN0131e"
+  const connection = new Database(db)
+  for (const sql of ["PRAGMA foreign_keys = OFF", ...["v2/schema.sql", "v2.6/data.sql"].map(path => readFileSync(join(root, path), "utf8")), edit]) if (sql) connection.exec(sql)
+  connection.close()
+  const store = readSessionStore(db, parent)
+  expect(store.available).toBe(Boolean(children))
+  if (!store.available || !children) return
+  expect(store.descendants.map(child => child.agent)).toEqual(["quick-child", "slow-child"])
+  const stored = readParentTools(db, parent), tools = toolsFromEvents(readFileSync(join(root, "v2.6/run.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)))
+  expect(tools.map(tool => storedToolEvidence(tool, stored, parent).kind)).toEqual(Array(5).fill("matched"))
+  expect(stored.slice(2, 4).map(tool => [childResult(tool).status, tool.settled])).toEqual(children)
+})
+
 for (const host of hosts) {
   test(`${host} real store correlates all four parent calls and reads child linkage without inventing events`, () => {
     const { db } = sessionFixture()
@@ -2845,6 +2869,57 @@ test.each(["plain", "task"] as const)("complete real-shaped tool evidence passes
   }
 })
 
+/** Rewrites a passing review as OpenCode 2.6.7 stores it: part rows, running acknowledgements, then result rows. `step` runs before the last results. */
+function backgroundReview({ events, input }: ReviewFixture, step: string) {
+  const dispatched = (event?: ReviewFixture["events"][number]) => Boolean(event && "tool" in event.part && ["task", "subagent"].includes(event.part.tool) && event.part.state.status === "completed")
+  const last = events.findLastIndex(dispatched), early = traceTools(events.slice(last + 1)).find(event => step === `${event.part.tool} ${(event.part.state.input as { op?: string }).op}`)
+  if (early) events.splice(last + 1, 0, ...events.splice(events.indexOf(early), 1))
+  const results = events.flatMap((event, index) => {
+    if (!dispatched(event)) return []
+    const { state } = traceTools([event])[0].part, { sessionID } = childResult(toolsFromEvents([event])[0])
+    Object.assign(state, { input: { ...state.input, description: sessionID }, output: "Working in the background.", metadata: { metadata: { sessionID, status: "running" } } })
+    let end = index
+    while (dispatched(events[end + 1]) || early && events[end + 1] === early) end++
+    return [{ sessionID, seq: end * 1000 + index }]
+  })
+  saveTrace(input, events)
+  const db = new Database(input.db!)
+  db.exec("create table session_part (message_id text, session_id text, ordinal integer, type text, call_id text, data text); update session_message set seq = seq * 1000")
+  for (const { id, session_id, data } of db.query("select * from session_message where type = 'assistant'").all() as { id: string; session_id: string; data: string }[]) {
+    const value = JSON.parse(data)
+    for (const [ordinal, part] of value.content.entries()) {
+      if (part.state?.metadata?.metadata) part.state.metadata = part.state.metadata.metadata
+      db.run("insert into session_part values (?, ?, ?, ?, ?, ?)", [id, session_id, ordinal, part.type, part.type === "tool" ? part.id : null, JSON.stringify(part)])
+    }
+    db.run("update session_message set data = ? where id = ?", [JSON.stringify({ ...value, content: [] }), id])
+  }
+  if (step !== "no result") for (const { sessionID, seq } of results) db.run("insert into session_message (id, session_id, type, seq, data) values (?, 'ses_smoke', 'synthetic', ?, ?)", [`result_${sessionID}`, seq,
+    JSON.stringify({ metadata: { source: "subagent", childID: sessionID, state: "completed" }, description: sessionID,
+      text: `<background-result kind="subagent" sessionID="${sessionID}" state="completed" description="${sessionID}">\nDone.\n</background-result>` })])
+  db.close()
+}
+
+test.each<["full" | "light", string, string?]>([
+  ["full", "none"], ["full", "no result"], ["full", "unstored corvus_review_pr coverage"], ["full", "unstored corvus_review_persist append"], ["full", "corvus_review_pr coverage"], ["full", "corvus_review_persist finalize"],
+  ["full", "corvus_review_persist write_candidate"], ["full", "corvus_review_worktree release"], ["full", "corvus_review_lock release"],
+  ["light", "none"], ["light", "corvus_review_persist write_candidate"], ["light", "corvus_review_worktree remove"],
+  ["light", "corvus_review_lock status", "light attempt controls"], ["light", "corvus_review_pr metadata", "light presentation integrity"],
+])("%s review with background children; early step: %s", async (kind, step, check = "background-dispatch") => {
+  const data = kind === "light" ? await lightFixture() : await fixture()
+  backgroundReview(data, step)
+  // A terminal claim in the CLI stream cannot stand in for the missing stored results.
+  if (step === "no result") writeFileSync(data.input.jsonl, readFileSync(data.input.jsonl, "utf8").replaceAll('"status":"running"', '"status":"completed"'))
+  if (step.startsWith("unstored")) {
+    const call = step.endsWith("append") ? toolEvent("corvus_review_persist", { op: "append", staging_id: "candidate:lost" }, { ok: true })
+      : structuredClone(operation(data.events, "corvus_review_pr", "coverage"))
+    call.part.callID = "call_unstored"
+    writeFileSync(data.input.jsonl, readFileSync(data.input.jsonl, "utf8") + JSON.stringify(call) + "\n")
+  }
+  const failed = (await checkReviewArtifacts(data.input)).rows.filter(row => !row.ok)
+  if (step === "none") expect(failed).toEqual([])
+  else expect(failed.find(row => row.check === check)?.detail).toContain(check !== "background-dispatch" ? "" : step === "no result" ? "3 running" : step.replace("unstored ", ""))
+})
+
 test.each(["url", "branch", "local"] as const)("%s sync gate rejects missing, reordered, forged and unsafe evidence", async intake => {
   const data = await fixture(false, intake)
   const baseline = structuredClone(data.events)
@@ -4230,19 +4305,20 @@ test("no positive load, fallback agent, missing artifact and unexpected permissi
 
 test.each([false, true].flatMap(pinned => [
   "active", "absent", "failed", "duplicate", "wrong location", "non-server", "unknown state", "malformed", "missing file", "missing path", "missing location",
-  "transform disabled", "load failed", "no marker", "wrong source", "failed duplicate", "foreign load", "source prefix", "file URL load",
+  "transform disabled", "load failed", "no marker", "wrong source", "failed duplicate", "foreign load", "source prefix", "file URL load", "package directory",
 ].map(scenario => ({ pinned, scenario }))))("v2 plugin preflight: $scenario; source pinned=$pinned", ({ scenario, pinned }) => {
   const { directory } = sessionFixture()
   const pluginState = join(directory, "plugin-state.json"), hostlog = join(directory, "host.log")
   const source = join(directory, "install/node_modules/corvus-ai/server.js")
-  const active = { id: "corvus", source: scenario === "wrong source" ? { type: "package", target: "corvus-ai@0.0.0" } : { type: "local", path: source }, state: { status: "active" }, features: { server: true } }
+  const active = { id: "corvus", source: scenario === "wrong source" ? { type: "package", target: "corvus-ai@0.0.0" } : { type: "local", path: scenario === "package directory" ? dirname(source) : source }, state: { status: "active" }, features: { server: true } }
   const entry = scenario === "failed" ? { ...active, state: { status: "failed", error: "Plugin disabled after skill.transform failed" } }
     : scenario === "unknown state" ? { ...active, state: { status: "loading" } }
     : scenario === "non-server" ? { ...active, features: { server: false } } : active
   const body = { location: { directory: scenario === "wrong location" ? "/home" : directory },
     data: scenario === "absent" ? [] : scenario === "duplicate" ? [entry, entry] : scenario === "failed duplicate" ? [entry, { ...entry, source: { type: "package", target: "corvus-ai@0.0.0" }, state: { status: "failed", error: "Duplicate plugin ID: corvus" } }] : [entry] }
   if (scenario !== "missing file") writeFileSync(pluginState, scenario === "malformed" ? "{bad json" : JSON.stringify(body))
-  const entrypoint = scenario === "foreign load" ? "/other/node_modules/corvus-ai/server.js" : scenario === "source prefix" ? source + ".foreign" : scenario === "file URL load" ? new URL("file://" + source).href : source
+  const entrypoint = scenario === "foreign load" ? "/other/node_modules/corvus-ai/server.js" : scenario === "source prefix" ? source + ".foreign" : scenario === "file URL load" ? new URL("file://" + source).href
+    : scenario === "package directory" ? join(dirname(source), "dist/server.js") : source
   const marker = `message="loading plugin" entrypoint=${entrypoint}\n`
   writeFileSync(hostlog, (scenario === "no marker" ? "" : marker)
     + (scenario === "transform disabled" ? 'message="disabled plugin after transform failure" plugin.id=corvus\n' : "")
@@ -4251,7 +4327,7 @@ test.each([false, true].flatMap(pinned => [
     pluginState: scenario === "missing path" ? undefined : pluginState, hostlog }
   const expected = pinned ? source : undefined
   const result = checkPluginLoaded(input, expected)
-  expect(result.ok, result.detail).toBe(["active", "file URL load", ...(pinned ? [] : ["wrong source", "foreign load", "source prefix"])].includes(scenario))
+  expect(result.ok, result.detail).toBe(["active", "file URL load", "package directory", ...(pinned ? [] : ["wrong source", "foreign load", "source prefix"])].includes(scenario))
   expect(result.check).toBe("plugin loaded")
   expect(result.detail).toContain("plugin-state:")
   expect(checkPluginState(input.pluginState, input.fixture, expected).absent).toBe(scenario === "absent")
