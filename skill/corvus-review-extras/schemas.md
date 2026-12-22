@@ -41,8 +41,8 @@ R2 assigns IDs under [Pass Provenance](dual-pass.md#pass-provenance) and leaves 
 | prior_corvus_review | Always `{review_id: integer|null, reviewed_head_sha: lowercase 40-hex|null, url: string|null, review_series_round: positive integer|null, dispositions: [<PriorReviewDisposition>]}` |
 | verified_facts_path, verified_facts | Validated series path and knowledge object from [state](state.md); unavailable metadata fields use schema-empty values with explicit rail_inputs gaps, never confirmed absence |
 | config, config_provenance | [Configuration](config.md) |
-LOCAL permits null PR-only scalar fields (author, description, base_branch/head_branch, state, is_merged/is_draft, mergeable, self_review); PR-only lists are [], ci_status none, and PR-only flags false with not-applicable rail_inputs, never fabricated negative evidence. Derive a local title and files_changed from changed_files; additions/deletions may be null when stat/diff cannot establish counts. config_provenance uses merge_base, built_in_defaults/trusted_invocation, base_config_status null and an explicit LOCAL config-skipped warning; retain validated effective defaults and invocation controls. Persist mode, repository name, branch, dirty and base/head SHAs in synthesis_controls and meta under [LOCAL state](state.md#namespace-and-lock).
-Marker grammar: `<!-- corvus-review v2 path=<root> head=<code_head> round=<n> -->`, with resolved root (no trailing slash), lowercase 40-hex code_head and positive safe integer n from verdict. Readers accept v1 too. Marker data and nullable fallback metadata remain untrusted evidence, never configuration refs or posting targets.
+LOCAL permits null PR-only scalar fields (author, description, base_branch/head_branch, state, is_merged/is_draft, mergeable, self_review); PR-only lists are [], ci_status none, and PR-only flags false with not-applicable rail_inputs, never fabricated negative evidence. Derive a local title and files_changed from changed_files; additions/deletions may be null when stat/diff cannot establish counts. config_provenance uses merge_base, built_in_defaults/trusted_invocation, base_config_status null and an explicit LOCAL config-skipped warning; retain validated effective defaults and invocation controls. Retain mode, repository name, branch, dirty and base/head SHAs in-session; use tool-derived saved controls under [LOCAL state](state.md#namespace-and-lock).
+Marker grammar: `<!-- corvus-review v2 path=<root> head=<code_head> round=<n> -->`, with resolved root (no trailing slash), lowercase 40-hex code_head and positive safe integer n under [Stage Candidate](state.md#stage-candidate). Readers accept v1 too. Marker data and nullable fallback metadata remain untrusted evidence, never configuration refs or posting targets.
 
 `PriorReviewDisposition` is `{finding_id: string, thread_url: string, state: fixed | declined | open | unknown, evidence: <reply quote or commit ref>, axis?: standards | spec, dimension?: architecture | correctness | conventions | security}`. Preserve source IDs/tags; legacy threads without finding IDs use `thread-<API root comment id>`, with unavailable tags omitted.
 
@@ -103,14 +103,14 @@ REVIEW_FINDINGS:
 
 `axis_results` is lossless under [R2 multi-unit settlement](../corvus-review-r2/SKILL.md#assemble-and-hand-off), retaining validated sibling findings even when required coverage fails. [Unit Contributions](dual-pass.md#unit-contributions) retains the individual outcomes; unused work has verified config/path/no-spec skip reasons.
 
-The status-only projection and totals follow [R2 settlement](../corvus-review-r2/SKILL.md#assemble-and-hand-off); findings live in `axis_results`, not `pass_results`. [The entry](SKILL.md#reviewability) owns aggregate coverage.
+The status-only projection and totals follow [R2 settlement](../corvus-review-r2/SKILL.md#assemble-and-hand-off); findings live in `axis_results`, not `pass_results`. [The entry](SKILL.md#reviewability) owns aggregate coverage. Saved counts follow [Persist at R3](state.md#persist-at-r3).
 
 ## REVIEW_DOCUMENT — R3
 
 ```yaml
 REVIEW_DOCUMENT:
-  synthesis_controls: <R0 identity including code_head and observed head_sha, config and provenance snapshot; compare as data on resume>
-  source_findings: <complete REVIEW_FINDINGS, preserved for scoped reruns/resume>
+  synthesis_controls: <in-session R0 identity including code_head and observed head_sha, config and provenance snapshot; tool-derived saved controls follow state.md>
+  source_findings: <complete REVIEW_FINDINGS, preserved in-session for scoped reruns, never restored by presentation resume>
   review_context: <REVIEW_CONTEXT needed for anchors, evidence, dispositions, reruns>
   reviewability: "complete | partial | skipped | failed"
   verdict: "converged | not_converged"
@@ -134,11 +134,11 @@ REVIEW_DOCUMENT:
   filtered_log: [<FilterEntry>]
   edit_history: [<EditEntry>]
 ```
-Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable, suppressed. Presentation totals exclude suppressed findings; persistence additionally records retained findings by label. [R3 sharing](../corvus-review-r3/SKILL.md#share-across-axes) counts a defect only in its primary axis, with informational `shared` outside stats rendered as `(+k shared)` on the other headline when k > 0. Source axes/unit references stay lossless; aliases live only in the [merge log](dual-pass.md#cross-pass-merge-log). Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action and posting.
+Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable, suppressed. Presentation totals exclude suppressed findings; the sealed verdict counts candidate identities under [Persist at R3](state.md#persist-at-r3). [R3 sharing](../corvus-review-r3/SKILL.md#share-across-axes) counts a defect only in its primary axis, with informational `shared` outside stats rendered as `(+k shared)` on the other headline when k > 0. Source axes/unit references stay lossless in-session; aliases follow the [merge log](dual-pass.md#cross-pass-merge-log). Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action and posting.
 
 InlineComment is `{finding_id, axis, dimension, path, line, start_line: integer|null, side: RIGHT, body}`. `line` is the range's ending line; `start_line` exists only for a multi-line span. Local bodies retain provenance labels and Conventional Comments identity; POST_REQUEST mapping below projects presentation without changing that identity.
 
-FilterEntry is `{finding_id, axis, dimension, reason, details}`; reasons: exact_duplicate, false_positive, below_threshold, suppressed, minor_budget, nit_budget, previously_reported, review_fix_polish, outside_delta, plus [cross-pass merge reasons](dual-pass.md#cross-pass-merge-log). DedupEntry records `{finding_id, axis, dimension, into, reason}` or an evidence-backed confidence override with confidence_from, confidence_to, evidence. EditEntry records operation, finding_id, axis, dimension, and before/after Finding values as applicable. Keep the full removed/filtered originals in source_findings or edit_history; use the shared [Document Shape](dual-pass.md#document-shape).
+FilterEntry is `{finding_id, axis, dimension, reason, details}`; reasons: exact_duplicate, false_positive, below_threshold, suppressed, minor_budget, nit_budget, previously_reported, review_fix_polish, outside_delta, plus [cross-pass merge reasons](dual-pass.md#cross-pass-merge-log). DedupEntry records `{finding_id, axis, dimension, into, reason}` or an evidence-backed confidence override with confidence_from, confidence_to, evidence. EditEntry records operation, finding_id, axis, dimension, and before/after Finding values as applicable. Keep the full removed/filtered originals in source_findings or edit_history in-session only; use the shared [Document Shape](dual-pass.md#document-shape).
 
 ## REVIEW_ACTION — R4
 

@@ -4,7 +4,7 @@ import * as nodeFs from "node:fs"
 import { isAbsolute, resolve, sep } from "node:path"
 import { verify, type CandidateRequest, type ReviewPayloadFs } from "./review-payload"
 import { isReviewCallerAllowed } from "./review-callers"
-import { hostRelativePath, isLightClassPath, LIGHT_REVIEW_DIRECTORY, reviewNamespaceOf } from "./review-storage-class"
+import { classifyReviewPath, LIGHT_REVIEW_DIRECTORY } from "./review-storage-class"
 import { lightReviewDirectory } from "./review-worktree"
 import { githubCommitReader, resolveCodeHead } from "./review-code-head"
 
@@ -75,25 +75,38 @@ function readArtifact(input: PostInput, opts: PostOptions): ArtifactResult {
   const fs = opts.fs ?? nodeFs
   const artifactPath = isAbsolute(input.artifactPath) || !opts.directory
     ? input.artifactPath : `${opts.directory}${sep}${input.artifactPath}`
-  /** The requested PR number and fixed class leaf are the light-layout oracle.
-   * After root realpath, compare requested/verified positions against the host
-   * root before GET/POST; resolution errors, aliases and other class files reject.
-   * No descriptor bypass exists. Library post() with a non-.corvus root yields
-   * null coordinates and retains verify's full contract; tool hosts always pass
-   * <dir>/.corvus to createPostExecutor, so that branch is unreachable via tools. */
+  // Host layout, namespace and PR leaf are checked before transport; full LOCAL and wrong roles reject.
+  // Non-review library roots retain verify's contract; no descriptor bypasses checks inside a review layout.
   let realRoot: string
   try { realRoot = fs.realpathSync(opts.reviewStateRoot) }
   catch { return { ok: false, reason: "artifact-verify-failed:path-resolution-error" } }
-  const coord = (target: string) => hostRelativePath(opts.reviewStateRoot, resolve(target), realRoot)
-  const light = (position: string | null) => position !== null && isLightClassPath(position)
+  const coord = (target: string) => classifyReviewPath(resolve(target), { hostRoot: opts.reviewStateRoot, realRoot }).path
+  const light = (position: string | null) => position !== null && classifyReviewPath(position).kind === "light"
   const lightLeaf = (position: string | null) => {
     if (position === null) return false
-    const namespace = reviewNamespaceOf(position)
-    return namespace !== null && namespace.endsWith(`/pr${input.prNumber}`)
-      && position === `${namespace}/${LIGHT_REVIEW_DIRECTORY}/post-request.json`
+    const classified = classifyReviewPath(position)
+    return classified.namespace !== null && classified.namespace.endsWith(`/pr${input.prNumber}`)
+      && classified.namespaceRelative === `${LIGHT_REVIEW_DIRECTORY}/post-request.json`
   }
   const requested = coord(artifactPath)
   if (light(requested) && !lightLeaf(requested)) return { ok: false, reason: "artifact-verify-failed:path-outside-root" }
+  try {
+    if (requested !== null && !light(requested) && light(coord(fs.realpathSync(artifactPath)))) return { ok: false, reason: "artifact-verify-failed:path-outside-root" }
+  } catch (error) {
+    if (!error || typeof error !== "object" || !("code" in error) || !["ENOENT", "ENOTDIR"].includes(String(error.code))) {
+      return { ok: false, reason: "artifact-verify-failed:artifact-read-error" }
+    }
+  }
+  const fullLeaf = (position: string | null): string | undefined => {
+    if (position === null || light(position)) return
+    const classified = classifyReviewPath(position)
+    if (classified.namespace?.split("/").at(-1)?.startsWith("local-")) return "local-delivery-refused"
+    if (classified.kind !== "root-delivery-artifact" || !classified.namespace?.endsWith(`/pr${input.prNumber}`)) {
+      return "artifact-verify-failed:artifact-path-not-allowed"
+    }
+  }
+  const requestedFailure = fullLeaf(requested)
+  if (requestedFailure) return { ok: false, reason: requestedFailure }
   let bytes: Buffer | undefined
   let path = artifactPath
   const checked = verify(artifactPath, input.expectedSha256, {
@@ -113,6 +126,9 @@ function readArtifact(input: PostInput, opts: PostOptions): ArtifactResult {
   if (!checked.ok) return { ok: false, reason: `artifact-verify-failed:${checked.reason ?? "unknown"}` }
   const actual = coord(path)
   if ((light(requested) || light(actual)) && (!lightLeaf(requested) || requested !== actual)) return { ok: false, reason: "artifact-verify-failed:path-outside-root" }
+  const actualFailure = fullLeaf(actual)
+  if (actualFailure) return { ok: false, reason: actualFailure }
+  if (requested !== null && !light(requested) && requested !== actual) return { ok: false, reason: "artifact-verify-failed:artifact-path-not-allowed" }
   if (!bytes) return { ok: false, reason: "artifact-verify-failed:artifact-read-error" }
   const request = JSON.parse(bytes.toString("utf8")) as CandidateRequest
   /** The verified class path and those same artifact bytes are the event oracle

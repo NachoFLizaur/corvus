@@ -59,11 +59,13 @@ export function isReviewCallerAllowed(tool: ReviewToolName, caller: unknown, inp
   const policy: Record<string, Operations> = REVIEW_CALLER_POLICY[tool]
   if (!Object.hasOwn(policy, caller)) return false
   const ops = policy[caller]
+  if (tool === "corvus_review_verdict" && caller === REVIEW_CALLERS.lightOrchestrator
+    && (field(input, "intent") !== "history" || field(input, "runId") !== undefined)) return false
   if (ops === "*") return true
   const op = field(input, "op")
   if (typeof op !== "string" || !ops.includes(op)) return false
   if (tool !== "corvus_review_persist" || caller !== REVIEW_CALLERS.lightOrchestrator) return true
-  if (op === "begin") return field(input, "target") === "candidate"
+  if (op === "begin") return field(input, "target") === "candidate" && !Object.hasOwn(input as object, "base")
   if (op === "write_candidate") return true
   const id = field(input, "staging_id")
   return typeof id === "string" && id.startsWith("candidate:")

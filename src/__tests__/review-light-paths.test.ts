@@ -101,7 +101,8 @@ describe("light-class namespace anchoring", () => {
     expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST"])
     for (const args of [{ op: "measure", candidatePath }, { op: "freeze", candidatePath, artifactPath },
       { op: "preview", artifactPath, expectedSha256: frozen.sha256 }])
-      expect(JSON.parse(payload(args, "corvus-review"))).toMatchObject({ ok: false, reason: "path-outside-root" })
+      expect(JSON.parse(payload(args, "corvus-review"))).toMatchObject({ ok: false,
+        reason: args.op === "preview" ? "artifact-path-not-allowed" : "candidate-path-not-allowed" })
     const never = transport()
     const actualArtifact = join(absoluteRoot, ".light/post-request.json")
     const wrongPR = actualArtifact.replace("pr42/", "pr43/")
@@ -132,10 +133,15 @@ describe("light-class namespace anchoring", () => {
       expect(JSON.parse(persist({ op: "write_candidate", reviewRoot: arg(reviewRoot), candidate }, caller)))
         .toMatchObject({ ok: true, path: join(absoluteRoot, `${classPath}candidate.json`) })
       const frozen = JSON.parse(payload({ op: "freeze", candidatePath, artifactPath }, caller))
-      expect(frozen.ok).toBe(true)
-      expect(JSON.parse(payload({ op: "preview", artifactPath, expectedSha256: frozen.sha256 }, caller))).toMatchObject({ ok: true, body })
-      if (caller === "corvus-review-light") expect(await post(descriptor(artifactPath, frozen.sha256), { directory, reviewStateRoot: root, exec: never.exec }))
-        .toEqual({ outcome: "rejected", reason: "artifact-verify-failed:path-outside-root", tool_api_calls: 0 })
+      if (caller === "corvus-review") {
+        expect(frozen).toMatchObject({ ok: false, reason: "local-delivery-refused" })
+        expect(fs.existsSync(join(absoluteRoot, "post-request.json"))).toBe(false)
+      } else {
+        expect(frozen.ok).toBe(true)
+        expect(JSON.parse(payload({ op: "preview", artifactPath, expectedSha256: frozen.sha256 }, caller))).toMatchObject({ ok: true, body })
+        expect(await post(descriptor(artifactPath, frozen.sha256), { directory, reviewStateRoot: root, exec: never.exec }))
+          .toEqual({ outcome: "rejected", reason: "artifact-verify-failed:path-outside-root", tool_api_calls: 0 })
+      }
       expect(JSON.parse(lock({ op: "release", reviewRoot: arg(reviewRoot), runId: caller, mode: "delete" }, caller))).toMatchObject({ ok: true })
     }
     expect(never.calls).toEqual([])

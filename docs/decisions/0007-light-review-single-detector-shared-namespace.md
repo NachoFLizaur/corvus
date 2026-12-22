@@ -333,9 +333,7 @@ context/treeEntries/populate/worktree).
   attempt budget or LOCAL mode disables ownership checks. Every terminal branch releases
   once if acquired, in delete mode with the owner check; another run's lock is preserved
   (`skill/corvus-review-light/SKILL.md`, steps 2, 6–10).
-- A posted light review counts as a round in verdict history; the next full review falls
-  back to full scope for the missing checkpoint, because refusing a delta is the safe
-  default (`src/review-verdict.ts:355-363`).
+- An authenticated account's posted light marker shares round numbering but is a gap without saved full-review evidence, because [ADR-0013](0013-durable-saved-rounds.md) applies one last-gap rule to verdict history.
 
 ## Consequences
 

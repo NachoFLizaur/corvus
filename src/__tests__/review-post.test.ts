@@ -82,6 +82,43 @@ function mismatchedDigest(input: PostInput): PostInput {
 }
 
 describe("review post transport", () => {
+  test.each(["EACCES", "EIO", "EMFILE", "EISDIR"])("artifact realpath I/O %s rejects before transport instead of being ignored", code => withFixture(async f => {
+    const reviewStateRoot = join(f.directory, ".corvus"), root = join(reviewStateRoot, "reviews/pr42"), artifactPath = join(root, "post-request.json")
+    fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(artifactPath, canonicalize(request))
+    const io = { ...fs, realpathSync(path: string) {
+      if (path === artifactPath) throw Object.assign(new Error("denied"), { code })
+      return fs.realpathSync(path)
+    } }
+    const { exec, calls } = recordingExec()
+    expect(await post({ ...f.input, artifactPath }, { reviewStateRoot, fs: io, exec }))
+      .toMatchObject({ outcome: "rejected", reason: "artifact-verify-failed:artifact-read-error", tool_api_calls: 0 })
+    expect(calls).toEqual([])
+  }))
+
+  test.each(["tasks/.light/reviews/pr42", "tasks/.staging/reviews/pr42"])("task names in %s do not change full or direct-light artifact decisions", namespace => withFixture(async ({ directory, input }) => {
+    const opts = { reviewStateRoot: join(directory, ".corvus"), directory }
+    const root = join(opts.reviewStateRoot, namespace)
+    const bytes = canonicalize({ ...request, event: "APPROVE" })
+    const expectedSha256 = createHash("sha256").update(bytes).digest("hex")
+    for (const suffix of ["post-request.json", `${HEAD_SHA}/.light/post-request.json`]) {
+      const artifactPath = join(root, suffix)
+      fs.mkdirSync(join(artifactPath, ".."), { recursive: true })
+      fs.writeFileSync(artifactPath, bytes)
+      const allowed = recordingExec(headResponse, commitResponse, postedResponse)
+      expect(await post({ ...input, artifactPath, expectedSha256, event: "APPROVE" }, { ...opts, exec: allowed.exec }))
+        .toEqual(suffix === "post-request.json" ? { outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 3 }
+          : { outcome: "rejected", reason: "artifact-verify-failed:artifact-path-not-allowed", tool_api_calls: 0 })
+      expect(allowed.calls).toHaveLength(suffix === "post-request.json" ? 3 : 0)
+    }
+    const artifactPath = join(root, ".light/post-request.json")
+    fs.mkdirSync(join(root, ".light"))
+    fs.writeFileSync(artifactPath, bytes)
+    const denied = recordingExec()
+    expect(await post({ ...input, artifactPath, expectedSha256, event: "APPROVE" }, { ...opts, exec: denied.exec }))
+      .toEqual({ outcome: "rejected", reason: "artifact-event-not-allowed", tool_api_calls: 0 })
+    expect(denied.calls).toEqual([])
+  }))
+
   test.each(["reviews/pr42", "tasks/example/reviews/pr42"])("light APPROVE in %s rejects verified pre-upgrade artifacts before any API call; full APPROVE still posts", namespace => withFixture(async ({ directory, input }) => {
     const opts = { reviewStateRoot: join(directory, ".corvus"), directory }
     const root = join(opts.reviewStateRoot, namespace)

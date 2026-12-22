@@ -49,19 +49,46 @@ function withFixture(run: (fixture: Fixture) => void): void {
 function readbackFs(artifactPath: string, change: (bytes: Buffer) => Buffer): ReviewPayloadFs {
   let written = false
   return {
+    renameSync: fs.renameSync,
+    unlinkSync: fs.unlinkSync,
     realpathSync: fs.realpathSync,
     statSync: fs.statSync,
     lstatSync: fs.lstatSync,
-    writeFileSync(path, bytes) {
-      fs.writeFileSync(path, bytes)
-      if (path === artifactPath) written = true
+    writeFileSync(path, bytes, options) {
+      fs.writeFileSync(path, bytes, options)
+      if (path.endsWith(".tmp")) written = true
     },
     readFileSync(path) {
       const bytes = fs.readFileSync(path)
-      return written && path === artifactPath ? change(bytes) : bytes
+      return written && (path === artifactPath || path.endsWith(".tmp")) ? change(bytes) : bytes
     },
   }
 }
+
+describe("atomic freeze I/O reasons", () => {
+  test("oversized prior artifacts are replaced without reading their inode", () => withFixture(f => {
+    fs.writeFileSync(f.candidatePath, canonicalize(candidate()))
+    fs.writeFileSync(f.artifactPath, "x".repeat(LIMITS.total + 1))
+    const prior = fs.statSync(f.artifactPath).ino
+    let priorReads = 0
+    const io: ReviewPayloadFs = { ...fs, readFileSync(path) {
+      if (path === f.artifactPath && fs.statSync(path).ino === prior || path.endsWith(".previous")) priorReads++
+      return fs.readFileSync(path)
+    } }
+    expect(freeze(f.candidatePath, f.artifactPath, { ...f.opts, fs: io })).toMatchObject({ ok: true })
+    expect(priorReads).toBe(0)
+    expect(fs.readFileSync(f.artifactPath, "utf8")).toBe(canonicalize(candidate()))
+    expect(fs.readdirSync(f.opts.reviewStateRoot).sort()).toEqual(["artifact.json", "candidate.json"])
+  }))
+
+  test("unexpected seal callback I/O is disclosed without blocking a valid frozen artifact", () => withFixture(f => {
+    const root = join(f.opts.reviewStateRoot, "reviews/pr42"), candidatePath = join(root, "candidate.json"), artifactPath = join(root, "post-request.json")
+    fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(candidatePath, canonicalize(candidate()))
+    expect(freeze(candidatePath, artifactPath, { ...f.opts, storageClass: "full", sealStatus() {
+      throw Object.assign(new Error("denied"), { code: "EIO" })
+    } })).toMatchObject({ ok: true, sealed: "unknown", sealed_reason: "seal-read-error" })
+  }))
+})
 
 function totalBoundary(): CandidateRequest {
   const req = candidate("x", Array.from({ length: 6 }, () => comment("c".repeat(4000))))
@@ -75,6 +102,41 @@ function totalBoundary(): CandidateRequest {
 const escapeCases = ["parent traversal", "absolute outside root", "symlink outside root"] as const
 
 describe("caller-selected payload storage", () => {
+  test.each(["reviews/pr42", "tasks/example/reviews/pr42"])("class routing in %s agrees for relative, absolute and host-alias spellings", namespace => withFixture(({ opts }) => {
+    const directory = join(opts.reviewStateRoot, "workspace"), alias = join(opts.reviewStateRoot, "alias")
+    const root = join(directory, ".corvus", namespace)
+    fs.mkdirSync(join(root, ".light"), { recursive: true })
+    fs.symlinkSync(directory, alias)
+    const bytes = canonicalize(candidate())
+    for (const leaf of ["candidate.json", ".light/candidate.json"]) fs.writeFileSync(join(root, leaf), bytes)
+    const { payload } = createReviewToolExecutors(alias)
+    for (const light of [false, true]) {
+      const suffix = `${namespace}/${light ? ".light/" : ""}`
+      const caller = light ? "corvus-review-light" : "corvus-review"
+      const call = (args: object) => JSON.parse(payload(args, caller))
+      for (const prefix of [".corvus/", `${directory}/.corvus/`, `${alias}/.corvus/`]) {
+        const candidatePath = `${prefix}${suffix}candidate.json`, artifactPath = `${prefix}${suffix}post-request.json`
+        expect(call({ op: "measure", candidatePath })).toMatchObject({ ok: true })
+        const frozen = call({ op: "freeze", candidatePath, artifactPath })
+        expect(frozen).toMatchObject({ ok: true, artifactPath: join(root, light ? ".light/post-request.json" : "post-request.json") })
+        expect(call({ op: "preview", artifactPath, expectedSha256: frozen.sha256 })).toMatchObject({ ok: true, body: candidate().body })
+      }
+    }
+  }))
+
+  test("legacy namespaces remain readable while artifact creation stays refused", () => withFixture(({ opts }) => {
+    const state = join(opts.reviewStateRoot, ".corvus"), bytes = canonicalize(candidate())
+    for (const namespace of ["reviews/owner__repo__pr42", "tasks/example/reviews/local__repo__feature"]) {
+      const root = join(state, namespace), candidatePath = join(root, "candidate.json"), artifactPath = join(root, "post-request.json")
+      fs.mkdirSync(root, { recursive: true })
+      fs.writeFileSync(candidatePath, bytes)
+      expect(measureFile(candidatePath, { reviewStateRoot: state })).toMatchObject({ ok: true })
+      expect(freeze(candidatePath, artifactPath, { reviewStateRoot: state })).toMatchObject({ ok: false, reason: "path-outside-root" })
+      expect(fs.existsSync(artifactPath)).toBe(false)
+      expect(fs.readFileSync(candidatePath, "utf8")).toBe(bytes)
+    }
+  }))
+
   test("light APPROVE cannot freeze or overwrite an artifact even without a library class option; full APPROVE stays valid", () => withFixture(({ opts }) => {
     const directory = join(opts.reviewStateRoot, "workspace")
     const state = join(directory, ".corvus"), root = join(state, "reviews/pr42")
@@ -122,7 +184,8 @@ describe("caller-selected payload storage", () => {
       { op: "measure", candidatePath: lightCandidate },
       { op: "freeze", candidatePath: lightCandidate, artifactPath: lightArtifact },
       { op: "preview", artifactPath: lightArtifact, expectedSha256: frozen.sha256 },
-    ]) expect(call(args, "corvus-review")).toMatchObject({ ok: false, reason: "path-outside-root" })
+    ]) expect(call(args, "corvus-review")).toMatchObject({ ok: false,
+      reason: args.op === "preview" ? "artifact-path-not-allowed" : "candidate-path-not-allowed" })
     expect(fs.existsSync(fullArtifact)).toBe(false)
     const alias = join(root, ".light/alias.json")
     fs.symlinkSync(fullCandidate, alias)
@@ -330,6 +393,137 @@ describe("review payload limits", () => {
 })
 
 describe("review payload freeze", () => {
+  test.each(["absent", "EXDEV", "ENOSYS", "ENOTSUP", "EPERM"])("hard-link capability %s falls back to rename-aside without copying prior bytes", code => withFixture(f => {
+    fs.writeFileSync(f.candidatePath, canonicalize(candidate()))
+    fs.writeFileSync(f.artifactPath, "x".repeat(LIMITS.total + 1))
+    const io = { ...fs, linkSync: code === "absent" ? undefined : () => { throw Object.assign(new Error("Unsupported link"), { code }) },
+      readFileSync(path: string) {
+        if (path.endsWith(".previous")) throw new Error("Prior backup must not be read")
+        return fs.readFileSync(path)
+      }, writeFileSync(path: string, bytes: Uint8Array, options?: { flag: "wx"; mode: number }) {
+        if (path.endsWith(".previous")) throw new Error("Prior backup must not be copied")
+        fs.writeFileSync(path, bytes, options)
+      } }
+    expect(freeze(f.candidatePath, f.artifactPath, { ...f.opts, fs: io })).toMatchObject({ ok: true })
+    expect(fs.readFileSync(f.artifactPath, "utf8")).toBe(canonicalize(candidate()))
+    expect(fs.readdirSync(f.opts.reviewStateRoot).sort()).toEqual(["artifact.json", "candidate.json"])
+  }))
+
+  test.each(["hard-link", "rename-aside"].flatMap(mode => ["backup", "install", "readback"].flatMap(boundary =>
+    [false, true].map(after => ({ mode, boundary, after })))))
+  ("$mode preserves the previous inode at $boundary, after side effect=$after", ({ mode, boundary, after }) => withFixture(f => {
+    fs.writeFileSync(f.candidatePath, canonicalize(candidate("Replacement")))
+    fs.writeFileSync(f.artifactPath, "Previous artifact bytes\n")
+    const prior = fs.statSync(f.artifactPath).ino
+    let interrupted = false
+    const interrupt = <T>(stage: string, operation: () => T): T => {
+      if (!interrupted && stage === boundary) {
+        interrupted = true
+        if (after) operation()
+        throw Object.assign(new Error("Interrupted"), { code: "EIO" })
+      }
+      return operation()
+    }
+    const io = { ...fs, linkSync(from: string, to: string) {
+      if (mode === "rename-aside") throw Object.assign(new Error("Unsupported link"), { code: "EXDEV" })
+      return interrupt("backup", () => fs.linkSync(from, to))
+    }, renameSync(from: string, to: string) {
+      const stage = from === f.artifactPath && to.endsWith(".previous") ? "backup"
+        : from.endsWith(".tmp") && to === f.artifactPath ? "install" : "restore"
+      return interrupt(stage, () => fs.renameSync(from, to))
+    }, readFileSync(path: string) {
+      return interrupt(path === f.artifactPath ? "readback" : "input", () => fs.readFileSync(path))
+    } }
+    expect(freeze(f.candidatePath, f.artifactPath, { ...f.opts, fs: io }).ok).toBe(false)
+    expect(interrupted).toBe(true)
+    expect(fs.statSync(f.artifactPath).ino).toBe(prior)
+    expect(fs.readFileSync(f.artifactPath, "utf8")).toBe("Previous artifact bytes\n")
+    expect(fs.readdirSync(f.opts.reviewStateRoot).sort()).toEqual(["artifact.json", "candidate.json"])
+  }))
+
+  test.each(["hard-link", "rename-aside"])("failed %s restoration reports rollback error and retains the previous inode backup", mode => withFixture(f => {
+    fs.writeFileSync(f.candidatePath, canonicalize(candidate()))
+    fs.writeFileSync(f.artifactPath, "Previous artifact bytes\n")
+    const prior = fs.statSync(f.artifactPath).ino
+    const io = { ...fs, linkSync(from: string, to: string) {
+      if (mode === "rename-aside") throw Object.assign(new Error("Unsupported link"), { code: "EXDEV" })
+      fs.linkSync(from, to)
+    }, readFileSync(path: string) {
+      if (path === f.artifactPath) throw Object.assign(new Error("Unreadable replacement"), { code: "EIO" })
+      return fs.readFileSync(path)
+    }, renameSync(from: string, to: string) {
+      if (from.endsWith(".previous")) throw Object.assign(new Error("Restore denied"), { code: "EACCES" })
+      fs.renameSync(from, to)
+    } }
+    expect(freeze(f.candidatePath, f.artifactPath, { ...f.opts, fs: io })).toEqual({ ok: false, reason: "artifact-rollback-error" })
+    const backups = fs.readdirSync(f.opts.reviewStateRoot).filter(name => name.endsWith(".previous"))
+    expect(backups).toHaveLength(1)
+    expect(fs.statSync(join(f.opts.reviewStateRoot, backups[0])).ino).toBe(prior)
+    expect(fs.readFileSync(join(f.opts.reviewStateRoot, backups[0]), "utf8")).toBe("Previous artifact bytes\n")
+    expect(fs.readdirSync(f.opts.reviewStateRoot).some(name => name.endsWith(".tmp"))).toBe(false)
+  }))
+
+  test("requires atomic rename support without changing an existing artifact", () => withFixture(({ opts, candidatePath, artifactPath }) => {
+    fs.writeFileSync(candidatePath, canonicalize(candidate()))
+    fs.writeFileSync(artifactPath, "Previous artifact")
+    const io: ReviewPayloadFs = { ...fs, renameSync: undefined }
+    expect(freeze(candidatePath, artifactPath, { ...opts, fs: io })).toEqual({ ok: false, reason: "atomic-rename-unavailable" })
+    expect(fs.readFileSync(artifactPath, "utf8")).toBe("Previous artifact")
+  }))
+
+  test.each([false, true])("backup removal confirms completion or restores prior bytes, after side effect=%s", after => withFixture(({ opts, candidatePath, artifactPath }) => {
+    fs.writeFileSync(candidatePath, canonicalize(candidate("New presentation")))
+    fs.writeFileSync(artifactPath, "Previous artifact bytes\n")
+    let interrupted = false
+    const io: ReviewPayloadFs = { ...fs, unlinkSync(path) {
+      if (!interrupted && path.endsWith(".previous")) {
+        interrupted = true
+        if (after) fs.unlinkSync(path)
+        throw new Error("Interrupted cleanup")
+      }
+      fs.unlinkSync(path)
+    } }
+    const result = freeze(candidatePath, artifactPath, { ...opts, fs: io })
+    expect(result).toMatchObject(after ? { ok: true } : { ok: false, reason: "artifact-write-error" })
+    expect(fs.readFileSync(artifactPath, "utf8")).toBe(after ? canonicalize(candidate("New presentation")) : "Previous artifact bytes\n")
+    expect(fs.readdirSync(opts.reviewStateRoot).sort()).toEqual(["artifact.json", "candidate.json"])
+  }))
+
+  test("every read/write/rename interruption preserves previous artifact bytes and removes sibling temporaries", () => {
+    const events: string[] = []
+    const instrument = (failAt = -1, after = false): ReviewPayloadFs => {
+      let index = 0
+      return new Proxy({ ...fs }, { get(target, key) {
+        const fn = Reflect.get(target, key)
+        if (typeof fn !== "function" || !["readFileSync", "writeFileSync", "linkSync", "renameSync"].includes(String(key))) return fn
+        return (...args: unknown[]) => {
+          const fail = index++ === failAt
+          if (failAt === -1) events.push(String(key))
+          if (fail && !after) throw new Error("Interrupted")
+          const value = fn(...args)
+          if (fail) throw new Error("Interrupted")
+          return value
+        }
+      } })
+    }
+    const prepare = (candidatePath: string, artifactPath: string) => {
+      fs.writeFileSync(candidatePath, canonicalize(candidate("New presentation")))
+      fs.writeFileSync(artifactPath, "Previous artifact bytes\n")
+    }
+    withFixture(({ opts, candidatePath, artifactPath }) => {
+      prepare(candidatePath, artifactPath)
+      expect(freeze(candidatePath, artifactPath, { ...opts, fs: instrument() }).ok).toBe(true)
+    })
+    expect(events).toContain("renameSync")
+    for (let index = 0; index < events.length; index++) for (const after of [false, true]) withFixture(({ opts, candidatePath, artifactPath }) => {
+      prepare(candidatePath, artifactPath)
+      const previous = fs.readFileSync(artifactPath)
+      expect(freeze(candidatePath, artifactPath, { ...opts, fs: instrument(index, after) }).ok).toBe(false)
+      expect(fs.readFileSync(artifactPath)).toEqual(previous)
+      expect(fs.readdirSync(opts.reviewStateRoot).sort()).toEqual(["artifact.json", "candidate.json"])
+    })
+  })
+
   test("keeps in-budget canonical bytes identical and returns fitted:false after successful read-back", () => withFixture(fixture => {
     const { opts, candidatePath, artifactPath } = fixture
     const req = candidate("é 👍\r\nReview", [comment("Inline")])
@@ -350,7 +544,7 @@ describe("review payload freeze", () => {
       ok: true, artifactPath, sha256: sha256(bytes), measurements: measured(req).measurements,
       fitted: false, omitted: { comments: 0, findings: 0 },
     })
-    expect(reads).toEqual([candidatePath, artifactPath])
+    expect(reads).toEqual([candidatePath, expect.stringMatching(/\.tmp$/), artifactPath])
     expect(fs.readFileSync(candidatePath, "utf8")).toBe(JSON.stringify(req, null, 4))
   }))
 

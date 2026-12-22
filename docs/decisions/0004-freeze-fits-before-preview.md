@@ -127,8 +127,8 @@ sections fits while retaining the two selected headlines.
   quotes exceeds the call bound after JSON escaping, and a schema-valid 3,138-character path with
   components no longer than 100 characters occupies 6,240 characters as a JSON string, so splitting
   bodies alone cannot make its anchor-bearing call fit. Finalize reassembles comments in staged order
-  with scalar anchors and reconstructed paths intact and writes the same canonical candidate file
-  the single-call op writes. Staging is independent of the document checkpoint; over-budget content
+  with scalar anchors and reconstructed paths intact and writes the root canonical candidate file
+  the single-call op writes; [ADR-0013](0013-durable-saved-rounds.md) separates that staged input from immutable saved evidence because fitting must not rewrite it. Over-budget content
   is accepted because freeze fits. Single-call `write_candidate` remains for in-bound candidates.
   The OpenCode 2 schema description names the per-string protocol within its existing description
   length. Exists because of context (a).
@@ -147,8 +147,7 @@ sections fits while retaining the two selected headlines.
 - Freeze precedes authorization, so an inert frozen artifact may exist on disk without a posting
   decision, including on the writer-not-exposed route; it is harmless without an authorized
   writer dispatch and the audit treats it as such.
-- R3 measures once and never loops on size; `overflow: false` and `overflow_log: []` remain in
-  REVIEW_DOCUMENT as compatibility fields so existing checkpoints stay resumable.
+- R3 measures once and never loops on size; `overflow: false` and `overflow_log: []` remain in-session compatibility fields, not a checkpoint-resume promise, because [ADR-0013](0013-durable-saved-rounds.md) saves candidate-backed rounds instead.
 - Canonical tokens (owned here): result fields `fitted`, `omitted`; rail `size_fit`; op `preview`;
   staging target `candidate`; body line `Review limits: N findings omitted for size`; collapse line
   `> N further notices omitted for size`.

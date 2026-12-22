@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import yaml from "js-yaml"
 import { acquire, createLockExecutor, release, status, type LockOptions, type ReviewLockFs } from "../review-lock"
-import { read_document, write_document } from "../review-persist"
+import { read_facts, write_facts } from "../review-persist"
 
 const NOW = "2020-01-02T12:00:00.000Z"
 const STALE = "2020-01-02T09:00:00.000Z"
@@ -52,7 +52,7 @@ describe("review lock acquisition", () => {
     }
   }))
 
-  test("bootstraps acquire and document persistence from a workspace without .corvus; status/release stay read-only", () => {
+  test("bootstraps acquire and facts persistence from a workspace without .corvus; status/release stay read-only", () => {
     const workspace = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "corvus-review-bootstrap-")))
     const opts = { reviewStateRoot: join(workspace, ".corvus"), now: () => new Date(NOW) }
     const reviewRoot = ".corvus/reviews/pr42"
@@ -65,9 +65,9 @@ describe("review lock acquisition", () => {
       expect(acquire({ reviewRoot, runId: "first-run" }, opts)).toEqual({
         ok: true, state: "acquired", path: join(workspace, reviewRoot, "lock.yaml"), started_at: NOW,
       })
-      const input = { reviewRoot, headSha: "a".repeat(40), sections: [{ heading: "", body: "# Review" }] }
-      expect(write_document(input, opts)).toMatchObject({ ok: true, path: join(workspace, reviewRoot, input.headSha, "REVIEW_DOCUMENT.md") })
-      expect(read_document({ reviewRoot, headSha: input.headSha }, opts)).toMatchObject({ ok: true, sections: input.sections })
+      const input = { reviewRoot, facts: { summary: "Review" } }
+      expect(write_facts(input, opts)).toMatchObject({ ok: true, path: join(workspace, reviewRoot, "verified_facts.yaml") })
+      expect(read_facts({ reviewRoot }, opts)).toMatchObject({ ok: true, facts: input.facts })
       expect(status({ reviewRoot: "reviews/other" }, opts)).toMatchObject({ ok: false, reason: "path-resolution-error" })
       expect(fs.existsSync(join(opts.reviewStateRoot, "other"))).toBe(false)
     } finally { fs.rmSync(workspace, { recursive: true, force: true }) }

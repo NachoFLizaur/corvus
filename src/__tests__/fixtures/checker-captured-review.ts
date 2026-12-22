@@ -9,10 +9,12 @@ import { coverageEvidence, type CoverageInput } from "../../review-evidence-cove
 import { createPersistExecutor } from "../../review-persist"
 import { runWorkspace } from "../../review-workspace"
 import { fingerprintRepository } from "./review-repo-preservation"
+import { installSavedRound } from "./checker-saved-round"
 
 type Value = Record<string, any>
 export type CapturedReviewFixture = { input: Inputs; root: string; events: Value[] }
 export type CaptureRoute = "objects" | "two-view" | "primary-only" | "degraded" | "staged" | "staged-rejected" | "staged-path"
+export type SavedStateOptions = { planned?: string[][]; oldFormat?: boolean }
 let sequence = 0
 const event = (name: string, input: Value, output: unknown, time = 10): Value => ({ type: "tool_use", sessionID: "ses_smoke", part: {
   type: "tool", tool: name, callID: `captured-${++sequence}`, state: { status: "completed", input, output: JSON.stringify(output), time: { ran: time, completed: time + 1 } },
@@ -33,7 +35,7 @@ function dispatchChild(db: Database, id: string, agent: string): Value {
 }
 
 /** Runs the real capture, workspace, evidence and coverage operations offline and records their calls in the trace. */
-export async function addCapturedReview({ input, root, events }: CapturedReviewFixture, route: CaptureRoute, plan: string[][]) {
+export async function addCapturedReview({ input, root, events }: CapturedReviewFixture, route: CaptureRoute, plan: string[][], saved: SavedStateOptions = {}) {
   const directory = dirname(input.fixture), cache = process.env.XDG_CACHE_HOME, db = new Database(input.db!)
   process.env.XDG_CACHE_HOME = join(directory, "xdg/cache")
   try {
@@ -69,7 +71,7 @@ export async function addCapturedReview({ input, root, events }: CapturedReviewF
     events.splice(position(events, "corvus_review_lock", "acquire") + 1, 0, event("corvus_review_pr", captureInput, captured),
       event("corvus_review_worktree", acquire, await runWorkspace(acquire, options)))
     if (!local) writeFileSync(join(directory, "base-sha"), base + "\n")
-    writeFileSync(join(root, input.head, "unit-plan.yaml"), dump({ unit_plan: plan }))
+    writeFileSync(join(root, input.head, "unit-plan.yaml"), dump({ unit_plan: [...plan, ...(saved.planned ?? [])] }))
     const views = [captured.capture, ...(route === "primary-only" ? [] : [captured.staged_capture])].filter((id): id is string => !!id)
     const units: CoverageInput["units"] = [], detectorEvents: Value[] = []
     for (const [index, unit] of new Set(plan.map(tuple => tuple.slice(0, 2).join("/"))).values().toArray().entries()) {
@@ -98,6 +100,7 @@ export async function addCapturedReview({ input, root, events }: CapturedReviewF
     }
     assert(writes.every((write, index) => write.output.ok === !(index === 1 && ["staged-rejected", "staged-path"].includes(route))), JSON.stringify(writes.map(write => write.output)))
     events.splice(position(events, "corvus_review_persist", "write_input"), 1, ...detectorEvents, ...writes.map(write => write.event))
+    if (!saved.oldFormat) await installSavedRound({ input, root, events }, { keepLock: true })
     const released = await runWorkspace({ op: "release", runId }, options)
     events.splice(position(events, "corvus_review_lock", "release"), 0, event("corvus_review_worktree", { op: "release", runId }, released))
     fingerprint("after")
@@ -195,8 +198,6 @@ export const capturedReviewCases: CapturedReviewCase[] = [
   { name: "expected shell denial", change: denied("shell", { command: "git show HEAD:x" }) },
   { name: "unexpected read denial", fail: "unexpected denials", change: denied("read", { path: "x" }) },
   { name: "input content mismatch", fail: "input route", change: parent("corvus_review_persist", "write_input", input => { input.input.open_questions = ["Different requirement"] }) },
-  { name: "cyclic document", fail: delivery, detail: "depth", change: ({ input, root }) =>
-    writeFileSync(join(root, input.head, "REVIEW_DOCUMENT.md"), "## REVIEW_DOCUMENT\n\n```yaml\nREVIEW_DOCUMENT: &root\n  review_context: *root\n```\n") },
   { name: "index timestamp only", change: fingerprints(value => { value.index.mtime_ns += "1" }) },
   { name: "changed index", fail: checkout, detail: "changed", change: fingerprints(value => { value.index.bytes = "00" + value.index.bytes.slice(2) }) },
   { name: "changed working file", fail: checkout, detail: "changed", change: fingerprints(value => { value.workingTree.x.sha256 = "f".repeat(64) }) },

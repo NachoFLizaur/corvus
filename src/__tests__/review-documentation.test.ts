@@ -70,9 +70,14 @@ describe("full-review documentation matches prompt contracts", () => {
     const readmeDetection = read("README.md").split("### Full Review Detection\n")[1]?.split("### When to Use\n")[0] ?? ""
     const unreleased = releaseEntry("0.11.0")
     for (const prose of [readmeDetection, detection, unreleased].map(normalize)) {
-      expect(prose).toContain("Full-review GitHub comments omit the internal [pass:…][unit:…][tier:…] provenance prefixes, while the local REVIEW_DOCUMENT and checkpoints keep them")
+      expect(prose).toContain("Full-review GitHub comments omit the internal [pass:…][unit:…][tier:…] provenance prefixes")
       expect(prose).toContain("Plain-pass finding IDs use the short std (Standards) and sec (Spec/security) unit tokens, for example logic-standards-plain-std-001")
     }
+    for (const prose of [readmeDetection, detection].map(normalize)) {
+      expect(prose).toContain("while the in-session REVIEW_DOCUMENT keeps them")
+      expect(prose).toContain("Saved rounds contain the projected presentation, not raw detector findings")
+    }
+    expect(normalize(unreleased)).toContain("while the local REVIEW_DOCUMENT and checkpoints keep them")
     // Link the summaries to their owners without asserting model execution.
     const mapping = normalize(read("skill/corvus-review-extras/schemas.md"))
     expect(mapping).toContain("For full-review roots only, persistence mechanically strips line-start")
@@ -82,23 +87,24 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(provenance).toContain("these labels survive local synthesis, relocation and merge audits")
   })
 
-  test("document-only persistence warnings trigger the single repair before computing", () => {
+  test("candidate warnings trigger bounded repair before sealing", () => {
     const unreleased = normalize(releaseEntry("0.11.0"))
     expect(unreleased).toContain("Document write_document/finalize return advisory warnings from the verdict's document validator without unit-plan or invocation-identity checks, including invalid-coverage; warnings never block saving, and finalize returns sha256")
-    const owner = normalize(read(r3))
-    expect(owner).toContain("Document write_document/finalize return advisory warnings from the verdict's document validator without the unit-plan and invocation-identity checks, including invalid-coverage; saving remains non-blocking and finalize returns sha256")
-    expect(owner).toContain("If finalize returns any warnings entry, run the single repair attempt before computing the head verdict")
-    expect(owner).toContain("Both triggers share exactly one attempt per run, PR and LOCAL alike")
-    expect(owner).toContain("Confirm changed checkpoint bytes using the new finalize sha256")
-    expect(owner).toContain("this repair is not a posting prerequisite")
-    expect(owner).toContain("if no head compute has run, compute once over the current on-disk bytes even when the warning-triggered repair failed; this is the first compute, not a retry")
+    const owner = normalize(read("skill/corvus-review-extras/state.md"))
+    expect(owner).toContain("Candidate write/finalize warnings duplicate-finding or unbalanced-markdown trigger one repair/restage before sealing")
+    expect(owner).toContain("allow one corrective action per trigger")
+    expect(owner).toContain("the same sealing rejection consumes that trigger's allowance rather than starting another loop")
+    expect(owner).toContain("one marker re-render, restage the candidate, and compute again with the same pending attempt")
+    expect(owner).toContain("For presentation_agreement.ok === false, make one corrective revision")
+    expect(owner).toContain("without blocking delivery or claiming unavailable tool counts/convergence")
+    expect(normalize(read(r3))).toContain("[Save Repair](../corvus-review-extras/state.md#save-repair)")
   })
 
-  test("public checkpoint redesign matches ID rows, status projection and the pre-dispatch plan", () => {
+  test("public saved controls preserve the in-session ID rows and pre-dispatch plan distinction", () => {
     const readme = normalize(read("README.md")), docs = normalize(reference)
     const change = normalize(releaseEntry("0.11.0"))
     for (const text of [readme, docs, change]) {
-      expect(text).toMatch(/Checkpoint unit rows reference (?:axis )?finding IDs.*rather than duplicating Finding objects/)
+      expect(text).toMatch(/(?:In-session unit rows|Unit rows|Checkpoint unit rows) reference (?:axis )?finding IDs.*rather than duplicating Finding objects/)
       expect(text).toContain("unit_plan")
       expect(text).toMatch(/before dispatch|before dispatching|before dispatch,|before dispatch\./)
       expect(text).toMatch(/dropped (?:zero-finding or failed )?units|dropped tuples/)
@@ -107,9 +113,11 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(owner).toContain("{status, reason, summary, report_id, attempt, supersedes, finding_ids} and no findings key")
     expect(owner).toContain("non-completed rows have finding_ids: []")
     expect(owner).toContain("every pass_style axis Finding is referenced by exactly one completed row")
-    expect(owner).toContain("a missing tuple yields missing-unit-contributions; an unplanned row or bad reference yields invalid-unit-contributions")
+    expect(owner).toContain("Sealing binds the plan and derives controls: unit-not-completed:<tuple>, unplanned-unit:<tuple> or unmapped-finding:<id> reduces coverage rather than dropping valid findings")
     const decision = normalize(read("docs/decisions/0008-full-review-dual-pass-detection.md").split("## Decision\n")[1]?.split("## Consequences\n")[0] ?? "")
-    expect(decision).toContain("Checkpoint unit rows reference finding IDs in the source axis maps rather than duplicating Finding objects, and the four-slot projection is status-only")
+    expect(decision).toContain("In-session unit rows reference finding IDs in the source axis maps rather than duplicating Finding objects, and the four-slot projection is status-only")
+    expect(decision).toContain("ADR-0013")
+    expect(decision).toContain("raw source findings are not persisted")
     expect(decision).toContain("write_meta to <review_root>/<code_head>/unit-plan.yaml immediately before dispatch")
     expect(decision).toContain("detectors never receive or read this parent-only file")
     expect(decision).toContain("because a pre-result inventory catches dropped units that self-consistency alone cannot")
@@ -129,13 +137,20 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(rows).toContain("coverage is not full")
   })
 
-  test("head-verdict ownership, success-only file pointer and literal terminal disclosure agree", () => {
+  test("sealing ownership, delivery records and literal terminal disclosure agree", () => {
     const state = normalize(read("skill/corvus-review-extras/state.md"))
-    expect(state).toContain("R3 is the single head-verdict owner")
-    expect(state).toContain("handle any warnings through [Checkpoint Repair]")
-    expect(state).toContain("On failure omit verdict_file")
+    expect(state).toContain("R3 owns sealing")
+    expect(state).toContain('intent: "fresh", runId, ...<invocation identity>, config: <effective config>, evidence, scope, delta_base?, sampled, reduced_scope, aliases, aliases_omitted, incomplete_units, incomplete_units_omitted, coverage_gaps, ledger_limitation')
+    expect(state).toContain("attempt_id is optional on fresh compute")
+    expect(state).toContain("A complete: false round is backed, forces the next review to full scope")
+    expect(state).toContain("Full requires full scope and no not-full reason")
+    expect(state).toContain("A complete delta may chain from the previous backed complete round after the last gap")
+    expect(state).toContain("never describe a failed save as saved")
     const r4 = normalize(read("skill/corvus-review-r4/SKILL.md")), r5 = normalize(read("skill/corvus-review-r5/SKILL.md"))
-    expect(r4).toContain("recompute only if the document changed")
+    expect(r4).toContain("Reuse R3's sealing result or diagnostic for the current candidate")
+    expect(r4).toMatch(/unsealed \(candidate-digest-mismatch\) follows the \[edit\/save policy\].*classification and one-save limit, then freeze again after any candidate change/)
+    expect(r4).toContain("unknown or still-unsealed discloses sealed_reason verbatim in Review limits and continues")
+    expect(r4).toContain("every revision: fresh freeze, fresh preview, fresh authorization")
     for (const text of [normalize(reference), normalize(read("README.md"))]) {
       expect(text).toContain("R4 reuses")
       expect(text).toContain("only after successful compute")
@@ -144,10 +159,13 @@ describe("full-review documentation matches prompt contracts", () => {
       expect(text).toContain('<Operation> failed: "<exact diagnostic>"')
       expect(text).toContain("<Operation> failed: no diagnostic exists")
     }
-    expect(r5).toContain("Head-verdict failures must use Head verdict")
+    expect(r5).toContain("Sealing-compute failures must use Head verdict")
     expect(r5).toContain("Unit plan write (write_meta unit-plan.yaml)")
-    expect(r5).toContain("Metadata write (write_meta <file>)")
-    expect(r5).toContain("Metadata write (write_meta meta.yaml)")
+    expect(r5).toContain("Delivery record write (write_delivery)")
+    expect(r5).toContain("this run's owned lock before workspace release")
+    expect(r5).toContain("If no round was saved, there is no delivery record: disclose it, never write a substitute")
+    expect(r5).toContain("never copy counts or state_commit into delivery")
+    expect(r5).not.toMatch(/REVIEW_DOCUMENT\.md|\b(?:meta|verdict)\.yaml\b|\b(?:read_document|write_document)\b/)
     expect(r5).toContain('Even when compute succeeds with history_source: unavailable, emit History verdict failed: "<history_diagnostic.reason>"')
   })
 
@@ -162,20 +180,20 @@ describe("full-review documentation matches prompt contracts", () => {
     const owner = normalize(read("skill/corvus-review-extras/state.md"))
     expect(owner).toContain("omit priorReviews from verdict calls: the tool fetches complete PR history itself and supplies empty LOCAL history")
     expect(owner).toContain("history_source: fetched | local | unavailable")
-    expect(owner).toMatch(/Always record them unchanged in write_meta metadata/)
+    expect(owner).toMatch(/Retain them unchanged in-session for disclosures; the tool derives controls provenance from its own history/)
     expect(owner).toContain("Render the history-source line in Review limits only when the source is not fetched (local, unavailable or unknown)")
     for (const publicDoc of [prose, normalize(read("README.md"))]) {
       expect(publicDoc).toContain("always records the source and")
-      expect(publicDoc).toContain("in metadata; Review limits shows the history-source line only when the source is not fetched, including unavailable or unknown history, and retains earlier fetch diagnostics")
+      expect(publicDoc).toContain("in saved controls/verdict; the delivery record holds only the history source and authenticated author. Review limits shows the history-source line only when the source is not fetched, including unavailable or unknown history, and retains earlier fetch diagnostics")
     }
-    expect(prose).toContain("shared bug fix also affects light review's history-only round computation")
+    expect(prose).toContain("shared history rule also affects light review's history-only round computation")
     expect(prose).toContain("light's detection prompts are unchanged")
   })
 
-  test.each(["fetched", "local", "unavailable", "unknown"])("history-source presentation contract covers %s without dropping metadata", source => {
+  test.each(["fetched", "local", "unavailable", "unknown"])("history-source presentation contract covers %s without losing provenance", source => {
     const owner = normalize(read("skill/corvus-review-extras/state.md"))
     // These are prompt-contract pins, not a claim that a model renderer was executed.
-    expect(owner).toContain("Always record them unchanged in write_meta metadata")
+    expect(owner).toContain("Retain them unchanged in-session for disclosures; the tool derives controls provenance from its own history")
     expect(owner).toContain("Render the history-source line in Review limits only when the source is not fetched (local, unavailable or unknown)")
     if (source === "unknown") expect(owner).toContain("records an unknown source and the exact tool diagnostic")
     expect(owner).toContain("retain phase-labelled earlier fetch diagnostics even if a later compute succeeds")
@@ -192,6 +210,21 @@ describe("full-review documentation matches prompt contracts", () => {
       expect(pins).toContain(`name: "${name}"`)
       expect(detection).toContain(`\`${name}\``)
     }
+    const savedPinNames: Record<string, string> = {
+      "explicit checkpoint records": "compact saved unit controls",
+      "single bounded staged section": "candidate first for both modes",
+      "single head-verdict settlement repair": "bounded save corrections",
+      "checkpoint repair remains best effort": "save failure remains best effort",
+      "persist warnings share single repair": "candidate warnings share repair allowance",
+      "repair rebuilds explicit settlements": "revision inherits analysis",
+      "repair uses new document staging": "controls follow candidate staging",
+      "repair verifies changed checkpoint": "marker round corrective handshake",
+      "repair records second verdict": "opening correction is one revision",
+      "single head-verdict owner": "single sealing owner",
+      "verdict pointer after success": "generation receipt after success",
+      "first verdict after failed repair": "retries recover the same attempt",
+      "R4 reuses head verdict": "R4 reuses sealed result",
+    }
     for (const name of [
       "non-condensable unit contributions", "explicit checkpoint records", "closed ledger external storage",
       "ledger condensation disclosure", "wrapped flat document", "shape check not a posting prerequisite",
@@ -202,8 +235,8 @@ describe("full-review documentation matches prompt contracts", () => {
       "single head-verdict owner", "verdict pointer after success", "R4 reuses head verdict", "unchanged verdict is not retry", "orchestrator exact shell forms", "line disputes use tools",
       "undispatched unit errors", "recovery extends unit plan", "plan failure reduces coverage", "first verdict after failed repair", "unavailable history terminal",
     ]) {
-      expect(pins).toContain(`name: "${name}"`)
-      expect(detection).toContain(`\`${name}\``)
+      expect(pins).toContain(`name: "${savedPinNames[name] ?? name}"`)
+      expect(detection).toContain(`\`${savedPinNames[name] ?? name}\``)
     }
     for (const name of ["validates the corpus at its rollout flags; CORVUS_PROMPT_FINAL=1 requires convergence", "large-diff recovery keeps evidence, progress-based relocation and bounded persistence payloads"]) {
       expect(read("src/__tests__/prompt-structure.test.ts")).toContain(`test("${name}"`)
@@ -253,7 +286,7 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(read("skill/corvus-review-extras/interactive.md")).toContain("Both pass styles across all eligible units")
     const decision = read("docs/decisions/0008-full-review-dual-pass-detection.md").split("## Decision\n")[1]?.split("## Consequences\n")[0] ?? ""
     expect(decision).not.toMatch(/\. Because (?:merging across axes|these lower recall)/)
-    expect(normalize(decision)).toContain("source axis maps and unit references stay lossless and axis-separated, because distinct-defect counts should not discard either pass's evidence")
+    expect(normalize(decision)).toMatch(/source axis maps and unit references stay lossless and axis-separated in-session.*because distinct-defect counts should not discard either pass's evidence/)
     expect(decision).toContain("0010-full-review-distinct-defect-presentation.md")
     expect(decision).toContain("no repeat setting, finding cap or majority filter, because")
   })
@@ -341,6 +374,7 @@ describe("v2-only support keeps partial supersession scoped", () => {
       expect(id, path).toBe(`ADR-${path.slice(0, 4)}`)
       expect(ids.has(id), path).toBe(false)
       ids.add(id)
+      expect(frontmatter, path).toMatch(/^status:[ \t]*(["']?)(?:proposed|accepted|superseded|rejected)\1[ \t]*(?:#.*)?$/m)
     }
     for (const path of [
       "0003-post-owns-posting-integrity.md", "0004-freeze-fits-before-preview.md",

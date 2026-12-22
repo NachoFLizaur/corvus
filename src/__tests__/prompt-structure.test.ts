@@ -457,7 +457,8 @@ describe("prompt structure", () => {
   })
   test("review recovery removes old stop rails and fixed retry limits at every consumer", () => {
     const corpus = readCorpus()
-    const obsolete = /stop locally|terminate|local[- ]only unless|at most (one|once|two)|single (retry|correction)|exactly one retry/i
+    const obsolete = /stop locally|\bterminate\b|local[- ]only unless|at most (one|once|two)|single (retry|correction)|exactly one retry/i
+    expect("indeterminate durability").not.toMatch(obsolete)
     for (const [path, text] of Object.entries(corpus).filter(([path]) => path.startsWith("skill/corvus-review-")
       || /^agent\/(?:corvus-review.*|pr-.*|security-reviewer)\.md$/.test(path))) expect(text, path).not.toMatch(obsolete)
     for (const seed of ["stop locally", "terminate", "local-only unless", "at most once", "single retry", "single correction", "exactly one retry"])
@@ -913,7 +914,7 @@ describe("prompt structure", () => {
           "unverifiable_anchors:", "missing_positions:"],
         [r5, "Reconcile Writer Transport", /Valid POST_RESULT not_posted, reason anchors-unverifiable \| Follow Anchor Relocation, not transport recovery/,
           "Follow Anchor Relocation", "Terminate local_only"],
-        [r5, "Anchor Relocation", /match each unique \{path,line_start,line_end\} in unverifiable_anchors.*frozen artifact's previewed comments and REVIEW_DOCUMENT.*reject unknown positions.*Relocate ONLY those matching inline comments.*own axis's review body.*preserving each entire comment body, identity and suggestion unchanged/,
+        [r5, "Anchor Relocation", /match each unique \{path,line_start,line_end\} in unverifiable_anchors.*frozen artifact's previewed comments and saved candidate records.*read_generation.*index anchors plus generation-bound path\/body parts.*reject unknown positions, never read a saved document.*Relocate ONLY those matching inline comments.*own axis's review body.*preserving each entire comment body, identity and suggestion unchanged/,
           "Relocate ONLY those matching inline comments", "Relocate every inline comment"],
         [r5, "Anchor Relocation", /increment R5's cumulative comments_moved_to_body by the number moved, not the number of unique anchors.*independently of the writer's zero count and freeze's omitted counts/,
           "number moved, not the number of unique anchors", "number of unique anchors"],
@@ -921,9 +922,9 @@ describe("prompt structure", () => {
           "question on the previewed replacement", "reuse prior consent"],
         [r5, "Anchor Relocation", /re-emit auto_post bound to the new digest/,
           "re-emit `auto_post` bound to the new digest", "retain the previous auto_post"],
-        [r5, "Anchor Relocation", /invalidate the old descriptor.*stage → measure → freeze → preview → renew authorization.*→ revalidate → dispatch.*Retry while progress is made/,
+        [r5, "Anchor Relocation", /invalidate the old descriptor and authorization.*only when it allows a revision, use seeded staging.*base_comments for removal\/reordering only, never adding comments.*revision compute; otherwise stage the relocated current candidate without base\s*, keeping its event and added comments, and skip revision compute.*In both cases, measure → freeze → preview → renew authorization.*→ revalidate → dispatch.*Retry while progress is made/,
           "Retry while progress is made", "Abandon delivery after a fixed count"],
-        [r5, "Anchor Relocation", /Use R3 for the best-effort revised complete checkpoint and candidate staging\/measurement.*R4 Preflight/,
+        [r5, "Anchor Relocation", /Use R3's best-effort revision save only when that edit classification permits it, with candidate staging\/measurement on either route.*R4 Preflight.*if no round exists.*Persist at R3.*rather than inventing a revision base/,
           "candidate staging/measurement", "reuse the old candidate"],
         ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /R1 reports oversized\/truncated\/unavailable patch evidence.*prefer body placement.*per-capture coverage_gaps.*R4 needs no new payload-tool preflight/,
           "prefer body placement", "guess inline positions"],
@@ -955,15 +956,17 @@ describe("prompt structure", () => {
         [`${extras}state.md`, "Workspace Lifecycle", "corvus_review_worktree", ["acquire", "release"]],
         [r2, "Evidence Envelope", "corvus_review_persist", ["write_input", "begin", "append", "finalize"]],
         [`${extras}schemas.md`, "Frozen Context", "corvus_review_pr", ["metadata"]],
-        [r3, "Render and Persist", "corvus_review_persist", ["begin", "append", "finalize", "read_document", "write_meta"]],
-        [r3, "Measure Candidate", "corvus_review_persist", ["write_candidate", "candidate"]],
+        [`${extras}state.md`, "Resume at R0", "corvus_review_persist", ["read_delivery", "read_generation"]],
+        [r3, "Measure Candidate", "corvus_review_payload", ["measure"]],
         [r4, "Preflight", "corvus_review_payload", ["freeze", "preview"]],
         [r5, "Revalidate Immediately Before Dispatch", "corvus_review_pr", ["metadata"]],
         [r5, "Reconcile Writer Transport", "corvus_review_pr", ["reviews"]],
         [r5, "Complete Locally or Remotely", "corvus_review_sync", ["push"]],
+        [r5, "Complete Locally or Remotely", "corvus_review_persist", ["write_delivery", "read_delivery"]],
         [`${extras}state.md`, "Namespace and Lock", "corvus_review_lock", ["acquire"]],
         [`${extras}state.md`, "Workspace Lifecycle", "corvus_review_lock", ["release"]],
-        [`${extras}state.md`, "Persist at R3", "corvus_review_persist", ["begin", "append", "finalize", "read_document", "write_meta", "candidate", "write_candidate"]],
+        [`${extras}state.md`, "Stage Candidate", "corvus_review_persist", ["begin", "append", "finalize", "candidate", "write_candidate"]],
+        [`${extras}state.md`, "Persist at R3", "corvus_review_verdict", ["compute", "fresh"]],
         [writer, "2. Read Current Head", "corvus_review_pr", ["head"]],
         [writer, "3. Validate Inline Locations", "corvus_review_pr", ["files"]],
       ]
@@ -988,12 +991,12 @@ describe("prompt structure", () => {
           "skips pull", "runs pull"],
         [r0, "LOCAL Intake", /Resolve and Pull State with pr\.local\.changed_files/,
           "pr.local.changed_files", "filtered_files"],
-        [r5, "Complete Locally or Remotely", /write_meta records code_head\s*, observed head_sha\s*, verdict_file: verdict\.yaml.*Never store state_commit in meta.*After lifecycle cleanup, only when effective.*is true, call corvus_review_sync with \{op: "push".*head_sha: code_head.*remote\}/,
+        [r5, "Complete Locally or Remotely", /After lifecycle cleanup, only when effective.*is true, call corvus_review_sync with \{op: "push".*head_sha: code_head.*remote\}/,
           "After lifecycle cleanup", "Before lifecycle cleanup"],
         [r5, "Complete Locally or Remotely", /every outcome: posted, local-only, not-posted, unknown and LOCAL.*Otherwise skip push with a note, keeping local persistence and release.*Report synced plus returned state_commit or the reason/,
           "unknown and LOCAL", "unknown"],
-        [r5, "Complete Locally or Remotely", /Never store state_commit in meta/,
-          "Never store state_commit in meta", "Store state_commit in meta"],
+        [r5, "Complete Locally or Remotely", /never copy counts or state_commit into delivery/,
+          "never copy counts or state_commit into delivery", "copy counts and state_commit into delivery"],
         [`${extras}state.md`, "Namespace and Lock", /corvus_review_sync.*\.corvus\/tasks\/<task>\/reviews\/pr<N>.*local-<slug>.*\.corvus\/reviews\/pr<N>.*legacy_root is read-only for resume.*never a write\/lock target/,
           "read-only for resume", "writable for resume"],
         [`${extras}state.md`, "Namespace and Lock", /head_review_dir = <review_root>\/<code_head>/,
@@ -1024,10 +1027,10 @@ describe("prompt structure", () => {
       expect(rendering).toContain("```markdown\n" + marker + "\n```")
       expect(rendering.replace(marker, "<!-- corvus-review v1 head:<head_sha> -->")).not.toContain(marker)
       const completion = safetyText(sections(corpus[r5], "Complete Locally or Remotely").join("\n"))
-      const metaFields = (text: string) => /write_meta records (.*?) — never copy counts/.exec(text)?.[1]
-      expect(metaFields(completion)).toBeDefined()
-      expect(metaFields(completion)).not.toContain("state_commit")
-      expect(metaFields(completion.replace("write_meta records", "write_meta records state_commit,"))).toContain("state_commit")
+      const deliveryFields = (text: string) => /delivery: \{(.*?)\}\}\}/.exec(text)?.[1]
+      expect(deliveryFields(completion)).toBeDefined()
+      expect(deliveryFields(completion)).not.toContain("state_commit")
+      expect(deliveryFields(completion.replace("delivery: {status", "delivery: {state_commit, status"))).toContain("state_commit")
       const legacyRoot = /\.corvus\/reviews\/<owner>__|\breview_root\s*=\s*[^\n]*local__/
       for (const path of Object.keys(corpus).filter(path => path.startsWith("skill/corvus-review-")
         || reviewOrchestrators.includes(path) || [writer, "agent/pr-context-gatherer.md"].includes(path))) {
@@ -1161,7 +1164,7 @@ describe("prompt structure", () => {
       const cases: [string, string, RegExp, string, string][] = [
         [`${extras}config.md`, "Defaults and Validation", /max_nits: 3\b/, "max_nits: 3", "max_nits: 4"],
         [`${extras}schemas.md`, "PR_CONTEXT — R0", /\bmode: pr \\\| local/, "mode:", "removed_mode:"],
-        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /LOCAL mode: after finalize \/verdict\/ write_meta\s*, skip candidate construction, write_candidate\s*, measure and freeze; hand off to \[R4 Local Summary\]/, "skip candidate construction", "construct a candidate"],
+        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /LOCAL mode: save the same candidate-backed round and optionally measure, then hand off to \[R4 Local Summary\].*never freeze, preview or post/, "optionally measure", "skip candidate construction"],
         [`${extras}config.md`, "Defaults and Validation", /max_minors: 6\b/, "max_minors: 6", "max_minors: 10"],
         [`${extras}config.md`, "Defaults and Validation", /hard totals across both axes/, "hard totals across both axes", "independent allowances"],
         [`${extras}config.md`, "Defaults and Validation", /post_converged_summary \| false \| Boolean/, "post_converged_summary", "removed_summary"],
@@ -1187,23 +1190,21 @@ describe("prompt structure", () => {
         ["skill/corvus-review-r3/SKILL.md", "Share Across Axes", /Maximum severity, event decision and convergence rules stay unchanged/, "event decision and convergence rules stay unchanged", "event decision and convergence rules change"],
         ["skill/corvus-review-r3/SKILL.md", "Budgets and Ordering Within Each Axis", /Delta rounds ≥2 use a zero nit cap/, "zero nit cap", "configured nit cap"],
         ["skill/corvus-review-r3/SKILL.md", "Budgets and Ordering Within Each Axis", /Allocate floor\(L×axis_count\/N\).*largest fractional remainder.*no dimension-protection restoration/, "no dimension-protection restoration", "dimension-protection restoration beyond the cap"],
-        [`${extras}SKILL.md`, "Convergence and Continuation", /Verdict is computed by corvus_review_verdict.*converged exactly when two consecutive rounds.*zero retained unsuppressed blocker\/critical\/major.*full coverage/, "computed by `corvus_review_verdict`", "computed by the model"],
+        [`${extras}SKILL.md`, "Convergence and Continuation", /Verdict is computed by corvus_review_verdict.*converged exactly when two consecutive rounds.*zero retained unsuppressed blocker\/critical\/major.*complete coverage \(full or admitted delta\)/, "computed by `corvus_review_verdict`", "computed by the model"],
         [`${extras}SKILL.md`, "Convergence and Continuation", /Minors, nitpicks, dispositions and posted status do not enter this predicate/, "Minors, nitpicks, dispositions and posted status do not enter this predicate", "Minor findings and unresolved dispositions prevent convergence"],
         [`${extras}SKILL.md`, "Convergence and Continuation", /Converged — no blocking findings in two consecutive rounds; recommend human approval\./, "recommend human approval", "approve automatically"],
         [`${extras}SKILL.md`, "Convergence and Continuation", /At R0, record the tool's refuse_delta and reason unchanged.*Continue the requested review once with that note.*Pass force_delta: true only from explicit trusted invocation, never as recovery/, "Continue the requested review once with that note", "Refuse the requested review"],
         [`${extras}SKILL.md`, "Convergence and Continuation", /Pass force_delta: true only from explicit trusted invocation, never as recovery/, "only from explicit trusted invocation", "from model recovery"],
         [`${extras}state.md`, "Resume at R0", /Apply shared Convergence and Continuation before admitting another delta at R0/, "before admitting another delta", "after admitting another delta"],
-        [`${extras}state.md`, "Persist at R3", /op begin.*op append.*op finalize.*op read_document.*op write_meta/, "op `read_document`", "op `write_input`"],
-        [`${extras}state.md`, "Namespace and Lock", /For PR, record mode: pr in meta/, "mode: pr", "mode: local"],
-        [`${extras}state.md`, "Complete at R5", /including local-only, the verdict tool persists verdict\.yaml.*without clearing convergence/, "including local-only", "only when posted"],
-        ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /Without a resolved root, skip history-only verdict admission.*Otherwise call corvus_review_verdict.*op: "compute".*without headSha or code_head \(history-only\).*Before R1\/R2, record refuse_delta \/refuse_reason unchanged.*review once with a note/, "Before R1/R2", "After R1/R2"],
+        [`${extras}state.md`, "Verdict History", /Each detection, including an in-session rerun starting a new round, begins with one history-intent call with runId under the run's owned lock.*issues attempt_id as the run's tool-kept pending attempt/, "one history-intent call with runId", "no history call"],
+        [`${extras}state.md`, "Namespace and Lock", /For PR, the tool derives mode: pr from invocation identity/, "mode: pr", "mode: local"],
+        [`${extras}state.md`, "Complete at R5", /Keep delivery truth separate from the immutable saved round and its convergence/, "separate from", "inside"],
+        ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /Without a resolved root, skip history-only verdict admission.*Otherwise call corvus_review_verdict.*intent: "history", runId.*under the owned lock, without headSha or code_head.*attempt issuance.*Before R1\/R2, record refuse_delta \/refuse_reason unchanged.*review once with a note/, "Before R1/R2", "After R1/R2"],
         ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /record refuse_delta \/refuse_reason unchanged.*review once with a note/, "review once with a note", "stop without reviewing"],
-        [r4, "Preflight", /Reuse R3's head-verdict result or diagnostic.*recompute only if the document changed.*never invent tool counts/, "never invent tool counts", "invent tool counts"],
-        [`${extras}state.md`, "Complete at R5", /write_meta retains the Persist at R3 field set — never copy counts/, "never copy counts", "copy counts"],
-        ...([[r5, "Complete Locally or Remotely"], [`${extras}state.md`, "Persist at R3"]] as const)
-          .map(([path, section]): [string, string, RegExp, string, string] => [path, section,
-            /the verdict tool persists verdict\.yaml\s*;.*write_meta records code_head\s*, observed head_sha\s*, verdict_file: verdict\.yaml and decision\/completion fields — never copy counts/,
-            "never copy counts", "copy counts"]),
+        [r4, "Preflight", /Reuse R3's sealing result or diagnostic for the current candidate.*freeze status below detects later restaging.*never invent tool counts/, "never invent tool counts", "invent tool counts"],
+        [`${extras}state.md`, "Saved Rounds", /REVIEW_DOCUMENT.*stays in-session only; save no head document, metadata or verdict records/, "in-session only", "on disk"],
+        [r5, "Complete Locally or Remotely", /Write delivery state only through corvus_review_persist.*op: "write_delivery".*round, generation_id, runId.*this run's owned lock before workspace release.*tool fills.*manifest_digest.*If no round was saved, there is no delivery record.*never copy counts/, "never copy counts", "copy counts"],
+        [`${extras}state.md`, "Persist at R3", /R3 owns sealing.*intent: "fresh", runId.*attempt_id is optional on fresh compute.*A lost\/failed response.*same pending attempt, without another history call.*state: published \| recovered \| reused.*manifest_digest/, "A lost/failed response", "Only a successful response"],
       ]
       for (const [path, section, guard, before, after] of cases) {
         const prose = sections(corpus[path], section).join("\n").replace(/<!--[\s\S]*?-->/g, "")
@@ -1225,25 +1226,22 @@ describe("prompt structure", () => {
       }
     })
 
-    test("staged checkpoints retain their protocol while failures continue delivery", () => {
+    test("candidate-backed rounds retain bounded staging while failures continue delivery", () => {
       const corpus = readCorpus(), r3 = "skill/corvus-review-r3/SKILL.md", state = "skill/corvus-review-extras/state.md"
       // Oracle: owning procedure clauses, read before seeded in-memory mutations.
       // Missing staging, bounds or continuation fails these pins; no rollout flag disables them.
       const cases: [string, string, RegExp, string, string][] = [
-        [r3, "Render and Persist", /ALWAYS stage.*PR and LOCAL alike.*begin.*append per section.*6,000.*finalize with expected_sections.*warning repair below.*verdict compute.*write_meta/, "ALWAYS stage", "Optionally stage"],
-        [r3, "Render and Persist", /Never call write_document for the checkpoint/, "Never call `write_document`", "Call `write_document`"],
-        [r3, "Render and Persist", /Never drop, summarize or abbreviate fields to fit.*both axis maps\/projection.*review_context.*review_body.*inline comments.*every log and edit_history/, "Never drop, summarize or abbreviate", "Drop, summarize or abbreviate"],
-        [state, "Persist at R3", /R3 revisions use this same protocol/, "R3 revisions use this same protocol", "R3 revisions use single-call writes"],
+        [r3, "Render and Persist", /facts → candidate → seal once, PR and LOCAL alike, before measurement/, "before measurement", "after measurement"],
+        [state, "Saved Rounds", /save no head document, metadata or verdict records.*unit-plan\.yaml, sealed by compute/, "save no head document", "save the head document"],
+        [state, "Persist at R3", /the tool assembles controls from candidate, plan, live run-owned evidence, history\/config and settled coverage, never finding text or original Finding objects/, "never finding text", "including finding text"],
+        [state, "Stage Candidate", /Every candidate, including concise converged and event-specific bodies, lists every retained unsuppressed finding identity once across body\/comments/, "every retained unsuppressed", "some retained unsuppressed"],
         [r2, "Evidence Envelope", /op: "write_input".*within the \[6,000-character serialized-argument ceiling\].*otherwise.*op: "begin".*target: "input".*append per key.*finalize.*expected_keys/, "within the [6,000-character serialized-argument ceiling]", "without a serialized-argument ceiling"],
         [r2, "Evidence Envelope", /65,536-byte serialized ceiling.*never dropping evidence references/, "65,536-byte", "unbounded"],
         [r2, "Evidence Envelope", /Supply evidence: \{evidence_id\} or \{unavailable: <identity-level reason>\}.*sink resolves identity from the live run-area record/, "live run-area record", "model-copied identity"],
         [r2, "Evidence Envelope", /Stage typed array\/object\/string parts losslessly.*stalled input persistence retains checkpoint_failed stage review-input/, "stage review-input", "stage document"],
         [state, "Persist at R3", /arguments stay ≤6,000 characters per call; oversized candidate strings use the staged candidate target/, "≤6,000", "≤60,000"],
-        [state, "Persist at R3", /op begin.*expected_sections: N.*op append.*staging_id, index, heading, body, part, parts.*op finalize.*expected_sections: N.*returned sha256, and retain warnings/, "op `finalize`", "op `write_input`"],
         [state, "Persist at R3", /When a rejection repeats and progress stalls, call op abort.*checkpoint_failed.*continue from in-memory synthesis/, "continue from in-memory synthesis", "stop all work"],
-        [state, "Checkpoint Shape", /status: "synthesized \| checkpoint-failed \|.*checkpoint-failed requires a non-null reason and recoverable: true/, "`checkpoint-failed` requires a non-null reason", "`checkpoint-failed` permits a null reason"],
-        [state, "Resume at R0", /checkpoint-failed meta at exact code_head, or meta present with the document absent, takes fresh analysis.*Ignore leftover \.staging\/ on resume; begin replaces it and sync never includes it/, "takes fresh analysis", "restores synthesis"],
-        [r4, "Check Checkpoint First", /checkpoint_failed.*Keep the in-memory synthesis and continue Preflight.*never a posting prerequisite/, "continue Preflight", "stop Preflight"],
+        [r4, "Check Save Result First", /checkpoint_failed.*Keep the in-memory synthesis and continue Preflight.*never a posting prerequisite/, "continue Preflight", "stop Preflight"],
         [r5, "Route Before Preparing a Post", /checkpoint_failed.*continue from R4's in-memory candidate/, "continue from R4's in-memory candidate", "stop before posting"],
       ]
       for (const [path, section, guard, before, after] of cases) {
@@ -1288,12 +1286,12 @@ describe("prompt structure", () => {
       // Current owner sections are the oracle before mutation. Missing preview, fitting,
       // digest binding or renewal fails in every mode; no rollout flag disables these pins.
       const guards: [string, string, RegExp, string, string][] = [
-        [r3, "Render and Persist", /ALWAYS stage the full REVIEW_DOCUMENT checkpoint.*BEFORE measurement.*### Measure Candidate.*op: "measure", candidatePath:/,
-          "BEFORE measurement", "after measurement"],
-        [r3, "Measure Candidate", /body or ANY comment string \( path or body \).*staged target candidate/,
-          "ANY comment string", "only comment bodies"],
-        [r3, "Measure Candidate", /zero-based parts with a fixed parts count.*scalar anchors travel exactly once, on its path part 0/,
-          "scalar anchors travel exactly once", "scalar anchors are optional"],
+        [r3, "Render and Persist", /facts → candidate → seal once.*before measurement.*### Measure Candidate.*op: "measure", candidatePath:/,
+          "before measurement", "after measurement"],
+        [state, "Stage Candidate", /For each comment in candidate order, append BOTH strings.*field: "path" \| "body"/,
+          "append BOTH strings", "append only bodies"],
+        [state, "Stage Candidate", /zero-based ordered parts with a fixed parts count.*anchor:.*exactly once, on that comment's path part 0/,
+          "exactly once", "optionally"],
         [r3, "Measure Candidate", /op: "measure".*once for that revision/,
           "once for that revision", "repeatedly until size fits"],
         [r4, "Preflight", /stage candidate → measure .*→ freeze → preview op → authorization → R5/,
@@ -1339,17 +1337,17 @@ describe("prompt structure", () => {
       const failures = safetyText(requiredSection(state, "Posting Validation Failures"))
       expect(failures).toMatch(/not-exposed means.*host-advertised callable-tool inventory.*denied requires an explicit permission denial result.*violation means an explicit tool rejection reason/)
       expect(failures).toContain("not-exposed, cause unknown")
-      expect(failures).toMatch(/Retain the complete checkpoint and Invocation Mode.*Repair candidates under the Delivery Principle/)
+      expect(failures).toMatch(/Retain the complete in-session synthesis and Invocation Mode.*preserve older sealed generations if an update fails.*Repair candidates under the Delivery Principle/)
       const question = requiredSection(state, "Missing Question")
       expect(question).toContain("question tool not advertised by this host")
       expect(question).toContain("run `post` in an environment with the question tool, or use corvus-review-auto deliberately")
-      const route = /fresh R0 → revalidate code_head\/base\/config.*schema-valid recoverable unposted checkpoint for the SAME code_head.*skip R1\/R2.*corvus_review_payload.*R4 fresh preview and re-authorization.*→ R5/
+      const route = /fresh R0 → revalidate code_head\/base\/config.*saved-state reconciliation.*restore compatible presentation only.*skip R1\/R2.*renewed corvus_review_payload.*R4 fresh preview and re-authorization.*→ R5/
       expect(safetyText(recovery)).toMatch(route)
-      const stale = recovery.replace("rerun `corvus_review_payload` measure", "reuse old measurement")
+      const stale = recovery.replace("renewed `corvus_review_payload` measure", "reuse old measurement")
       expect(stale).not.toBe(recovery)
       expect(safetyText(stale)).not.toMatch(route)
       expect(safetyText(recovery)).toMatch(/Interactive recovery requires question; prior authorization never carries over/)
-      expect(safetyText(recovery)).toMatch(/Different code_head or incompatible base\/config\/source evidence uses the existing fresh R1–R3 analysis route/)
+      expect(safetyText(recovery)).toMatch(/Apply the reference's explicit-choice presentation recovery or fresh-analysis route when evidence cannot match/)
     })
 
     test("command and delivery pins reject each seeded violation with rollout flags off", () => {

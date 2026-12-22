@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { FIT_CAPS, fitReview } from "../review-fit"
 import { LIMITS, canonicalize, measure, type CandidateRequest } from "../review-payload"
 import { parseReviewMarker } from "../review-pr"
+import { scanReviewMarkdown } from "../review-markdown"
 
 const HEAD = "a".repeat(40)
 const MARKER = `<!-- corvus-review v1 head:${HEAD} -->`
@@ -32,6 +34,33 @@ function expectFooter(result: ReturnType<typeof fitReview>) {
 }
 
 describe("review fitting", () => {
+  test.each([
+    ["fence before findings", ["## Standards", "Headline", "```", finding(), "long prose ".repeat(4000)], 0],
+    ["fence after findings", ["## Standards", "Headline", finding(), "```", finding("logic-standards-002"), "long prose ".repeat(4000)], 1],
+    ["unterminated HTML comment", ["## Standards", "Headline", finding(), "<!--", finding("logic-standards-002"), "long prose ".repeat(4000)], 1],
+  ] as const)("omission accounting protects the rest of an unclosed %s", (_kind, lines, count) => {
+    const request = candidate(lines.join("\n")), result = fitReview(request)
+    expect(scanReviewMarkdown(request.body).ok).toBe(false)
+    expect(result.omitted).toEqual({ comments: 0, findings: count })
+    expect(result.request.body.split("\n").at(-1)).toBe(footer(count))
+    expectFits(result.request)
+  })
+
+  test("balanced canonical artifacts retain their established bytes across in-budget, fitted and fenced sources", () => {
+    const prefix = "**major** (standards/correctness, logic-standards-001): Finding"
+    const samples = [
+      ["Summary", "c94ec3ebb24d1d5850bc397c6f54753c57cbe7432fdb204ac9b535616647df7b"],
+      ["## Standards\nHeadline\n" + prefix + "\n" + "long prose ".repeat(4000), "8c4521c7ecfac757d8fa974166e7ef13094885f4b879530f6f84e5212adf91e3"],
+      ["## Standards\nHeadline\n" + prefix + "\n```\n**minor** (standards/correctness, logic-standards-002): Example\n```\n" + "long prose ".repeat(4000),
+        "8c4521c7ecfac757d8fa974166e7ef13094885f4b879530f6f84e5212adf91e3"],
+    ]
+    for (const [body, expected] of samples) {
+      const request: CandidateRequest = { commit_id: HEAD, event: "COMMENT", body, comments: [] }
+      const artifact = measure(request).ok ? request : fitReview(request).request
+      expect(createHash("sha256").update(canonicalize(artifact)).digest("hex")).toBe(expected)
+    }
+  })
+
   test("builds a deterministic summary with marker, all notice representations, two headlines and empty comments", () => {
     const notices = Array.from({ length: FIT_CAPS.notices + 5 }, (_, index) => `> notice ${index}: ${"warning ".repeat(1000)}`)
     const request = candidate([
@@ -197,6 +226,22 @@ describe("review fitting", () => {
 })
 
 describe("review fitting omission oracle", () => {
+  test("uses the same block-aware identity set as candidate counting for omission accounting", () => {
+    const retained = finding("logic-standards-plain-whole-001")
+    const removed = finding("logic-standards-v3-input-002")
+    const body = [MARKER, "## Standards", retained, removed, "~~~markdown", finding("logic-standards-003"), "~~~",
+      "<!--", finding("logic-standards-004"), "-->", "<div>", finding("logic-standards-005"), "",
+      "> Quoted paragraph", finding("logic-standards-006"), "", "    ```", "    " + finding("logic-standards-007"),
+      "## Spec", "Assessment", "x".repeat(24001)].join("\n")
+    const original = new Set(scanReviewMarkdown(body).identities.map(identity => identity.finding_id))
+    expect([...original]).toEqual(["logic-standards-plain-whole-001", "logic-standards-v3-input-002"])
+    const result = fitReview(candidate(body))
+    const surviving = new Set(scanReviewMarkdown(result.request.body).identities.map(identity => identity.finding_id))
+    expect(result.omitted.findings).toBe([...original].filter(id => !surviving.has(id)).length)
+    expect(result.omitted).toEqual({ comments: 0, findings: 1 })
+    expectFooter(result)
+  })
+
   test.each([
     ["logic-standards-001", "standards", "correctness"],
     ["logic-standards-plain-std-001", "standards", "correctness"],

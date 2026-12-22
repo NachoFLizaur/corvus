@@ -98,7 +98,7 @@ describe("plugin.setup", () => {
         { name: "corvus_review_persist", allowed: orchestrators, args: { op: "write_candidate", reviewRoot: "" } },
         { name: "corvus_review_lock", allowed: orchestrators, args: { op: "acquire", reviewRoot: "" } },
         { name: "corvus_review_pr", allowed: [...orchestrators, "pr-context-gatherer"], args: { op: "identity", cwd: "relative" } },
-        { name: "corvus_review_verdict", allowed: orchestrators, args: { op: "compute" } },
+        { name: "corvus_review_verdict", allowed: orchestrators, args: { op: "compute", intent: "history" } },
         { name: "corvus_review_sync", allowed: orchestrators, args: { op: "resolve", cwd: "relative" } },
         { name: "corvus_review_sync", allowed: fullOrchestrators, args: { op: "pull", cwd: "relative" } },
         { name: "corvus_review_sync", allowed: fullOrchestrators, args: { op: "push", cwd: "relative" } },
@@ -171,16 +171,27 @@ describe("plugin.setup", () => {
     expect(fake.tools.get("corvus_review_payload")!.description).toContain("JSON-decoded frozen artifact")
     expect(fake.tools.has("corvus_review_verify")).toBe(false)
     for (const [name, ops, required] of [
-      ["corvus_review_persist", ["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"], ["op", "reviewRoot"]],
+      ["corvus_review_persist", ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts", "read_generation",
+        "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"], ["op", "reviewRoot"]],
       ["corvus_review_lock", ["acquire", "release", "status"], ["op", "reviewRoot"]],
       ["corvus_review_pr", ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"], ["op"]],
-      ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "config"]],
+      ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "config", "intent"]],
       ["corvus_review_sync", ["resolve", "pull", "push"], ["op"]],
       ["corvus_review_worktree", ["locate", "create", "remove", "acquire", "release"], ["op"]],
     ] as const) {
       expect(fake.tools.get(name)!.input).toMatchObject({ properties: { op: { type: "string", enum: ops } }, required })
     }
     const postInput = fake.tools.get("corvus_review_post")!.input
+    expect(fake.tools.get("corvus_review_verdict")!.input).toMatchObject({ properties: { intent: { enum: ["history", "fresh", "revision"] } } })
+    expect(fake.tools.get("corvus_review_verdict")!.input).toMatchObject({ properties: { delta_base: {
+      type: "string", pattern: "^[a-f0-9]{40}$", minLength: 40, maxLength: 40,
+    } } })
+    expect(fake.tools.get("corvus_review_verdict")!.input).toMatchObject({ properties: { incomplete_units: { type: "array", items: {
+      type: "string", pattern: "^(?:plain/(?:std|sec)|v3/(?:security|[mqckbtxi][0-9]{3,}))$", maxLength: 128,
+    } } } })
+    expect(fake.tools.get("corvus_review_verdict")!.input).not.toHaveProperty("properties.incomplete_units.maxItems")
+    expect(fake.tools.get("corvus_review_verdict")!.input).not.toHaveProperty("properties.headSha")
+    expect(fake.tools.get("corvus_review_verdict")!.input).toHaveProperty("properties.priorReviews")
     expect(fake.tools.get("corvus_review_pr")!.input).toMatchObject({
       properties: { cwd: { type: "string" }, branch: { type: "string" }, base: { type: "string" },
         runId: { type: "string", minLength: 1 }, head_sha: { type: "string", pattern: "^[a-f0-9]{40}$" }, base_sha: { type: "string", pattern: "^[a-f0-9]{40}$" },
@@ -200,16 +211,26 @@ describe("plugin.setup", () => {
     expect(fake.tools.get("corvus_review_persist")!.input).toMatchObject({
       properties: {
         facts: { type: "object", additionalProperties: true }, name: { type: "string" },
-        target: { enum: ["document", "input", "candidate"], description: expect.stringContaining("zero-based part/parts with a fixed parts count") },
+        legacy_root: { type: "string" }, owner: { type: "string" }, pr: { type: ["integer", "null"] }, branch: { type: "string" },
+        target: { enum: ["input", "candidate"], description: expect.stringContaining("zero-based part/parts with a fixed parts count") },
         commit_id: { type: "string", pattern: "^[a-f0-9]{40}$" },
         event: { enum: ["APPROVE", "REQUEST_CHANGES", "COMMENT"] },
-        comment: { type: "integer", minimum: 0 }, field: { enum: ["path", "body"] },
+        comment: { type: "integer", minimum: 0 }, field: { enum: ["path", "body", "controls"] },
+        code_head: { type: "string", pattern: "^[a-f0-9]{40}$" }, round: { type: "integer", minimum: 1 },
+        generation_id: { type: "string", pattern: "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$", minLength: 36, maxLength: 36 },
+        evidence_id: { type: "string", pattern: "^[a-f0-9]{64}$", description: expect.stringContaining("live capture") },
+        base: { required: ["round", "generation_id"], additionalProperties: false },
+        base_comments: { type: "array", items: { type: "integer", minimum: 0 }, uniqueItems: true },
         text: { type: "string", description: expect.stringContaining("complete JSON-serialized append arguments <=6,000") },
         anchor: { additionalProperties: false, required: ["line", "side"], description: expect.stringContaining("exactly on comment path part 0") },
         expected_comments: { type: "integer", minimum: 0 },
       },
     })
-    expect(fake.tools.get("corvus_review_persist")!.description).toContain("target: document|input|candidate")
+    expect(fake.tools.get("corvus_review_persist")!.description).toContain("target: input|candidate")
+    expect(fake.tools.get("corvus_review_persist")!.description.length).toBeLessThanOrEqual(1_950)
+    expect(fake.tools.get("corvus_review_persist")!.input).toMatchObject({ properties: {
+      runId: { type: "string" }, delivery: { additionalProperties: false, properties: { history: { additionalProperties: false } } },
+    } })
     expect(postInput).toEqual({
       type: "object",
       properties: {

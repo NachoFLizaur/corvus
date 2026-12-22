@@ -9,10 +9,10 @@ import { createReviewToolExecutors, verify, type CandidateRequest } from "../rev
 import { freeze } from "../review-payload"
 import {
   abort, append, begin, finalize, status, type StagingResult,
-  createPersistExecutor, read_document, read_facts, write_candidate, write_document, write_facts, write_input, write_meta,
+  createPersistExecutor, read_facts, write_candidate, write_facts, write_input, write_meta,
   type PersistOptions, type ReviewPersistFs, type WriteResult,
 } from "../review-persist"
-import { dualFinding, dualPassDocument, tupleKey } from "./fixtures/review-dual-pass"
+import { dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
 import { auditPersistedReviewInput, REVIEW_INPUT_MAX_BYTES, REVIEW_INPUT_SCHEMA } from "../review-input-schema"
 import { sealEvidenceIdentity } from "../review-evidence-identity"
 import { createRunArea, newCaptureId, releaseRunArea, writeIdentityRecord } from "../review-run-area"
@@ -45,12 +45,10 @@ function written(result: WriteResult) {
   expect(JSON.stringify(result)).not.toContain(BODY)
   const bytes = fs.readFileSync(result.path)
   const text = bytes.toString("utf8")
-  // These generic persistence fixtures are not resumable REVIEW_DOCUMENT wrappers.
-  if (result.warnings) expect(result.warnings).toEqual(["invalid-document"])
   expect(result).toEqual({
     ok: true, path: result.path, sha256: sha256(bytes), bytes: bytes.length,
     lines: text.split("\n").length - Number(text.endsWith("\n")),
-    ...(result.warnings ? { warnings: ["invalid-document"] } : {}),
+    ...(result.warnings ? { warnings: result.warnings } : {}),
   })
   return { ...result, text }
 }
@@ -88,49 +86,11 @@ describe("review persist light event rail", () => {
   }))
 })
 
-describe("review persist documents", () => {
-  test("writes sections and roundtrips the input with frontmatter and a fenced YAML block preserved", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
-    const frontmatterYaml = 'title: "Review"\nlabels:\n  - correctness'
-    const yamlBlock = '```yaml\nsummary: |\n  First line\n  ## Not a section\nitems:\n  - "quoted: value"\n```'
-    const sections = [
-      { heading: "", body: "# Review" },
-      { heading: "Summary", body: BODY },
-      { heading: "Findings", body: yamlBlock },
-    ]
-    const result = written(write_document({ reviewRoot, headSha: HEAD_SHA, sections, frontmatterYaml }, opts))
-
-    expect(result.path).toBe(join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md"))
-    expect(result.text).toBe(`---\n${frontmatterYaml}\n---\n\n# Review\n\n## Summary\n\n${BODY}\n\n## Findings\n\n${yamlBlock}\n`)
-    expectLineLimit(result.text)
-    expect(read_document({ reviewRoot, headSha: HEAD_SHA }, opts)).toEqual({
-      ok: true, sections, frontmatterYaml, sha256: result.sha256, lines: result.lines,
-    })
-  }))
-
-  test("wraps a 5,000-character section body without losing its words or delimiters", () => withFixture(({ opts, reviewRoot }) => {
-    const body = "word ".repeat(1_000)
-    expect(body).toHaveLength(5_000)
-    const result = written(write_document({ reviewRoot, headSha: HEAD_SHA, sections: [{ heading: "Summary", body }] }, opts))
-    expectLineLimit(result.text)
-    const read = read_document({ reviewRoot, headSha: HEAD_SHA }, opts)
-    expect(read.ok).toBe(true)
-    if (!read.ok) throw new Error("Expected document read success")
-    expect(read.sections).toHaveLength(1)
-    expect(read.sections[0].heading).toBe("Summary")
-    expect(read.sections[0].body).toContain("\n")
-    expect(read.sections[0].body.replaceAll("\n", "")).toBe(body)
-  }))
-
-  test("rejects a 2,500-character unbreakable token without creating the review directory", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
-    expect(write_document({ reviewRoot, headSha: HEAD_SHA, sections: [{ heading: "Summary", body: "x".repeat(2_500) }] }, opts))
-      .toEqual({ ok: false, reason: "unbreakable-line" })
-    expect(fs.existsSync(reviewPath)).toBe(false)
-  }))
-
-  test("writes an exclusive sibling temp, atomically replaces the document, then hashes final readback", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
-    const input = { reviewRoot, headSha: HEAD_SHA, sections: [{ heading: "Summary", body: "Original" }] }
-    const previous = written(write_document(input, opts))
-    const path = join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md")
+describe("review persist atomic writes", () => {
+  test("writes an exclusive sibling temp, atomically replaces the facts, then hashes final readback", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    const input = { reviewRoot, facts: { summary: "Original" } }
+    const previous = written(write_facts(input, opts))
+    const path = join(reviewPath, "verified_facts.yaml")
     const events: string[] = []
     let tempPath = ""
     const io: ReviewPersistFs = {
@@ -139,7 +99,7 @@ describe("review persist documents", () => {
         events.push("write")
         tempPath = temp
         expect(dirname(temp)).toBe(dirname(path))
-        expect(basename(temp)).toMatch(/^\.REVIEW_DOCUMENT\.md\.[0-9a-f-]+\.tmp$/)
+        expect(basename(temp)).toMatch(/^\.verified_facts\.yaml\.[0-9a-f-]+\.tmp$/)
         expect(options).toEqual({ flag: "wx", mode: 0o600 })
         expect(fs.readFileSync(path, "utf8")).toBe(previous.text)
         fs.writeFileSync(temp, bytes, options)
@@ -157,10 +117,10 @@ describe("review persist documents", () => {
         return fs.readFileSync(target)
       },
     }
-    const result = written(write_document({ ...input, sections: [{ heading: "Summary", body: BODY }] }, { ...opts, fs: io }))
-    expect(result.text).toBe(`## Summary\n\n${BODY}\n`)
+    const result = written(write_facts({ ...input, facts: { summary: BODY } }, { ...opts, fs: io }))
+    expect(result.text).toBe(`summary: ${BODY}\n`)
     expect(events).toEqual(["write", "rename", "readback"])
-    expect(fs.readdirSync(dirname(path))).toEqual(["REVIEW_DOCUMENT.md"])
+    expect(fs.readdirSync(dirname(path))).toEqual(["verified_facts.yaml"])
   }))
 
   test("rejects same-length readback corruption without returning body text or a digest", () => withFixture(({ opts, reviewRoot }) => {
@@ -174,7 +134,7 @@ describe("review persist documents", () => {
         return bytes
       },
     }
-    const result = write_document({ reviewRoot, headSha: HEAD_SHA, sections: [{ heading: "Summary", body: BODY }] }, { ...opts, fs: io })
+    const result = write_facts({ reviewRoot, facts: { summary: BODY } }, { ...opts, fs: io })
     expect(result).toEqual({ ok: false, reason: "readback-mismatch", expectedBytes, actualBytes: expectedBytes })
     expect(JSON.stringify(result)).not.toContain(BODY)
   }))
@@ -210,7 +170,7 @@ describe("light candidate storage", () => {
     const execute = createPersistExecutor(opts.reviewStateRoot)
     for (const args of [
       ...["write_document", "write_input", "write_meta", "write_facts", "read_document", "read_facts"].map(op => ({ op })),
-      ...["input", "document"].map(target => ({ op: "begin", target })),
+      ...["input", "document", "controls"].map(target => ({ op: "begin", target })),
       ...["append", "status", "finalize", "abort"].map(op => ({ op, staging_id: "input:id" })),
     ]) expect(JSON.parse(execute({ reviewRoot, ...args }, "corvus-review-light"))).toEqual({ ok: false, reason: "caller-not-allowed" })
     for (const root of [`${reviewRoot}/.light`, `${reviewRoot}/nested`, `${reviewRoot}\n`, "reviews/legacy__repo__pr42"]) {
@@ -242,121 +202,6 @@ function stagingId(result: StagingResult): string {
   return result.staging_id
 }
 
-function saveShapeSection({ opts, reviewRoot }: Pick<Fixture, "opts" | "reviewRoot">, section: { heading: string; body: string }, staged: boolean): WriteResult | StagingResult {
-  if (!staged) return write_document({ reviewRoot, headSha: HEAD_SHA, sections: [section] }, opts)
-  const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
-  const parts = Math.ceil(section.body.length / 700)
-  for (let part = 0; part < parts; part++) expect(append({ ...session, index: 0, part, parts,
-    ...(part === 0 ? { heading: section.heading } : {}), body: section.body.slice(part * 700, (part + 1) * 700) }, opts)).toMatchObject({ ok: true })
-  return finalize(session, opts)
-}
-
-describe("review persist document shape warnings", () => {
-  test.each([false, true])("a missing checkpoint wrapper is still saved with invalid-document (staged=%s)", staged => withFixture(({ opts, reviewRoot }) => {
-    const result = saveShapeSection({ opts, reviewRoot }, { heading: "Summary", body: "Saved prose, not a resumable checkpoint." }, staged)
-    expect(result).toMatchObject({ ok: true, warnings: ["invalid-document"] })
-    if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
-    expect(result.sha256).toBe(sha256(fs.readFileSync(result.path)))
-  }))
-
-  for (const staged of [false, true]) test.each(["missing units", "undisclosed ledger", "both", "well-formed",
-    "findings-free missing units", "findings-free null units", "findings-free array units", "findings-free string units", "legacy"] as const)(
-    `${staged ? "finalize" : "write_document"} saves %s with advisory warnings only`, scenario => withFixture(({ opts, reviewRoot, reviewPath }) => {
-      const findingsFree = scenario.startsWith("findings-free") || scenario === "legacy"
-      const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings: findingsFree ? [] : [dualFinding("standards", "plain", "correctness")] })
-      document.review_context.ledger_condensed = true
-      document.review_context.ledger_limitation = `${BODY}: coverage rows and probe receipts remain in immutable report r1.`
-      const missingUnits = scenario === "missing units" || scenario === "both" || scenario.startsWith("findings-free")
-      const undisclosedLedger = scenario === "undisclosed ledger" || scenario === "both"
-      if (missingUnits) Reflect.deleteProperty(document.review_context.module_map, "unit_results")
-      if (scenario === "findings-free null units") Object.assign(document.review_context.module_map, { unit_results: null })
-      if (scenario === "findings-free array units") Object.assign(document.review_context.module_map, { unit_results: [] })
-      if (scenario === "findings-free string units") Object.assign(document.review_context.module_map, { unit_results: "external" })
-      if (scenario === "legacy") Reflect.deleteProperty(document.review_context, "module_map")
-      document.review_body += `\n${undisclosedLedger ? "Coverage records are external." : document.review_context.ledger_limitation}`
-      const section = { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document })}\`\`\`` }
-      const result = saveShapeSection({ opts, reviewRoot }, section, staged)
-      expect(result).toMatchObject({ ok: true, path: join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md") })
-      if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
-      const expected = missingUnits ? ["missing-unit-contributions"] : undisclosedLedger ? ["invalid-ledger-disclosure"] : []
-      expect(result.warnings).toEqual(expected.length ? expected : undefined)
-      expect(JSON.stringify(result)).not.toContain(BODY)
-      if (document.findings.length) expect(JSON.stringify(result)).not.toContain(document.findings[0].body)
-      const bytes = fs.readFileSync(result.path)
-      expect(result.sha256).toBe(sha256(bytes))
-      const saved = read_document({ reviewRoot, headSha: HEAD_SHA }, opts)
-      if (!saved.ok) throw new Error(JSON.stringify(saved))
-      expect(saved.sha256).toBe(result.sha256)
-      expect(yaml.load(saved.sections[0].body.slice(8, -3))).toEqual({ REVIEW_DOCUMENT: document })
-      // Warnings never become a candidate/freeze prerequisite, even when both occur.
-      const candidateResult = write_candidate({ reviewRoot, candidate: { commit_id: HEAD_SHA, event: "COMMENT", body: document.review_body, comments: [] } }, opts)
-      if (!candidateResult.ok) throw new Error(JSON.stringify(candidateResult))
-      expect(candidateResult.warnings).toBeUndefined()
-      expect(freeze(candidateResult.path, join(reviewPath, "post-request.json"), { reviewStateRoot: opts.reviewStateRoot })).toMatchObject({ ok: true })
-      expect(fs.readFileSync(result.path)).toEqual(bytes)
-    }),
-  )
-
-  for (const staged of [false, true]) test.each(["unit inheritance", "nested ledger", "module map", "lossless aliases"] as const)(
-    `${staged ? "finalize" : "write_document"} preserves %s and warns only for literal merge keys`, scenario => withFixture(({ opts, reviewRoot, reviewPath }) => {
-      const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings: [dualFinding("standards", "plain", "correctness")] })
-      const moduleMap = document.review_context.module_map, key = tupleKey("plain", "std", "standards", "correctness")
-      const unit = moduleMap.unit_results[key]
-      Object.assign(moduleMap, { raw_reports: [unit] })
-      if (scenario === "unit inheritance") Object.assign(moduleMap.unit_results, { [key]: { "<<": unit } })
-      if (scenario === "nested ledger") Object.assign(moduleMap, { coverage_ledger: [{ evidence: [{ "<<": { coverage_mode: "full" } }] }] })
-      if (scenario === "module map") Object.assign(moduleMap, { "<<": { gaps: [] } })
-      const source = yaml.dump({ REVIEW_DOCUMENT: document }).replace(/^(\s*)'<<':/gm, "$1<<:")
-      const result = saveShapeSection({ opts, reviewRoot }, { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${source}\`\`\`` }, staged)
-      expect(result).toMatchObject({ ok: true, path: join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md") })
-      if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
-      expect(result.warnings).toEqual(scenario === "lossless aliases" ? undefined : ["invalid-unit-contributions"])
-      const bytes = fs.readFileSync(result.path)
-      expect(result.sha256).toBe(sha256(bytes))
-      const saved = read_document({ reviewRoot, headSha: HEAD_SHA }, opts)
-      if (!saved.ok) throw new Error(JSON.stringify(saved))
-      const decoded = yaml.load(saved.sections[0].body.slice(8, -3), { schema: yaml.JSON_SCHEMA }) as { REVIEW_DOCUMENT: typeof document }
-      expect(decoded.REVIEW_DOCUMENT).toEqual(document)
-      if (scenario === "unit inheritance") {
-        expect(Object.hasOwn(decoded.REVIEW_DOCUMENT.review_context.module_map.unit_results[key], "status")).toBe(false)
-        expect(Object.hasOwn(decoded.REVIEW_DOCUMENT.review_context.module_map.unit_results[key], "<<")).toBe(true)
-      }
-      if (scenario === "lossless aliases") {
-        expect(source).toMatch(/&ref_[0-9]+/)
-        expect(source).toMatch(/\*ref_[0-9]+/)
-        expect(decoded.REVIEW_DOCUMENT.review_context.module_map.raw_reports[0]).toBe(decoded.REVIEW_DOCUMENT.review_context.module_map.unit_results[key])
-      }
-      const produced = write_candidate({ reviewRoot, candidate: { commit_id: HEAD_SHA, event: "COMMENT", body: document.review_body, comments: [] } }, opts)
-      if (!produced.ok) throw new Error(JSON.stringify(produced))
-      expect(produced.warnings).toBeUndefined()
-      expect(freeze(produced.path, join(reviewPath, "post-request.json"), { reviewStateRoot: opts.reviewStateRoot })).toMatchObject({ ok: true })
-      expect(fs.readFileSync(result.path)).toEqual(bytes)
-    }),
-  )
-
-  for (const staged of [false, true]) test.each(["invalid-coverage", "invalid-source-counts", "invalid-finding", "invalid-document", "invalid-unit-contributions"] as const)(
-    `${staged ? "finalize" : "write_document"} saves while reporting the full offline diagnostic %s`, expected => withFixture(({ opts, reviewRoot, reviewPath }) => {
-      const document = dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings: [dualFinding("standards", "plain", "correctness")] })
-      if (expected === "invalid-coverage") Reflect.deleteProperty(document.source_findings.axis_results.standards, "architecture")
-      if (expected === "invalid-source-counts") document.source_findings.totals.minor++
-      if (expected === "invalid-finding") Reflect.deleteProperty(document.findings[0], "body")
-      if (expected === "invalid-document") document.source_findings.pass_results.correctness.findings = []
-      if (expected === "invalid-unit-contributions") Object.assign(Object.values(document.review_context.module_map.unit_results)[0], { findings: [] })
-      const source = yaml.dump({ REVIEW_DOCUMENT: document })
-      const result = saveShapeSection({ opts, reviewRoot }, { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${source}\`\`\`` }, staged)
-      expect(result).toMatchObject({ ok: true, warnings: [expected] })
-      if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
-      expect(result.sha256).toBe(sha256(fs.readFileSync(result.path)))
-      const saved = read_document({ reviewRoot, headSha: HEAD_SHA }, opts)
-      if (!saved.ok) throw new Error(JSON.stringify(saved))
-      expect(yaml.load(saved.sections[0].body.slice(8, -3), { schema: yaml.JSON_SCHEMA })).toEqual({ REVIEW_DOCUMENT: document })
-      const produced = write_candidate({ reviewRoot, candidate: { commit_id: HEAD_SHA, event: "COMMENT", body: document.review_body, comments: [] } }, opts)
-      if (!produced.ok) throw new Error(JSON.stringify(produced))
-      expect(freeze(produced.path, join(reviewPath, "post-request.json"), { reviewStateRoot: opts.reviewStateRoot })).toMatchObject({ ok: true })
-    }),
-  )
-})
-
 describe("parent-only unit plan metadata", () => {
   test.each(["valid", "empty", "nonarray", "wrong arity", "bad pass", "bad unit", "bad axis", "bad dimension", "duplicate", "missing key", "extra key", "nonrecord meta"] as const)(
     "write_meta validates unit-plan.yaml %s before mutation", scenario => withFixture(({ opts, reviewRoot, reviewPath }) => {
@@ -382,8 +227,8 @@ describe("parent-only unit plan metadata", () => {
         expect(yaml.load(bytes.toString("utf8"), { schema: yaml.JSON_SCHEMA })).toEqual({ unit_plan: plan })
       } else {
         const diagnostics: Record<string, object> = {
-          nonarray: { index: -1, field: "meta", value: plan, expected: "unit_plan must be an array of four-entry tuples" },
-          "wrong arity": { index: 0, field: "meta", value: (plan as unknown[])[0], expected: "unit_plan row must be [pass_style, unit_id, axis, dimension]" },
+          nonarray: { index: -1, field: "meta", value: plan, expected: "unit_plan must be an array of tuple or grouped rows" },
+          "wrong arity": { index: 0, field: "meta", value: (plan as unknown[])[0], expected: "unit_plan row must be [pass_style, unit_id, axis, dimension, ...dimensions]" },
           "bad pass": { index: 0, field: "unit_plan[0][0]", value: "unknown", expected: "plain | v3" },
           "bad unit": { index: 0, field: "unit_plan[0][1]", value: "m001", expected: "std | sec" },
           "bad axis": { index: 0, field: "unit_plan[0][2]", value: "unknown", expected: "standards | spec" },
@@ -412,7 +257,8 @@ describe("parent-only unit plan metadata", () => {
         expected: "m/q/c/k/b/t/x/i plus 3+ digits, or security",
       })
     }
-    expect(write({ unit_plan: [null] })).toEqual({ ok: false, reason: "invalid-field", index: 0, field: "meta", value: null, expected: "unit_plan row must be [pass_style, unit_id, axis, dimension]" })
+    expect(write({ unit_plan: [null] })).toEqual({ ok: false, reason: "invalid-field", index: 0, field: "meta", value: null,
+      expected: "unit_plan row must be [pass_style, unit_id, axis, dimension, ...dimensions]" })
     const bad = "bad".repeat(1000), preview = JSON.stringify(bad).slice(0, 255) + "…"
     expect(write({ unit_plan: [["v3", bad, "standards", "correctness"]] })).toEqual({
       ok: false, reason: "invalid-field", index: 0, field: "unit_plan[0][1]", value: preview, expected: "m/q/c/k/b/t/x/i plus 3+ digits, or security",
@@ -423,9 +269,9 @@ describe("parent-only unit plan metadata", () => {
     expect(fs.readFileSync(join(reviewPath, HEAD_SHA, "unit-plan.yaml"))).toEqual(before)
   }))
 
-  test("writing the parent-only plan leaves the shared input and default metadata byte-identical", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+  test("writing the parent-only plan leaves the shared input and decision metadata byte-identical", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
     const input = written(write_input({ reviewRoot, input: referenceInput() }, opts))
-    const metadata = written(write_meta({ reviewRoot, headSha: HEAD_SHA, meta: { posted: false } }, opts))
+    const metadata = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "decision.yaml", meta: { posted: false } }, opts))
     const plan = [["plain", "std", "standards", "correctness"]]
     const result = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "unit-plan.yaml", meta: { unit_plan: plan } }, opts))
     expect(result.path).toBe(join(reviewPath, HEAD_SHA, "unit-plan.yaml"))
@@ -452,85 +298,40 @@ describe("parent-only unit plan metadata", () => {
 })
 
 describe("review persist staging", () => {
-  test.each(["document", "input", "candidate"] as const)("status and abort truthfully summarize zero and partial %s staging", target => withFixture(({ opts, reviewRoot }) => {
+  test.each(["input", "candidate"] as const)("status and abort truthfully summarize zero and partial %s staging", target => withFixture(({ opts, reviewRoot }) => {
     const start = () => ({ reviewRoot, staging_id: stagingId(begin({ reviewRoot, target,
-      ...(target === "document" ? { headSha: HEAD_SHA, expected_sections: 2 } : target === "candidate" ? { commit_id: HEAD_SHA, event: "COMMENT" } : {}),
+      ...(target === "candidate" ? { commit_id: HEAD_SHA, event: "COMMENT" } : {}),
     }, opts)) })
-    const empty = start(), missing = target === "document" ? [{ index: 0 }, { index: 1 }] : target === "candidate" ? [{ key: "body" }] : []
-    const summary = { ok: true, staging_id: empty.staging_id, target, appended_parts: 0, missing }
+    const empty = start(), missing = target === "candidate" ? [{ key: "body" }] : []
+    const summary = { ok: true as const, staging_id: empty.staging_id, target, appended_parts: 0, missing }
     expect(status(empty, opts)).toEqual({ ...summary, received: [] })
     expect(abort(empty, opts)).toEqual(summary)
     const session = start()
-    const fields = target === "document" ? { index: 0, body: "first" } : target === "input" ? { key: "conventions", value: "first" } : { field: "body", text: "first" }
+    const fields = target === "input" ? { key: "conventions", value: "first" } : { field: "body", text: "first" }
     expect(append({ ...session, ...fields, part: 0, parts: 3 }, opts)).toMatchObject({ ok: true })
-    const gaps = target === "document" ? [{ index: 0, parts: [1, 2] }, { index: 1 }]
-      : [{ key: target === "input" ? "conventions" : "body", parts: [1, 2] }]
+    const gaps = [{ key: target === "input" ? "conventions" : "body", parts: [1, 2] }]
     expect(status(session, opts)).toMatchObject({ target, appended_parts: 1, missing: gaps })
     expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id, target, appended_parts: 1, missing: gaps })
     expect(status(session, opts)).toEqual({ ok: false, reason: "unknown-staging" })
   }))
 
-  test("a rejected first append leaves zero staged receipts, not evidence that append was never attempted", () => withFixture(({ opts, reviewRoot }) => {
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
-    expect(append({ ...session, index: 0, body: "x".repeat(6001) }, opts)).toEqual({ ok: false, reason: "chunk-too-large", length: 6001 })
-    expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id, target: "document", appended_parts: 0, missing: [{ index: 0 }] })
-  }))
-
-  test("finalizes byte-identically to a single document write and roundtrips sections", () => withFixture(({ opts, reviewRoot }) => {
-    const frontmatterYaml = 'title: "Staged review"'
-    const sections = [{ heading: "", body: "# Review 👍" }, { heading: "Findings", body: "```yaml\nitems:\n  - verified\n```" }]
-    const direct = written(write_document({ reviewRoot, headSha: HEAD_SHA, sections, frontmatterYaml }, opts))
-    const bytes = fs.readFileSync(direct.path)
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 2, frontmatterYaml }, opts)) }
-    for (const index of [1, 0]) expect(append({ ...session, index, ...sections[index] }, opts)).toMatchObject({ ok: true })
-    expect(finalize(session, opts)).toMatchObject({ ok: true, path: direct.path, sha256: direct.sha256, bytes: bytes.length, sections: 2, parts: 2 })
-    expect(fs.readFileSync(direct.path)).toEqual(bytes)
-    expect(read_document({ reviewRoot, headSha: HEAD_SHA }, opts)).toEqual({ ok: true, sections, frontmatterYaml, sha256: direct.sha256, lines: direct.lines })
-  }))
-
-  test("concatenates section parts in numeric order without inserting delimiters", () => withFixture(({ opts, reviewRoot }) => {
-    const bodies = ["Before\n```ya", "ml\nvalue: 👍\n", "```\nAfter"]
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
-    for (const part of [2, 0, 1]) expect(append({ ...session, index: 0, heading: "Summary", part, parts: 3, body: bodies[part] }, opts)).toMatchObject({ ok: true })
-    expect(finalize(session, opts)).toMatchObject({ ok: true, sections: 1, parts: 3 })
-    expect(read_document({ reviewRoot, headSha: HEAD_SHA }, opts)).toMatchObject({ ok: true, sections: [{ heading: "Summary", body: bodies.join("") }] })
-  }))
-
-  test.each(["document", "input"] as const)("rejects an oversized %s chunk without changing staging", target => withFixture(({ opts, reviewRoot }) => {
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target, ...(target === "document" ? { headSha: HEAD_SHA, expected_sections: 1 } : {}) }, opts)) }
-    const chunk = (length: number) => target === "document" ? { index: 0, body: "x".repeat(length) } : { key: "conventions", value: "x".repeat(length - 2) }
+  test.each(["input"] as const)("rejects an oversized %s chunk without changing staging", target => withFixture(({ opts, reviewRoot }) => {
+    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target }, opts)) }
+    const chunk = (length: number) => ({ key: "conventions", value: "x".repeat(length - 2) })
     expect(append({ ...session, ...chunk(6_000) }, opts)).toMatchObject({ ok: true })
     const before = status(session, opts)
     expect(append({ ...session, ...chunk(6_001) }, opts)).toEqual({ ok: false, reason: "chunk-too-large", length: 6_001 })
     expect(status(session, opts)).toEqual(before)
   }))
 
-  test("reports a missing part on finalize and preserves the existing document bytes", () => withFixture(({ opts, reviewRoot }) => {
-    const previous = written(write_document({ reviewRoot, headSha: HEAD_SHA, sections: [{ heading: "Summary", body: "Existing review 👍" }] }, opts))
-    const bytes = fs.readFileSync(previous.path)
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
-    expect(append({ ...session, index: 0, heading: "Summary", part: 0, parts: 2, body: "Replacement" }, opts)).toMatchObject({ ok: true })
-    expect(finalize(session, opts)).toEqual({ ok: false, reason: "incomplete-staging", missing: [{ index: 0, parts: [1] }], unexpected: [] })
-    expect(fs.readFileSync(previous.path)).toEqual(bytes)
-  }))
-
-  test("re-appending the same part replaces rather than duplicates it", () => withFixture(({ opts, reviewRoot }) => {
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
-    for (const body of ["Old", "Replacement", "Replacement"]) expect(append({ ...session, index: 0, heading: "Summary", body }, opts)).toMatchObject({ ok: true })
-    expect(status(session, opts)).toMatchObject({ ok: true, target: "document", appended_parts: 1, received: [expect.objectContaining({ index: 0, part: 0, parts: 1 })], missing: [] })
-    expect(finalize(session, opts)).toMatchObject({ ok: true, parts: 1 })
-    expect(read_document({ reviewRoot, headSha: HEAD_SHA }, opts)).toMatchObject({ ok: true, sections: [{ heading: "Summary", body: "Replacement" }] })
-  }))
-
-  test("abort removes the staging session and its parts without creating a document", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
-    expect(append({ ...session, index: 0, heading: "Summary", body: "Unfinished" }, opts)).toMatchObject({ ok: true })
-    const directory = join(reviewPath, HEAD_SHA, ".staging", "document")
-    expect(fs.existsSync(directory)).toBe(true)
-    expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id, target: "document", appended_parts: 1, missing: [] })
-    expect(fs.existsSync(directory)).toBe(false)
-    expect(status(session, opts)).toEqual({ ok: false, reason: "unknown-staging" })
-    expect(fs.existsSync(join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md"))).toBe(false)
+  test("re-appending the same input part replaces rather than duplicates it", () => withFixture(({ opts, reviewRoot }) => {
+    const session = stageReferenceInput(referenceInput(), { reviewRoot, opts })
+    for (const value of ["Old", "Replacement", "Replacement"]) expect(append({ ...session, key: "conventions", value }, opts)).toMatchObject({ ok: true })
+    expect(status(session, opts)).toMatchObject({ ok: true, target: "input", appended_parts: Object.keys(referenceInput()).length + 1, missing: [] })
+    const result = finalize({ ...session, expected_keys: [...Object.keys(referenceInput()), "conventions"] }, opts)
+    expect(result).toMatchObject({ ok: true })
+    if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
+    expect(JSON.parse(fs.readFileSync(result.path, "utf8")).conventions).toBe("Replacement")
   }))
 
   test("merges string, array and object input parts identically to a single write", () => withFixture(({ opts, reviewRoot }) => {
@@ -575,16 +376,6 @@ describe("review persist staging", () => {
     expect(append({ ...session, key: "conventions", part: 0, parts: 2, value: { count: 1 } }, opts)).toMatchObject({ ok: true })
     expect(append({ ...session, key: "conventions", part: 1, parts: 2, value: { count: 2 } }, opts)).toEqual({ ok: false, reason: "merge-conflict" })
     expect(fs.readFileSync(direct.path, "utf8")).toBe(direct.text)
-  }))
-
-  test("status lists received parts, missing parts and missing sections", () => withFixture(({ opts, reviewRoot }) => {
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 3 }, opts)) }
-    expect(append({ ...session, index: 1, part: 1, parts: 3, body: "Middle" }, opts)).toMatchObject({ ok: true })
-    expect(append({ ...session, index: 0, heading: "Summary", body: "Complete" }, opts)).toMatchObject({ ok: true })
-    expect(status(session, opts)).toMatchObject({ ok: true, staging_id: session.staging_id,
-      received: [{ index: 1, part: 1, parts: 3, bytes: 6, sha256: sha256(Buffer.from("Middle")) }, { index: 0, part: 0, parts: 1 }],
-      missing: [{ index: 1, parts: [0, 2] }, { index: 2 }],
-    })
   }))
 
   test("validates accumulated reference fields even before the discriminator arrives", () => withFixture(({ opts, reviewRoot }) => {
@@ -632,7 +423,7 @@ function roundtripStagedCandidate(request: CandidateRequest, fixture: Fixture) {
   }
   expect(fs.existsSync(join(reviewPath, request.commit_id, "REVIEW_DOCUMENT.md"))).toBe(false)
   const finalized = finalize({ ...session, expected_comments: request.comments.length }, opts)
-  if (!finalized.ok || !("path" in finalized)) throw new Error(`Expected finalized candidate, got ${JSON.stringify(finalized)}`)
+  if (!finalized.ok || !("lines" in finalized)) throw new Error(`Expected finalized candidate, got ${JSON.stringify(finalized)}`)
   const result = written(finalized)
   expect(result.path).toBe(direct.path)
   expect(result.sha256).toBe(direct.sha256)
@@ -643,7 +434,69 @@ function roundtripStagedCandidate(request: CandidateRequest, fixture: Fixture) {
 }
 
 describe("review persist candidate staging", () => {
-  test.each(["single-call", "staged"])("labelled checkpoint → stripped %s candidate → unchanged frozen preview preserves identities and anchors", route => withFixture(fixture => {
+  test("unseeded staging still requires every string and rejects seed-only finalization fields", () => withFixture(fixture => {
+    const session = beginCandidate(candidate, fixture)
+    expect(finalize({ ...session, expected_comments: candidate.comments.length, base_comments: [0] }, fixture.opts))
+      .toEqual({ ok: false, reason: "invalid-arguments" })
+    expect(finalize({ ...session, expected_comments: candidate.comments.length }, fixture.opts)).toMatchObject({ ok: false, reason: "incomplete-staging" })
+  }))
+
+  test.each(["single-call", "staged"])("full %s candidates warn on repeated presented IDs and unclosed blocks without refusing the save", route => withFixture(fixture => {
+    const { opts, reviewRoot } = fixture
+    const identity = "**major** (standards/correctness, logic-standards-001): Validate input"
+    const request = { ...candidate, body: `${identity}\n${identity}`, comments: [{ ...candidate.comments[0], body: "<!-- unfinished" }] }
+    let result: WriteResult | StagingResult
+    if (route === "single-call") result = write_candidate({ reviewRoot, candidate: request }, opts)
+    else {
+      const session = beginCandidate(request, fixture)
+      for (const fields of [
+        { field: "body", text: request.body },
+        { comment: 0, field: "path", text: request.comments[0].path, anchor: { line: 10, side: "RIGHT" } },
+        { comment: 0, field: "body", text: request.comments[0].body },
+      ]) expect(appendCandidate(session, { ...fields, part: 0, parts: 1 }, opts)).toMatchObject({ ok: true })
+      result = finalize({ ...session, expected_comments: 1 }, opts)
+    }
+    expect(result).toMatchObject({ ok: true, warnings: ["duplicate-finding", "unbalanced-markdown"] })
+    if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
+    const bytes = fs.readFileSync(result.path)
+    expect(JSON.parse(bytes.toString("utf8"))).toEqual(request)
+    expect(result.sha256).toBe(sha256(bytes))
+    expect(JSON.stringify(result)).not.toContain("logic-standards-001")
+  }))
+
+  test.each(["single-call", "staged"])("light %s candidates retain malformed blocks and duplicate identities without warnings", route => withFixture(({ opts, reviewRoot }) => {
+    const persist = createPersistExecutor(opts.reviewStateRoot)
+    const call = (args: object) => JSON.parse(persist({ reviewRoot, ...args }, "corvus-review-light"))
+    const identity = "**major** (standards/correctness, logic-standards-001): Validate input"
+    const request = { ...candidate, body: `${identity}\n${identity}\n~~~`, comments: [] }
+    let result
+    if (route === "single-call") result = call({ op: "write_candidate", candidate: request })
+    else {
+      const session = call({ op: "begin", target: "candidate", commit_id: HEAD_SHA, event: "COMMENT" })
+      expect(call({ op: "append", staging_id: session.staging_id, field: "body", text: request.body, part: 0, parts: 1 })).toMatchObject({ ok: true })
+      result = call({ op: "finalize", staging_id: session.staging_id, expected_comments: 0 })
+    }
+    expect(result.ok).toBe(true)
+    expect(result).not.toHaveProperty("warnings")
+    expect(JSON.parse(fs.readFileSync(result.path, "utf8"))).toEqual(request)
+  }))
+
+  test("full candidate warnings use projected identities and include duplicates across inline documents", () => withFixture(({ opts, reviewRoot }) => {
+    const identity = "**minor** (standards/correctness, logic-standards-plain-whole-001): Validate input"
+    const projected = { ...candidate, body: `[pass:plain][unit:whole_diff:whole] ${identity}`,
+      comments: [{ ...candidate.comments[0], body: identity }] }
+    expect(write_candidate({ reviewRoot, candidate: projected }, opts)).toMatchObject({ ok: true, warnings: ["duplicate-finding"] })
+    const protectedIdentity = { ...candidate, body: `~~~text\n${identity}\n~~~`, comments: [{ ...candidate.comments[0], body: identity }] }
+    const clean = write_candidate({ reviewRoot, candidate: protectedIdentity }, opts)
+    expect(clean.ok).toBe(true)
+    expect(clean).not.toHaveProperty("warnings")
+    for (const opening of ["~~~info", "<!--"]) {
+      expect(write_candidate({ reviewRoot, candidate: { ...candidate, body: `${identity}\n${opening}`, comments: [] } }, opts))
+        .toMatchObject({ ok: true, warnings: ["unbalanced-markdown"] })
+    }
+  }))
+
+  test.each(["single-call", "staged"])("labelled synthesis → stripped %s candidate → unchanged frozen preview preserves identities and anchors", route => withFixture(fixture => {
     const { opts, reviewRoot, reviewPath, workspace } = fixture
     const findings = [dualFinding("standards", "plain", "correctness"), dualFinding("spec", "v3", "correctness"), dualFinding("spec", "plain", "correctness")]
     const identity = (index: number) => `**minor** (${findings[index].axis}/correctness, ${findings[index].id}): Validate the input`
@@ -654,19 +507,8 @@ describe("review persist candidate staging", () => {
     const comments = findings.slice(1).map((item, index) => ({ finding_id: item.id, axis: item.axis, dimension: item.dimension,
       path: item.file, line: 9 + index, start_line: 7 + index, side: "RIGHT" as const, body: `${identity(index + 1)}\n${item.body}` }))
     const document = { ...dualPassDocument({ head: HEAD_SHA, root: reviewRoot, findings }), review_body: reviewBody, inline_comments: comments }
-    const section = `\`\`\`yaml\n${yaml.dump({ REVIEW_DOCUMENT: document })}\`\`\``
-    const docSession = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "document", headSha: HEAD_SHA, expected_sections: 1 }, opts)) }
-    const parts = Math.ceil(section.length / 700)
-    for (let part = 0; part < parts; part++) expect(append({ ...docSession, index: 0, part, parts,
-      ...(part === 0 ? { heading: "REVIEW_DOCUMENT" } : {}), body: section.slice(part * 700, (part + 1) * 700) }, opts)).toMatchObject({ ok: true })
-    expect(finalize({ ...docSession, expected_sections: 1 }, opts)).toMatchObject({ ok: true })
-    const checkpoint = read_document({ reviewRoot, headSha: HEAD_SHA }, opts)
-    if (!checkpoint.ok) throw new Error(JSON.stringify(checkpoint))
-    const decoded = (yaml.load(checkpoint.sections[0].body.slice(8, -3)) as { REVIEW_DOCUMENT: typeof document }).REVIEW_DOCUMENT
-    expect(decoded).toEqual(document)
-    const checkpointBytes = fs.readFileSync(join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md"))
-    const request: CandidateRequest = { commit_id: HEAD_SHA, event: "COMMENT", body: decoded.review_body,
-      comments: decoded.inline_comments.map(({ path, line, start_line, side, body }) => ({ path, line, start_line, side, start_side: side, body })) }
+    const request: CandidateRequest = { commit_id: HEAD_SHA, event: "COMMENT", body: document.review_body,
+      comments: document.inline_comments.map(({ path, line, start_line, side, body }) => ({ path, line, start_line, side, start_side: side, body })) }
     const expected: CandidateRequest = { ...request,
       body: `${marker}\n## Standards\n${identity(0)}\nEvidence of the defect.\n${fence}\n${midline}\n## Spec\nSee inline findings.`,
       comments: request.comments.map((comment, index) => ({ ...comment, body: `${identity(index + 1)}\nEvidence of the defect.` })) }
@@ -700,7 +542,6 @@ describe("review persist candidate staging", () => {
     const shown = JSON.parse(payload({ op: "preview", artifactPath: frozen.artifactPath, expectedSha256: frozen.sha256 }))
     expect(shown).toMatchObject({ ok: true, ...expected, sha256: frozen.sha256 })
     expect(fs.readFileSync(frozen.artifactPath)).toEqual(bytes)
-    expect(fs.readFileSync(join(reviewPath, HEAD_SHA, "REVIEW_DOCUMENT.md"))).toEqual(checkpointBytes)
     expect(findings[0].body).toStartWith("[pass:plain][unit:whole_diff:std]")
   }))
 
@@ -903,7 +744,6 @@ describe("review persist structured data", () => {
 
   test("reads missing facts without bootstrapping and rejects malformed mappings", () => withFixture(({ opts, reviewRoot, reviewPath, workspace }) => {
     expect(read_facts({ reviewRoot }, opts)).toEqual({ ok: false, reason: "not-found" })
-    expect(read_document({ reviewRoot, headSha: HEAD_SHA }, opts)).toEqual({ ok: false, reason: "not-found" })
     expect(fs.existsSync(join(workspace, ".corvus"))).toBe(false)
     fs.mkdirSync(reviewPath, { recursive: true })
     const path = join(reviewPath, "verified_facts.yaml")
@@ -914,16 +754,74 @@ describe("review persist structured data", () => {
     }
   }, true))
 
-  test("writes only allowlisted head-scoped YAML records without replacing default metadata", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
-    const original = written(write_meta({ reviewRoot, headSha: HEAD_SHA, meta: { posted: false } }, opts))
+  test("copies identity-matched legacy facts atomically without writing the legacy root", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    const legacy_root = "reviews/example__project__pr42", legacy = join(opts.reviewStateRoot, legacy_root, "verified_facts.yaml")
+    const bytes = Buffer.from("facts:\n  - retained\nreview_history:\n  - series_round: 99\n")
+    fs.mkdirSync(dirname(legacy), { recursive: true }); fs.writeFileSync(legacy, bytes)
+    const writes: string[] = [], io: ReviewPersistFs = { ...fs, writeFileSync(path, data, options) {
+      writes.push(path); if (path.startsWith(dirname(legacy) + "/")) throw new Error("Legacy writes forbidden")
+      fs.writeFileSync(path, data, options)
+    } }
+    const args = { reviewRoot, legacy_root, owner: "example", name: "project", pr: 42 }
+    expect(read_facts(args, { ...opts, fs: io })).toMatchObject({ ok: true, copied_forward: true, facts: yaml.load(bytes.toString()) })
+    expect(fs.readFileSync(legacy)).toEqual(bytes)
+    expect(writes.every(path => path.startsWith(reviewPath + "/"))).toBe(true)
+    expect(fs.readdirSync(reviewPath)).toEqual(["verified_facts.yaml"])
+    expect(write_facts({ reviewRoot, facts: { facts: ["invocation wins"] } }, opts).ok).toBe(true)
+    expect(read_facts(args, opts)).toMatchObject({ ok: true, facts: { facts: ["invocation wins"] } })
+    expect(read_facts(args, opts)).not.toHaveProperty("copied_forward")
+    expect(fs.readFileSync(legacy)).toEqual(bytes)
+  }))
+
+  test("rejects missing or mismatched legacy facts identities before reading any legacy bytes", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    let legacyReads = 0
+    const io: ReviewPersistFs = { ...fs, readFileSync(path) { legacyReads++; return fs.readFileSync(path) } }
+    const base = { reviewRoot, legacy_root: "reviews/example__project__pr42", owner: "example", name: "project", pr: 42 }
+    for (const args of [{ ...base, legacy_root: "reviews/other__project__pr42" }, { ...base, legacy_root: "reviews/example__other__pr42" },
+      { ...base, legacy_root: "reviews/example__project__pr43" }, { reviewRoot, legacy_root: base.legacy_root },
+      ...["owner", "name", "pr"].map(key => Object.fromEntries(Object.entries(base).filter(([name]) => name !== key)))]) {
+      expect(read_facts(args as typeof base, { ...opts, fs: io })).toEqual({ ok: false, reason: "invalid-review-identity" })
+    }
+    expect(legacyReads).toBe(0); expect(fs.existsSync(reviewPath)).toBe(false)
+    expect(read_facts({ reviewRoot, owner: "example" }, opts)).toEqual({ ok: false, reason: "invalid-arguments" })
+  }))
+
+  test("LOCAL facts require repository and branch identity and malformed legacy mappings never copy", () => withFixture(({ opts }) => {
+    const reviewRoot = "reviews/local-topic", legacy_root = "reviews/local__project__topic", legacy = join(opts.reviewStateRoot, legacy_root, "verified_facts.yaml")
+    fs.mkdirSync(dirname(legacy), { recursive: true })
+    const args = { reviewRoot, legacy_root, name: "project", pr: null, branch: "topic" }
+    for (const text of ["facts: [", "[]\n", "facts: &facts\n  self: *facts\n"]) {
+      fs.writeFileSync(legacy, text)
+      expect(read_facts(args, opts)).toEqual({ ok: false, reason: "invalid-yaml" })
+      expect(fs.existsSync(join(opts.reviewStateRoot, reviewRoot))).toBe(false)
+      expect(fs.readFileSync(legacy, "utf8")).toBe(text)
+    }
+    fs.writeFileSync(legacy, "facts: []\n")
+    expect(read_facts({ ...args, name: "other" }, opts)).toEqual({ ok: false, reason: "invalid-review-identity" })
+    expect(read_facts({ ...args, branch: "other" }, opts)).toEqual({ ok: false, reason: "invalid-review-identity" })
+    expect(read_facts(args, opts)).toMatchObject({ ok: true, copied_forward: true, facts: { facts: [] } })
+    expect(fs.readFileSync(legacy, "utf8")).toBe("facts: []\n")
+  }))
+
+  test("a concurrent invocation facts install wins the copy-forward race", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    const legacy_root = "reviews/example__project__pr42", legacy = join(opts.reviewStateRoot, legacy_root, "verified_facts.yaml")
+    fs.mkdirSync(dirname(legacy), { recursive: true }); fs.writeFileSync(legacy, "facts: [legacy]\n")
+    const io: ReviewPersistFs = { ...fs, linkSync(from, to) {
+      fs.writeFileSync(to, "facts: [current]\n", { flag: "wx" }); fs.linkSync(from, to)
+    } }
+    const result = read_facts({ reviewRoot, legacy_root, owner: "example", name: "project", pr: 42 }, { ...opts, fs: io })
+    expect(result).toMatchObject({ ok: true, facts: { facts: ["current"] } }); expect(result).not.toHaveProperty("copied_forward")
+    expect(fs.readdirSync(reviewPath)).toEqual(["verified_facts.yaml"])
+  }))
+
+  test("writes only explicitly named head-scoped YAML records", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
     for (const name of ["decision.yaml", "completion.yaml", "authorization.yaml", "review-action.yaml"]) {
       const meta = { body: BODY, decision: "local_only" }
       const result = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name, meta }, opts))
       expect(result.path).toBe(join(reviewPath, HEAD_SHA, name))
       expect(yaml.load(result.text)).toEqual(meta)
-      expect(fs.readFileSync(original.path, "utf8")).toBe(original.text)
     }
-    expect(written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "meta.yaml", meta: { posted: false } }, opts)).text).toBe(original.text)
+    expect(fs.existsSync(join(reviewPath, HEAD_SHA, "meta.yaml"))).toBe(false)
   }))
 
   test("rejects unknown record names before creating any storage", () => withFixture(({ opts, reviewRoot, workspace }) => {
@@ -971,12 +869,12 @@ describe("review persist structured data", () => {
 
   test("roundtrips metadata through js-yaml with deterministic nested key order", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
     const meta = { zeta: BODY, nested: { zebra: true, alpha: ["one", "two"] }, alpha: 1 }
-    const first = written(write_meta({ reviewRoot, headSha: HEAD_SHA, meta }, opts))
-    expect(first.path).toBe(join(reviewPath, HEAD_SHA, "meta.yaml"))
+    const first = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "decision.yaml", meta }, opts))
+    expect(first.path).toBe(join(reviewPath, HEAD_SHA, "decision.yaml"))
     expect(yaml.load(first.text)).toEqual(meta)
     expect(Object.keys(yaml.load(first.text) as object)).toEqual(["alpha", "nested", "zeta"])
     expect(first.text.indexOf("  alpha:")).toBeLessThan(first.text.indexOf("  zebra:"))
-    const second = written(write_meta({ reviewRoot, headSha: HEAD_SHA, meta: { alpha: 1, nested: { alpha: ["one", "two"], zebra: true }, zeta: BODY } }, opts))
+    const second = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "decision.yaml", meta: { alpha: 1, nested: { alpha: ["one", "two"], zebra: true }, zeta: BODY } }, opts))
     expect(second.text).toBe(first.text)
     expect(second.sha256).toBe(first.sha256)
   }))
@@ -989,8 +887,9 @@ describe("review persist structured data", () => {
     expect(write.path).toBe(join(reviewPath, "candidate.json"))
     const measured = JSON.parse(payload.payload({ op: "measure", candidatePath: write.path }))
     expect(measured).toMatchObject({ ok: true, sha256: write.sha256, violations: [] })
-    const frozen = JSON.parse(payload.payload({ op: "freeze", candidatePath: write.path, artifactPath: join(reviewPath, "artifact.json") }))
-    expect(frozen).toEqual({ ok: true, artifactPath: join(reviewPath, "artifact.json"), sha256: write.sha256, measurements: measured.measurements, fitted: false, omitted: { comments: 0, findings: 0 } })
+    const frozen = JSON.parse(payload.payload({ op: "freeze", candidatePath: write.path, artifactPath: join(reviewPath, "post-request.json") }))
+    expect(frozen).toEqual({ ok: true, artifactPath: join(reviewPath, "post-request.json"), sha256: write.sha256, measurements: measured.measurements,
+      fitted: false, omitted: { comments: 0, findings: 0 }, candidate_sha256: write.sha256, sealed: "unknown", sealed_reason: "candidate-marker-unavailable" })
     const verified = verify(frozen.artifactPath, frozen.sha256, { reviewStateRoot: opts.reviewStateRoot })
     expect(verified).toEqual({ ok: true, sha256Match: true, canonical: true, violations: [], measurements: measured.measurements })
     expect(JSON.parse(fs.readFileSync(frozen.artifactPath, "utf8"))).toEqual(candidate)
@@ -1155,17 +1054,54 @@ describe("closed reference input persistence", () => {
   }))
 })
 
+describe("review persist tool surface", () => {
+  test("rejects document operations, document staging and implicit head metadata without mutation", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    const execute = createPersistExecutor(opts.reviewStateRoot)
+    for (const caller of [undefined, "corvus-review", "corvus-review-auto"]) {
+      const call = (args: object) => JSON.parse(execute({ reviewRoot, ...args }, caller))
+      for (const op of ["write_document", "read_document"]) expect(call({ op, headSha: HEAD_SHA, sections: [] }))
+        .toEqual({ ok: false, reason: "invalid-op" })
+      expect(call({ op: "begin", target: "document", headSha: HEAD_SHA })).toEqual({ ok: false, reason: "invalid-arguments" })
+      for (const op of ["append", "finalize", "abort", "status"]) {
+        expect(call({ op, staging_id: `document:${HEAD_SHA}:11111111-1111-4111-8111-111111111111` }))
+          .toEqual({ ok: false, reason: "invalid-arguments" })
+      }
+      expect(call({ op: "write_meta", headSha: HEAD_SHA, meta: {} })).toEqual({ ok: false, reason: "missing-field", field: "name" })
+      expect(call({ op: "write_meta", headSha: HEAD_SHA, name: "meta.yaml", meta: {} })).toEqual({ ok: false, reason: "unknown-record" })
+    }
+    expect(fs.existsSync(reviewPath)).toBe(false)
+    for (const name of ["decision.yaml", "completion.yaml", "authorization.yaml", "review-action.yaml", "unit-plan.yaml"]) {
+      expect(JSON.parse(execute({ op: "write_meta", reviewRoot, headSha: HEAD_SHA, name,
+        meta: name === "unit-plan.yaml" ? { unit_plan: [] } : {} }))).toMatchObject({ ok: true, path: join(reviewPath, HEAD_SHA, name) })
+    }
+  }))
+
+})
+
 const operations = [
-  { op: "write_document", args: { headSha: HEAD_SHA, sections: [{ heading: "Summary", body: BODY }] }, leaf: `${HEAD_SHA}/REVIEW_DOCUMENT.md` },
-  { op: "read_document", args: { headSha: HEAD_SHA }, leaf: `${HEAD_SHA}/REVIEW_DOCUMENT.md` },
   { op: "write_input", args: { input: { ...referenceInput(), description: { source: "pr-body", text: BODY } } }, leaf: "review-input.json" },
-  { op: "write_meta", args: { headSha: HEAD_SHA, meta: { body: BODY } }, leaf: `${HEAD_SHA}/meta.yaml` },
+  { op: "write_meta", args: { headSha: HEAD_SHA, name: "decision.yaml", meta: { body: BODY } }, leaf: `${HEAD_SHA}/decision.yaml` },
   { op: "write_candidate", args: { candidate }, leaf: "candidate.json" },
   { op: "write_facts", args: { facts: { facts: [], open_questions: [], config_absent_at_base: false } }, leaf: "verified_facts.yaml" },
   { op: "read_facts", args: {}, leaf: "verified_facts.yaml" },
 ] as const
 
 describe("review persist containment", () => {
+  test.each(["reviews/pr42", "tasks/example/reviews/pr42"])("candidate routing in %s agrees for relative, absolute and host-alias spellings", namespace => withFixture(({ opts, workspace }) => {
+    const alias = join(workspace, "alias")
+    fs.symlinkSync(workspace, alias)
+    const aliasedOptions = { reviewStateRoot: join(alias, ".corvus") }
+    const absolute = join(opts.reviewStateRoot, namespace)
+    for (const [reviewRoot, options] of [[namespace, opts], [absolute, opts], [join(alias, ".corvus", namespace), aliasedOptions]] as const) {
+      expect(write_candidate({ reviewRoot, candidate }, options)).toMatchObject({ ok: true, path: join(absolute, "candidate.json") })
+      const execute = createPersistExecutor(options.reviewStateRoot)
+      expect(JSON.parse(execute({ op: "write_candidate", reviewRoot, candidate }, "corvus-review-light")))
+        .toMatchObject({ ok: true, path: join(absolute, ".light/candidate.json") })
+      expect(JSON.parse(execute({ op: "write_candidate", reviewRoot: `${reviewRoot}/.light`, candidate }, "corvus-review")))
+        .toEqual({ ok: false, reason: "path-outside-root" })
+    }
+  }))
+
   for (const { op, args, leaf } of operations.filter(({ op }) => op.startsWith("write_"))) {
     test(`${op} bootstraps a fresh workspace using the prompt's workspace-relative namespace`, () => withFixture(({ opts, workspace }) => {
       const reviewRoot = ".corvus/reviews/pr42"

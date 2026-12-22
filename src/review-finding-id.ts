@@ -9,6 +9,20 @@ export function parseFindingId(value: string) {
   return match ? { finding_id: value, axis: match[2] as "standards" | "spec", dimension: DIMENSIONS[match[1] as keyof typeof DIMENSIONS] } : undefined
 }
 
+export function parsePassFindingId(value: string) {
+  const identity = parseFindingId(value)
+  const match = /^(?:arch|logic|conv|sec)-(?:standards|spec)-(plain|v3)-(.+)-[0-9]{3,}$/.exec(value)
+  return identity && match ? { ...identity, pass_style: match[1] as "plain" | "v3", unit_id: match[2] } : undefined
+}
+
+export function parseFindingIdentityPrefix(line: string) {
+  const match = /^\*\*(blocker|critical|major|minor|nitpick|praise|thought|note)\*\* \((standards|spec)\/(architecture|correctness|conventions|security), ([^\s(),]+)\):/.exec(line)
+  if (!match) return undefined
+  const identity = parseFindingId(match[4])
+  return identity?.axis === match[2] && identity.dimension === match[3]
+    ? { ...identity, label: match[1] as "blocker" | "critical" | "major" | "minor" | "nitpick" | "praise" | "thought" | "note" } : undefined
+}
+
 /** Body tokens are lineage evidence, read before projecting thread identities.
  * The legacy leading word boundary preserves extraction from prefixed light IDs;
  * the trailing boundary rejects incomplete ID tokens. Callers resolve

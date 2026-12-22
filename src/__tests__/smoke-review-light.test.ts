@@ -22,6 +22,32 @@ function expectOrdered(text: string, ...literals: Array<string | readonly [strin
 }
 expectOrdered(harness, "die()", "usage()")
 const helpers = harness.slice(harness.indexOf("die()"), harness.indexOf("usage()"))
+
+test.each([["--agent", "light", "--seed-run", "/unused"], ["--intake", "local", "--seed-run", "/unused"],
+  ["--agent", "light", "--expect-full"], ["--resume-saved"]].map(args => [args] as const))("saved-round options reject incompatible routes before host preparation: %j", args => {
+  const result = Bun.spawnSync(["bash", join(root, "scripts/smoke-review.sh"), ...args])
+  expect(result.exitCode).toBe(3)
+  expect(result.stdout.toString()).not.toContain("Sandbox:")
+})
+
+test("publication receipts are sandbox-local and outside-write snapshots bracket the host", () => {
+  const work = mkdtempSync(join(tmpdir(), "corvus-smoke-publications-"))
+  directories.push(work)
+  const real = join(work, "original-state"), sandbox = join(work, "sandbox")
+  mkdirSync(join(real, "corvus/review-receipts"), { recursive: true })
+  mkdirSync(sandbox)
+  writeFileSync(join(real, "corvus/review-receipts/kept"), "unchanged")
+  const result = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${helpers}\npublication_receipts before\nexport CORVUS_REVIEW_RECEIPT_DIR="$SMOKE_WORK/publication-receipts"\nmkdir -p "$CORVUS_REVIEW_RECEIPT_DIR"\nprintf saved > "$CORVUS_REVIEW_RECEIPT_DIR/sandbox"\npublication_receipts after`], {
+    env: { ...process.env, SMOKE_ROOT: root, SMOKE_WORK: sandbox, XDG_STATE_HOME: join(sandbox, "xdg/state"), SMOKE_ORIGINAL_RECEIPT_STATE: real,
+      HOME: join(work, "home"), CORVUS_REVIEW_RECEIPT_DIR: undefined },
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  expect(JSON.parse(readFileSync(join(sandbox, "publication-outside-after.json"), "utf8"))).toEqual({ ok: true })
+  expect(readFileSync(join(real, "corvus/review-receipts/kept"), "utf8")).toBe("unchanged")
+  expectOrdered(harness, "publication_receipts before ||", 'export CORVUS_REVIEW_RECEIPT_DIR="$WORK/publication-receipts"', '"$CLI" plugin list')
+  expect(harness).toContain('CHECK_ARGS+=(--expect-full)')
+  expect(harness).toContain('CHECK_ARGS+=(--seed-run "$SEED_RUN")')
+})
 const healthyOwnership = { marker_enumeration: "ok", sampler: "ok", shell_registry: "ok", shells: 0, anchors: "ok", service_identity: "ok", survivors: [], terminated: [] }
 const missingSignalTools = ["perl", "ps", "sleep"].filter(tool => !Bun.which(tool))
 const missingOwnershipTools = ["git", "perl", "ps", "sleep", ...(process.platform === "darwin" ? ["lsof"] : [])].filter(tool => !Bun.which(tool))

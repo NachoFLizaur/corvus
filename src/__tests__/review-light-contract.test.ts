@@ -74,10 +74,11 @@ describe("light prompt contracts", () => {
       expect(text).not.toMatch(operativePhaseLoad)
       expect(text + '\nLoad skill `corvus-review-r0` at intake.').toMatch(operativePhaseLoad)
     }
-    const forbiddenCall = /op:\s*["'](?:write_document|write_input|write_meta|write_facts|pull|push)["']|target:\s*["'](?:document|input)["']/
+    const forbiddenCall = /op:\s*["'](?:write_document|write_input|write_meta|write_facts|read_generation|write_delivery|read_delivery|pull|push)["']|target:\s*["'](?:document|input|controls)["']|intent:\s*["'](?:fresh|revision)["']/
     expect(skill).not.toMatch(forbiddenCall)
-    for (const op of ["write_document", "write_input", "write_meta", "write_facts", "pull", "push"])
+    for (const op of ["write_document", "write_input", "write_meta", "write_facts", "read_generation", "write_delivery", "read_delivery", "pull", "push"])
       expect(skill + `\nCall tool with {op: "${op}"}.`).toMatch(forbiddenCall)
+    for (const intent of ["fresh", "revision"]) expect(skill + `\nCall tool with {op: "compute", intent:"${intent}"}.`).toMatch(forbiddenCall)
     expect(normalize(state)).toMatch(/corvus-review-light → true/)
     expect(normalize(state)).toMatch(/light procedure.*shared namespace\/lock.*fixed sync-off/)
   })

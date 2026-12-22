@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import yaml from "js-yaml"
 import { createFakeContext } from "../src/__tests__/fake-context"
 
 /**
@@ -18,7 +19,7 @@ import { createFakeContext } from "../src/__tests__/fake-context"
  * functional checks.
  *
  * FUNCTIONAL LEG: in a throwaway workspace the probe writes a valid candidate
- * under `.corvus/reviews/probe/`, then drives measure → freeze → preview through
+ * under a PR review namespace, then drives measure → freeze → preview through
  * registered executors for both in-budget and over-budget candidates. The latter
  * must fit, then a wrong-digest post must reject with zero tool API calls. A PATH
  * gh sentinel is installed before v2 is probed: any exec is recorded and
@@ -32,11 +33,12 @@ const CONTRACTS = {
   corvus_plan_review_models: { ops: ["check"], required: ["op"], caller: "corvus" },
   corvus_review_lock: { ops: ["acquire", "release", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
   corvus_review_payload: { ops: ["measure", "freeze", "preview"], required: ["op"], caller: "corvus-review-auto" },
-  corvus_review_persist: { ops: ["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
+  corvus_review_persist: { ops: ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts", "read_generation",
+    "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
   corvus_review_post: { ops: [], required: ["artifactPath", "expectedSha256", "repo", "prNumber", "headSha", "event"], caller: "pr-comment-writer" },
   corvus_review_pr: { ops: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_sync: { ops: ["resolve", "pull", "push"], required: ["op"], caller: "corvus-review-auto" },
-  corvus_review_verdict: { ops: ["compute"], required: ["op", "reviewRoot", "config"], caller: "corvus-review-auto" },
+  corvus_review_verdict: { ops: ["compute"], required: ["op", "reviewRoot", "config", "intent"], caller: "corvus-review-auto" },
   corvus_review_worktree: { ops: ["locate", "create", "remove", "acquire", "release"], required: ["op"], caller: "corvus-review-light" },
 } as const
 const LIMIT_BODY = 24000
@@ -93,6 +95,24 @@ function checkToolSchema(host: string, name: ToolName, schema: unknown): void {
       && ["candidatePath", "artifactPath", "expectedSha256"].every(key => record(properties[key]).type === "string")
       && input.additionalProperties === false, `${host}: payload exposes measure/freeze/preview fields without extra arguments`)
   }
+  if (name === "corvus_review_verdict") {
+    const incomplete = record(properties.incomplete_units), item = record(incomplete.items)
+    check(incomplete.type === "array" && !Object.hasOwn(incomplete, "maxItems") && item.type === "string" && item.maxLength === 128
+      && item.pattern === "^(?:plain/(?:std|sec)|v3/(?:security|[mqckbtxi][0-9]{3,}))$",
+      `${host}: incomplete units use pair labels without axes or retries; excess count reaches sealing`)
+  }
+  if (name === "corvus_review_persist") {
+    check(sameStrings(record(properties.target).enum, ["input", "candidate"]), `${host}: persist exposes input/candidate staging`)
+    for (const key of ["sections", "frontmatterYaml", "expected_sections", "index", "heading", "body"])
+      check(!Object.hasOwn(properties, key), `${host}: persist omits document argument ${key}`)
+  }
+  if (name === "corvus_review_verdict") {
+    check(sameStrings(record(properties.intent).enum, ["history", "fresh", "revision"]), `${host}: verdict requires an explicit intent`)
+    const base = record(properties.delta_base)
+    check(base.type === "string" && base.pattern === "^[a-f0-9]{40}$" && base.minLength === 40 && base.maxLength === 40,
+      `${host}: delta_base is the analyzed 40-hex head`)
+    check(!Object.hasOwn(properties, "headSha") && Object.hasOwn(properties, "priorReviews"), `${host}: verdict omits the legacy head argument and accepts ignored caller history`)
+  }
 }
 
 /** Malformed inputs reach argument validation, never I/O, after the per-call host
@@ -106,7 +126,7 @@ async function checkCallers(host: string, call: Call): Promise<void> {
     corvus_review_persist: { op: "write_candidate", reviewRoot: "" },
     corvus_review_lock: { op: "acquire", reviewRoot: "" },
     corvus_review_pr: { op: "identity", cwd: "relative" },
-    corvus_review_verdict: { op: "compute" },
+    corvus_review_verdict: { op: "compute", intent: "history" },
     corvus_review_sync: { op: "pull", cwd: "relative" },
     corvus_review_worktree: { op: "create", pr: 0 },
   }
@@ -128,7 +148,7 @@ async function checkCallers(host: string, call: Call): Promise<void> {
 }
 
 async function functionalProbe(host: string, workspace: string, call: Call): Promise<void> {
-  const relative = ".corvus/reviews/probe"
+  const relative = ".corvus/reviews/pr1"
   const dir = join(workspace, relative)
   mkdirSync(dir, { recursive: true })
   const input = { schema: "review-input/1", mode: "local", repo: "probe", pr_number: null, evidence: { unavailable: "repository-unavailable" }, description: { source: "local" } }
@@ -152,6 +172,8 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
 
   const frozen = await call("corvus_review_payload", { op: "freeze", candidatePath, artifactPath })
   check(frozen.ok === true && typeof frozen.sha256 === "string", `${host}: freeze ok, sha256=${String(frozen.sha256)}`)
+  check(frozen.candidate_sha256 === sha256(readFileSync(join(workspace, candidatePath)))
+    && frozen.sealed === "unknown" && frozen.sealed_reason === "candidate-marker-unavailable", `${host}: freeze reports exact candidate digest and unknown seal without a marker`)
   const bytes = readFileSync(join(workspace, artifactPath))
   check(sha256(bytes) === frozen.sha256, `${host}: independent SHA-256 of artifact bytes equals freeze digest`)
   check(bytes[bytes.length - 1] === 0x0a && !bytes.includes(0x0d), `${host}: artifact ends with LF and has no CR`)
@@ -162,7 +184,7 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
     && preview.commit_id === candidate.commit_id && preview.event === candidate.event
     && JSON.stringify(preview.comments) === JSON.stringify(candidate.comments), `${host}: in-budget preview returns the unchanged frozen request and digest`)
 
-  const overPath = `${relative}/over-limit.json`
+  const overPath = candidatePath
   writeFileSync(join(workspace, overPath), JSON.stringify({ ...candidate, body: "x".repeat(LIMIT_BODY + 1) }))
   const over = await call("corvus_review_payload", { op: "measure", candidatePath: overPath })
   const violations = over.violations as Array<{ field: string; unit: string; limit: number; actual: number; reason: string }>
@@ -171,7 +193,7 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
     && violations.map(v => v.unit).sort().join(",") === "codePoints,utf8Bytes",
   `${host}: over-limit body → violation on body (${violations?.map(v => v.unit).join(", ")})`)
 
-  const fittedPath = `${relative}/fitted-request.json`
+  const fittedPath = artifactPath
   const fitted = await call("corvus_review_payload", { op: "freeze", candidatePath: overPath, artifactPath: fittedPath })
   check(fitted.ok === true && fitted.fitted === true && typeof fitted.sha256 === "string", `${host}: over-budget measure → fitted freeze`)
   const fittedBytes = readFileSync(join(workspace, fittedPath))
@@ -205,6 +227,29 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
 
   const escaped = await call("corvus_review_payload", { op: "measure", candidatePath: `${relative}/../../../escape.json` })
   check(escaped.ok === false && escaped.reason === "path-outside-root", `${host}: traversal outside .corvus/reviews → path-outside-root`)
+  const reviewRoot = ".corvus/reviews/local-probe", identity = { name: "probe", pr: null, branch: "probe" }, runId = "saved-round-probe"
+  check((await call("corvus_review_lock", { op: "acquire", reviewRoot, runId })).ok === true, `${host}: saved round owns its lock`)
+  const history = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "history", runId })
+  check(history.ok === true && typeof history.attempt_id === "string" && history.delta_base === null, `${host}: history issues a pending detection attempt without an unbacked delta base`)
+  check((await call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: candidate.commit_id, name: "unit-plan.yaml",
+    meta: { unit_plan: [["plain", "std", "standards", "architecture", "correctness", "conventions"]] } })).ok === true,
+    `${host}: saved round accepts grouped unit-plan rows`)
+  const storedPlan = yaml.load(readFileSync(join(workspace, reviewRoot, candidate.commit_id, "unit-plan.yaml"), "utf8"), { schema: yaml.JSON_SCHEMA })
+  check(JSON.stringify(storedPlan) === JSON.stringify({ unit_plan: ["architecture", "correctness", "conventions"].map(dimension =>
+    ["plain", "std", "standards", dimension]) }), `${host}: grouped rows store only canonical four-field tuples`)
+  const savedCandidate = { ...candidate, comments: [], body: `<!-- corvus-review v2 path=${reviewRoot} head=${candidate.commit_id} round=${history.round} -->\nReview summary` }
+  check((await call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: savedCandidate })).ok === true, `${host}: saved round candidate persists`)
+  const sealed = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "fresh", runId,
+    code_head: candidate.commit_id, evidence: { unavailable: "repository-unavailable" }, scope: "full", sampled: false, reduced_scope: false,
+    aliases: [], aliases_omitted: 0, incomplete_units: [], incomplete_units_omitted: 0, coverage_gaps: [], ledger_limitation: null })
+  check(sealed.ok === true && sealed.state === "published" && sealed.full === false && sealed.complete === false && sealed.schema === "round-verdict/2" && Array.isArray(sealed.coverage)
+    && sealed.coverage.includes("coverage-unknown"), `${host}: one compute seals unavailable-evidence degradation`)
+  const next = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "history" })
+  check(next.round === 2 && next.delta_base === null && next.refuse_reason === "incomplete-previous-round", `${host}: degraded saved round backs numbering but not delta`)
+  const index = await call("corvus_review_persist", { op: "read_generation", reviewRoot, ...identity, code_head: candidate.commit_id })
+  check(index.ok === true && index.full === false && index.complete === false,
+    `${host}: degraded saved presentation remains readable`)
+  await call("corvus_review_lock", { op: "release", reviewRoot, runId, mode: "delete" })
 }
 
 export async function probeTools(installRoot: string): Promise<string[]> {
@@ -212,6 +257,7 @@ export async function probeTools(installRoot: string): Promise<string[]> {
   const root = realpathSync(installRoot)
   const workspace = realpathSync(mkdtempSync(join(tmpdir(), "corvus-probe-tools-")))
   const previousPath = process.env.PATH, previousAudit = process.env.CORVUS_PROBE_GH_AUDIT
+  const previousReceipts = process.env.CORVUS_REVIEW_RECEIPT_DIR
   try {
     const bin = join(workspace, "bin")
     mkdirSync(bin)
@@ -219,6 +265,7 @@ export async function probeTools(installRoot: string): Promise<string[]> {
     process.env.CORVUS_PROBE_GH_AUDIT = join(workspace, "gh-exec.log")
     writeFileSync(process.env.CORVUS_PROBE_GH_AUDIT, "")
     process.env.PATH = `${bin}:${previousPath ?? ""}`
+    process.env.CORVUS_REVIEW_RECEIPT_DIR = join(workspace, "receipts")
     // v2 host: dist/server.js default { id, setup } through the host double.
     const { default: server } = await import(resolve(root, "dist/server.js"))
     check(typeof server === "object" && server?.id === "corvus" && typeof server.setup === "function",
@@ -249,6 +296,8 @@ export async function probeTools(installRoot: string): Promise<string[]> {
     else process.env.PATH = previousPath
     if (previousAudit === undefined) delete process.env.CORVUS_PROBE_GH_AUDIT
     else process.env.CORVUS_PROBE_GH_AUDIT = previousAudit
+    if (previousReceipts === undefined) delete process.env.CORVUS_REVIEW_RECEIPT_DIR
+    else process.env.CORVUS_REVIEW_RECEIPT_DIR = previousReceipts
     rmSync(workspace, { recursive: true, force: true })
   }
   return [...messages]
