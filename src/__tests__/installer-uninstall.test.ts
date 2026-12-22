@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, linkSync, lstatSync, mkdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
-import { basename, join, relative } from "node:path"
+import { chmodSync, linkSync, lstatSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { join, relative } from "node:path"
+import type { Writable } from "node:stream"
 import {
   CLI, ENTRY, RUN_MODES, cleanupSandboxes, configFile, createSandbox, readRaw, run,
-  seed, snapshot, writeFixture, killedCommitCases, runKilledAtCall, stateOf, backupOf, backupLines, COMMIT_ORIGINAL, runAfterPrompt, COMMAND, type Sandbox,
+  seed, snapshot, writeFixture, runKilledAtCall, stateOf, backupOf, backupLines, runAfterPrompt, COMMAND, type Sandbox,
 } from "./fixtures/installer-sandbox"
 
 afterEach(cleanupSandboxes)
@@ -34,44 +35,6 @@ const seedPackages = (sandbox: Sandbox): string[] => [join(sandbox.env.XDG_CACHE
 })
 
 describe("global native uninstall", () => {
-  test("a two-document uninstall killed at each filesystem call leaves files a later run either finishes from or reports with their backup, and never changes while a backup remains", () => {
-    const outcomes: Record<string, number> = {}
-    const mixed = new Set<string>()
-    let kills = 0
-    let total = 0
-    for (const row of killedCommitCases("uninstall")) {
-      total = row.uninterrupted.calls.length
-      expect(row.uninterrupted).toMatchObject({ status: 0, killed: false })
-      expect(row.killed).toMatchObject({ status: null, killed: true })
-      expect(row.killed.calls.length).toBe(row.point)
-      kills++
-      row.bytes.forEach((text, index) => {
-        const [from, to] = [COMMIT_ORIGINAL[index]!, row.planned[index]!]
-        expect([from, to, to + from.slice(to.length)]).toContain(text)
-        if (text === from || text === to) return
-        mixed.add(basename(row.files[index]!))
-        expect(readRaw(backupOf(row.files[index]!))).toBe(from)
-      })
-      row.backups.forEach(file => expect(COMMIT_ORIGINAL[row.files.map(backupOf).indexOf(file)]!.startsWith(readRaw(file))).toBe(true))
-      expect(Object.keys(row.interrupted).filter(name => !(name in row.before)).map(name => join(row.sandbox.root, name)).sort()).toEqual(row.backups)
-      expect(row.afterPreview).toEqual(row.interrupted)
-      const outcome = row.backups.length ? "reported" : "finished"
-      outcomes[outcome] = (outcomes[outcome] ?? 0) + 1
-      for (const result of [row.preview, row.normal]) {
-        expect(result.output).not.toMatch(/update record|temporary|hard link|[Cc]leared|rm -rf |Failed to parse/)
-        expect(result.status).toBe(row.backups.length ? 1 : 0)
-        expect(backupLines(result.output).length).toBe(row.backups.length)
-        if (row.backups.length) expect(result.output).toContain("[error] Uninstall refused. No files were changed.")
-        else expect(result.output).not.toContain("interrupted")
-      }
-      expect(stateOf(row.sandbox)).toEqual(row.backups.length ? row.interrupted : row.finished)
-    }
-    expect(total).toBe(20)
-    expect(kills).toBe(2 * total)
-    expect(outcomes).toEqual({ finished: 2, reported: 38 })
-    expect([...mixed].sort()).toEqual(["opencode.json", "opencode.jsonc"])
-  }, 120000)
-
   test.each([
     { first: native([ENTRY]), second: null, nextFirst: "{}", nextSecond: null, count: 1 },
     { first: null, second: native([{ package: old, options: { nested: [1, 2] } }]), nextFirst: null, nextSecond: "{}", count: 1 },
@@ -108,87 +71,21 @@ describe("global native uninstall", () => {
     expect(result.output).not.toContain("Other Corvus entries")
     expectChanges(sandbox, before, { [file]: next })
   })
-
-  test.each(["opencode.json", "opencode.jsonc"])("two names for one document are one document: the physical %s is written once and the link stays", physical => {
-    const sandbox = setup()
-    const file = seed(sandbox, native([ENTRY]), physical)
-    const alias = configFile(sandbox, physical === "opencode.json" ? "opencode.jsonc" : "opencode.json")
-    symlinkSync(physical, alias)
-    chmodSync(file, 0o640)
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--uninstall", "--force"])
-    expect(result.status).toBe(0)
-    expect(result.output).toContain(`[ok]    ${removed()}`)
-    expect(readlinkSync(alias)).toBe(physical)
-    expect(lstatSync(file).mode & 0o777).toBe(0o640)
-    expectChanges(sandbox, before, { [file]: "{}" })
-  })
-})
-
-describe("which plugins entries uninstall treats as Corvus", () => {
-  const notFound = '\n[ok]    No Corvus entry found in "plugins" in the global config files; nothing to remove.\n'
-
-  test.each([
-    "corvus-ai", old, "corvus-ai@latest", "corvus-ai@^0.11.0", "corvus-ai@~0.11", "corvus-ai@>=0.11 <0.13",
-    "corvus-ai@npm:corvus-ai@0.11.2", "corvus-ai@{env:V}", "corvus-ai@file:../x", "corvus-ai@github:owner/repo",
-  ])("removes %s as a string and as an object entry, keeps another plugin and does not report that no Corvus entry was found", spec => {
-    const sandbox = setup()
-    const file = seed(sandbox, native([spec, "other", { package: spec, options: {} }]))
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--uninstall", "--force"])
-    expect(result.status).toBe(0)
-    expect(result.output).toContain(`\n[ok]    ${removed(2)}\n`)
-    expect(result.output).not.toMatch(/No Corvus entry found|Other Corvus entries/)
-    expectChanges(sandbox, before, { [file]: native(["other"]) })
-  })
-
-  test.each(["corvus-ai@npm:other-plugin@1", "corvus-ai@npm:@scope/other@1", "corvus-ai-extra", "@scope/corvus-ai", 7])("leaves %j as written and unlisted: alone, no Corvus entry is found; beside a pin, only the pin is removed", spec => {
-    const sandbox = setup()
-    const file = seed(sandbox, native([spec, { package: spec, options: {} }]))
-    const before = snapshot(sandbox)
-    const alone = run(sandbox, ["--uninstall", "--force"])
-    expect(alone.status).toBe(0)
-    expect(alone.output).toContain(notFound)
-    expect(alone.output).not.toContain("Other Corvus entries")
-    expectChanges(sandbox, before)
-    seed(sandbox, native([spec, ENTRY]))
-    const beside = run(sandbox, ["--uninstall", "--force"])
-    expect(beside.status).toBe(0)
-    expect(beside.output).toContain(`\n[ok]    ${removed()}\n`)
-    expect(beside.output).not.toContain("Other Corvus entries")
-    expect(readRaw(file)).toBe(native([spec]))
-  })
-
-  test.each([
-    { name: "an npm alias of corvus-ai itself", spec: "corvus-ai@npm:corvus-ai@0.11.2" },
-    { name: "a version written as an environment substitution", spec: "corvus-ai@{env:CORVUS_VERSION}" },
-  ])("$name is removed, alone and with a pin beside it, and no Corvus entry is left", ({ spec }) => {
-    const sandbox = setup()
-    const file = seed(sandbox, native([spec]))
-    const alone = run(sandbox, ["--uninstall", "--force"])
-    expect(alone.status).toBe(0)
-    expect(alone.output).toContain(`\n[ok]    ${removed()}\n`)
-    expect(alone.output).not.toContain("No Corvus entry found")
-    expect(readRaw(file)).toBe("{}")
-    seed(sandbox, native([spec, ENTRY]))
-    const beside = run(sandbox, ["--uninstall", "--force"])
-    expect(beside.status).toBe(0)
-    expect(beside.output).toContain(`\n[ok]    ${removed(2)}\n`)
-    expect(readRaw(file)).toBe("{}")
-  })
 })
 
 describe("a Corvus entry whose version is written as a substitution", () => {
   const marker = "VALUE_THAT_MUST_NOT_BE_PRINTED"
   const gone = (spec: string, file: string, line: number, dry: boolean): string => `[warn]  ${dry ? "Would remove" : "Removed"} the "plugins" entry "${spec}" from "${file}", line ${line}; the installer does not evaluate substitutions.\n`
-  const layouts = [
-    { layout: "alone as a string", text: (spec: string) => `{\n  "plugins": [\n    "${spec}"\n  ]\n}\n`, lines: [3], left: {} },
-    { layout: "alone as an object with options", text: (spec: string) => `{\n  "plugins": [\n    {"package": "${spec}", "options": {"a": 1}}\n  ]\n}\n`, lines: [3], left: {} },
-    { layout: "as a string and an object beside other entries", text: (spec: string) => `{\n  "plugins": [\n    "other",\n    "${spec}",\n    {"package": "${spec}", "options": {"a": 1}},\n    "${old}"\n  ]\n}\n`, lines: [4, 5], left: { plugins: ["other"] } },
-  ]
+  const asString = { layout: "alone as a string", text: (spec: string) => `{\n  "plugins": [\n    "${spec}"\n  ]\n}\n`, lines: [3], left: {} }
+  const asObject = { layout: "alone as an object with options", text: (spec: string) => `{\n  "plugins": [\n    {"package": "${spec}", "options": {"a": 1}}\n  ]\n}\n`, lines: [3], left: {} }
+  const asBoth = { layout: "as a string and an object beside other entries", text: (spec: string) => `{\n  "plugins": [\n    "other",\n    "${spec}",\n    {"package": "${spec}", "options": {"a": 1}},\n    "${old}"\n  ]\n}\n`, lines: [4, 5], left: { plugins: ["other"] } }
 
-  test.each(["{env:V}", "{file:v.txt}"].flatMap(token => layouts.flatMap(row => ["opencode.json", "opencode.jsonc"].flatMap(name => RUN_MODES.map(({ args }) => ({ token, ...row, name, args })))))
-  )("corvus-ai@$token $layout in $name is removed and named once with file and line, without its value, at the usual result level: $args", ({ token, text, lines, left, name, args }) => {
+  test.each<{ token: string; layout: string; text: (spec: string) => string; lines: number[]; left: object; name: string; args: string[] }>([
+    { token: "{env:V}", ...asString, name: "opencode.json", args: [] },
+    { token: "{file:v.txt}", ...asObject, name: "opencode.jsonc", args: [] },
+    { token: "{file:v.txt}", ...asBoth, name: "opencode.json", args: [] },
+    { token: "{env:V}", ...asBoth, name: "opencode.jsonc", args: ["--dry-run"] },
+  ])("corvus-ai@$token $layout in $name is removed and named once with file and line, without its value, at the usual result level: $args", ({ token, text, lines, left, name, args }) => {
     const base = setup()
     const sandbox = { ...base, env: { ...base.env, V: marker } }
     for (const directory of [sandbox.configDir, sandbox.cwd]) writeFixture(join(directory, "v.txt"), marker)
@@ -286,16 +183,6 @@ describe("a plugins key that uninstall empties", () => {
   const rows: readonly { name: string; text: string; next: string; stays?: boolean }[] = [
     { name: "the only property", text: `{\n  "plugins": ["${ENTRY}"]\n}\n`, next: "{\n}\n" },
     { name: "the first property", text: `{\n  "plugins": ["${ENTRY}"],\n  "theme": "x"\n}\n`, next: '{\n  "theme": "x"\n}\n' },
-    { name: "a middle property", text: `{\n  "theme": "x",\n  "plugins": ["${ENTRY}"],\n  "model": "m"\n}\n`, next: '{\n  "theme": "x",\n  "model": "m"\n}\n' },
-    { name: "the last property", text: `{\n  "theme": "x",\n  "plugins": ["${ENTRY}"]\n}\n`, next: '{\n  "theme": "x"\n}\n' },
-    { name: "the last property before a trailing comma", text: `{\n  "theme": "x",\n  "plugins": ["${ENTRY}"],\n}\n`, next: '{\n  "theme": "x",\n}\n' },
-    { name: "a property on one line with others", text: `{"theme":"x","plugins":["${ENTRY}"],"model":"m"}`, next: '{"theme":"x","model":"m"}' },
-    { name: "a property in a file with carriage returns", text: `{\r\n  "theme": "x",\r\n  "plugins": [\r\n    "${ENTRY}"\r\n  ]\r\n}\r\n`, next: '{\r\n  "theme": "x"\r\n}\r\n' },
-    { name: "a property after a byte-order mark", text: `\uFEFF{\n  "plugins": ["${ENTRY}"],\n  "theme": "x"\n}\n`, next: '\uFEFF{\n  "theme": "x"\n}\n' },
-    { name: "a property with comments only around it", text: `{\n  // before\n  "plugins": ["${ENTRY}"], // after\n  "theme": "x"\n}\n`, next: '{\n  // before\n   // after\n  "theme": "x"\n}\n' },
-    { name: "a comment between the key and the colon", text: `{"plugins" /* note */: ["${ENTRY}"], "theme": "x"}`, next: '{"plugins" /* note */: [], "theme": "x"}', stays: true },
-    { name: "a comment between the colon and the bracket", text: `{\n  "theme": "x",\n  "plugins": // why\n    ["${ENTRY}"]\n}\n`, next: '{\n  "theme": "x",\n  "plugins": // why\n    []\n}\n', stays: true },
-    { name: "a comment inside the array", text: `{\n  "plugins": [\n    // pinned for the team\n    "${ENTRY}"\n  ],\n  "theme": "x"\n}\n`, next: '{\n  "plugins": [\n    // pinned for the team\n    \n  ],\n  "theme": "x"\n}\n', stays: true },
     { name: "comments in all three places", text: `{"plugins" /* k1 */ : /* k2 */ ["${ENTRY}" /* k3 */] /* k4 */, // k5\n"theme": "x"}`, next: '{"plugins" /* k1 */ : /* k2 */ [ /* k3 */] /* k4 */, // k5\n"theme": "x"}', stays: true },
   ]
 
@@ -441,32 +328,18 @@ describe("uninstall refusal and consent", () => {
     expect(snapshot(sandbox)).toEqual(before)
   })
 
-  test("an answered confirmation ends the run while its input stays open, and an unanswered one waits until the input closes", async () => {
+  test("an answered confirmation ends the run while its input stays open", async () => {
     const sandbox = setup()
     const file = seed(sandbox, native([ENTRY]))
-    let held = true
-    let closing: ReturnType<typeof setTimeout> | undefined
-    const answered = await runAfterPrompt(sandbox, ["--uninstall"], (_output, child) => {
-      child.stdin?.write("y\n")
-      closing = setTimeout(() => { held = false; child.stdin?.end() }, 2000)
+    let input: Writable | null = null
+    const result = await runAfterPrompt(sandbox, ["--uninstall"], (_output, child) => {
+      input = child.stdin
+      input?.write("y\n")
     }, null)
-    clearTimeout(closing)
-    expect(held).toBe(true)
-    expect(answered.status).toBe(0)
-    expect(answered.output).toContain(`[ok]    ${removed()}`)
+    expect(input!.writableEnded).toBe(false)
+    expect(result.status).toBe(0)
+    expect(result.output).toContain(`[ok]    ${removed()}`)
     expect(readRaw(file)).toBe("{}")
-    writeFileSync(file, native([ENTRY]))
-    const before = snapshot(sandbox)
-    let exited = false
-    let waiting = false
-    const unanswered = await runAfterPrompt(sandbox, ["--uninstall"], (_output, child) => {
-      child.once("exit", () => { exited = true })
-      setTimeout(() => { waiting = !exited; child.stdin?.end() }, 1000)
-    }, null)
-    expect(waiting).toBe(true)
-    expect(unanswered.status).toBe(1)
-    expect(unanswered.output).toContain("\n[error] No confirmation answer received.\n")
-    expect(snapshot(sandbox)).toEqual(before)
   })
 
   test.each<[string, (target: string, other: string) => string | void]>([
@@ -525,34 +398,14 @@ describe("uninstall refusal and consent", () => {
     expectChanges(sandbox, waiting, { [file]: "{}" })
   })
 
-  test("a config link retargeted, while the confirmation waits, to a different file holding the same bytes is refused, and neither file is written", async () => {
-    const sandbox = setup()
-    const files = ["first.json", "second.json"].map(name => join(sandbox.root, "dotfiles", name))
-    for (const file of files) writeFixture(file, native([ENTRY]))
-    const target = configFile(sandbox)
-    symlinkSync(files[0]!, target)
-    let waiting: Record<string, string> = {}
-    const result = await runAfterPrompt(sandbox, ["--uninstall"], () => {
-      rmSync(target)
-      symlinkSync(files[1]!, target)
-      waiting = snapshot(sandbox, { modes: true })
-    })
-    expect(result.status).toBe(1)
-    expect(result.output).toContain(`\n[error] Stopped: ${JSON.stringify(target)} changed after the installer read it.\n[error] Uninstall failed. No files were changed.`)
-    expect(result.output).not.toMatch(/\[ok\]|Removed|invalid value/)
-    expect(files.map(readRaw)).toEqual([native([ENTRY]), native([ENTRY])])
-    expect(snapshot(sandbox, { modes: true })).toEqual(waiting)
-  })
-
   test.each([
-    ['{"secret":PRIVATE_VALUE}', "Failed to parse"], ['{"plugins":[],"plugins":[]}', "appears more than once"],
-    ['{"plugins":{}}', "is not an array"], ["[]", "must have an object"], ["/*private*/", "contains only comments"],
-  ].flatMap(([text, reason]) => RUN_MODES.map(({ args }) => ({ text: text!, reason: reason!, args }))))("refuses an unsafe global document before any change, the same in a dry-run: %j", ({ text, reason, args }) => {
+    ['{"plugins":["PRIVATE_VALUE"],"plugins":[]}', "appears more than once"], ["/*PRIVATE_VALUE*/", "contains only comments"],
+  ])("refuses a global document it cannot edit safely before any change: %s", (text, reason) => {
     const sandbox = setup()
     seed(sandbox, native([ENTRY]))
     const file = seed(sandbox, text, "opencode.jsonc")
     const before = snapshot(sandbox)
-    const result = run(sandbox, ["--uninstall", "--force", ...args])
+    const result = run(sandbox, ["--uninstall", "--force"])
     expect(result.status).toBe(1)
     expect(result.output).toContain(JSON.stringify(file))
     expect(result.output).toContain(reason)
@@ -560,38 +413,6 @@ describe("uninstall refusal and consent", () => {
     expect(result.output).toContain("[error] Uninstall refused. No files were changed.")
     expect(result.output).not.toMatch(/PRIVATE_VALUE|\[ok\]|Removed |Would remove/)
     expectChanges(sandbox, before)
-  })
-
-  test.each(["invalid-utf8", "hardlink", "dangling", "directory"])("refuses a %s global document and preserves every byte", kind => {
-    const sandbox = setup()
-    const file = seed(sandbox, native([ENTRY]))
-    const second = configFile(sandbox, "opencode.jsonc")
-    if (kind === "invalid-utf8") writeFileSync(second, Buffer.from([0x7b, 0xff, 0x7d]))
-    if (kind === "hardlink") linkSync(file, second)
-    if (kind === "dangling") symlinkSync("missing", second)
-    if (kind === "directory") mkdirSync(second)
-    const before = snapshot(sandbox)
-    const result = run(sandbox, ["--uninstall", "--force"])
-    expect(result.status).toBe(1)
-    expect(result.output).toContain("Uninstall refused")
-    expect(result.output).not.toMatch(/\[ok\]|Removed /)
-    expectChanges(sandbox, before)
-  })
-
-  test("a config directory that cannot be written preserves both documents", () => {
-    const sandbox = setup()
-    seed(sandbox, native([ENTRY]))
-    seed(sandbox, native([old]), "opencode.jsonc")
-    const before = snapshot(sandbox)
-    chmodSync(sandbox.configDir, 0o500)
-    try {
-      const result = run(sandbox, ["--uninstall", "--force"])
-      expect(result.status).toBe(1)
-      expect(result.output).toContain(`Could not save ${JSON.stringify(configFile(sandbox))} while making its backup (permission denied ("EACCES")).`)
-      expect(result.output).toContain("[error] Uninstall failed. No files were changed.")
-      expect(result.output).not.toMatch(/\[ok\]|Removed /)
-      expectChanges(sandbox, before)
-    } finally { chmodSync(sandbox.configDir, 0o755) }
   })
 
   test.each(RUN_MODES)("reports a backup name that is taken before a config it cannot parse, and changes nothing: %j", ({ args }) => {

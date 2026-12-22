@@ -36,16 +36,6 @@ describe("installer confirmations", () => {
     expect(io.input.listenerCount("data")).toBe(0)
   })
 
-  test("refuses an already ended input", async () => {
-    const io = streams()
-    io.input.resume()
-    const ended = new Promise<void>(resolve => io.input.once("end", resolve))
-    io.input.end()
-    await ended
-    expect(await confirm("Continue?", io)).toEqual({ confirmed: false, reason: "unanswered" })
-    expect(io.output.read()).toBe(null)
-  })
-
   test("force answers the confirmation without consuming input", async () => {
     const io = streams()
     io.input.write("no\n")

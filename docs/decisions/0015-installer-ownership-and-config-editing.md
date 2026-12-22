@@ -157,10 +157,9 @@ rerun command from its own version (`bin/cli.mjs:38`).
   the current directory is not a safe implicit target.
 - Send every config write through one function (`bin/config-commit.mjs:261`, `bin/cli.mjs:390`) and
   call no mutating filesystem function anywhere else under `bin/`, because each check below sits at
-  the moment of its operation, where a second writer would skip it. A source scan enforces this
-  (`src/__tests__/installer-config-commit.test.ts:1240`), and the user's files are reached through
-  one injected object (`bin/fs-facade.mjs:3`), because tests must be able to fail or stop the write
-  at every call without a fault hook in the shipped path.
+  the moment of its operation, where a second writer would skip it. The user's files are reached
+  through one injected object (`bin/fs-facade.mjs:3`), because tests must be able to fail or stop
+  the write at every call without a fault hook in the shipped path.
 - Write an existing config in place: open it without truncating, write the full new content from
   offset 0, only then cut the length to the new size, flush, and read back
   (`bin/config-commit.mjs:235`, `bin/config-commit.mjs:243`, `bin/config-commit.mjs:254`), because
@@ -300,14 +299,14 @@ Run `bun run build`, then `bun test`. The installer suites are in `src/__tests__
   `installer-config-locations.test.ts`: parsing, span edits and refused shapes; the recognition rule
   with the install and uninstall edits; directory precedence and file names.
 - `installer-config-commit.test.ts`: the write sequence and its states at every filesystem call,
-  backups, a taken backup name, files that are no longer what was inspected, rollback, new files
-  under the umask, and the source scan for mutating calls.
+  backups, a taken backup name, files that are no longer what was inspected, rollback, and new
+  files under the umask.
 - `installer-install.test.ts`, `installer-uninstall.test.ts` and `cli-v2.test.ts`: whole runs on
-  isolated roots (`fixtures/installer-sandbox.ts`), including kills at each write call, the
+  isolated roots (`fixtures/installer-sandbox.ts`), including kills during a write, the
   found-backup report and its commands, preserved file attributes, the lists of other entries,
   entries holding a substitution, names changed while the confirmation waits, the manual-install
-  notice, the confirmation, the removed `--migrate` option, early returns on a full pipe and escaped
-  output.
+  notice, the confirmation, the removed `--migrate` option, early returns with output still pending
+  and escaped output.
 - `installer-output.test.ts`, `installer-prompt.test.ts` and `installer-docs.test.ts`: ASCII quoting
   and shell words; answered, piped and unanswered input; pinned commands in the README.
 

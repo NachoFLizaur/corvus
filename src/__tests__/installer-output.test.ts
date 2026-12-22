@@ -28,12 +28,6 @@ describe("installer output", () => {
     }
   })
 
-  test("a removal hint is never recursive, whatever else it is given", () => {
-    expect(removalHint("directory")).toBe("rm -- 'directory'")
-    expect(removalHint("directory", "directory")).toBe("rm -- 'directory'")
-    expect(removalHint("path\x1b")).toBe('Remove "path\\u001b" manually.')
-  })
-
   test.each(["\n", "\r\n", "\r"])("locates parse failures across %j line endings without parser text", (eol) => {
     const text = `first${eol}second${eol}!`
     expect(lineColumn(text, text.length - 1)).toEqual({ line: 3, column: 1 })

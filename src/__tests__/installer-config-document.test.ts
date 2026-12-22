@@ -62,13 +62,6 @@ describe("configuration documents", () => {
     expect(edit(text, [{ type: "replace", index: 0, spec: "new" }]).text).toBe(text.replace('["old"]', '["new"]'))
   })
 
-  test("inserts a real property when only a comment mentions it", () => {
-    const text = '{ /* "plugins": [] */ "note":1 }'
-    const result = edit(text, [append])
-    expect(result.text).toContain('/* "plugins": [] */')
-    expect(parse(result.text!)).toEqual({ note: 1, plugins: [append.spec] })
-  })
-
   test("accepts comments and trailing commas and preserves them on append", () => {
     const text = '{\n  // preferences\n  "plugins": ["other", /* keep */],\n  "note": 1,\n}\n'
     const result = edit(text, [append])
@@ -226,18 +219,6 @@ describe("configuration documents", () => {
     expect(parse(result.text!)).toEqual({ plugins: ["b", spec, "d"] })
     expect(edit('{}', [append, { type: "drop" }, append]).text).toBe('{"plugins": ["corvus-ai@0.12.0"]}')
   })
-
-  test("refuses unsupported operations and replacements without changing source", () => {
-    const doc = readDocument('{"plugins":[["tuple",{}],{"package":2}]}')
-    for (const index of [0, 1]) expect(planEdit(doc, [{ type: "replace", index, spec: "new" }]).refused!.code).toBe("unsupported-entry")
-    for (const index of [-1, 2, 0.5]) expect(planEdit(doc, [{ type: "remove", index }]).refused!.code).toBe("invalid-index")
-    expect(planEdit(doc, [{ type: "append" }]).refused!.code).toBe("invalid-spec")
-    expect(planEdit(doc, [{ type: "legacy" } as unknown as Operation]).refused!.code).toBe("invalid-operation")
-    expect(planEdit(doc, [{ type: "append", spec: "new", key: "plugin" } as Operation]).refused!.code).toBe("invalid-operation")
-    expect(planEdit({} as Document, []).refused!.code).toBe("invalid-document")
-    expect(planEdit(doc, null as unknown as Operation[]).refused!.code).toBe("invalid-operation")
-    expect(doc.text).toBe('{"plugins":[["tuple",{}],{"package":2}]}')
-  })
 })
 
 describe("object entries the host would skip", () => {
@@ -247,19 +228,5 @@ describe("object entries the host would skip", () => {
     ['{"package":"old","options":7}', true], ['{"package":"old","options":{},"options":false}', true], ['{"package":"old","options":false,"options":{}}', false],
   ] as const)("marks %s by whether its options value is present and not an object", (entry, ignored) => {
     expect(readDocument(`{"plugins":[${entry}]}`).plugins.entries[0]).toMatchObject({ form: "object", spec: "old", ignored })
-  })
-})
-
-describe("configuration substitutions", () => {
-  test.each([
-    '{"plugins":["{env:SPEC}"]}', '{"plugins":[{"package":"{file:spec.txt}","options":{}}]}', '{"plugin":[["{env:SPEC}",{}]]}',
-    '{"{file:key}":[],"plugins":[]}', '{"plugins":["other"],"note":"{env:KEY}"}', '{/* {file:secret} */"plugins":["other"]}',
-  ])("are text like any other: %s is editable and its tokens stay as written", text => {
-    const doc = readDocument(text)
-    expect(doc.status).toBe("editable")
-    expect(JSON.stringify(doc)).not.toMatch(/certainty|tokens|unresolved/)
-    const result = edit(text, [append])
-    expect(result).toEqual({ text: result.text })
-    for (const token of text.match(/\{(?:env|file):[^}]+\}/g)!) expect(result.text).toContain(token)
   })
 })

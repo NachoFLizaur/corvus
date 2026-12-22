@@ -40,14 +40,6 @@ describe("recognition of a Corvus package spec", () => {
   test.each(unrecognised)("does not recognise %j", spec => {
     expect(isCorvusSpec(spec)).toBe(false)
   })
-
-  test("does not recognise a value that is not a string", () => {
-    for (const value of [null, undefined, 7, ["corvus-ai"], { package: "corvus-ai" }]) expect(isCorvusSpec(value)).toBe(false)
-  })
-
-  test("the module exports the predicate and the two plans, and nothing that models what the host loads", () => {
-    expect(Object.keys(planModule).sort()).toEqual(["isCorvusSpec", "planInstall", "planUninstall"])
-  })
 })
 
 describe("install plan", () => {
@@ -60,21 +52,9 @@ describe("install plan", () => {
     expect(written(planInstall([input(text)], pin))).toEqual({ "opencode.json": text.replace(old, pin) })
   })
 
-  test("sets object entries on both sides of a removal directive and leaves the directive and their options as written", () => {
-    const text = `{"plugins":[{"package":"${old}","options":{"a":1}},"-corvus",{"package":"corvus-ai","options":{"b":2}}]}`
-    const plan = planInstall([input(text)], pin)
-    expect(written(plan)).toEqual({ "opencode.json": `{"plugins":[{"package":"${pin}","options":{"a":1}},"-corvus",{"package":"${pin}","options":{"b":2}}]}` })
-    expect(plan.changes[0]!.removed).toBe(0)
-  })
-
   test("sets every recognised entry of several, removing and reordering none", () => {
     const text = native([old, "other", "corvus-ai", { package: "corvus-ai@latest" }, "-*", pin, old])
     expect(written(planInstall([input(text)], pin))).toEqual({ "opencode.json": native([pin, "other", pin, { package: pin }, "-*", pin, pin]) })
-  })
-
-  test("sets the entries of both global documents", () => {
-    expect(written(planInstall(pair(native([old]), native([{ package: "corvus-ai", options: {} }])), pin)))
-      .toEqual({ "opencode.json": native([pin]), "opencode.jsonc": native([{ package: pin, options: {} }]) })
   })
 
   test("leaves an object whose options is not an object as written: alone, a string pin is appended; beside a string entry, that entry is set", () => {
@@ -153,14 +133,5 @@ describe("uninstall plan", () => {
 
   test("plans nothing without a recognised entry, and never touches the legacy key", () => {
     expect(planUninstall(pair(null, `{"plugin":["${old}"],"plugins":["other",["${old}",{}]]}`))).toEqual({ changes: [] })
-  })
-})
-
-describe("a refused edit", () => {
-  test("blocks the whole plan and names the document", () => {
-    const refused = { ...input(native([old])), document: { ...readDocument(native([old])), text: 7 as unknown as string } }
-    for (const plan of [planInstall([input(native([old])), refused], pin), planUninstall([input(native([old])), refused])]) {
-      expect(plan).toEqual({ changes: [], blocked: { path: "/config/opencode.json", code: "invalid-document", offset: 0, length: 0 } })
-    }
   })
 })

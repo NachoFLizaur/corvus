@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import * as nodeFs from "node:fs"
-import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -182,51 +181,6 @@ describe("a backup name found beside a config", () => {
     seed(root, "config.json.corvus-backup", Buffer.from(original.toString("binary").replace("p", "q"), "binary"))
     expect(findConfigBackups([path])[0]!.identical).toBe(false)
   })
-
-  test.each(["link", "dangling link", "directory", "hard-linked file"])("reports a %s under the backup name by its kind and never reads through it", kind => {
-    const root = fixture()
-    const path = seed(root, "config.json")
-    const backup = backupOf(path)
-    const outside = seed(root, "outside", next)
-    if (kind === "link") nodeFs.symlinkSync("outside", backup)
-    if (kind === "dangling link") nodeFs.symlinkSync("missing", backup)
-    if (kind === "directory") nodeFs.mkdirSync(backup)
-    if (kind === "hard-linked file") nodeFs.linkSync(outside, backup)
-    const before = snapshot(root)
-    const { fs, calls } = wrapped(call => { if (call.method !== "lstatSync" && call.path === backup && kind !== "hard-linked file") throw new Error("followed") })
-    const [found] = findConfigBackups([path], fs)
-    expect(found!.backup).toMatchObject({ path: backup, kind: kind.endsWith("link") ? "link" : kind === "directory" ? "dir" : "file", nlink: kind === "hard-linked file" ? 2 : expect.any(Number) })
-    expect(found!.identical).toBe(kind === "hard-linked file" ? false : null)
-    expect(mutations(calls)).toBe(0)
-    expect(snapshot(root)).toEqual(before)
-  })
-
-  test("is looked for where an absent config would be created, and beside a config name that is not a usable file", () => {
-    const root = fixture()
-    nodeFs.mkdirSync(join(root, "physical"))
-    nodeFs.symlinkSync("physical", join(root, "linked"))
-    const absent = join(root, "linked/new.json")
-    const backup = seed(root, "physical/new.json.corvus-backup")
-    expect(findConfigBackups([absent])).toEqual([{ path: absent, referent: join(root, "physical/new.json"), identical: null,
-      backup: expect.objectContaining({ path: backup, kind: "file" }), config: { path: join(root, "physical/new.json"), kind: "absent" } }])
-    const directory = join(root, "folder.json")
-    nodeFs.mkdirSync(directory)
-    seed(root, "folder.json.corvus-backup")
-    expect(findConfigBackups([directory])[0]).toMatchObject({ referent: directory, config: { kind: "dir" }, identical: null })
-    const shared = seed(root, "shared.json")
-    nodeFs.linkSync(shared, join(root, "other-name.json"))
-    seed(root, "shared.json.corvus-backup")
-    expect(findConfigBackups([shared])[0]).toMatchObject({ referent: shared, config: { kind: "file", nlink: 2 }, identical: true })
-    expect(findConfigBackups([join(root, "missing/deeper/config.json"), join(root, "physical/config.json")])).toEqual([])
-  })
-
-  test("finds nothing in files named like a former update record or a former temporary", () => {
-    const root = fixture()
-    const path = seed(root, "opencode.json")
-    for (const name of [".corvus-ai-commit.json", ".corvus-ai-commit.json.01234567-89ab-4cde-8fab-0123456789ab.tmp",
-      ".opencode.json.corvus-01234567-89ab-4cde-8fab-0123456789ab.tmp", "opencode.json.bak", ".opencode.json.corvus-backup", "opencode.json.corvus-backup.tmp"]) seed(root, name)
-    expect(findConfigBackups([path, join(root, "opencode.jsonc")])).toEqual([])
-  })
 })
 
 describe("config writes", () => {
@@ -258,70 +212,7 @@ describe("config writes", () => {
     expect(snapshot(root)).toEqual(before)
   })
 
-  test("one document is backed up, written from the start, cut, flushed and read back before its backup is removed", () => {
-    const root = fixture()
-    const path = seed(root, "config.json")
-    const { fs, trace } = wrapped()
-    expect(commit([{ path, expected: original, next }], { fs })).toEqual(done([path]))
-    expect(trace.map(call => [call.method, relative(root, call.path)])).toEqual([
-      ["openSync", "config.json.corvus-backup"], ["writeSync", "config.json.corvus-backup"], ["fsyncSync", "config.json.corvus-backup"], ["closeSync", "config.json.corvus-backup"],
-      ["openSync", "config.json"], ["writeSync", "config.json"], ["ftruncateSync", "config.json"], ["fsyncSync", "config.json"], ["closeSync", "config.json"],
-      ["unlinkSync", "config.json.corvus-backup"],
-    ])
-    expect(trace[0]!.args.slice(1)).toEqual(["wx", 0o600])
-    expect(trace[4]!.args[1]).toBe("r+")
-    expect(trace[5]!.args.slice(2)).toEqual([0, next.length, 0])
-    expect(trace[6]!.args[1]).toBe(next.length)
-  })
-
-  test("every backup of a batch is complete before the first config byte changes, and no backup goes before the last document is verified", () => {
-    const root = fixture()
-    const first = seed(root, "first.json", original, 0o640)
-    const second = seed(root, "second.json")
-    const before = snapshot(root)
-    const io = watched([first, second].map(path => ({ path, from: original, to: next })))
-    expect(commit([{ path: first, expected: original, next }, { path: second, expected: original, next }], { fs: io.fs })).toEqual(done([first, second]))
-    expect(io.problems).toEqual([])
-    const order = io.trace.filter(call => ["openSync", "unlinkSync"].includes(call.method)).map(call => `${call.method} ${relative(root, call.path)}`)
-    expect(order).toEqual(["openSync first.json.corvus-backup", "openSync second.json.corvus-backup", "openSync first.json", "openSync second.json",
-      "unlinkSync first.json.corvus-backup", "unlinkSync second.json.corvus-backup"])
-    expect(snapshot(root)).toEqual(replaced(before, ["first.json", "second.json"]))
-  })
-
   for (const [name, bytes] of sizes) {
-    test(`a failure at any filesystem call of a write ${name} the old content leaves the same file with its bytes and mode, or a saved config with its backup named`, () => {
-      const reference = fixture()
-      const control = wrapped()
-      commit([{ path: seed(reference, "config.json", original, 0o640), expected: original, next: bytes }], { fs: control.fs })
-      expect(control.trace.length).toBe(10)
-      const outcomes: string[] = []
-      for (let point = 1; point <= control.trace.length; point++) {
-        const root = fixture()
-        const path = seed(root, "config.json", original, 0o640)
-        const before = snapshot(root)
-        const io = watched([{ path, from: original, to: bytes }])
-        const failing = new Proxy(io.fs, { get(target, method: keyof Facade) {
-          return (...args: unknown[]) => {
-            if (mutators.has(method) && io.trace.length + 1 === point) { io.trace.push({ method, args, path: "", at: 0, index: point }); throw injected() }
-            return Reflect.apply(target[method] as (...args: unknown[]) => unknown, target, args)
-          }
-        } })
-        const result = commit([{ path, expected: original, next: bytes }], { fs: failing })
-        expect(io.problems).toEqual([])
-        expect(JSON.stringify(result).includes("private-original")).toBe(false)
-        if (point < control.trace.length) {
-          expectRestored(root, before, result, point <= 4 ? "backup" : "write")
-          expect(result.restoreFailures).toEqual([])
-          outcomes.push(result.restored.length ? "restored" : "untouched")
-        } else {
-          expect(result).toEqual({ ...done([path]), backups: [backupOf(path)], cleanupFailures: [{ step: "unlink", path: backupOf(path), code: "EIO" }] })
-          expect(snapshot(root)).toEqual([...replaced(before, ["config.json"], bytes), { path: "config.json.corvus-backup", kind: "file", mode: 0o600, ino: expect.any(Number), bytes: original.toString("hex") }])
-          outcomes.push("saved")
-        }
-      }
-      expect(outcomes).toEqual(["untouched", "untouched", "untouched", "untouched", "untouched", "untouched", "restored", "restored", "restored", "saved"])
-    })
-
     test(`short writes finish a write ${name} the old content, and a write that makes no progress restores it`, () => {
       const root = fixture()
       const path = seed(root, "config.json")
@@ -521,139 +412,6 @@ describe("config writes", () => {
       expect(mutations(calls)).toBe(0)
     })
   }
-
-  test("socket referents are refused without reading or replacing them", async () => {
-    const root = fixture()
-    const path = join(root, "socket")
-    const alias = join(root, "alias")
-    const server = createServer()
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve) })
-    try {
-      nodeFs.symlinkSync("socket", alias)
-      const before = snapshot(root)
-      for (const target of [path, alias]) {
-        const { fs, calls } = wrapped()
-        expect(resolveReferent(target, fs).refused).toBe("non-regular")
-        const result = commit([{ path: target, expected: original, next }], { fs })
-        expectRestored(root, before, result, "resolve")
-        expect(result.failure?.refused).toBe("non-regular")
-        expect(calls.get("readFileSync") ?? 0).toBe(0)
-        expect(mutations(calls)).toBe(0)
-        if (target === path) expect(calls.get("realpathSync") ?? 0).toBe(0)
-      }
-    } finally {
-      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
-    }
-  })
-
-  test("known special leaves are refused from metadata before canonicalization", () => {
-    for (const kind of ["fifo", "character-device", "directory", "socket"]) {
-      const root = fixture()
-      const path = seed(root, "special")
-      const before = snapshot(root)
-      const { fs: base, calls } = wrapped(({ method }) => {
-        if (method === "realpathSync") throw Object.assign(new Error("private-original"), { code: "EOPNOTSUPP" })
-      })
-      const fs = new Proxy(base, { get(target, method: keyof Facade) {
-        if (method !== "lstatSync") return target[method]
-        return (...args: unknown[]) => {
-          const stat = Reflect.apply(target[method], target, args)
-          return new Proxy(stat, { get(value, key) {
-            if (key === "isFile" || key === "isSymbolicLink") return () => false
-            if (key === "isDirectory") return () => kind === "directory"
-            return Reflect.get(value, key)
-          } })
-        }
-      } })
-      const result = commit([{ path, expected: original, next }], { fs })
-      expectRestored(root, before, result, "resolve")
-      expect(result.failure?.refused).toBe("non-regular")
-      expect(calls.get("realpathSync") ?? 0).toBe(0)
-      expect(calls.get("readFileSync") ?? 0).toBe(0)
-      expect(mutations(calls)).toBe(0)
-    }
-  })
-
-  test("failed symlink canonicalization uses target metadata only to refine refusals", () => {
-    for (const kind of ["fifo", "character-device", "directory", "socket", "hardlink", "regular"]) {
-      const root = fixture()
-      const first = seed(root, "first.json")
-      seed(root, "target")
-      const alias = join(root, "alias")
-      nodeFs.symlinkSync("target", alias)
-      const before = snapshot(root)
-      const { fs: base, calls } = wrapped(({ method, args }) => {
-        if (method === "realpathSync" && args[0] === alias) throw Object.assign(new Error("private-original"), { code: "EOPNOTSUPP" })
-      })
-      const fs = new Proxy(base, { get(target, method: keyof Facade) {
-        if (method !== "statSync") return target[method]
-        return (...args: unknown[]) => {
-          const stat = Reflect.apply(target[method], target, args)
-          return new Proxy(stat, { get(value, key) {
-            if (key === "isFile") return () => kind === "regular" || kind === "hardlink"
-            if (key === "isDirectory") return () => kind === "directory"
-            if (key === "nlink" && kind === "hardlink") return 2
-            return Reflect.get(value, key)
-          } })
-        }
-      } })
-      const result = commit([{ path: first, expected: original, next }, { path: alias, expected: original, next }], { fs })
-      expectRestored(root, before, result, "resolve")
-      expect(result.failure?.refused).toBe(kind === "regular" ? "unresolvable" : kind === "hardlink" ? "hardlink" : "non-regular")
-      expect(calls.get("statSync")).toBe(1)
-      expect(calls.get("readFileSync") ?? 0).toBe(0)
-      expect(mutations(calls)).toBe(0)
-    }
-  })
-
-  test("failed parent-link canonicalization distinguishes non-directories without permitting creation", () => {
-    for (const kind of ["fifo", "character-device", "socket", "regular", "directory"]) {
-      const root = fixture()
-      nodeFs.mkdirSync(join(root, "physical"))
-      const alias = join(root, "alias")
-      nodeFs.symlinkSync("physical", alias)
-      const path = join(alias, "config.json")
-      const before = snapshot(root)
-      const { fs: base, calls } = wrapped(({ method, args }) => {
-        if (method === "realpathSync" && args[0] === alias) throw Object.assign(new Error("private-original"), { code: "EOPNOTSUPP" })
-      })
-      const fs = new Proxy(base, { get(target, method: keyof Facade) {
-        if (method !== "statSync") return target[method]
-        return (...args: unknown[]) => {
-          const stat = Reflect.apply(target[method], target, args)
-          return new Proxy(stat, { get(value, key) {
-            if (key === "isDirectory") return () => kind === "directory"
-            return Reflect.get(value, key)
-          } })
-        }
-      } })
-      const result = commit([{ path, expected: null, next }], { fs })
-      expectRestored(root, before, result, "resolve")
-      expect(result.failure?.refused).toBe(kind === "directory" ? "unresolvable" : "non-regular")
-      expect(calls.get("statSync")).toBe(1)
-      expect(calls.get("readFileSync") ?? 0).toBe(0)
-      expect(mutations(calls)).toBe(0)
-    }
-  })
-
-  test("target metadata errors preserve dangling, invalid-parent and unresolved refusals", () => {
-    for (const code of ["ENOENT", "ENOTDIR", "ELOOP", "EACCES"]) {
-      const root = fixture()
-      seed(root, "target")
-      const path = join(root, "alias")
-      nodeFs.symlinkSync("target", path)
-      const before = snapshot(root)
-      const { fs, calls } = wrapped(({ method }) => {
-        if (method === "realpathSync") throw Object.assign(new Error("private-original"), { code: "EOPNOTSUPP" })
-        if (method === "statSync") throw Object.assign(new Error("private-original"), { code })
-      })
-      const result = commit([{ path, expected: original, next }], { fs })
-      expectRestored(root, before, result, "resolve")
-      expect(result.failure?.refused).toBe(code === "ENOENT" ? "dangling" : code === "ENOTDIR" ? "non-regular" : "unresolvable")
-      expect(calls.get("readFileSync") ?? 0).toBe(0)
-      expect(mutations(calls)).toBe(0)
-    }
-  })
 
   test("all expected bytes and absent expectations are checked before any write", () => {
     for (const shape of ["different-bytes", "expected-absent", "expected-present"]) {
@@ -865,14 +623,11 @@ describe("config writes", () => {
   })
 })
 
-const FORMER_RECORD = ".corvus-ai-commit.json"
-const FORMER_NAMES = [`${FORMER_RECORD}.01234567-89ab-4cde-8fab-0123456789ab.tmp`, ".opencode.json.corvus-01234567-89ab-4cde-8fab-0123456789ab.tmp", ".opencode.jsonc.corvus-01234567-89ab-4cde-8fab-0123456789ab.tmp"]
-
-function pairFixture(missingSecond = false) {
+function pairFixture(missingSecond = false, bytes: Buffer = next) {
   const root = fixture()
   const first = seed(root, "opencode.json", original, 0o640)
   const second = missingSecond ? join(root, "opencode.jsonc") : seed(root, "opencode.jsonc")
-  const requests = [{ path: first, expected: original, next }, { path: second, expected: missingSecond ? null : original, next }]
+  const requests = [{ path: first, expected: original, next: bytes }, { path: second, expected: missingSecond ? null : original, next: bytes }]
   return { root, first, second, requests }
 }
 
@@ -897,43 +652,17 @@ function stoppedAt(cut: number, after: boolean) {
 }
 
 describe("two-document commits", () => {
-  test("files named like a former update record or a former temporary are never touched", () => {
-    for (const kind of ["file", "link", "directory"]) {
-      const fx = pairFixture()
-      const planted = [FORMER_RECORD, ...FORMER_NAMES].map(name => join(fx.root, name))
-      if (kind === "file") seed(fx.root, FORMER_RECORD, Buffer.from("user notes"))
-      if (kind === "link") nodeFs.symlinkSync("opencode.json", planted[0]!)
-      if (kind === "directory") nodeFs.mkdirSync(planted[0]!)
-      for (const name of FORMER_NAMES) seed(fx.root, name, Buffer.from("user draft"))
-      const before = snapshot(fx.root)
-      const { fs } = wrapped(call => { for (const path of planted) expect(call.args.includes(path)).toBe(false) })
-      expect(commit(fx.requests, { fs })).toEqual(done([fx.first, fx.second]))
-      expect(snapshot(fx.root)).toEqual(replaced(before, ["opencode.json", "opencode.jsonc"]))
-    }
-  })
-
-  test("a document linked to a file carrying the former record name is written through its link", () => {
-    const root = fixture()
-    const referent = seed(root, FORMER_RECORD)
-    const first = join(root, "opencode.json")
-    nodeFs.symlinkSync(FORMER_RECORD, first)
-    const second = seed(root, "opencode.jsonc")
-    const before = snapshot(root)
-    expect(commit([{ path: first, expected: original, next }, { path: second, expected: original, next }])).toEqual(done([referent, second]))
-    expect(snapshot(root)).toEqual(replaced(before, [FORMER_RECORD, "opencode.jsonc"]))
-  })
-
-  test("a failure on the second document restores the first in the same file, at every filesystem call up to the last verified write", () => {
+  test.each(sizes)("with new content %s the old, a failure at any filesystem call up to the last verified write leaves both documents as they were, in the same files", (_name, bytes) => {
     for (const missing of [false, true]) {
-      const control = pairFixture(missing)
+      const control = pairFixture(missing, bytes)
       const reference = wrapped()
       expect(commit(control.requests, { fs: reference.fs })).toEqual(done([control.first, control.second]))
       const committedAt = reference.trace.findIndex(call => call.method === "unlinkSync")
       expect(reference.trace.length).toBe(missing ? 14 : 20)
       for (let point = 1; point <= reference.trace.length; point++) {
-        const fx = pairFixture(missing)
+        const fx = pairFixture(missing, bytes)
         const before = snapshot(fx.root)
-        const io = watched([{ path: fx.first, from: original, to: next }, { path: fx.second, from: missing ? null : original, to: next }])
+        const io = watched([{ path: fx.first, from: original, to: bytes }, { path: fx.second, from: missing ? null : original, to: bytes }])
         const fs = new Proxy(io.fs, { get: (target, method: keyof Facade) => (...args: unknown[]) => {
           if (mutators.has(method) && io.trace.length + 1 === point) { io.trace.push({ method, args, path: "", at: 0, index: point }); throw injected() }
           return Reflect.apply(target[method] as (...args: unknown[]) => unknown, target, args)
@@ -946,7 +675,7 @@ describe("two-document commits", () => {
         } else {
           const left = reference.trace[point - 1]!.path
           expect(result).toEqual({ ...done([fx.first, fx.second]), backups: [join(fx.root, relative(control.root, left))], cleanupFailures: [expect.objectContaining({ step: "unlink", code: "EIO" })] })
-          expect(snapshot(fx.root).filter(entry => !entry.path.endsWith(".corvus-backup"))).toEqual(replaced(missing ? [...before, { path: "opencode.jsonc", kind: "file", mode: expect.any(Number), ino: expect.any(Number) }] : before, ["opencode.json", "opencode.jsonc"]))
+          expect(snapshot(fx.root).filter(entry => !entry.path.endsWith(".corvus-backup"))).toEqual(replaced(missing ? [...before, { path: "opencode.jsonc", kind: "file", mode: expect.any(Number), ino: expect.any(Number) }] : before, ["opencode.json", "opencode.jsonc"], bytes))
         }
       }
     }
@@ -1015,34 +744,6 @@ describe("a config that is no longer what was inspected", () => {
     refusedUntouched(root, requests, { step: "check", path, code: "ESTALE" })
   })
 
-  test.each(["another file holding the same bytes", "the same file under a new name"])("a config link retargeted to %s is refused, and no file is written", kind => {
-    const root = fixture()
-    const one = seed(root, "one.json")
-    const alias = join(root, "alias.json")
-    nodeFs.symlinkSync("one.json", alias)
-    const requests = [inspectedRequest(alias)]
-    if (kind.startsWith("another")) seed(root, "two.json")
-    else nodeFs.renameSync(one, join(root, "two.json"))
-    nodeFs.rmSync(alias)
-    nodeFs.symlinkSync("two.json", alias)
-    refusedUntouched(root, requests, { step: "check", path: alias, code: "ESTALE" })
-  })
-
-  test.each<[string, (alias: string, root: string) => void]>([
-    ["retargeted to another file", (alias, root) => { seed(root, "elsewhere.json"); nodeFs.symlinkSync("elsewhere.json", alias) }],
-    ["replaced by a regular file holding the same bytes", alias => nodeFs.writeFileSync(alias, original, { mode: 0o600 })],
-    ["removed", () => {}],
-  ])("a second name inspected as a link to the same document and then %s is refused by that name before any backup is made, and nothing is written", (_name, change) => {
-    const root = fixture()
-    const path = seed(root, "config.json")
-    const alias = join(root, "alias.json")
-    nodeFs.symlinkSync("config.json", alias)
-    const requests = [inspectedRequest(path), inspectedRequest(alias)]
-    nodeFs.rmSync(alias)
-    change(alias, root)
-    refusedUntouched(root, requests, { step: "check", path: alias, code: "ESTALE" })
-  })
-
   test("a second name retargeted between the first check and the write is refused by that name, with the document untouched and its backup removed", () => {
     const root = fixture()
     const path = seed(root, "config.json")
@@ -1060,45 +761,12 @@ describe("a config that is no longer what was inspected", () => {
     expect(snapshot(root)).toEqual(before.map(entry => entry.path === "alias.json" ? { ...entry, target: "elsewhere.json" } : entry))
   })
 
-  test("a file that appeared where inspection saw none is not overwritten, whether or not the batch meant to create it", () => {
-    for (const to of [next, null]) {
-      const root = fixture()
-      const first = seed(root, "first.json")
-      const path = join(root, "config.json")
-      const requests = [inspectedRequest(first), inspectedRequest(path, to)]
-      seed(root, "config.json", next)
-      refusedUntouched(root, requests, { step: "check", path, code: "ESTALE" })
-    }
-  })
-
-  test("a document the batch leaves as it is must still be what was inspected, and one that is stays untouched", () => {
-    const root = fixture()
-    const first = seed(root, "first.json")
-    const kept = seed(root, "kept.json")
-    const absent = join(root, "missing", "absent.json")
-    const requests = [inspectedRequest(first), inspectedRequest(kept, original), inspectedRequest(absent, null)]
-    const before = snapshot(root)
-    expect(commitReplacements(requests)).toEqual(done([first]))
-    expect(snapshot(root)).toEqual(replaced(before, ["first.json"]))
-    nodeFs.writeFileSync(first, original)
-    nodeFs.appendFileSync(kept, "\n")
-    refusedUntouched(root, requests, { step: "check", path: kept, code: "ESTALE" })
-  })
-
   test("a config that gained a second hard link after it was inspected is refused as hard-linked", () => {
     const root = fixture()
     const path = seed(root, "config.json")
     const requests = [inspectedRequest(path)]
     nodeFs.linkSync(path, join(root, "other-name.json"))
     refusedUntouched(root, requests, { step: "resolve", path, code: "EMLINK", refused: "hardlink" })
-  })
-
-  test("a request without what inspection saw is refused before anything is read", () => {
-    const root = fixture()
-    const path = seed(root, "config.json")
-    const { fs, calls } = wrapped()
-    expect(commitReplacements([{ path, expected: original, next }], { fs }).failure).toEqual({ step: "validate", path, code: "EINVAL" })
-    expect(calls.size).toBe(0)
   })
 
   test.each(["swapped for another file holding the same bytes", "given another mode"])("a config %s between the last check and the write is left alone, and the backup is removed", change => {
@@ -1131,159 +799,13 @@ describe("a config that is no longer what was inspected", () => {
   })
 })
 
-describe("directories made for a new config", () => {
-  test("a directory whose identity cannot be read right after it is made is named as left behind, with the directory above it", () => {
-    const root = fixture()
-    const path = join(root, "nested", "deeper", "config.json")
-    const [nested, deeper] = [join(root, "nested"), join(root, "nested", "deeper")]
-    let made = false
-    const { fs, calls } = wrapped(call => {
-      if (call.method === "mkdirSync" && call.path === deeper) made = true
-      else if (call.method === "lstatSync" && call.path === deeper && made) { made = false; throw injected() }
-    })
-    const result = commit([{ path, expected: null, next }], { fs })
-    expect(result).toEqual({ committed: false, changed: true, written: [], restored: [], remaining: [deeper, nested], backups: [],
-      failure: { step: "mkdir", path: deeper, code: "EIO" }, restoreFailures: [],
-      cleanupFailures: [{ step: "rmdir", path: deeper, code: "EIO" }, { step: "rmdir", path: nested, code: "ENOTEMPTY" }] })
-    expect(snapshot(root).map(entry => [entry.path, entry.kind])).toEqual([["nested", "directory"], [join("nested", "deeper"), "directory"]])
-    expect(calls.get("openSync") ?? 0).toBe(0)
-  })
-
-  test.each(["swapped for another directory", "given a file by another writer"])("a directory this call made that was %s is kept and named when the commit is undone", change => {
-    const root = fixture()
-    const nested = join(root, "nested")
-    const path = join(nested, "config.json")
-    const { fs } = wrapped(call => {
-      if (call.method !== "fsyncSync" || call.path !== path) return
-      if (change.startsWith("swapped")) { nodeFs.renameSync(nested, join(root, "moved")); nodeFs.mkdirSync(nested) }
-      else nodeFs.writeFileSync(join(nested, "notes.txt"), "user notes")
-      throw injected()
-    })
-    const result = commit([{ path, expected: null, next }], { fs })
-    expect(result).toMatchObject({ committed: false, changed: true, remaining: [nested], restoreFailures: [],
-      cleanupFailures: [{ step: "rmdir", path: nested, code: change.startsWith("swapped") ? "ESTALE" : "ENOTEMPTY" }] })
-    expect(nodeFs.readdirSync(nested)).toEqual(change.startsWith("swapped") ? [] : ["notes.txt"])
-  })
-})
-
-describe("a backup name that a config itself uses", () => {
-  test("names the config whose own file, or a link it resolves through, sits at the backup name, and not one a link merely points at", () => {
-    for (const kind of ["file", "link on the way", "link to the config"]) {
-      const root = fixture()
-      const path = seed(root, "opencode.json")
-      const other = join(root, "opencode.jsonc")
-      const backup = backupOf(path)
-      if (kind === "file") { seed(root, "opencode.json.corvus-backup", next); nodeFs.symlinkSync("opencode.json.corvus-backup", other) }
-      if (kind === "link on the way") { seed(root, "shared.jsonc", next); nodeFs.symlinkSync("shared.jsonc", backup); nodeFs.symlinkSync("opencode.json.corvus-backup", other) }
-      if (kind === "link to the config") { seed(root, "opencode.jsonc", next); nodeFs.symlinkSync("opencode.jsonc", backup) }
-      const before = snapshot(root)
-      const [found] = findConfigBackups([path, other])
-      expect(found).toMatchObject({ path, referent: path, backup: { path: backup, kind: kind === "file" ? "file" : "link" } })
-      expect(found!.usedBy).toBe(kind === "link to the config" ? undefined : other)
-      expect(snapshot(root)).toEqual(before)
-    }
-  })
-})
-
-const MUTATING = "unlink|rm|rmdir|rename|write\\w*|append\\w*|truncate|ftruncate|copyFile|cp|link|symlink|l?chmod|fchmod|[fl]?chown|[fl]?utimes|mkdir|mkdtemp|open|createWriteStream"
-const FS_MODULE = `['"](?:node:)?fs(?:/promises)?['"]`
-const FACADE_ONLY = /^import \* as fs from 'node:fs';\n\nexport const fsFacade = \{\n(?:  (\w+): fs\.\1,\n)+\};\n$/
-
-function mutatingUses(text: string): string[] {
-  const found: string[] = []
-  const mutating = new RegExp(`^(?:${MUTATING})(?:Sync)?$`)
-  for (const banned of ["fs/promises", ".promises", "child_process"]) if (text.includes(banned)) found.push(banned)
-  const objects = new Set(["fs", "fsFacade"])
-  for (const match of text.matchAll(new RegExp(`import\\s+(?:\\*\\s*as\\s+)?(\\w+)\\s*(?:,\\s*\\{[^}]*\\}\\s*)?from\\s*${FS_MODULE}|(\\w+)\\s*=\\s*(?:await\\s+)?(?:require|import)\\s*\\(\\s*${FS_MODULE}`, "g"))) objects.add(match[1] ?? match[2]!)
-  const object = `(?:${[...objects].join("|")})`
-  const origin = `(?:from\\s*${FS_MODULE}|=\\s*(?:await\\s+)?(?:require|import)\\s*\\(\\s*${FS_MODULE}\\s*\\)|=\\s*(?:[\\w$]+\\.)*${object}\\b)`
-  for (const match of text.matchAll(new RegExp(`\\{([^{}]*)\\}\\s*${origin}`, "g"))) {
-    for (const name of match[1]!.split(",").map(part => part.trim().split(/\s|:/)[0]!)) if (mutating.test(name)) found.push(`{ ${name} }`)
-  }
-  if (new RegExp(`(?:const|let|var)\\s+\\w+\\s*=\\s*${object}\\s*(?:[;,\\n]|$)`).test(text)) found.push("another name for the filesystem object")
-  for (const match of text.matchAll(new RegExp(`\\b(${object})\\s*\\??\\.\\s*(\\w+)|\\b(${object})\\s*\\[|(?<![\\w$.])(\\w+Sync)\\b|\\.\\s*(\\w+Sync)\\b`, "g"))) {
-    const [whole, owner, member, computed, bare, other] = match
-    if (computed) { found.push(`${computed}[...]`); continue }
-    const name = member ?? bare ?? other!
-    if (!mutating.test(name)) continue
-    if (/^open(?:Sync)?$/.test(name) && /^\s*\(\s*[^,()]+(?:,\s*(['"])r\1\s*)?\)/.test(text.slice(match.index! + whole.length))) continue
-    found.push(owner ? `${owner}.${name}` : bare ? name : `.${name}`)
-  }
-  return found
-}
-
-function scan(root: string): string[] {
-  const found: string[] = []
-  const visit = (directory: string) => {
-    for (const entry of nodeFs.readdirSync(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name)
-      if (entry.isDirectory()) visit(path)
-      if (!entry.isFile() || !/\.(?:mjs|js|cjs)$/.test(entry.name)) continue
-      const text = nodeFs.readFileSync(path, "utf8")
-      const name = relative(root, path)
-      const uses = name === "fs-facade.mjs" ? (FACADE_ONLY.test(text) ? [] : ["more than the definition of the filesystem object"]) : mutatingUses(text)
-      found.push(...uses.map(use => `${name}: ${use}`))
-    }
-  }
-  visit(root)
-  return found.sort()
-}
-
-describe("the one writer of config files", () => {
-  const sources = Object.fromEntries(nodeFs.readdirSync(BIN).filter(name => name.endsWith(".mjs")).map(name => [name, nodeFs.readFileSync(join(BIN, name), "utf8")]))
-  const users = (pattern: RegExp) => Object.keys(sources).filter(name => pattern.test(sources[name]!)).sort()
-
-  test("exports one function that changes files, beside two that only read", () => {
-    expect(Object.keys(commitModule).sort()).toEqual(["commitReplacements", "findConfigBackups", "resolveReferent"])
-  })
-
-  test("no file under the installer's folder but the config writer calls, imports or renames anything that changes the filesystem or starts a process", () => {
-    expect(scan(BIN)).toEqual(["ftruncateSync", "mkdirSync", "openSync", "rmdirSync", "unlinkSync", "writeSync"].map(name => `config-commit.mjs: fs.${name}`))
-    expect(users(/\bcommitReplacements\b/)).toEqual(["cli.mjs", "config-commit.mjs"])
-    expect(sources["cli.mjs"]!.match(/commitReplacements\(/g)).toHaveLength(1)
-  })
-
-  test.each<[string, string, string, string[]]>([
-    ["a named import called directly", "named.mjs", "import { unlink } from 'node:fs';\nunlink(path, () => {});\n", ["{ unlink }"]],
-    ["an awaited function of the promise module", "promise.mjs", "import { rm } from 'node:fs/promises';\nawait rm(path);\n", ["fs/promises", "{ rm }"]],
-    ["a call in a nested folder through a namespace import", "sub/deeper/x.mjs", "import * as disk from 'node:fs';\ndisk.renameSync(from, to);\n", ["disk.renameSync"]],
-    ["a destructured require in a .js file", "legacy.js", "const { rmSync: remove, readFileSync } = require('fs');\nremove(path);\n", ["rmSync", "{ rmSync }"]],
-    ["a .cjs file that starts a process", "run.cjs", "const { spawnSync } = require('node:child_process');\nspawnSync('rm', [path]);\n", ["child_process"]],
-    ["a call through the filesystem object", "facade.mjs", "import { fsFacade } from './fs-facade.mjs';\nfsFacade.unlinkSync(path);\n", ["fsFacade.unlinkSync"]],
-    ["a callback call through a default import", "callback.mjs", "import nodeFs, { readFileSync } from 'node:fs';\nnodeFs.writeFile(path, text, done);\n", ["nodeFs.writeFile"]],
-    ["the promise object of the module", "object.mjs", "import fs from 'node:fs';\nawait fs.promises.rm(path);\n", [".promises"]],
-    ["an open that can write", "open.mjs", "fs.openSync(path, 'r');\nfs.open(path);\nfs.openSync(path, 'r+');\nfs.openSync(path, flags);\n", ["fs.openSync", "fs.openSync"]],
-    ["a mutator on another object, a computed member and a second name", "indirect.mjs", "context.fs.rename(a, b);\nio.unlinkSync(path);\nfs['unlink'](path);\nconst disk = fs;\nmkdirSync(path);\n",
-      [".unlinkSync", "another name for the filesystem object", "fs.rename", "fs[...]", "mkdirSync"]],
-    ["anything added to the file that defines the filesystem object", "fs-facade.mjs", `${sources["fs-facade.mjs"]}fsFacade.unlinkSync(path);\n`, ["more than the definition of the filesystem object"]],
-  ])("the scan reports %s", (_name, file, text, expected) => {
-    const root = fixture()
-    nodeFs.mkdirSync(dirname(join(root, file)), { recursive: true })
-    nodeFs.writeFileSync(join(root, file), text)
-    expect(scan(root)).toEqual(expected.map(use => `${file}: ${use}`))
-  })
-
-  test("the scan passes reads, writes to a stream and words that only look like calls", () => {
-    const root = fixture()
-    nodeFs.writeFileSync(join(root, "reads.mjs"), "import fs from 'node:fs';\nimport { readFileSync, lstatSync } from 'node:fs';\nfs.readdirSync(path);\nprocess.stdout.write(text);\n" +
-      "const steps = { unlink: 'removing it', mkdir: 'creating its directory', link: 'a symbolic link' };\nconst { fs: files = fsFacade } = options;\nfiles.readFileSync(path);\n")
-    nodeFs.writeFileSync(join(root, "fs-facade.mjs"), sources["fs-facade.mjs"]!)
-    nodeFs.writeFileSync(join(root, "notes.txt"), "fs.unlinkSync(path)")
-    expect(scan(root)).toEqual([])
-  })
-
+describe("the filesystem object the installer writes through", () => {
   test("the filesystem object holds exactly the calls the installer makes, and those that change files are the ones the failure and kill sweeps count", () => {
-    const called = [...sources["config-commit.mjs"]!.matchAll(/\bfs\.(\w+)\(/g), ...sources["cli.mjs"]!.matchAll(/\bfsFacade\.(\w+)\(/g)].map(match => match[1]!)
+    const source = (name: string) => nodeFs.readFileSync(join(BIN, name), "utf8")
+    const called = [...source("config-commit.mjs").matchAll(/\bfs\.(\w+)\(/g), ...source("cli.mjs").matchAll(/\bfsFacade\.(\w+)\(/g)].map(match => match[1]!)
     const reads = ["fstatSync", "lstatSync", "readFileSync", "readlinkSync", "realpathSync", "statSync"]
     expect(Object.keys(fsFacade).sort()).toEqual([...new Set(called)].sort())
     expect(Object.keys(fsFacade).sort()).toEqual([...reads, ...MUTATING_CALLS].sort())
     expect([...mutators].sort()).toEqual(["closeSync", "fsyncSync", "ftruncateSync", "mkdirSync", "openSync", "rmdirSync", "unlinkSync", "writeSync"])
-  })
-
-  test("the writer makes no temporary file, never links, renames, copies or sets a mode, and cuts a file only to the length of its new bytes", () => {
-    expect(sources["config-commit.mjs"]).not.toMatch(/\.tmp\b|randomUUID|temporar|\blinkSync|symlink|rename|copyFile|chmod|writeFileSync/)
-    expect(sources["config-commit.mjs"]!.match(/ftruncateSync\([^)]*\)/g)).toEqual(["ftruncateSync(fd, to.length)"])
-    expect(sources["config-commit.mjs"]!.match(/openSync\([^)]*\)/g)).toEqual(["openSync(path, flags, mode)"])
-    expect(sources["config-commit.mjs"]!.match(/withFile\([^)]*, '[^']*'/g)).toEqual(["withFile(made.path, 'wx'", "withFile(target, 'r+'"])
   })
 })

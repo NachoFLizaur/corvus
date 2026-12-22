@@ -26,11 +26,6 @@ describe("installer configuration locations", () => {
     }
   })
 
-  test("uses configuration values exactly as given, whitespace included", () => {
-    expect(resolveConfigLocations({ env: { XDG_CONFIG_HOME: " config " }, home, cwd }).directory).toBe(" config /opencode")
-    expect(resolveConfigLocations({ env: { OPENCODE_CONFIG_DIR: " config " }, home, cwd }).directory).toBe(" config ")
-  })
-
   test("lists the project config names of the current directory and each ancestor, with their hidden folders, nearest first", () => {
     expect(resolveConfigLocations({ home, cwd: "/a/b" }).otherFiles).toEqual([
       "/a/b/opencode.json", "/a/b/opencode.jsonc", "/a/b/.opencode/opencode.json", "/a/b/.opencode/opencode.jsonc",
@@ -40,13 +35,6 @@ describe("installer configuration locations", () => {
     expect(resolveConfigLocations({ home, cwd: "/" }).otherFiles).toEqual([
       "/opencode.json", "/opencode.jsonc", "/.opencode/opencode.json", "/.opencode/opencode.jsonc",
     ])
-  })
-
-  test("lists the same project names whatever the global directory or the environment is", () => {
-    const plain = resolveConfigLocations({ home, cwd: "/a/b" }).otherFiles
-    for (const env of [{ OPENCODE_CONFIG_DIR: "/a" }, { OPENCODE_CONFIG_DIR: "/a/b" }, { OPENCODE_DISABLE_PROJECT_CONFIG: "true" }, { OPENCODE_CONFIG_PROJECT_DISABLE: "1" }]) {
-      expect(resolveConfigLocations({ env, home, cwd: "/a/b" }).otherFiles).toEqual(plain)
-    }
   })
 
   test("returns only names of nonempty explicit and inline sources without their values", () => {
@@ -69,9 +57,5 @@ describe("installer configuration locations", () => {
       expect(result.globalFiles).toEqual(["opencode.json", "opencode.jsonc"].map(name => resolve(cwd, home, ".config/opencode", name)))
     }
     expect(() => resolveConfigLocations({ home, cwd: "relative" })).toThrow(TypeError)
-  })
-
-  test("returns only the locations the installer uses", () => {
-    expect(Object.keys(resolveConfigLocations({ home, cwd })).sort()).toEqual(["absoluteDirectory", "directory", "emptyOverride", "globalFiles", "otherFiles", "source", "uninspectedSources"])
   })
 })

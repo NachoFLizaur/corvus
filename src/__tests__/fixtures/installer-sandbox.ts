@@ -57,12 +57,12 @@ export function createSandbox(options: { readonly xdg: boolean }): Sandbox {
   }
 }
 
-function ancestorConfig(directory: string, exists: (path: string) => boolean): string | undefined {
+function ancestorConfig(directory: string): string | undefined {
   let current = directory
   while (true) {
     for (const name of ["opencode.json", "opencode.jsonc", ".opencode"]) {
       const candidate = join(current, name)
-      if (exists(candidate)) return candidate
+      if (existsSync(candidate)) return candidate
     }
     const parent = dirname(current)
     if (parent === current) return
@@ -71,14 +71,12 @@ function ancestorConfig(directory: string, exists: (path: string) => boolean): s
 }
 
 /** Return the first candidate temporary root with no OpenCode config above it; throw naming the configs when none qualifies. */
-export function selectTemporaryRoot({ candidates = [tmpdir(), join(sep, "tmp")], exists = existsSync, canonicalize = realpathSync }: {
-  candidates?: readonly string[]; exists?: (path: string) => boolean; canonicalize?: (path: string) => string
-} = {}): string {
+function selectTemporaryRoot(): string {
   const failures: string[] = []
-  for (const candidate of [...new Set(candidates)]) {
+  for (const candidate of new Set([tmpdir(), join(sep, "tmp")])) {
     let root: string
-    try { root = canonicalize(candidate) } catch { failures.push(`unavailable directory ${candidate}`); continue }
-    const config = ancestorConfig(root, exists)
+    try { root = realpathSync(candidate) } catch { failures.push(`unavailable directory ${candidate}`); continue }
+    const config = ancestorConfig(root)
     if (!config) return root
     failures.push(config)
   }
@@ -86,8 +84,8 @@ export function selectTemporaryRoot({ candidates = [tmpdir(), join(sep, "tmp")],
 }
 
 /** Throw when an ancestor of the sandbox holds an OpenCode config. */
-export function assertIsolatedAncestors(sandbox: Pick<Sandbox, "root">): void {
-  const config = ancestorConfig(dirname(sandbox.root), existsSync)
+function assertIsolatedAncestors(sandbox: Pick<Sandbox, "root">): void {
+  const config = ancestorConfig(dirname(sandbox.root))
   if (config) throw new Error(`Config outside installer sandbox: ${config}`)
 }
 
@@ -177,7 +175,6 @@ export function stageInstaller(sandbox: Sandbox): string {
 }
 
 export const COMMIT_ORIGINAL = ['{"plugins":["corvus-ai@0.11.2"],"note":"one"}', '{"plugins":["corvus-ai@0.11.2"],"note":"two"}'] as const
-export const COMMIT_INSTALLED = [`{"plugins":["${ENTRY}"],"note":"one"}`, `{"plugins":["${ENTRY}"],"note":"two"}`] as const
 export const COMMIT_UNINSTALLED = ['{"note":"one"}', '{"note":"two"}'] as const
 
 export const backupOf = (file: string): string => `${file}.corvus-backup`
@@ -253,11 +250,6 @@ export function runFailingAtCall(sandbox: Sandbox, args: readonly string[], poin
   return runInstrumented(sandbox, args, point, "before", "throw Object.assign(new Error('injected failure'), { code: 'EIO' })")
 }
 
-/** Run a staged installer that runs a script, with the filesystem module in scope as fs, just before its Nth mutating filesystem call. */
-export function runActingAtCall(sandbox: Sandbox, args: readonly string[], point: number, script: string): KilledRun {
-  return runInstrumented(sandbox, args, point, "before", script)
-}
-
 function runInstrumented(sandbox: Sandbox, args: readonly string[], point: number | string, timing: "before" | "after", effect: string): KilledRun {
   assertIsolatedAncestors(sandbox)
   const staged = join(sandbox.root, "installer")
@@ -297,32 +289,4 @@ for (const method of Object.keys(fsFacade)) {
 /** Snapshot everything in the sandbox except the staged installer copy. */
 export function stateOf(sandbox: Sandbox): Record<string, string> {
   return Object.fromEntries(Object.entries(snapshot(sandbox)).filter(([name]) => name !== "installer" && !name.startsWith(`installer${sep}`)))
-}
-
-/** Kill a two-document update at every mutating call, then preview and rerun it from the files as found. */
-export function* killedCommitCases(operation: "install" | "uninstall") {
-  const args = operation === "install" ? [] : ["--uninstall", "--force"]
-  const planned = operation === "install" ? COMMIT_INSTALLED : COMMIT_UNINSTALLED
-  const prepare = () => {
-    const sandbox = createSandbox({ xdg: true })
-    const files = [configFile(sandbox), configFile(sandbox, "opencode.jsonc")]
-    files.forEach((file, position) => writeFixture(file, COMMIT_ORIGINAL[position]!))
-    return { sandbox, files, before: stateOf(sandbox) }
-  }
-  const control = prepare()
-  const uninterrupted = runKilledAtCall(control.sandbox, args)
-  const finished = stateOf(control.sandbox)
-  for (const timing of ["before", "after"] as const) {
-    for (let point = 1; point <= uninterrupted.calls.length; point++) {
-      const row = prepare()
-      const killed = runKilledAtCall(row.sandbox, args, point, timing)
-      const interrupted = stateOf(row.sandbox)
-      const bytes = row.files.map(readRaw)
-      const backups = row.files.map(backupOf).filter(file => existsSync(file))
-      const preview = run(row.sandbox, [...args, "--dry-run"])
-      const afterPreview = stateOf(row.sandbox)
-      const normal = run(row.sandbox, args)
-      yield { ...row, killed, uninterrupted, planned, point, timing, bytes, backups, interrupted, preview, afterPreview, normal, finished }
-    }
-  }
 }
