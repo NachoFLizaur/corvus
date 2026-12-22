@@ -54,6 +54,19 @@ function validatePart(part: RecordValue, sessionID: string): RecordValue {
   return { ...part, sessionID }
 }
 
+/** Only the host's own result row settles a background child, at the position where it reached the parent. The tag is anchored because
+ * child text follows it; a tag disagreeing with the row's state (`running`) is partial. Descriptions tell continuations of one child apart. */
+function settleBackground(parts: RecordValue[], result: RecordValue) {
+  const { source, childID, state } = record(result.metadata ?? {})
+  if (source !== "subagent" || !["completed", "error", "cancelled"].includes(text(state))
+    || !text(result.text).startsWith(`<background-result kind="subagent" sessionID="${childID}" state="${state}" `)) return
+  const call = parts.find(part => part.settled === null && record(record(part.state).metadata).sessionID === childID
+    && record(record(part.state).input).description === result.description)
+  if (!call) return
+  const stored = record(call.state)
+  Object.assign(call, { settled: parts.length - 1, state: { ...stored, metadata: { ...record(stored.metadata), status: state } } })
+}
+
 /** Read stopped-host v2 evidence atomically and read-only before scoring; missing/invalid evidence returns unavailable, never empty success.
  * Hard audits fail and bookkeeping requires disclosure; no host/disclosure bypass or invented CLI events. */
 export function readSessionStore(dbPath: string | undefined, parentID: string, includeDescendants = true): SessionStoreResult {
@@ -72,14 +85,25 @@ export function readSessionStore(dbPath: string | undefined, parentID: string, i
       const readSession = (row: SessionRow): StoredSession => {
         if (!text(row.id)) throw new Error("invalid stored session")
         const messages = connection.query("select id, type, data from session_message where session_id = ? order by seq, id").all(row.id) as { id: string; type: string; data: string }[]
-        const models: StoredSession["models"] = []
-        const parts = messages.flatMap(message => {
+        const models: StoredSession["models"] = [], parts: RecordValue[] = [], contents = new Map<string, RecordValue[]>()
+        // Newer hosts keep parts in their own table; both foreign keys must name this session, so a misplaced row cannot supply content.
+        type PartRow = { message_id: string; session_id: string; ordinal: number; type: string; call_id: string | null; data: string; owner: string | null; message_type: string | null }
+        const rows = !tables.has("session_part") ? [] : connection.query(`select p.*, m.session_id as owner, m.type as message_type from session_part p
+          left join session_message m on m.id = p.message_id where p.session_id = ? or m.session_id = ? order by p.message_id, p.ordinal`).all(row.id, row.id) as PartRow[]
+        for (const part of rows) {
+          const data = record(JSON.parse(part.data)), own = contents.get(part.message_id) ?? []
+          if (part.owner !== part.session_id || part.message_type !== "assistant" || part.ordinal !== own.length || part.type !== data.type
+            || part.call_id !== (data.type === "tool" ? data.id : null)) throw new Error("missing or misplaced stored part")
+          contents.set(part.message_id, [...own, data])
+        }
+        for (const message of messages) {
           const data = record(JSON.parse(message.data))
           if (!text(message.type)) throw new Error("invalid stored message type")
-          if (message.type !== "assistant") return []
+          if (message.type === "synthetic") settleBackground(parts, data)
+          if (message.type !== "assistant") continue
           models.push({ messageID: message.id, ...(text(data.agent) ? { agent: text(data.agent) } : {}), model: storedModel(data.model) })
           if (!Array.isArray(data.content)) throw new Error("invalid assistant content")
-          return data.content.map(value => {
+          parts.push(...[...contents.get(message.id) ?? [], ...data.content].map(value => {
             const item = record(value)
             if (!["text", "reasoning", "tool"].includes(text(item.type))) throw new Error("invalid assistant content type")
             if (item.type !== "tool") return validatePart({ ...item, messageID: message.id }, row.id)
@@ -87,9 +111,11 @@ export function readSessionStore(dbPath: string | undefined, parentID: string, i
             const state = record(item.state)
             // Failed CLI tool_use events omit output, even when storage retains partial content.
             const projected = { ...state, ...(state.status === "completed" ? { output: outputText(text(item.name), state.content) } : {}) }
-            return validatePart({ ...item, tool: item.name, callID: item.id, messageID: message.id, state: projected }, row.id)
-          })
-        })
+            const background = state.status === "completed" && (state.metadata as RecordValue | undefined)?.status === "running"
+            return validatePart({ ...item, tool: item.name, callID: item.id, messageID: message.id, state: projected,
+              ...(background && ["subagent", "task"].includes(text(item.name)) ? { settled: null } : {}) }, row.id)
+          }))
+        }
         if (!parts.length) throw new Error(`missing session parts: ${row.id}`)
         return { id: row.id, agent: text(row.agent), parentID: text(row.parent_id), parts, models }
       }

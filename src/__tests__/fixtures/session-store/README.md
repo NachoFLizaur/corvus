@@ -66,6 +66,10 @@ upstream storage/CLI shapes can also be inspected at commit
 [session/sql.ts](https://github.com/anomalyco/opencode/blob/84c9be93a56304a108f1a22df0c5d62c26d5b6ca/packages/core/src/session/sql.ts)
 and [run/noninteractive.ts](https://github.com/anomalyco/opencode/blob/84c9be93a56304a108f1a22df0c5d62c26d5b6ca/packages/cli/src/run/noninteractive.ts).
 
+## OpenCode 2.6.7 Capture
+
+`v2.6/data.sql` adds the `session_part` table and one real 2.6.7 parent with two background children; apply it after `v2/schema.sql`. `v2.6/run.jsonl` holds only the parent's five paired tool events. Assistant `content` is empty and parts live in `session_part`. Each child's result is a later `synthetic` message, absent from the CLI stream. Unused rows and columns are dropped, and trimmed text is marked `[trimmed]`; IDs, order and times are unchanged.
+
 ## Redaction And Preservation
 
 Capture project paths are replaced consistently with `/fixture/v2/project` in

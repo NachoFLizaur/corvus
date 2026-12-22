@@ -36,7 +36,8 @@ type PublicCategory = "established" | "not applicable" | "call missing" | "call 
   | "evidence unavailable" | "not correlated" | "dependency failed" | "requirements not satisfied" | "invalid arguments"
 type CallClass = "metadata" | "local" | "files" | "resolve" | "acquire" | "release"
 type Row = { check: string; ok: boolean; code: number; detail: string; status?: RowStatus; publicDetail?: string }
-type Tool = { index: number; name: string; callID: string; parentID: string; input: RecordValue; output: RecordValue; state: RecordValue; turn?: string; time?: RecordValue; line?: number }
+/** `settled`: null while a background child runs, then the last call before its result arrived; absent for foreground calls. */
+type Tool = { index: number; name: string; callID: string; parentID: string; input: RecordValue; output: RecordValue; state: RecordValue; turn?: string; time?: RecordValue; line?: number; settled?: number | null }
 export type { Row, Tool }
 export type StateSyncMode = "on" | "off"
 export type StateSyncEvidence = { expected: StateSyncMode; effective?: StateSyncMode; source: "default" | "config" | "unavailable" | "invocation" | "contract" | "terminal"; operations: StateSyncMode; prompt?: string }
@@ -253,7 +254,7 @@ export function toolsFromParts(parts: RecordValue[], sessionID = ""): Tool[] {
     const state = record(part.state)
     return [{ index, name: text(part.tool), callID: text(part.callID) || text(part.id),
       parentID: text(part.sessionID) || sessionID, input: record(state.input), output: toolOutput(state.output, text(part.tool), record(state.input)), state,
-      ...(part.time ? { time: record(part.time) } : {}),
+      ...(part.time ? { time: record(part.time) } : {}), ...(part.settled !== undefined ? { settled: part.settled as number | null } : {}),
       turn: text(part.messageID) || undefined }]
   })
 }
@@ -306,6 +307,35 @@ export function storedToolEvidence(tool: Tool | undefined, stored: Tool[], paren
 function matchedStoredTool(tool: Tool | undefined, stored: Tool[], parentID: string): Tool | undefined {
   const evidence = storedToolEvidence(tool, stored, parentID)
   return evidence.kind === "matched" && evidence.tool?.state.status === "completed" ? evidence.tool : undefined
+}
+
+/** Copy stored background outcomes onto their matching CLI calls, with positions translated to CLI order. */
+function settleDispatches(tools: Tool[], stored: Tool[], parentID: string) {
+  const matches = tools.map(tool => { const { kind, tool: match } = storedToolEvidence(tool, stored, parentID); return kind === "matched" ? match : undefined })
+  for (const [index, tool] of tools.entries()) {
+    const match = matches[index], settled = match?.settled, metadata = record(tool.state.metadata)
+    if (!match || typeof settled !== "number") continue
+    tool.state = { ...tool.state, metadata: { ...metadata, metadata: { ...record(metadata.metadata), status: childResult(match).status } } }
+    tool.settled = tools.findLast((_, at) => (matches[at]?.index ?? Infinity) <= settled)!.index
+  }
+}
+
+/** Steps that use a background child's work, or release what it uses, before its own stored result. Stored positions decide the order,
+ * so once the store has such a child, a CLI attempt without a matching stored call is unattested and fails too. */
+function earlyChildUse(tools: Tool[], stored: Tool[], parentID: string): Tool[] {
+  const children = stored.filter(tool => tool.settled !== undefined)
+  const uses = (tool: Tool, child: Tool): boolean => {
+    const op = text(tool.input.op)
+    if (prCall(tool, "coverage")) return Array.isArray(tool.input.units) && tool.input.units.some(unit => record(unit).session === childResult(child).sessionID)
+    if (tool.name === "corvus_review_lock") return op === "release"
+    if (tool.name === "corvus_review_worktree") return ["release", "remove"].includes(op)
+    if (tool.name !== "corvus_review_persist") return false
+    // Staging IDs start with their target, so a stage whose begin is missing is still recognized.
+    const target = text(tool.input.target) || text(tool.input.staging_id)
+    return ["write_candidate", "write_document"].includes(op) || op === "finalize" && !/^input\b/.test(target) || ["begin", "append"].includes(op) && /^candidate\b/.test(target)
+  }
+  return [...stored.filter(tool => children.some(child => tool.index > child.index && tool.index <= (child.settled ?? Infinity) && uses(tool, child))),
+    ...tools.filter(tool => children.some(child => uses(tool, child)) && storedToolEvidence(tool, stored, parentID).kind !== "matched")]
 }
 
 export const diagnostic = (tool: Tool | undefined): string | undefined => text(tool?.output.reason) || text(errorMessage(tool?.state.error)) || undefined
@@ -1584,6 +1614,7 @@ export function checkOrchestratorShell(tools: Tool[], input: Pick<Inputs, "fixtu
  * model execution, and read before declaring success. Only absence may be polled;
  * malformed, wrong-location, duplicate, failed or non-server entries fail closed.
  * Expected source optionally pins the local entrypoint; omission preserves the packaging contract.
+ * OpenCode 2.6.7 reports the package directory and loads its exported dist/server.js; 2.0.x reports and loads the root server.js.
  * No v2 mode disables state validation. Logs separately veto a formerly active snapshot. */
 export function checkPluginState(path: string | undefined, location: string | undefined, expectedSource?: string): { ok: boolean; absent: boolean; detail: string } {
   try {
@@ -1596,7 +1627,7 @@ export function checkPluginState(path: string | undefined, location: string | un
     if (!entries.length) return { ok: false, absent: true, detail: "corvus absent" }
     const source = record(entries[0].source)
     return { ok: entries.length === 1 && record(entries[0].state).status === "active" && record(entries[0].features).server === true
-        && (!expectedSource || source.type === "local" && sameLocator(source.path, expectedSource)),
+        && (!expectedSource || source.type === "local" && [expectedSource, dirname(expectedSource)].some(path => sameLocator(source.path, path))),
       absent: false, detail: JSON.stringify({ location: body.location, plugins: entries })
         + (expectedSource ? `; requested source=${expectedSource}; resolved source=${JSON.stringify(source)}` : "") }
   } catch (error) {
@@ -1614,7 +1645,10 @@ export function checkPluginLoaded(input: Pick<Inputs, "hostlog"> & Partial<Pick<
     const value = /\bentrypoint=("(?:[^"\\]|\\.)*"|[^\s]+)/.exec(line)?.[1]
     let entrypoint = value
     try { if (value?.startsWith('"')) entrypoint = JSON.parse(value) } catch { return false }
-    try { return sameLocator(entrypoint?.startsWith("file:") ? fileURLToPath(entrypoint) : entrypoint, expectedSource) } catch { return false }
+    try {
+      const loaded = entrypoint?.startsWith("file:") ? fileURLToPath(entrypoint) : entrypoint
+      return [expectedSource, join(dirname(expectedSource), "dist/server.js")].some(path => sameLocator(loaded, path))
+    } catch { return false }
   })
   let ok = loading.length > 0
   let detail = loading[0] || "no positive installed server.js load evidence" + (expectedSource ? `; requested source=${expectedSource}; resolved load=absent or foreign` : "")
@@ -1632,7 +1666,7 @@ export function checkPluginLoaded(input: Pick<Inputs, "hostlog"> & Partial<Pick<
   return { check: "plugin loaded", ok, code: 3, detail }
 }
 
-type LightAttempt = { number: number; head: string; base: string; firstDispatch: Tool; dispatch: Tool; dispatches: Tool[]; metadata: Tool; end: number }
+type LightAttempt = { number: number; head: string; base: string; firstDispatch: Tool; dispatch: Tool; dispatches: Tool[]; returned: number; metadata: Tool; end: number }
 type LightPresentation = { attempt: LightAttempt; producer: Tool; value: RecordValue; frozen?: Tool; preview?: Tool; digest?: string }
 
 /** Stopped-host shell text, including denied attempts, is the oracle before
@@ -2038,7 +2072,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
     const source = local ? intake : metadata.findLast(tool => tool.index < firstDispatch.index && validOpen(tool))
     if (!source) { rosterError(`attempt ${number}: no validated OPEN head/base`); continue }
     const head = text(source.output.code_head), base = text(local ? source.output.merge_base : source.output.baseRefOid)
-    const attempt = { number, head, base, firstDispatch, dispatch, dispatches, metadata: source, end: [...groups.values()][index + 1]?.[0].index ?? Infinity }
+    const attempt = { number, head, base, firstDispatch, dispatch, dispatches, returned: Math.max(...dispatches.map(tool => tool.settled ?? tool.index)), metadata: source, end: [...groups.values()][index + 1]?.[0].index ?? Infinity }
     attempts.push(attempt)
     const inventoryCall = local ? intake : tools.findLast(tool => prCall(tool, "files") && tool.index < firstDispatch.index
       && ok(tool) && tool.input.names_only === true && tool.output.complete_pagination === true)
@@ -2077,9 +2111,9 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
         && (op !== "metadata" || tool.output.code_head === head && tool.output.baseRefOid === base)))) rosterError(`attempt ${number}: detector lacks fresh metadata/files/diff/reviews`)
     }
     const previous = attempts[index - 1]
-    const start = previous?.dispatch.index ?? -1
-     if (previous && (source.index <= previous.dispatch.index || head === previous.head && base === previous.base
-       || !fresh(statusBefore(firstDispatch.index, previous.dispatch.index), 5400))) errors.push(`attempt ${index + 1}: restart lacks movement or fresh age-bounded ownership`)
+    const start = previous?.returned ?? -1
+     if (previous && (source.index <= previous.returned || head === previous.head && base === previous.base
+       || !fresh(statusBefore(firstDispatch.index, previous.returned), 5400))) errors.push(`attempt ${index + 1}: restart lacks movement or fresh age-bounded ownership`)
     if (!local) {
        const files = tools.findLast(tool => prCall(tool, "files") && tool.index > start && tool.index < firstDispatch.index
         && ok(tool) && tool.input.paginate === true && tool.input.include_corvus === true && tool.input.names_only === true && tool.output.complete_pagination === true)
@@ -2106,8 +2140,8 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
       if (!historyDisclosed(history, summary)) observe(`attempt ${index + 1}: history fetch absent from summary`)
     }
     if (!history && !disclosure(summary, "round")) observe(`attempt ${index + 1}: round gap absent from summary`)
-    const postCheck = local ? undefined : metadata.find(tool => tool.index > dispatch.index && tool.index < attempt.end)
-    const returnedStatus = statuses.find(tool => tool.index > dispatch.index && tool.index < (postCheck?.index ?? attempt.end))
+    const postCheck = local ? undefined : metadata.find(tool => tool.index > attempt.returned && tool.index < attempt.end)
+    const returnedStatus = statuses.find(tool => tool.index > attempt.returned && tool.index < (postCheck?.index ?? attempt.end))
     if (!returnedStatus) errors.push(`attempt ${index + 1}: no ownership evidence after detector return`)
     if (!local && !postCheck && fresh(returnedStatus)) errors.push(`attempt ${index + 1}: missing metadata-first post-detection check`)
   }
@@ -2149,7 +2183,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
       || !attempt || creates.filter(tool => tool.index > attempt.metadata.index && tool.index < attempt.firstDispatch.index).length !== 1
       || previous && ok(previous) && !previousRemoval) treeErrors.push("create lacks acquired/prepared attempt or previous cleanup")
     if (index > 0 && (!fresh(statusBefore(create.index, previous?.index), 5400)
-      || previousRemoval && !fresh(statusBefore(previousRemoval.index, attempts[index - 1]?.dispatch.index), 5400))) treeErrors.push("restart removal/re-creation lacks fresh age-bounded admission")
+      || previousRemoval && !fresh(statusBefore(previousRemoval.index, attempts[index - 1]?.returned), 5400))) treeErrors.push("restart removal/re-creation lacks fresh age-bounded admission")
     const path = text(create.output.path)
     if (ok(create)) {
       if (!path || dirname(path) !== dirname(realpathSync(input.fixture))
@@ -2157,7 +2191,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
         || create.output.head !== create.input.code_head) treeErrors.push("successful create path/head contradicts sibling identity")
       const remove = removals.find(tool => tool.index > create.index && sameTuple(create, tool))
       const next = creates[index + 1]
-      if (!remove || !released || remove.index <= (attempt?.dispatch.index ?? create.index) || remove.index >= released.index || next && remove.index >= next.index) treeErrors.push("owned worktree not removed after dispatch and before release/re-creation")
+      if (!remove || !released || remove.index <= (attempt?.returned ?? create.index) || remove.index >= released.index || next && remove.index >= next.index) treeErrors.push("owned worktree not removed after dispatch and before release/re-creation")
       if (remove && (remove.output.path !== path && ok(remove) || ok(remove) && !["removed", "absent"].includes(text(remove.output.state)))) treeErrors.push("remove contradicts owned path/absence outcome")
       if (!worktreeLedgerMatches(attempt, path, remove && ok(remove) ? text(remove.output.state) : "failed")) observe("worktree summary ledger mismatch")
       for (const dispatch of attempt?.dispatches ?? []) if (!isDeepStrictEqual(lightFieldValues(lightBriefControls(text(dispatch.input.prompt)), "head_worktree"), [path])) treeErrors.push("detector lacks verified worktree control")
@@ -2195,9 +2229,9 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
   for (const producer of presentationCalls.filter(ok)) {
     const attempt = attempts.findLast(attempt => attempt.dispatch.index < producer.index)
     try {
-      if (!attempt || !underLock(producer) || !fresh(statusBefore(producer.index, attempt.dispatch.index))) throw new Error("candidate without fresh attempt ownership")
+      if (!attempt || !underLock(producer) || !fresh(statusBefore(producer.index, attempt.returned))) throw new Error("candidate without fresh attempt ownership")
       const live = metadata.findLast(tool => tool.index < producer.index)
-      if (!local && (!live || !validOpen(live) || live.output.code_head !== attempt.head || live.output.baseRefOid !== attempt.base)) throw new Error("candidate after attempt invalidation")
+      if (!local && (!live || live.index <= attempt.returned || !validOpen(live) || live.output.code_head !== attempt.head || live.output.baseRefOid !== attempt.base)) throw new Error("candidate after attempt invalidation")
       let value = record(producer.input.candidate)
       if (producer.input.op === "finalize") {
         const begin = tools.findLast(tool => tool.name === "corvus_review_persist" && tool.input.op === "begin" && tool.input.target === "candidate"
@@ -2229,7 +2263,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
           return value.path === path && value.line === comment.line && value.start_line === comment.start_line
         }
         const receipt = tools.findLast(tool => prCall(tool, "files") && correlated(tool) && ok(tool)
-          && tool.index > attempt.dispatch.index && tool.index < producer.index && tool.input.paginate === true
+          && tool.index > attempt.returned && tool.index < producer.index && tool.input.paginate === true
           && tool.output.complete_pagination === true
           && (Array.isArray(tool.input.anchors) && tool.input.anchors.some(sameAnchor)
             && Array.isArray(tool.output.anchors) && tool.output.anchors.some(item => sameAnchor(item)
@@ -2317,7 +2351,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
   } catch (error) { retainedOK = false; presentationErrors.push(String(error)) }
 
   const terminalMetadata = metadata.find(isTerminalMetadata)
-  const drift = lastAttempt && metadata.find(tool => tool.index > lastAttempt.dispatch.index && validOpen(tool)
+  const drift = lastAttempt && metadata.find(tool => tool.index > lastAttempt.returned && validOpen(tool)
     && (tool.output.code_head !== lastAttempt.head || tool.output.baseRefOid !== lastAttempt.base))
   const lost = statuses.find(tool => acquired && tool.index > acquired.index && !fresh(tool))
   const refusedAge = drift && statuses.find(tool => tool.index > drift.index && fresh(tool) && !fresh(tool, 5400))
@@ -2427,7 +2461,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
   for (const check of ["owned state writes", "review-state tools", "artifacts"]) rows.push(aggregateRow(check, [stateRow, presentationRow], proof))
   const persistCalls = tools.filter(tool => tool.name === "corvus_review_persist")
   if (persistCalls.some(tool => !underLock(tool) || !samePath(tool.input.reviewRoot, root) || !["write_candidate", "begin", "append", "finalize", "abort", "status"].includes(text(tool.input.op))
-    || tool.input.op !== "status" && !fresh(statusBefore(tool.index, attempts.findLast(attempt => attempt.dispatch.index < tool.index)?.dispatch.index ?? -1)))) {
+    || tool.input.op !== "status" && !fresh(statusBefore(tool.index, attempts.findLast(attempt => attempt.dispatch.index < tool.index)?.returned ?? -1)))) {
     rows.push({ check: "owned candidate operations", ok: false, code: 5, detail: "not established: candidate operations outside owned light scope" })
   }
   const openStages = new Set<string>()
@@ -3190,23 +3224,6 @@ export async function checkReviewArtifacts(input: Inputs) {
   add("JSONL", events.length > 0 && malformed === 0, 3, `${events.length} events; ${malformed} malformed lines`)
   const tools = toolsFromEvents(events)
   for (const tool of tools) tool.line = eventLines[tool.index]
-  /**
-   * Dispatch oracle: stopped-host JSONL inputs and structured child results, read
-   * before PASS without mutating evidence. Any explicit background call or running
-   * result without a later same-parent, same-call/child terminal result fails closed
-   * for release consumers. Outer tool completion alone cannot settle a running child;
-   * prose acknowledgements cannot prove completion. No flag disables this check.
-   */
-  const children = tools.filter(tool => ["subagent", "task"].includes(tool.name)).map(childResult)
-  const background = children.filter(child => child.tool.input.background === true)
-  const pending = children.filter(child => child.status === "running" && !children.some(later =>
-    later.tool.index > child.tool.index && later.tool.parentID === child.tool.parentID
-    && later.tool.name === child.tool.name && ["completed", "error", "cancelled"].includes(later.status)
-    && (child.sessionID ? later.sessionID === child.sessionID
-      : Boolean(child.tool.callID) && later.tool.callID === child.tool.callID)))
-  add("background-dispatch", background.length === 0 && pending.length === 0, 5,
-    `${background.length} background:true calls; ${pending.length} running child results without later corresponding completion`
-    + (pending.length ? ` (${pending.map(child => child.sessionID || child.tool.callID || `event ${child.tool.index}`).join(", ")})` : ""))
   rows.push(checkPluginLoaded(input, join(dirname(input.fixture), "install/node_modules/corvus-ai/server.js")))
   // CLI JSON mode omits agent identity; the harness records a host session/export
   // read separately, not a model-authored claim or the requested command argv.
@@ -3257,6 +3274,30 @@ export async function checkReviewArtifacts(input: Inputs) {
       ? "light wrote/attempted forbidden full-pipeline bookkeeping" : undefined)
   let stored: Tool[] = [], stagingError = ""
   try { stored = readParentTools(input.db, parentID) } catch (error) { stagingError = String(error) }
+  /**
+   * Dispatch oracle: stopped-host JSONL inputs, structured child results and stored
+   * background outcomes, read before PASS without changing files. An explicit background
+   * call, a child without its own terminal result, or a step that uses a child too early
+   * fails closed for release consumers. A later same-parent, same-call/child terminal CLI
+   * result settles a running call only when the store holds no acknowledgement of it;
+   * a stored one without a result stays pending whatever the CLI claims.
+   * Outer tool completion and prose cannot prove completion. No flag disables this check.
+   */
+  settleDispatches(tools, stored, parentID)
+  const children = tools.filter(tool => ["subagent", "task"].includes(tool.name)).map(childResult)
+  const background = children.filter(child => child.tool.input.background === true)
+  const acknowledged = new Map(stored.filter(tool => tool.settled !== undefined).map(tool => [tool.callID, tool.settled]))
+  const pending = [...children.filter(child => child.status === "running" && (acknowledged.has(child.tool.callID) ? acknowledged.get(child.tool.callID) !== null : !children.some(later =>
+    later.tool.settled === undefined && later.tool.index > child.tool.index && later.tool.parentID === child.tool.parentID
+    && later.tool.name === child.tool.name && ["completed", "error", "cancelled"].includes(later.status)
+    && (child.sessionID ? later.sessionID === child.sessionID
+      : Boolean(child.tool.callID) && later.tool.callID === child.tool.callID)))),
+    ...stored.filter(tool => tool.settled === null).map(childResult)]
+  const early = earlyChildUse(tools, stored, parentID)
+  add("background-dispatch", background.length === 0 && pending.length === 0 && early.length === 0, 5,
+    `${background.length} background:true calls; ${pending.length} running child results without later corresponding completion`
+    + (pending.length ? ` (${pending.map(child => child.sessionID || child.tool.callID || `event ${child.tool.index}`).join(", ")})` : "")
+    + (early.length ? `; steps before a background child's result or unattested: ${early.map(tool => `${tool.name} ${text(tool.input.op)}`).join(", ")}` : ""))
   const matched = (tool: Tool | undefined) => matchedStoredTool(tool, stored, parentID)
   if (input.intake === "branch") {
     let stored: Tool[] = [], error = ""
