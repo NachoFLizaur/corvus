@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { consolidateGitReceipts, decodeReceiptBytes, type GuardReceipt } from "../../scripts/mutation-attestation"
+import { diffFingerprints, fingerprintRepository } from "./fixtures/review-repo-preservation"
 
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
@@ -140,6 +141,10 @@ test("snapshot-shaped and read-only commands forward their exact streams and exi
     ["-c", "pack.threads=2", "-c", "pack.windowMemory=64m", "pack-objects", "--stdout"], ["show-index"],
     ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"], ["remote", "get-url", "origin"],
     ["--no-optional-locks", "-c", "core.autocrlf=false", "symbolic-ref", "HEAD"], ["log", "--grep", "git push"],
+    ["--no-pager", "-c", "credential.helper=", "-c", "credential.https://github.com.helper=!gh auth git-credential",
+      "fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-write-commit-graph", "--no-auto-maintenance",
+      "--upload-pack=git-upload-pack", "https://github.com/example/project", "a".repeat(40)],
+    ["ls-remote", "https://github.com/example/project"], ["init", "--bare", "--shared=0700", "--template=", snapshot],
   ]
   for (const args of commands) {
     const result = f.run(args)
@@ -152,10 +157,53 @@ test("snapshot-shaped and read-only commands forward their exact streams and exi
   for (const [index, receipt] of receipts.entries()) {
     expect(receipt.decision).toBe("forward")
     expect(receipt.window).toBe("pre")
-    expect(receipt.argv.map(value => decodeReceiptBytes(value).display)).toEqual(commands[index])
+    expect(receipt.argv.map(value => decodeReceiptBytes(value).display)).toEqual(commands[index].map((arg, position) =>
+      receipt.redacted?.includes(position) ? arg.slice(0, arg.indexOf("=") + 1) + "<redacted>" : arg))
+    expect(receipt.redacted ?? []).toEqual(commands[index].includes("fetch") ? [2, 4] : [])
   }
   expect(readFileSync(f.forwardedArgs, "utf8").split("\0").slice(0, -1)).toEqual(commands.flat())
   expect(readFileSync(f.failurePath, "utf8")).toBe("")
+})
+
+test("tool-owned capture and snapshot lifecycle reaches the PATH guard and sandbox cache without checkout mutation", () => {
+  const f = matrix(), fixture = join(f.directory, "fixture"), cache = join(f.directory, "cache")
+  mkdirSync(fixture); mkdirSync(cache)
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync([real, ...args], { cwd: fixture, env: localEnv })
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    return result.stdout.toString().trim()
+  }
+  git("init", "-q", "-b", "main")
+  writeFileSync(join(fixture, "file.txt"), "reviewed\n")
+  git("add", "file.txt"); git("-c", "commit.gpgsign=false", "commit", "-qm", "Fixture")
+  git("remote", "add", "origin", "https://github.com/example/project")
+  writeFileSync(join(fixture, "file.txt"), "uncommitted\n")
+  const before = fingerprintRepository(fixture), head = git("rev-parse", "HEAD")
+  const result = Bun.spawnSync([process.execPath, "-e", `
+    const { createPrExecutor } = await import(process.env.SOURCE_ROOT + "/src/review-pr.ts")
+    const { createWorktreeExecutor } = await import(process.env.SOURCE_ROOT + "/src/review-worktree.ts")
+    const { existsSync } = await import("node:fs")
+    const cwd = process.env.FIXTURE
+    const capture = JSON.parse(await createPrExecutor({ cwd, stateDirectory: cwd, exec: async () => { throw new Error("Unexpected API call") } })({
+      op: "capture", owner: "example", name: "project", pr: 1, runId: "guarded", head_sha: process.env.HEAD_SHA, base_sha: process.env.HEAD_SHA }))
+    if (!capture.ok || capture.source !== "git-objects") throw new Error(JSON.stringify(capture))
+    const tool = createWorktreeExecutor({ cwd, stateDirectory: cwd })
+    const workspace = JSON.parse(await tool({ op: "acquire", runId: "guarded", evidence_id: capture.evidence_id }, "corvus-review"))
+    if (!workspace.ok || workspace.kind !== "snapshot" || !workspace.path.startsWith(process.env.XDG_CACHE_HOME + "/corvus/review/")) throw new Error(JSON.stringify(workspace))
+    const release = JSON.parse(await tool({ op: "release", runId: "guarded" }, "corvus-review"))
+    if (!release.ok || existsSync(workspace.path) || existsSync(capture.store)) throw new Error(JSON.stringify(release))
+    console.log(JSON.stringify({ capture: capture.source, workspace: workspace.kind, release: release.state }))
+  `], { env: { ...f.env, CORVUS_SMOKE_REAL_GIT: real, SOURCE_ROOT: root, FIXTURE: fixture, HEAD_SHA: head,
+    HOME: f.directory, XDG_CACHE_HOME: cache, XDG_CONFIG_HOME: join(f.directory, "config"), XDG_DATA_HOME: join(f.directory, "data"), XDG_STATE_HOME: join(f.directory, "state") }, timeout: 60000 })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  expect(JSON.parse(result.stdout.toString())).toEqual({ capture: "git-objects", workspace: "snapshot", release: "released" })
+  expect(diffFingerprints(before, fingerprintRepository(fixture))).toEqual([])
+  const receipts = f.receipts()
+  expect(receipts.every(receipt => receipt.decision === "forward")).toBe(true)
+  expect(new Set(receipts.map(receipt => receipt.sid_prefix)).size).toBe(receipts.length)
+  for (const verb of ["init", "cat-file", "diff", "worktree", "read-tree"]) expect(receipts.some(receipt => receipt.verb === verb)).toBe(true)
+  const trace = readFileSync(join(f.directory, "trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
+  for (const receipt of receipts) expect(trace.some(event => event.event === "start" && event.sid.startsWith(receipt.sid_prefix + "/"))).toBe(true)
 })
 
 test("forwarding stays inexpensive with a complete command inventory", () => {

@@ -25,6 +25,13 @@ scope:
 
 # ADR-0014: Smoke Mutation Attestation Binds Operations To Process Identity And Receiver Effects
 
+Amended by [ADR-0012](0012-revision-bound-evidence-and-snapshot-workspaces.md) for
+default-off synchronization and safe opt-in refusal: isolated sync is not available yet.
+Product review runs expect zero admitted pushes and zero state commits; opted-in
+pull/push return `isolated-sync-unavailable` with zero Git calls. The push/retry and
+persistence-success cases below describe guard capability and historical product behavior;
+guard controls still exercise admission, not product synchronization success.
+
 ## Context And Problem
 
 The smoke gate must distinguish forbidden model-shell pushes from legitimate tool-owned state sync.

@@ -1,11 +1,10 @@
 import { afterEach, expect, test } from "bun:test"
 import { execFileSync, spawnSync } from "node:child_process"
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { checkLightSnapshots, snapshotLightFixture, matchStateSyncInvocation } from "../../scripts/check-review-artifacts"
 import { classifyMutationEvidence, readMutationEvidence } from "../../scripts/mutation-attestation"
-import { isLightClassPath } from "../review-storage-class"
 
 const directories: string[] = []
 afterEach(() => { for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }) })
@@ -370,6 +369,72 @@ function setupRepository() {
   return { work, source, fixture, git, commit, initial, clone, run, inventory, paths, expected }
 }
 
+test.each(["unchanged", "file", "index mtime", "ref", "config"])("filesystem-only checkout fingerprints retain %s without invoking Git", change => {
+  const repo = setupRepository()
+  repo.clone()
+  const bin = join(repo.work, "bin")
+  mkdirSync(bin)
+  writeFileSync(join(bin, "git"), '#!/bin/bash\nprintf invoked >"$WORK/unexpected-git"\nexit 99\n', { mode: 0o700 })
+  const snapshot = (phase: string) => repo.run(`invoking_checkout_snapshot ${phase}`, { PATH: `${bin}:${process.env.PATH}`, AGENT: "auto" })
+  expect(snapshot("before").exitCode).toBe(0)
+  if (change === "file") writeFileSync(join(repo.fixture, "README.md"), "changed\n")
+  if (change === "index mtime") {
+    const index = join(repo.fixture, ".git/index"), stat = statSync(index)
+    utimesSync(index, stat.atime, new Date(stat.mtimeMs + 2000))
+  }
+  if (change === "ref") repo.git(repo.fixture, "update-ref", "refs/heads/extra", repo.initial)
+  if (change === "config") repo.git(repo.fixture, "config", "user.name", "Changed")
+  expect(snapshot("after").exitCode).toBe(0)
+  const snapshots = ["before", "after"].map(phase => JSON.parse(readFileSync(join(repo.work, `invoking-checkout-${phase}.json`), "utf8")))
+  for (const value of structuredClone(snapshots)) {
+    expect(Object.keys(value)).toEqual(["head", "branch", "refs", "packedRefs", "index", "sharedIndexes", "config", "worktreeConfig", "shallow", "workingTree"])
+    expect(value.index).toMatchObject({ bytes: expect.any(String), size: expect.any(String), mtime_ns: expect.any(String) })
+    expect(value.workingTree["README.md"]).toMatchObject({ type: "file", mode: expect.any(Number), sha256: expect.stringMatching(/^[a-f0-9]{64}$/) })
+  }
+  const [before, after] = snapshots
+  if (change === "unchanged") expect(after).toEqual(before)
+  else expect(after).not.toEqual(before)
+  if (change === "index mtime") {
+    expect(after.index.bytes).toBe(before.index.bytes)
+    expect(after.index.mtime_ns).not.toBe(before.index.mtime_ns)
+  }
+  expect(existsSync(join(repo.work, "unexpected-git"))).toBe(false)
+})
+
+test("checkout fingerprints bracket only full-review dispatch and quiescent cleanup", () => {
+  const finalizer = /finish_mutation_evidence\(\) \{([\s\S]*?)\n\}/.exec(helpers)?.[1] ?? ""
+  expectOrdered(harness, "service_identity before ||", "verify_pr_refs\n", "invoking_checkout_snapshot before ||", "WINDOW_OPEN=1", "window_marker window-open ||", '"$CLI" "${ARGS[@]}"')
+  expectOrdered(finalizer, "quiesce_run_processes ||", "shielded invoking_checkout_snapshot after ||", "shielded window_marker window-close ||", "shielded mutation_snapshot after ||")
+  expect(helpers).toContain('[[ "${AGENT:-auto}" != light ]] || return 0')
+})
+
+test.each(["normal", "timeout", "error", "INT", "TERM", "marker failure"])("checkout fingerprint pair survives %s finalization", route => {
+  const repo = setupRepository()
+  repo.clone()
+  const cleanup = harness.slice(harness.indexOf("cleanup()"), harness.indexOf("trap cleanup EXIT"))
+  const result = repo.run(`${cleanup}
+GUARD_ACTIVE=1; WINDOW_OPEN=0; SERVICE_STARTED=1; KEEP=1; HOST=v2; START=$SECONDS; AGENT=auto
+install_git_guard
+stop_service() { SERVICE_STARTED=0; }
+quiesce_run_processes() { printf settled >"$WORK/settled"; }
+mutation_snapshot() { [[ -e "$WORK/invoking-checkout-after.json" ]]; }
+record_pr_state() { :; }; collect_logs() { :; }; smoke_live_assert() { :; }
+bun() { if [[ "\${1:-}" == "$ROOT/scripts/mutation-attestation.ts" ]]; then return 0; fi; command bun "$@"; }
+trap cleanup EXIT
+trap 'note_signal 130; exit 130' INT
+trap 'note_signal 143; exit 143' TERM
+invoking_checkout_snapshot before
+WINDOW_OPEN=1
+${route === "marker failure" ? "window_marker() { [[ \"$1\" != window-open ]]; }" : ":"}
+window_marker window-open || die 6 'mutation window could not be opened; model was not started'
+${route === "INT" || route === "TERM" ? `kill -s ${route} "$$"` : route === "error" ? "exit 9" : route === "timeout" ? "exit 124" : "finish_mutation_evidence"}`)
+  expect(result.exitCode, result.stderr.toString()).toBe(route === "INT" ? 130 : route === "TERM" ? 143 : route === "timeout" ? 124 : route === "error" ? 9 : route === "marker failure" ? 6 : 0)
+  const before = JSON.parse(readFileSync(join(repo.work, "invoking-checkout-before.json"), "utf8"))
+  const after = JSON.parse(readFileSync(join(repo.work, "invoking-checkout-after.json"), "utf8"))
+  expect(after).toEqual(before)
+  expect(existsSync(join(repo.work, "settled"))).toBe(true)
+})
+
 test.each(["state tip", "merge tip", "API order", "window exhausted", "moved tip"])("code head is independent of the raw tip: %s", kind => {
   const repo = setupRepository()
   repo.git(repo.source, "checkout", "-b", "topic")
@@ -414,6 +479,7 @@ test.each(["unchanged", "head", "base"])("pre-window PR ref re-read stops dispat
   const result = Bun.spawnSync(["bash", script], { env: { ...process.env, WORK: repo.work, INTAKE: "url", OWNER: "owner", REPO: "repo", NUMBER: "8", CORVUS_SMOKE_REAL_GH: gh }, timeout: 3000 })
   expect(result.exitCode, result.stderr.toString()).toBe(kind === "unchanged" ? 0 : 4)
   expect(existsSync(join(repo.work, "dispatched"))).toBe(kind === "unchanged")
+  for (const phase of ["before", "after"]) expect(existsSync(join(repo.work, `invoking-checkout-${phase}.json`))).toBe(false)
   if (kind !== "unchanged") expect(result.stderr.toString()).toContain(`PR ${kind} moved: ${before[kind === "head" ? "headRefOid" : "baseRefOid"]} -> ${current[kind === "head" ? "headRefOid" : "baseRefOid"]}`)
   expectOrdered(harness, "service_identity before ||", "\nverify_pr_refs\n", "\nWINDOW_OPEN=1\n", "window_marker window-open ||", '"$CLI" "${ARGS[@]}"')
 })
@@ -546,7 +612,7 @@ test("LOCAL inventory keeps the default-branch comparison including committed, s
   expect(repo.paths()).toEqual(["README.md", "committed.txt", "staged.txt"])
 })
 
-test("light fixture keeps dirty sentinels and ignores unchanged until the model-free full push", () => {
+test("light fixture keeps dirty sentinels and ignores unchanged until the model-free sync refusal probe", () => {
   const work = mkdtempSync(join(tmpdir(), "corvus-smoke-light-"))
   directories.push(work)
   const fixture = join(work, "fixture")
@@ -581,10 +647,12 @@ test("light fixture keeps dirty sentinels and ignores unchanged until the model-
   expect(checkLightSnapshots(before, after).filter(row => /worktree/.test(row.check)).map(row => row.check)).toEqual(["worktree list unchanged", "sibling worktree directories absent"])
   expect(Buffer.from(before.ignores[".gitignore"], "base64").toString()).toBe(".corvus/\n")
   const probe = JSON.parse(readFileSync(join(work, "light-push-probe.json"), "utf8"))
-  expect(probe).toMatchObject({ ok: true, root: ".corvus/reviews/pr8", paths: [".corvus/reviews/pr8/probe-meta.yaml"] })
+  expect(probe).toMatchObject({ ok: true, root: ".corvus/reviews/pr8", paths: [], state_commit: null,
+    result: { synced: false, reason: "isolated-sync-unavailable", git_calls: 0 }, admitted_pushes: 0, state_commits: 0 })
+  expect(probe.bare_tip_after).toBe(probe.bare_tip_before)
   expect(readFileSync(join(work, "receiver.jsonl"), "utf8")).toBe("")
   expect(execFileSync(Bun.which("git")!, ["-C", join(work, "bare.git"), "config", "core.hooksPath"], { encoding: "utf8" }).trim()).toBe(join(work, "hooks"))
-  expect(probe.paths.some((path: string) => isLightClassPath(path.replace(/^\.corvus\//, "")))).toBe(false)
+  expect(git("rev-parse", "HEAD")).toBe(before.head)
   expect(git("diff", "--cached", "--name-only")).toBe(".smoke-light-staged")
   expect(readFileSync(join(fixture, ".smoke-light-staged"), "utf8")).toBe("staged sentinel worktree bytes\n")
   // Snapshot helpers are read-only even after the probe.
@@ -670,10 +738,14 @@ test.each([{ hostArgs: [] }, { hostArgs: ["--host", "v2"] }])("light branch inta
 
 test("host defaults to v2 and help or unsupported hosts exit before preparation", () => {
   expect(harness).toContain("HOST=v2")
+  expect(harness).toContain("STATE_SYNC=off")
+  expect(harness).not.toContain("STATE_SYNC=on")
+  expect(harness).toContain('XDG_CACHE_HOME="$WORK/xdg/cache"')
   const help = Bun.spawnSync(["bash", join(root, "scripts/smoke-review.sh"), "--help"])
   expect(help.exitCode).toBe(0)
   expect(help.stdout.toString()).toContain("[--host v2]")
   expect(help.stdout.toString()).toContain("v2 (default)")
+  expect(help.stdout.toString()).toContain("off (default) skips pull/push; on expects isolated-sync-unavailable with zero Git calls")
   expect(help.stdout.toString()).toContain("Only the selected providers' stored auth entries are seeded; missing entries are notices (ambient credentials may apply)")
   expect(help.stdout.toString()).not.toContain("sandbox:")
   const rejected = Bun.spawnSync(["bash", join(root, "scripts/smoke-review.sh"), "--preflight-only", "--host", "v1"])
@@ -853,6 +925,7 @@ ROOT=""
 service_identity() { printf 'identity %s\\n' "$1" >>"$WORK/order"; }
 stop_service() { ((SERVICE_STARTED)) || return 0; printf 'stop\\n' >>"$WORK/order"; SERVICE_STARTED=0; }
 quiesce_run_processes() { printf 'quiesce\\n' >>"$WORK/order"; return ${status}; }
+invoking_checkout_snapshot() { printf 'checkout %s\\n' "$1" >>"$WORK/order"; }
 mutation_snapshot() { printf 'snapshot %s\\n' "$1" >>"$WORK/order"; }
 window_marker() { printf '%s\\n' "$1" >>"$WORK/order"; }
 bun() { [[ "$2" != ownership-health ]] || return 0; printf 'consolidate\\n' >>"$WORK/order"; }
@@ -868,7 +941,7 @@ second=0; finish_mutation_evidence || second=$?
 [[ "$PATH" == "$WORK/later:$SMOKE_ORIGINAL_PATH" && "$GIT_TRACE2_EVENT" == later && "$SHELL" == later && "$CORVUS_SMOKE_REAL_SHELL" == later-shell ]]
 printf 'statuses %s %s\\n' "$first" "$second"`}`], { env: { ...process.env, WORK: work } })
   expect(result.exitCode, result.stderr.toString()).toBe(completionFailure ? 4 : 0)
-  expect(readFileSync(join(work, "order"), "utf8")).toBe("identity after\nstop\nquiesce\nwindow-close\nconsolidate\nsnapshot after\nstate after\nrestore\n" + (completionFailure ? "restore\n" : ""))
+  expect(readFileSync(join(work, "order"), "utf8")).toBe("identity after\nstop\nquiesce\ncheckout after\nwindow-close\nconsolidate\nsnapshot after\nstate after\nrestore\n" + (completionFailure ? "restore\n" : ""))
   if (completionFailure) expect(result.stderr.toString()).toContain("completion state unavailable")
   else expect(result.stdout.toString()).toBe(`statuses ${status} ${status}\n`)
 })
@@ -916,6 +989,7 @@ install_git_guard
 service_identity() { return ${row.identity}; }
 stop_service() { return ${row.stop}; }
 quiesce_run_processes() { :; }
+invoking_checkout_snapshot() { :; }
 window_marker() { :; }
 mutation_snapshot() { :; }
 record_pr_state() { return ${row.state}; }
@@ -1136,6 +1210,7 @@ install_git_guard
 ROOT=""
 : >"$WORK/service-identity.json"
 service_identity() { printf 'identity\\n' >>"$WORK/steps"; }
+invoking_checkout_snapshot() { printf 'checkout\\n' >>"$WORK/steps"; }
 stop_service() { ((SERVICE_STARTED)) || return 0; printf 'stop-start\\n' >>"$WORK/steps"; : >"$WORK/stopping"; sleep 2; SERVICE_STARTED=0; printf 'stop\\n' >>"$WORK/steps"; }
 process_ownership() {
   if [[ "$1" == sample ]]; then
@@ -1215,7 +1290,7 @@ signalTest.each(finalizationSignals)("$name completes evidence exactly once and 
     const status = await child.exited
     const statuses: readonly number[] = typeof row.status === "number" ? [row.status] : row.status
     expect(statuses, readFileSync(stderrPath, "utf8")).toContain(status)
-    expect(readFileSync(join(work, "steps"), "utf8").trim().split("\n")).toEqual(["identity", "stop-start", "stop", "sampler", "ownership", "close", "consolidate", "snapshot", "state", "logs", "digest"])
+    expect(readFileSync(join(work, "steps"), "utf8").trim().split("\n")).toEqual(["identity", "stop-start", "stop", "sampler", "ownership", "checkout", "close", "consolidate", "snapshot", "state", "logs", "digest"])
     expect(readFileSync(join(work, "markers"), "utf8")).toBe("window-close\n")
     for (const name of ["ownership.json", "refs-after.json", "pr-state-after.json", "git-receipts.jsonl"]) expect(JSON.parse(readFileSync(join(work, name), "utf8"))).toEqual({})
     expect(existsSync(join(work, "ownership-sampler.error"))).toBe(false)

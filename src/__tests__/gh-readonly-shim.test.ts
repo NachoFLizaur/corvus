@@ -5,6 +5,8 @@ import { join, resolve } from "node:path"
 import { createPrExecutor, type PrExecResult, type PrInput } from "../review-pr"
 import { push, resolve as resolveSync } from "../review-sync"
 import { load } from "js-yaml"
+import { createPrRemoteFixture } from "./fixtures/review-pr-remotes"
+import { releaseRunArea } from "../review-run-area"
 
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
@@ -145,15 +147,10 @@ test.each([
   writeFileSync(join(workspace, resolved.root, "meta.yaml"), `code_head: ${head}\n`)
   git("config", "commit.gpgsign", "false")
   const synced = await push({ cwd: workspace, root: resolved.root, head_sha: head, branch, remote: resolved.remote, pr })
-  if (crossRepo) {
-    expect(synced).toEqual({ synced: false, reason: "fork", git_calls: 2 })
-    expect(git("rev-parse", "HEAD")).toBe(head)
-    expect(git("diff", "--cached", "--name-only")).toBe("")
-  } else {
-    expect(synced).toMatchObject({ synced: true })
-    expect(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")).toBe(`${resolved.root}/meta.yaml`)
-  }
-  expect(git("--git-dir", join(directory, "bare.git"), "rev-parse", branch)).toBe(crossRepo ? head : synced.state_commit!)
+  expect(synced).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
+  expect(git("rev-parse", "HEAD")).toBe(head)
+  expect(git("diff", "--cached", "--name-only")).toBe("")
+  expect(git("--git-dir", join(directory, "bare.git"), "rev-parse", branch)).toBe(head)
   expect(git("diff", "--name-only")).toBe(".gitignore")
 })
 
@@ -234,7 +231,8 @@ test("gh decision table forwards only reads, with one structured decision record
         .map(flags => [[...argv, ...flags], false] as [string[], boolean]),
     ]),
     [["issue", "comment", "8", "--body", "no"], false],
-    [["pr", "checkout", "8", "--detach"], true], [["auth", "status"], true],
+    [["pr", "checkout", "8", "--detach"], false], [["auth", "status"], true],
+    [["auth", "git-credential", "get"], false],
     [["api", "repos/o/r/pulls/8"], true], [["api", "-X", "GET", "repos/o/r/pulls/8"], true],
     [["api", "repos/o/r/pulls?per_page=100", "--method=GET", "--paginate", "--jq", ".[0].id"], true],
     [["api", "repos/o/r", "-XGET"], true],
@@ -301,8 +299,8 @@ test("every review-pr argv form reaches the read-only shim, including identity f
   const endpoint = "repos/o/r/pulls/8", accept = ["-H", "Accept: application/vnd.github+json"]
   const metadataFields = "number,url,title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,labels,reviewRequests,isDraft,mergeable,state,mergedAt,additions,deletions,changedFiles,files,closingIssuesReferences,latestReviews,reviewDecision,isCrossRepository"
   const success = (value: unknown): PrExecResult => ({ code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" })
-  const commitsArgv = ["api", "--method", "GET", "--paginate", `${endpoint}/commits`, ...accept]
-  const commits = success([{ sha: head, commit: { message: "Product change" } }])
+  const commitsArgv = ["api", "--method", "GET", "--paginate", "--slurp", `repos/o/r/commits/${head}`, ...accept]
+  const commits = success([{ sha: head, parents: [{ sha: base }], commit: { message: "Product change" }, files: [] }])
   const cases: Array<{ input: PrInput; argv: string[][]; replies: PrExecResult[] }> = [
     { input: { op: "find" }, argv: [["pr", "view", "--json", "number,url,headRefName,state"]],
       replies: [success({ number: 1, url: "https://github.com/o/r/pull/1", state: "OPEN", headRefName: "topic/A" })] },
@@ -361,6 +359,58 @@ test("every review-pr argv form reaches the read-only shim, including identity f
     ...reads.map(argv => ({ marker: "CORVUS_SMOKE_GH_FORWARD", decision: "forwarded", argv, redacted: [] })),
     ...blocked.map(argv => expect.objectContaining({ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", decision: "blocked", reason_class: "write", rule: expect.any(String), argv, redacted: [] })),
   ])
+})
+
+test.each([true, false, "refused"] as const)("capture context reads retain shim decisions and disclose unavailable references (body=%s)", async body => {
+  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-context-"))
+  directories.push(directory)
+  const fixture = createPrRemoteFixture("linear", { allObjects: true })
+  const fake = join(directory, "gh"), audit = join(directory, "audit")
+  writeFileSync(fake, '#!/bin/bash\nprintf "%s" "$CONTEXT_RESPONSE"\n', { mode: 0o700 })
+  const accept = ["-H", "Accept: application/vnd.github+json"], endpoint = "repos/example/project/pulls/1", calls: string[][] = []
+  const runId = "shim-context"
+  try {
+    const execute = createPrExecutor({ cwd: fixture.user.root, stateDirectory: fixture.user.root,
+      gitExec: async (argv, options) => {
+        if (argv.includes("--version")) return { code: 0, stdout: Buffer.from("git version 2.28.0\n"), stderr: "" }
+        const result = Bun.spawnSync(["git", ...argv], { cwd: options.cwd, env: options.env, stdin: options.input })
+        return { code: result.exitCode ?? -1, stdout: result.stdout, stderr: result.stderr.toString() }
+      }, exec: async argv => {
+        const args = argv.slice(1), path = args.find(arg => arg.startsWith("repos/"))
+        calls.push(args)
+        let reply: unknown
+        if (path === endpoint) reply = { number: 1, html_url: "https://github.com/example/project/pull/1", head: { sha: fixture.head }, base: { sha: fixture.base }, ...(body ? { body: "Frozen description" } : {}) }
+        else if (path === endpoint + "/files") reply = [{ filename: "file.txt", status: "modified", additions: 1, deletions: 1, patch: "@@ -1 +1 @@\n-A\n+changed" }]
+        else if (path === `repos/example/project/commits/${fixture.head}`) reply = [{ sha: fixture.head, parents: [{ sha: fixture.base }], commit: { message: "Code change" }, files: [{ filename: "file.txt" }] }]
+        else if (args[0] === "pr") reply = { body: "Fallback description", closingIssuesReferences: [
+          { number: 2, url: "https://github.com/example/project/issues/2" }, { number: 3, url: "https://github.com/other/project/issues/3" },
+        ] }
+        else if (path?.includes("/issues/")) reply = { title: "Linked issue", body: "Frozen issue" }
+        else throw new Error("Unexpected context argv: " + JSON.stringify(args))
+        const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...args], { env: { ...process.env,
+          CORVUS_SMOKE_REAL_GH: body === "refused" && args[0] === "pr" ? "" : fake, CORVUS_SMOKE_GH_AUDIT: audit, CONTEXT_RESPONSE: JSON.stringify(reply) } })
+        return { code: result.exitCode ?? -1, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
+      } })
+    const captured = JSON.parse(await execute({ op: "capture", owner: "example", name: "project", pr: 1, runId, head_sha: fixture.head, base_sha: fixture.base }))
+    expect(captured).toMatchObject({ ok: true, source: "api-bracketed" })
+    const expected = [
+      ["api", "--method", "GET", "--paginate", "--slurp", `repos/example/project/commits/${fixture.head}`, ...accept],
+      ["api", "--method", "GET", endpoint, ...accept],
+      ["api", "--method", "GET", "--paginate", endpoint + "/files", ...accept],
+      ["api", "--method", "GET", endpoint, ...accept],
+      ["pr", "view", "1", "--repo", "example/project", "--json", body ? "closingIssuesReferences" : "body,closingIssuesReferences"],
+      ...(body === "refused" ? [] : ["repos/example/project/issues/2", "repos/other/project/issues/3"].map(path => ["api", "--method", "GET", path, ...accept])),
+    ]
+    expect(calls).toEqual(expected)
+    const records = readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))
+    expect(records).toHaveLength(expected.length)
+    for (const [index, record] of records.entries()) expect(record).toMatchObject({ argv: expected[index], decision: body === "refused" && index === 4 ? "unavailable" : "forwarded", redacted: [] })
+    expect(captured.context.description).toMatchObject({ bytes: Buffer.byteLength(body ? "Frozen description" : "Fallback description") })
+    if (body === "refused") {
+      expect(captured.gaps).toContain("Linked issue references unavailable: read-failed.")
+      expect(captured.context.issues).toEqual([])
+    } else expect(captured.context.issues).toHaveLength(2)
+  } finally { releaseRunArea(fixture.user.root, runId); fixture.cleanup() }
 })
 
 test("config overlay serves the exact raw GET and leaves other reads and write denials unchanged", async () => {
@@ -589,7 +639,7 @@ test("forwarded reads scrub debug settings while preserving authentication witho
   expect(readFileSync(audit, "utf8") + result.stderr.toString()).not.toContain("FAKE_")
 })
 
-test.each(["url", "branch"] as const)("%s overlay preserves base config keys, creates absent config and refuses unreadable or non-mapping config", intake => {
+test.each(["url", "branch"] as const)("%s overlay preserves valid base keys and disables invalid or unreadable config", intake => {
   const directory = mkdtempSync(join(tmpdir(), "corvus-config-overlay-"))
   directories.push(directory)
   const real = join(directory, "real-gh"), calls = join(directory, "calls"), response = join(directory, "response")
@@ -613,10 +663,13 @@ test.each(["url", "branch"] as const)("%s overlay preserves base config keys, cr
     expect(absent.exitCode, absent.stderr.toString()).toBe(0)
     expect(load(readFileSync(join(directory, "review-config-overlay.yaml"), "utf8"))).toEqual({ state_sync: mode === "on" })
   }
-  for (const [value, status, error] of [["", "1", "HTTP 403"], ["", "1", "network error"], ["[]", "0", ""], ["null", "0", ""], ["state_sync: [", "0", ""]]) {
-    const failed = run("on", value, status, error)
-    expect(failed.exitCode).toBe(4)
-    expect(failed.stderr.toString()).toContain("base review config overlay failed")
+  for (const [value, status, error] of [["", "1", "HTTP 403"], ["", "1", "network error"], ["[]", "0", ""], ["null", "0", ""], ["state_sync: [", "0", ""], ["state_sync: yes", "0", ""]]) {
+    for (const mode of ["on", "off"] as const) {
+      const disabled = run(mode, value, status, error)
+      expect(disabled.exitCode, disabled.stderr.toString()).toBe(0)
+      expect(load(readFileSync(join(directory, "review-config-overlay.yaml"), "utf8"))).toEqual({ state_sync: false })
+      expect(readFileSync(join(directory, "review-config-overlay.log"), "utf8")).toContain("config invalid or unavailable; state sync disabled")
+    }
   }
   const before = readFileSync(calls, "utf8")
   for (const overrides of [{ INTAKE: "local" }, { AGENT: "light" }]) expect(run("off", "", "0", "", overrides).stdout.toString()).toBe("none\n")

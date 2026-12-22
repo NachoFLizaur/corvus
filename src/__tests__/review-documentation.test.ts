@@ -19,8 +19,8 @@ const evidenceDocumentationPins = [
   },
   {
     path: "docs/CORVUS-REVIEW-SKILL-SET.md",
-    contains: ["R0 captures revision-bound evidence once", "capture-qualified coordinates", "controls-only briefs", "65,536 serialized bytes", "live run-area records", "tool-recorded and settled by `coverage`", "#delivery-and-coverage", "Drift recheck", "workspace/run-area release → owned-lock release", "isolated sync is not available yet", "zero Git calls", "lineage", "side-aware `blame`", "`src/__tests__/review-dual-pass-contract.test.ts`", "`src/__tests__/prompt-structure.test.ts`", "`src/review-callers.ts`", "`scripts/check-review-artifacts.ts`"],
-    excludes: ["diff-first `REVIEW_CONTEXT`", "shell discipline is a prompt obligation", "fast-forward state pull", "worktree ownership light-only", "(../src/__tests__/review-dual-pass-contract.test.ts)", "(../src/__tests__/prompt-structure.test.ts)", "(../src/review-callers.ts)", "(../scripts/check-review-artifacts.ts)"],
+    contains: ["R0 captures revision-bound evidence once", "capture-qualified coordinates", "controls-only briefs", "65,536 serialized bytes", "live run-area records", "tool-recorded and settled by `coverage`", "#delivery-and-coverage", "Drift recheck", "workspace/run-area release → owned-lock release", "isolated sync is not available yet", "zero Git calls", "lineage", "side-aware `blame`", "`src/__tests__/review-dual-pass-contract.test.ts`", "`src/__tests__/prompt-structure.test.ts`", "`src/review-callers.ts`", "[smoke audit](../scripts/check-review-artifacts.ts)"],
+    excludes: ["diff-first `REVIEW_CONTEXT`", "shell discipline is a prompt obligation", "fast-forward state pull", "worktree ownership light-only", "(../src/__tests__/review-dual-pass-contract.test.ts)", "(../src/__tests__/prompt-structure.test.ts)", "(../src/review-callers.ts)"],
   },
   {
     path: "AGENTS.md",
@@ -74,8 +74,7 @@ describe("review harness documentation", () => {
 
   test("the release distinguishes guard controls from refused product synchronization", () => {
     const entry = releaseEntry("0.12.0")
-    for (const phrase of ["`--state-sync on|off` defaults to off", "zero Git calls, admitted pushes or state commits", "capability is not product sync success", "shim rejects checkout and credential-helper commands", "Only correlated closed read-shaped profile denials are expected", "blocked mutation, publishing, credential, fetch/checkout, execution, redirection/chaining and unknown attempts remain unexpected", "Invoking-checkout fingerprints bracket dispatch and quiescence"]) expect(entry).toContain(phrase)
-    expect(entry).not.toContain("full review defaults to on")
+    for (const phrase of ["`--state-sync on|off` defaults to off", "zero Git calls, admitted pushes or state commits", "guard admission controls are not product sync success", "shim rejects checkout and credential-helper commands", "admits frozen-context reads, including cross-repository issues", "Invoking-checkout fingerprints bracket dispatch and quiescence"]) expect(entry).toContain(phrase)
   })
 })
 
@@ -106,7 +105,7 @@ describe("captured-evidence documentation", () => {
     const section = read("README.md").split("### Captured Evidence and Workspaces\n")[1]?.split("### When to Use\n")[0] ?? ""
     const opening = section.split("Full review captures evidence once")[0]
     expect(opening.trimStart()).toMatch(/^Full review creates a temporary cache/)
-    for (const phrase of ["corvus/review/<repository key>/<run key>/", "opaque digests", "bare evidence store, frozen captures", "read-only snapshots", "removes the run area and its repository directory when empty", "separate from saved review state", "After an interrupted run, a later capture prunes", "older than seven days only when their workspace registry is empty", "128 repository run-area entries", "prunes nothing and reports `scan-limit`", "registered or unverified areas are retained", "keyed by the invoking checkout (an opaque digest), shared by every review started from that checkout", "delete `corvus/review/` only when no full review is running", "that checkout's directory only when no full review is running from it", "everything there is reproducible"]) expect(opening).toContain(phrase)
+    for (const phrase of ["corvus/review/<repository key>/<run key>/", "opaque digests", "bare evidence store, frozen captures", "read-only snapshots", "removes the run area and its repository directory when empty", "separate from saved review state", "After an interrupted run, a later capture prunes", "older than seven days only when their workspace registry is empty", "128 repository run-area entries", "prunes nothing and reports `scan-limit`", "registered or unverified areas are retained", "keyed by the repository's main working tree (an opaque digest), shared by reviews started from it or any linked worktree", "delete `corvus/review/` only when no full review is running", "that repository's directory only when no full review of that repository is running", "everything there is reproducible"]) expect(opening).toContain(phrase)
     expect(section).not.toContain("may need attention")
   })
 

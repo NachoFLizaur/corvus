@@ -196,7 +196,7 @@ test("capture returns frozen context, preserves reused identity bytes and leaves
       } })
       const input = { op: "capture", owner: "example", name: "project", pr: 1, runId: "review", head_sha: fixture.head, base_sha: fixture.base }
       const first = JSON.parse(await execute(input)), before = canonicalEvidenceJson(first.evidence), count = calls.length
-      expect(first).toMatchObject({ ok: true, context: { id: first.evidence_id, issues: [expect.any(Object), expect.any(Object), { ...issue(3), unavailable: "not-found" }] } })
+      expect(structuredClone(first)).toMatchObject({ ok: true, context: { id: first.evidence_id, issues: [expect.any(Object), expect.any(Object), { ...issue(3), unavailable: "not-found" }] } })
       expect(first.gaps.join("\n")).toContain("not-found")
       const again = JSON.parse(await execute(input))
       expect(canonicalEvidenceJson(again.evidence)).toBe(before)
