@@ -18,7 +18,7 @@ import { bookkeepingRow, checkModelStateWrites, checkOrchestratorShell, checkRet
   readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, isTerminalMetadata, terminalStateDisclosed, STATE_SYNC_INVOCATION, stateSyncModeEvidence, expectedProfileDenial, type Row } from "../../scripts/check-review-artifacts"
 import { dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
 import { readSessionStore } from "../../scripts/session-store"
-import { coverageEvidence } from "../review-evidence-coverage"
+import { createPrExecutor } from "../review-pr"
 import { MODEL_REFERENCE_GRAMMAR, modelReference, sessionModels } from "../../scripts/check-review-artifacts"
 import { buildFixedDenyPolicies, isFixedDenied } from "../fixed-denies"
 import { LIGHT_READS, LIGHT_MUTATIONS } from "./fixtures/review-light"
@@ -4298,11 +4298,11 @@ test.each([false, true])("saved-round retained coverage record is reinterpreted;
   const saved = await installSavedRound(data, { live: true, keepCoverage: true })
   try {
     if (changed) {
-      const settlement = operation(data.events, "corvus_review_pr", "coverage").part.state.input as { units: { unit: string; assigned: { capture: string; coordinates: string[] }[] }[] }
+      const settlement = operation(data.events, "corvus_review_pr", "coverage").part.state.input as { units: object[] }
       const prior = process.env.XDG_CACHE_HOME
       process.env.XDG_CACHE_HOME = join(dirname(data.input.fixture), "xdg/cache")
       try {
-        const result = coverageEvidence({ units: [{ ...settlement.units[0], session: "ses_absent" }] }, { stateDirectory: data.input.fixture })
+        const result = JSON.parse(await createPrExecutor({ stateDirectory: data.input.fixture })({ ...settlement, units: [{ ...settlement.units[0], session: "ses_absent" }] }))
         expect(result.ok).toBe(true)
       } finally { if (prior === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = prior }
     }

@@ -986,7 +986,7 @@ describe("registered tool-derived sealing", () => {
       f.args.attempt_id = history.attempt_id
       expect(await call("corvus_review_persist", { op: "write_facts", reviewRoot: f.args.reviewRoot, facts: { facts: [] } })).toMatchObject({ ok: true })
       expect(await call("corvus_review_persist", { op: "write_meta", reviewRoot: f.args.reviewRoot, headSha: HEAD,
-        name: "unit-plan.yaml", meta: { unit_plan: plan } })).toMatchObject({ ok: true })
+        name: "unit-plan.yaml", meta: { evidence_id: null, unit_plan: plan } })).toMatchObject({ ok: true })
       const staged = await call("corvus_review_persist", { op: "begin", reviewRoot: f.args.reviewRoot, target: "candidate", commit_id: HEAD, event: "COMMENT" })
       expect(await call("corvus_review_persist", { op: "append", reviewRoot: f.args.reviewRoot, staging_id: staged.staging_id,
         field: "body", text: f.candidate.body, part: 0, parts: 1 })).toMatchObject({ ok: true })
@@ -1173,7 +1173,7 @@ const PLAN_DIMENSIONS = ["architecture", "correctness", "conventions", "security
 const expandRows = (rows: string[][]): UnitTuple[] => rows.flatMap(([pass, unit, axis, ...dimensions]) =>
   dimensions.map(dimension => [pass, unit, axis, dimension] as UnitTuple))
 const planWrite = (f: Fixture, rows: string[][], head = HEAD) => ({ op: "write_meta", reviewRoot: f.args.reviewRoot,
-  headSha: head, name: "unit-plan.yaml", meta: { unit_plan: rows } })
+  headSha: head, name: "unit-plan.yaml", meta: { evidence_id: null, unit_plan: rows } })
 const ceilingTuples = (count: number): UnitTuple[] => Array.from({ length: count }, (_, index) =>
   ["v3", `q${String(index).padStart(3, "0")}`, "standards", "correctness"])
 function groupedPlan(count: number): string[][] {

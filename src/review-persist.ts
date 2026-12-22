@@ -12,6 +12,7 @@ import { identityFromRoot, invocationIdentity, unitPlanIssue, type UnitPlanIssue
 import { REVIEW_INPUT_MAX_BYTES, largestInputFields, validateEvidenceReference, validateReviewInput, validateReviewInputFields, type InputFieldSize, type ReviewInputValidation } from "./review-input-schema"
 import { canonicalEvidenceJson } from "./review-evidence-identity"
 import { resolveEvidenceRecord } from "./review-evidence-ops"
+import { capturedByRun, checkPlan, planEvidence, type PlanReport, type PlanRequest } from "./review-unit-plan"
 import { frozenContextSummary, readFrozenContext } from "./review-evidence-context"
 import { candidateMarkdownWarnings, type ReviewCandidateWarning } from "./review-markdown"
 import type { ReceiptOptions } from "./review-receipts"
@@ -51,7 +52,7 @@ type PersistRejection = {
     | "unknown-staging" | "incomplete-staging" | "chunk-too-large"
     | "part-count-conflict" | "part-type-conflict" | "merge-conflict" | "caller-not-allowed" | "artifact-event-not-allowed"
     | "input-schema" | "input-too-large" | "evidence-unknown" | "context-unknown"
-    | "invalid-review-identity" | "plan-too-large" | "not-lock-owner"
+    | "invalid-review-identity" | "plan-too-large" | "not-lock-owner" | "plan-incomplete"
   pointer?: string
   detail?: string
   bytes?: number
@@ -136,11 +137,12 @@ const UNIT_PLAN_ROW_HINT = "unit_plan row must be [pass_style, unit_id, axis, di
 type PlanRejection = { schema: "unit-plan-rejection/1"; run_key: string; code_head: string; count: number; limit: number }
 
 function normalizeUnitPlanMeta(meta: unknown): { unit_plan: UnitTuple[]; count: number } {
-  if (!isRecord(meta) || !Object.hasOwn(meta, "unit_plan")) {
-    rejectUnitPlan({ index: -1, field: "meta", value: meta, expected: "object with only unit_plan" })
-  }
-  const extra = Object.keys(meta).filter(key => key !== "unit_plan")
-  if (extra.length) rejectUnitPlan({ index: -1, field: "meta", value: Object.fromEntries(extra.map(key => [key, meta[key]])), expected: "object with only unit_plan" })
+  const { unit_plan, evidence_id, groups = {}, final = false, delta_base, ...extra } = isRecord(meta) ? meta : {}
+  const checkable = isReviewDigest(evidence_id) && typeof final === "boolean" && (delta_base === undefined || isReviewHead(delta_base)) && isRecord(groups)
+    && Object.values(groups).every(selectors => Array.isArray(selectors) && selectors.every(selector => typeof selector === "string"))
+  if (!isRecord(meta) || unit_plan === undefined || Object.keys(extra).length || !(evidence_id === null ? Object.keys(meta).length === 2 : checkable))
+    rejectUnitPlan({ index: -1, field: "meta", value: meta,
+      expected: "{unit_plan, evidence_id: null} or {unit_plan, evidence_id, groups: {m001: [path#*, path#2, folder/#*]}, final?: boolean, delta_base?: 40-hex head}" })
   if (!Array.isArray(meta.unit_plan)) rejectUnitPlan({ index: -1, field: "meta", value: meta.unit_plan,
     expected: "unit_plan must be an array of tuple or grouped rows" })
   const plan: UnitTuple[] = [], seen = new Set<string>()
@@ -206,6 +208,24 @@ function clearPlanRejection(reviewRoot: string, codeHead: string, opts: PersistO
   if (planRunKey(reviewRoot, opts) !== runKey) fail("not-lock-owner")
   try { (opts.fs ?? nodeFs).unlinkSync(targetPath(reviewRoot, UNIT_PLAN_REJECTION_FILE, opts, false)) }
   catch { fail("cleanup-error") }
+}
+
+/** The old plan is withdrawn and removed before anything is checked, so no rejected write leaves one in force. Only a null write from a run without a captured patch keeps it. */
+function checkUnitPlan(reviewRoot: string, headSha: string, meta: unknown, opts: PersistOptions): ReturnType<typeof normalizeUnitPlanMeta> & { report?: PlanReport } {
+  const id = isRecord(meta) ? meta.evidence_id : undefined, state = opts.stateDirectory, runKey = planRunKey(reviewRoot, opts)
+  const evidence = state && typeof id === "string" ? planEvidence(state, id, headSha) : undefined, held = evidence ? [evidence] : state && runKey ? capturedByRun(state, runKey, headSha) : []
+  for (const old of held) old.withdraw()
+  if (id !== null || held.length) try { (opts.fs ?? nodeFs).unlinkSync(targetPath(reviewRoot, `${headSha}/unit-plan.yaml`, opts, false)) }
+  catch (error) { if (!(error instanceof PersistFailure)) fail("cleanup-error"); else if (error.result.reason !== "not-found") throw error }
+  const plan = normalizeUnitPlanMeta(meta)
+  if (id === null ? held.length : !evidence) throw new PersistFailure({ ok: false, reason: "evidence-unknown",
+    pointer: "/meta/evidence_id", detail: "Supply the evidence_id captured for headSha; null is only for a head this run has not captured with a patch." })
+  if (!evidence || plan.count > UNIT_PLAN_MAX_TUPLES) return plan
+  const { plan: checked, report } = checkPlan(evidence, { ...meta as PlanRequest, unit_plan: plan.unit_plan })
+  if (!checked) throw new PersistFailure({ ok: false, reason: "plan-incomplete", ...report,
+    expected: "Correct the groups once and send final: true. A group of several files holds at most 800 changed code lines and 3,200 in total. Writes are not merged, so each one carries all rows and all groups." })
+  if (checked.unit_plan.length <= UNIT_PLAN_MAX_TUPLES && !evidence.accept(checked)) fail("write-error")
+  return { unit_plan: checked.unit_plan, count: checked.unit_plan.length, report }
 }
 
 /**
@@ -670,6 +690,7 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
     const fs = opts.fs ?? nodeFs
     let text: string
     let file: string
+    let report: PlanReport | undefined
     switch (op) {
       case "write_delivery":
       case "read_delivery": {
@@ -686,9 +707,10 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
         break
        case "write_meta":
          if (args.name === "unit-plan.yaml") {
-           const plan = normalizeUnitPlanMeta(args.meta)
+           const plan = checkUnitPlan(args.reviewRoot, args.headSha as string, args.meta, opts)
            if (plan.count > UNIT_PLAN_MAX_TUPLES) return rejectPlanSize(args.reviewRoot, args.headSha as string, plan.count, opts)
            args.meta = { unit_plan: plan.unit_plan }
+           report = plan.report
          }
         if (!isRecord(args.meta)) fail("invalid-arguments")
          if (typeof args.name !== "string" || !META_NAMES.has(args.name)) fail("unknown-record")
@@ -709,7 +731,7 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
     const warnings = op === "write_candidate" ? candidateWarnings(text, args.reviewRoot, opts) : []
      const result = persist(targetPath(args.reviewRoot, file, opts, true), text, fs)
      if (result.ok && op === "write_meta" && args.name === "unit-plan.yaml") clearPlanRejection(args.reviewRoot, args.headSha as string, opts)
-    return result.ok && warnings.length ? { ...result, warnings } : result
+    return result.ok && (warnings.length || report) ? { ...result, ...report, ...(warnings.length ? { warnings } : {}) } : result
   } catch (error) {
     return error instanceof PersistFailure ? error.result : { ok: false, reason: "invalid-arguments" }
   }

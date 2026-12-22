@@ -92,13 +92,22 @@ export async function scriptedDetection(root: string, storage: string, captureIn
       unitPlan.push(["plain", "sec", "standards", "security"])
     } else unitPlan.push(["v3", unit.split("/")[1], unit === "v3/security" || agent === "pr-code-reviewer" ? "standards" : "spec", unit === "v3/security" ? "security" : "correctness"])
   }
-  assert((await call(primary, "corvus_review_persist", { op: "write_meta", reviewRoot, headSha: captured.evidence.code_head, name: "unit-plan.yaml", meta: { unit_plan: unitPlan } })).ok)
+  // Reading one of two views is an incomplete assignment on purpose, which the checked write cannot produce.
+  const planned = pattern === "both-views", evidence_id: string = captured.evidence_id
+  if (planned) {
+    const write = (final: boolean) => call(primary, "corvus_review_persist", { op: "write_meta", reviewRoot, headSha: captured.evidence.code_head, name: "unit-plan.yaml",
+      meta: { unit_plan: unitPlan, evidence_id, groups: Object.fromEntries(units.slice(3).map(({ unit }) => [unit.slice(3), ["inside/a.txt#*"]])), final } })
+    assert.deepEqual((await write(false)).items, [{ kind: "missing", view: "staged", coordinate: "file.txt#*", lines: 2 }])
+    const { row } = (await write(true)).items[0]
+    unitPlan.push(row); units.push({ unit: row.slice(0, 2).join("/"), agent: "pr-code-reviewer", assigned: whole })
+  }
   const texts: { capture: string; text: string }[] = []
   for (const { unit, agent, assigned } of units) {
     const session = detectorSession(agent, unit)
-    for (const group of assigned) {
+    for (const group of planned ? whole.map(({ capture }) => ({ capture })) : assigned) {
       const inventory = await call(agent, "corvus_review_pr", { op: "inventory", capture: group.capture }, "code-mode", session)
       const first = await call(agent, "corvus_review_pr", { op: "evidence", ...group, unit, page: 1 }, "code-mode", session)
+      if (planned && unit === "v3/x900" && group.capture === captured.capture) { assert.equal(first.reason, "nothing-assigned"); continue }
       assert(inventory.ok && inventory.complete && first.ok)
       const pages = [first, ...await Promise.all(Array.from({ length: first.pages - 1 }, (_, index) => call(agent, "corvus_review_pr", { op: "evidence", ...group, unit, page: index + 2 }, "code-mode", session)))]
       for (const evidence of pages) {
@@ -108,11 +117,11 @@ export async function scriptedDetection(root: string, storage: string, captureIn
       }
     }
   }
-  const dispatched = units.map(({ agent, ...unit }) => ({ ...unit, session: detectorSession(agent, unit.unit) }))
+  const dispatched = units.map(({ agent, assigned, ...unit }) => ({ ...unit, ...(planned ? {} : { assigned }), session: detectorSession(agent, unit.unit) }))
   const groups = pattern === "both-views" ? [[dispatched[0]], [dispatched[1]], [dispatched[2]], dispatched.slice(3, 8), dispatched.slice(8)] : [dispatched]
   const settlements: Value[] = []
   for (const group of groups) {
-    const response = await call(primary, "corvus_review_pr", { op: "coverage", units: group, page: 1 })
+    const response = await call(primary, "corvus_review_pr", { op: "coverage", ...(planned ? { evidence_id } : {}), units: group, page: 1 })
     assert(response.ok && response.settled && response.summary_complete)
     settlements.push(response)
   }

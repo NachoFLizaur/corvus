@@ -176,6 +176,9 @@ export const capturedReviewCases: CapturedReviewCase[] = [
   { name: "spilled page never read", fail: delivery, detail: "child's own", change: spill(false) },
   { name: "oversized spill", fail: delivery, detail: "evidence file exceeds", change: spill(false, "x".repeat(16_777_217)) },
   { name: "missing page", fail: delivery, detail: "child's own", change: evidence((_, output) => { output.pages = 2; output.complete = false }) },
+  { name: "read by unit with a missing page", fail: delivery, detail: "child's own", change: data => {
+    evidence((state, output) => { delete state.input.coordinates; output.pages = 2; output.complete = false })(data)
+    coverage(input => { input.evidence_id = "0".repeat(64); for (const unit of input.units) delete unit.assigned })(data) } },
   { name: "page after settlement", fail: delivery, detail: "late pages", change: evidence(state => { state.time = { ran: 400, completed: 401 } }) },
   { name: "context read as evidence", fail: delivery, detail: "child's own", change: evidence(state => { state.input.op = "content" }) },
   { name: "page read by another child", fail: delivery, detail: "child's own", change: sql("update session_message set session_id = 'ses_gatherer' where session_id = 'ses_detector_0' and data like '%\"op\":\"evidence\"%'") },

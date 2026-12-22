@@ -1,6 +1,7 @@
 import { isUnitPlan, type UnitTuple } from "./review-document-shape"
 import { readRunCoverage, type CoverageRecord } from "./review-evidence-coverage"
 import { captured } from "./review-evidence-ops"
+import { acceptedPlan } from "./review-unit-plan"
 import { captureRunOwnership, stableEvidenceIdentity } from "./review-evidence-binding"
 import type { EvidenceIdentity } from "./review-evidence-identity"
 import { isReviewDigest } from "./review-state-io"
@@ -77,12 +78,14 @@ export function interpretCoverage(record: CoverageRecord, plan: UnitTuple[], evi
   context: { stateDirectory: string; runId: string }): { projection: SealedCoverage; covered: Set<string>; reasons: string[] } {
   const selected = new Map<string, { attempt: number; unit: CoverageRecord["units"][number] }>(), gaps: CoverageCertificationGap[] = [], reasons: string[] = []
   const planned = [...new Set(plan.map(tuple => unitLabel(tuple)))], covered = new Set<string>(), used = new Set<CoverageRecord["units"][number]>()
+  const currentPlan = acceptedPlan(context.stateDirectory, evidence.evidence_id)
   for (const unit of record.units) {
     const pair = parseUnitLabel(unit.unit)
     if (pair && (selected.get(pair.label)?.attempt ?? 0) < pair.attempt) selected.set(pair.label, { attempt: pair.attempt, unit })
   }
   const units: SealedUnitCoverage[] = planned.map(label => {
-    const unit = selected.get(label)?.unit
+    const latest = selected.get(label)?.unit, assigned = currentPlan?.assigned[parseUnitLabel(label)!.unit_id]
+    const unit = assigned && JSON.stringify(assigned) !== JSON.stringify(latest?.assigned) ? undefined : latest
     if (unit?.status === "covered" && settledIdentityMatches(unit, parseUnitLabel(label)!)) { covered.add(label); used.add(unit) }
     else {
       const dominant = UNIT_COVERAGE_GAPS.reduce<typeof UNIT_COVERAGE_GAPS[number]>((best, reason) =>

@@ -14,7 +14,8 @@ export const DELIVERY_MAX_REQUEST_BYTES = 256 * 1024
 export const COVERAGE_RESULT_MAX_BYTES = 16 * 1024 * 1024
 export const COVERAGE_RECORD_SCHEMA = "coverage/1"
 export const COVERAGE_MAX_SETTLEMENTS = 4096
-export type CoverageInput = { units: { unit: string; session?: string; assigned: { capture: string; coordinates: string[] }[] }[]; page?: number }
+export { aggregateCaptures, entries, identityCaptures, publish, readJson }
+export type CoverageInput = { evidence_id?: string; units: { unit: string; session?: string; assigned: { capture: string; coordinates: string[] }[] }[]; page?: number }
 type Delivery = { session: string; agent: string; unit: string; capture: string; request: string; page: number; pages: number }
 type Gap = { capture: string; coordinate: string; reason: "not-retrieved" | "coordinate-error" | "unavailable" | "limitation"; error?: string; unavailable?: string; limitation?: string }
 type UnitSummary = { unit: string; status: "covered" | "gaps" | "no-delivery"; sessions: number; assigned: number; covered: number; gaps: Record<string, number>; other_sessions: string[]; other_sessions_omitted: number }
@@ -298,14 +299,14 @@ export function coverageInputReason(input: unknown): string | undefined {
     const value = input as CoverageInput
     if (Array.isArray(value.units) && value.units.length > COVERAGE_MAX_UNITS) return "coverage-too-many-units"
     if (size({ op: "coverage", ...value }) > COVERAGE_MAX_ARGUMENT_BYTES) return "coverage-arguments-too-large"
-    if (Object.keys(value).some(key => !["units", "page"].includes(key)) || !Array.isArray(value.units) || value.units.length < 1) return "invalid-input:units"
+    if (value.evidence_id !== undefined && !/^[a-f0-9]{64}$/.test(value.evidence_id) || Object.keys(value).some(key => !["evidence_id", "units", "page"].includes(key)) || !Array.isArray(value.units) || value.units.length < 1) return "invalid-input:units"
     if (value.page !== undefined && (!Number.isSafeInteger(value.page) || value.page < 1)) return "invalid-input:units"
     const labels = new Set<string>()
     const valid = value.units.every(unit => {
-      if (!unit || Object.keys(unit).some(key => !["assigned", "unit", "session"].includes(key)) || !validUnit(unit.unit) || labels.has(unit.unit) || !Array.isArray(unit.assigned) || !unit.assigned.length
+      if (!unit || Object.keys(unit).some(key => !["assigned", "unit", "session"].includes(key)) || !validUnit(unit.unit) || labels.has(unit.unit) || (unit.assigned === undefined ? !value.evidence_id : !Array.isArray(unit.assigned) || !unit.assigned.length)
         || unit.session !== undefined && !validSession(unit.session)) return false
       labels.add(unit.unit)
-      return unit.assigned.every(group => group && Object.keys(group).sort().join(",") === "capture,coordinates" && typeof group.capture === "string" && group.capture.length > 0 && group.capture.length <= 256
+      return (unit.assigned ?? []).every(group => group && Object.keys(group).sort().join(",") === "capture,coordinates" && typeof group.capture === "string" && group.capture.length > 0 && group.capture.length <= 256
         && Array.isArray(group.coordinates) && group.coordinates.length > 0
         && group.coordinates.every(coordinate => typeof coordinate === "string" && coordinate.length > 0 && coordinate.length <= EVIDENCE_COORDINATE_MAX_LENGTH))
     })
@@ -346,7 +347,7 @@ function contains(ranges: [number, number][], start: number, count: number): boo
   return false
 }
 
-function aggregateCaptures(scopes: Map<string, CaptureScope>, units: CoverageRecord["units"]): CoverageRecord["captures"] {
+function aggregateCaptures(scopes: Map<string, CaptureScope>, units: Pick<CoverageRecord["units"][number], "status" | "assigned">[]): CoverageRecord["captures"] {
   type Selection = { whole: boolean; ranges?: Int32Array; slices: Map<number, { L: [number, number][]; R: [number, number][] }> }
   const selected = new Map<string, { whole: boolean; files: Map<string, Selection> }>()
   for (const unit of units) if (unit.status === "covered") for (const group of unit.assigned) {
@@ -563,8 +564,6 @@ function coverageResponse(input: CoverageInput, call: CoverageRecord, run: Cover
 /** Page one settles; later pages only read. Linking the next settlement number is the compare-and-swap: it succeeds only when the
  * run that was merged is still the last one, otherwise the newer run is merged again. A crashed writer leaves no lock. */
 export function coverageEvidence(input: CoverageInput, options: EvidenceOptions): CoverageSuccess | ReadFailure {
-  const invalid = coverageInputReason(input)
-  if (invalid) return { ok: false, reason: invalid }
   let failure = "ledger-unavailable"
   try {
     const named = new Map<string, ReturnType<typeof openCapture>>()
