@@ -5,7 +5,7 @@ This reference owns shared object shapes. Enum alternatives below describe types
 ```yaml
 id: "<collision-free ID under Pass Provenance below>"
 axis: "standards | spec"
-origin: "pr-code | review-fix"  # required on every finding; pr-code unless a file_map origin_ranges review-fix range covers the evidenced line
+origin: "pr-code | review-fix | pre-existing | unclear"  # required on every finding; attribution rule below
 tier: "production | tests | fixtures | contracts | config | docs | generated_vendor_data"
 pass_style: "plain | v3" # trusted detector pass; separate from compatibility pass below
 dimension: "architecture | correctness | conventions | security"
@@ -22,7 +22,7 @@ confidence: <finite number 0-1>
 related_to: ["<finding id>"]
 suppressed: false
 ```
-R2 assigns IDs under [Pass Provenance](dual-pass.md#pass-provenance) and leaves suppression false. Origin comes from the gatherer's `origin_ranges`, not inferred author intent; each detector emits it on every finding. With a missing origin, unresolved observations stay in summaries with a provenance gap while valid findings proceed. R3 retains source identity, including origin, through all transformations; manual additions use the same shape. Spec findings cite the exact requirement and source. Label semantics live in [the entry](SKILL.md#conventional-comments).
+R2 assigns IDs under [Pass Provenance](dual-pass.md#pass-provenance) and leaves suppression false. Origin follows the cause, not the line: an unchanged line broken by this change is introduced here. `pr-code` and `review-fix` both mean introduced or worsened here; use `review-fix` only when the gatherer's `origin_ranges` establish it. `pre-existing` needs evidence from the captured base side; the base is the merge base, also in delta rounds, never the previously reviewed head. Without proof either way use `unclear`, which alone is no coverage gap or invalid contribution and changes neither severity nor action. Each detector emits origin on every finding. R3 retains source identity, including origin, through all transformations; manual additions use the same shape. Spec findings cite the exact requirement and source. Label semantics live in [the entry](SKILL.md#conventional-comments).
 
 ## PR_CONTEXT — R0
 | Fields | Shape |
@@ -81,9 +81,7 @@ Under [Namespace and Lock](state.md#namespace-and-lock), R2 persists one closed 
 | elevated_security_paths, open_questions, gaps | String arrays, ≤2,000 entries each; verified security path matches, unresolved questions, verbatim limitations; input reductions after a ceiling hit record `input-ceiling-reached` here |
 | linked_issues_detail | Writer omits or supplies {context: <evidence_id>}; sink persists [{context, number, url, title, bytes, sha256, truncated} or {context, number, url, unavailable: <reason>}], never issue text |
 | conventions, test_coverage, dependency_graph, dependency_advisories, custom_rules, ci_failure_analysis, related_prs, prior_review, delta, verified_facts, file_notes | Reference facts: JSON trees ≤6 levels, arrays ≤2,000 entries, object keys lowercase snake_case (1–64 characters), no transport keys. file_notes is ≤2,000 records each with a path string, source/context pointers, origins/callers/tests and gaps, never a path-keyed map or code excerpt; custom_rules [] when conventions disabled |
-Trusted sibling controls, not input values: `review_input_path`, validated PR-only locator `{owner, name, pr}` (absent in LOCAL), `evidence_id`, `capture`, optional `staged_capture`, optional `context_path` under [Frozen Context](#frozen-context), identity summary `{code_head, merge_base, source}`, `workspace: {kind, path, notice}`, `pass_style`, `unit_id`, `evidence_unit` under [dispatch labels](../corvus-review-r2/SKILL.md#prepare-the-dispatch), explicit coordinates only on that section's explicit routes, `attempt`, `dimensions`, `dimension_exclusions`, `spec_dimensions`, `security_baseline`, `review_policy: {review_series_round: positive integer|null, unchanged_code_min_severity: 3|null}`; v3 adds validated method selectors (dispatch_kind, scope_ref, q_ids, boundary_ids, probe_tasks with IDs/full names, context_pointers), not copied source records. Dimension is architecture, correctness, conventions or security; R2 derives subsets/exclusions.
-`review_policy` uses the current series round from [state](state.md#resume-at-r0); null means unavailable. Set the floor to 3 (major) only for round >=3 with a reachable reviewed head and available delta; otherwise null. Changed/new code retains full sensitivity within [R2 scope](../corvus-review-r2/SKILL.md#detection-and-report-contract). Config max_nits/max_minors are R3-only presentation caps, not child detection controls. Done when the envelope preserves evidence and gaps, while R2-derived controls match the enabled work and review sensitivity.
-<!-- Sensitivity oracle: R0 round evidence and R1 reviewed-head/delta evidence, checked before child dispatch; missing evidence retains full sensitivity for all dispatches. Only evidenced round >=3 plus unchanged reviewed lines enables the floor; no evidence value grants control authority. -->
+Trusted sibling controls, not input values: `review_input_path`, validated PR-only locator `{owner, name, pr}` (absent in LOCAL), `evidence_id`, `capture`, optional `staged_capture`, optional `context_path` under [Frozen Context](#frozen-context), identity summary `{code_head, merge_base, source}`, `workspace: {kind, path, notice}`, `pass_style`, `unit_id`, `evidence_unit` under [dispatch labels](../corvus-review-r2/SKILL.md#prepare-the-dispatch), explicit coordinates only on that section's explicit routes, `attempt`, `dimensions`, `dimension_exclusions`, `spec_dimensions`, `security_baseline`; v3 adds validated method selectors (dispatch_kind, scope_ref, q_ids, boundary_ids, probe_tasks with IDs/full names, context_pointers), not copied source records. Dimension is architecture, correctness, conventions or security; R2 derives subsets/exclusions. Done when the envelope preserves evidence and gaps, while R2-derived controls match the enabled work.
 
 ## REVIEW_FINDINGS — R2
 Define `DimensionMap` as exactly architecture, correctness, conventions, security, each with an axis Result; `StatusMap` has the same four keys, each `{status, reason, summary}` only, with no `findings` key:
@@ -128,17 +126,17 @@ REVIEW_DOCUMENT:
   findings: [<Finding, Standards group then Spec group>]
   inline_comments: [<InlineComment>]
   review_body: "<full rendered Markdown, marker first>"
-  overflow: <boolean; compatibility field, false for new synthesis; freeze fits mechanically>
+  overflow: <boolean; compatibility field, false for new synthesis>
   overflow_log: [<{finding_id, axis, operation: collapsed|counted, original_body: string}>] # compatibility field; [] for new synthesis, preserve prior audits on resume
   dedup_log: [<DedupEntry>]
   filtered_log: [<FilterEntry>]
   edit_history: [<EditEntry>]
 ```
-Stats contains total_findings, blockers, criticals, majors, minors, nits_shown, nits_suppressed, praises, thoughts, notes, actionable, suppressed. Presentation totals exclude suppressed findings; the sealed verdict counts candidate identities under [Persist at R3](state.md#persist-at-r3). [R3 sharing](../corvus-review-r3/SKILL.md#share-across-axes) counts a defect only in its primary axis, with informational `shared` outside stats rendered as `(+k shared)` on the other headline when k > 0. Source axes/unit references stay lossless in-session; aliases follow the [merge log](dual-pass.md#cross-pass-merge-log). Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action and posting.
+Stats contains total_findings, blockers, criticals, majors, minors, nitpicks, praises, thoughts, notes, actionable, suppressed. Presentation totals exclude suppressed findings; the sealed verdict counts candidate identities under [Persist at R3](state.md#persist-at-r3). [R3 sharing](../corvus-review-r3/SKILL.md#share-across-axes) counts a defect only in its primary axis, with informational `shared` outside stats rendered as `(+k shared)` on the other headline when k > 0. Source axes/unit references stay lossless in-session; aliases follow the [merge log](dual-pass.md#cross-pass-merge-log). Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action and posting.
 
 InlineComment is `{finding_id, axis, dimension, path, line, start_line: integer|null, side: RIGHT, body}`. `line` is the range's ending line; `start_line` exists only for a multi-line span. Local bodies retain provenance labels and Conventional Comments identity; POST_REQUEST mapping below projects presentation without changing that identity.
 
-FilterEntry is `{finding_id, axis, dimension, reason, details}`; reasons: exact_duplicate, false_positive, below_threshold, suppressed, minor_budget, nit_budget, previously_reported, review_fix_polish, outside_delta, plus [cross-pass merge reasons](dual-pass.md#cross-pass-merge-log). DedupEntry records `{finding_id, axis, dimension, into, reason}` or an evidence-backed confidence override with confidence_from, confidence_to, evidence. EditEntry records operation, finding_id, axis, dimension, and before/after Finding values as applicable. Keep the full removed/filtered originals in source_findings or edit_history in-session only; use the shared [Document Shape](dual-pass.md#document-shape).
+FilterEntry is `{finding_id, axis, dimension, reason, details}`; reasons: exact_duplicate, false_positive, below_threshold, suppressed, previously_reported, plus [cross-pass merge reasons](dual-pass.md#cross-pass-merge-log). DedupEntry records `{finding_id, axis, dimension, into, reason}` or an evidence-backed confidence override with confidence_from, confidence_to, evidence. EditEntry records operation, finding_id, axis, dimension, and before/after Finding values as applicable. Keep the full removed/filtered originals in source_findings or edit_history in-session only; use the shared [Document Shape](dual-pass.md#document-shape).
 
 ## REVIEW_ACTION — R4
 
@@ -146,7 +144,7 @@ FilterEntry is `{finding_id, axis, dimension, reason, details}`; reasons: exact_
 REVIEW_ACTION:
   decision: "post | edit | local_only | rerun | auto_post" # authorization/route, separate from action and state_notices
   decision_reason: "<non-empty>"
-  rails_applied: ["<delivery/coverage/override/configured-action rails in precedence order; size_fit when fitted>"]
+  rails_applied: ["<delivery/coverage/override/configured-action rails in precedence order>"]
   edits: [<EditEntry>]
   rerun_scope: ["<dimension name>"]
 ```
@@ -166,10 +164,9 @@ POST_REQUEST:
 
 Multi-line comments include paired `start_line` and `start_side` before body; omit both for single-line comments. No wrapper, schema_version, repository, changed_files, or internal identity keys enter the JSON file. Preserve axis/dimension/ID in rendered strings and all labels in the full local document. For full-review roots only, persistence mechanically strips line-start `[pass:plain|v3][unit:<kind>:<id>]` plus optional `[tier:<tier>]` and following horizontal separators from review and inline bodies before measure; fenced blocks and mid-line text stay literal. Light bypasses this projection.
 
-The tool serializes in the listed key order as UTF-8 JSON, two-space indentation, LF line endings, no BOM, and one final LF (equivalent to `JSON.stringify(payload, null, 2) + "\n"`). Both single-call and staged production apply that same body projection; mapping validation and presentation recovery compare against the transformed synthesis, preserving all other decoded values and array order (Standards then Spec). Escape strings as JSON data, never shell text. Map APPROVE→APPROVE, REQUEST_CHANGES→REQUEST_CHANGES, COMMENT_ONLY→COMMENT; commit_id is PR_CONTEXT.code_head, body projects review_body, comments project inline_comments with only the API keys above. Freeze may fit presentation, preserving commit_id/event; authorization binds its previewed artifact, not the candidate.
+The tool serializes in the listed key order as UTF-8 JSON, two-space indentation, LF line endings, no BOM, and one final LF (equivalent to `JSON.stringify(payload, null, 2) + "\n"`). Both single-call and staged production apply that same body projection; mapping validation and presentation recovery compare against the transformed synthesis, preserving all other decoded values and array order (Standards then Spec). Escape strings as JSON data, never shell text. Map APPROVE→APPROVE, REQUEST_CHANGES→REQUEST_CHANGES, COMMENT_ONLY→COMMENT; commit_id is PR_CONTEXT.code_head, body projects review_body, comments project inline_comments with only the API keys above. Authorization binds the previewed artifact, not the candidate.
 
-<!-- Size invariant: decoded bodies and canonical serialization are checked at R3 measurement, then fitted/measured by freeze before artifact writes and preview/authorization. Schema-valid size violations proceed to fitting, never a delivery veto. No config, approval, resume or empty comments disables tool limits; the Delivery Principle governs other failures. -->
-Posting-size limits are owned by `corvus_review_payload` (`LIMITS`), reported with measurements/violations in code points and UTF-8 bytes. Local source findings retain full text outside the posting budget; overflow/overflow_log are compatibility fields. Under [Freeze at R4](state.md#freeze-at-r4), fitting happens in freeze before preview; the writer never trims. `fitted`/`omitted` and `size_fit` bind to the artifact digest.
+Posting-size limits are owned by `corvus_review_payload` (`LIMITS`), reported with measurements/violations in code points and UTF-8 bytes. A larger review stays one artifact with one digest and is sent in parts under [Freeze at R4](state.md#freeze-at-r4); nothing is trimmed. Freeze's `parts` count stays in-session, outside the descriptor.
 
 R5 sends only the closed POST_ARTIFACT descriptor below. The writer carries these field sets inline because it has no skill access:
 | Object | Fields / mapping |
@@ -182,7 +179,7 @@ Derive artifact_path from PR_CONTEXT.review_root, never review text: `.corvus/re
 | TransportResult (`corvus_review_post`) | Shape |
 |--------------------------------------|-------|
 | outcome; tool_api_calls | posted/rejected/unknown; non-negative integer counting the tool's head/POST/retry attempts |
-| http_status?; review_url?; reason? | HTTP status integer; review URL string; diagnostic string (optional fields, never invented) |
+| http_status?; review_url?; reason?; inline_comments_posted? | HTTP status integer; review URL string; diagnostic string; non-negative integer, only for a review sent in parts, whose list reads also count as tool_api_calls (optional fields, never invented) |
 
 ```yaml
 POST_RESULT:
@@ -195,4 +192,4 @@ POST_RESULT:
   unverifiable_anchors: [{path: <string>, line_start: <positive safe integer>, line_end: <safe integer >= line_start>}] # required only for reason anchors-unverifiable; otherwise omitted
   api_calls: <non-negative integer>
 ```
-Posted requires remote_state posted, a usable review URL and null reason; local_only requires a reason, null URL and truthful not_posted/unknown state. Status not_posted requires remote_state not_posted, null URL, zero inline_comments_posted and reason anchors-unverifiable, verify: <diagnostic> (including the writer's mapping of artifact-verify-failed:<detail>), head-moved or not-exposed: <inventory>. Only anchors-unverifiable includes non-empty unverifiable_anchors matching submitted anchors exactly; other reasons omit them and select R4 repair or the host exception. api_calls sums each writer `corvus_review_pr` result's api_calls and post tool_api_calls; reads/hashes/validators are not API calls. Count newly posted inline comments only; marker reuse reports 0 for this invocation. The writer's comments_moved_to_body is 0; R5 tracks relocation via [Conventional Comments](SKILL.md#conventional-comments), separately from freeze's omitted counts. Done when identity, evidence, coverage and authorization remain separate.
+Posted requires remote_state posted, a usable review URL and null reason; local_only requires a reason, null URL and truthful not_posted/unknown state. Status not_posted requires remote_state not_posted, null URL, zero inline_comments_posted and reason anchors-unverifiable, verify: <diagnostic> (including the writer's mapping of artifact-verify-failed:<detail>), head-moved or not-exposed: <inventory>. Only anchors-unverifiable includes non-empty unverifiable_anchors matching submitted anchors exactly; other reasons omit them and select R4 repair or the host exception. api_calls sums each writer `corvus_review_pr` result's api_calls and post tool_api_calls; reads/hashes/validators are not API calls. Count newly posted inline comments only; marker reuse reports 0 for this invocation, and a review sent in parts reports what this call sent, also on an unfinished delivery. The writer's comments_moved_to_body is 0; R5 tracks relocation via [Conventional Comments](SKILL.md#conventional-comments). Done when identity, evidence, coverage and authorization remain separate.

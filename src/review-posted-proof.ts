@@ -4,13 +4,14 @@ import { inspectGenerations, readCurrentGeneration, receiptsFromDigest, type Gen
 import { submittedHere, type AuthenticatedHistory } from "./review-history"
 import { deliveredReview, roundDigestOf } from "./review-payload"
 import { parseReviewMarker, postedReviews, type PrOptions } from "./review-pr"
+import { splitReview } from "./review-split"
 import type { PublicationReceipt, ReceiptIdentity } from "./review-receipts"
 import { parseRoundEntryName } from "./review-storage-class"
 
 const plain = (text: string) => text.replace(/\r\n/g, "\n").trimEnd()
 
 /** Receipts, for this call only, for rounds without one here that an unedited review by a trusted account proves: the review names the round
- * and its manifest digest, and its text is exactly what freeze writes for the saved candidate. Files and posts are untrusted until then.
+ * and its manifest digest, and its text is exactly the last (or only) post of what freeze writes for the saved candidate. Files and posts are untrusted until then.
  * A mismatch or an unreadable round leaves that round unproven; a failed GitHub read rejects, which the caller treats as nothing proven. */
 export async function provenReceipts(reviewRoot: string, identity: Identity, receiptIdentity: ReceiptIdentity,
   history: Extract<AuthenticatedHistory, { ok: true }>, opts: GenerationOptions, prOptions: PrOptions): Promise<PublicationReceipt[]> {
@@ -34,7 +35,7 @@ export async function provenReceipts(reviewRoot: string, identity: Identity, rec
         const proven = receiptsFromDigest(query, digest, opts)
         const saved = readCurrentGeneration(query, { ...opts, receipts: { ...opts.receipts, proven } })
         if (saved.ok && saved.manifestDigest === digest
-          && plain(deliveredReview(JSON.parse(Buffer.from(saved.members["candidate.json"]).toString("utf8")), digest).request.body) === plain(body)) return proven
+          && plain(splitReview(deliveredReview(JSON.parse(Buffer.from(saved.members["candidate.json"]).toString("utf8")), digest).request).at(-1)!.body) === plain(body)) return proven
       } catch {}
     }
     return []

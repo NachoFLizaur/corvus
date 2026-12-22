@@ -258,6 +258,11 @@ describe("authenticated round history", () => {
     expect(f.view(fetched([older, newer, absent])).known_rounds).toEqual(view.known_rounds)
   }))
 
+  test("several posts of one saved round count as one backed round, and a part alone changes nothing", () => using(f => {
+    save(f, 1); const part = (id: number) => ({ ...review(1, "Reviewer", id), body: `<!-- corvus-review part=${String(id).repeat(64)} -->\n**Part ${id} of 3**` })
+    for (const posts of [[part(2), part(3), review(1)], [part(2)]]) expect(f.view(fetched(posts))).toMatchObject({ known_rounds: [{ round: 1, status: "backed" }], gaps: [] })
+  }))
+
   test("missing numbers, duplicate markers, namespace contradictions and disagreeing heads have distinct stable gaps", async () => using(f => {
     save(f, 1)
     for (const remote of [fetched([review(1), review(1, "Reviewer", 2)]), fetched([{ ...review(1), body: marker(1, "b".repeat(40)) }]),

@@ -54,7 +54,7 @@ async function fixture(local = false) {
       branch: local ? "topic" : null, base_sha: "b".repeat(40), observed_head: HEAD, dirty: local ? true : null,
       action: "COMMENT_ONLY", event: "COMMENT", reviewability: "complete", autonomous: true, delta: { available: false, reviewed_head_sha: null }, scope: "full",
       coverage_gaps: [], unit_results: [{ tuple: ["plain", "std", "standards", "correctness"], status: "completed" }], coverage_complete: true,
-      sampled: false, reduced_scope: false, coverage_warning: null, ledger_condensed: false, ledger_limitation: null, max_nits: 3, max_minors: 6,
+      sampled: false, reduced_scope: false, coverage_warning: null, ledger_condensed: false, ledger_limitation: null,
       history: { source: local ? "local" : "fetched", complete: true, disclosures: [] },
       aliases: [{ alias_id: "logic-spec-v3-q001-001", presented_id: ID, kind: "cross_axis" }] },
     presentation: { verdict_claim: "not_converged", converged_opening: false } }
@@ -209,6 +209,22 @@ async function beginDetection(f: Fixture, call: RegisteredCall, round: number, h
 }
 
 describe("complete delta round continuity", () => {
+  test("a delta round seals every minor and nitpick, base findings included and unconfirmed lines excluded", () => withFixture(async f => {
+    ancestorLineage(f); f.args.config = { max_nits: 1, max_minors: 1 }
+    await registered(f, async call => {
+      expect(await call("corvus_review_verdict", { op: "compute", ...f.args })).toMatchObject({ ok: true, round: 1 })
+      await beginDetection(f, call, 2, "d".repeat(40), HEAD)
+      const many = (label: string, from: number, count: number) => Array.from({ length: count },
+        (_, i) => `${finding(`logic-standards-plain-std-${String(from + i).padStart(3, "0")}`, label)}\nOrigin: introduced or worsened here`)
+      f.candidate.body = [f.candidate.body.split("\n")[0], ...many("minor", 1, 9), ...many("nitpick", 11, 5), "### Already on the base",
+        `${finding("logic-standards-plain-std-010")}\nOrigin: already on the base`, "## Unconfirmed",
+        "- unconfirmed major · `source.ts:4` · Validate the input · confidence 0.42", "Plus 2 smaller unconfirmed observations."].join("\n\n")
+      f.restageCandidate()
+      expect(await call("corvus_review_verdict", { op: "compute", ...f.args })).toMatchObject({ ok: true, state: "published", round: 2, complete: true, clean: true,
+        coverage: ["delta-scope"], counts: { actionable_total: 10, total: { major: 0, minor: 10, nitpick: 5 } } })
+    })
+  }))
+
   test("full then two complete deltas chain their own heads and converge through registered tools", () => withFixture(async f => {
     ancestorLineage(f)
     await registered(f, async call => {
@@ -422,7 +438,7 @@ describe("sealing candidate-backed rounds", () => {
     expect(await computeRound(f.args, f.opts)).toMatchObject({ ok: false, reason: "attempt-already-published", round: 1, generation_id: result.generation_id })
   }))
 
-  test("oversized pre-fit candidates seal losslessly with every presented body and inline identity counted", async () => withFixture(async f => {
+  test("oversized candidates seal losslessly with every presented body and inline identity counted", async () => withFixture(async f => {
     f.candidate.body += "\n" + "Detailed context\n".repeat(5_000)
     f.candidate.comments = [{ path: "source.ts", line: 1, side: "RIGHT", body: finding("logic-standards-plain-std-002") }]
     f.restageCandidate()
@@ -626,7 +642,6 @@ describe("sealing candidate-backed rounds", () => {
   test("revisions inherit analysis, plan and evidence, may restage presentation and reject gained identities or stale bases", async () => withFixture(async f => {
     const first = await saved(f), original = selected(f, first)
     f.candidate.body += "\nPresentation edit"; f.restageCandidate()
-    expect(await computeRound({ ...revision(f, first), config: { max_nits: 4 } }, f.opts)).toEqual({ ok: false, reason: "revision-analysis-mismatch" })
     f.controls.analysis.sampled = false; f.controls.presentation.verdict_claim = "converged"; f.writeControls()
     fs.writeFileSync(join(f.root, HEAD, "unit-plan.yaml"), "invalid current plan")
     fs.writeFileSync(join(f.root, "review-input.json"), "invalid current evidence")
@@ -640,7 +655,6 @@ describe("sealing candidate-backed rounds", () => {
     await registered(f, async call => {
       const retry = { op: "compute", ...revision(f, first) }
       expect(await call("corvus_review_verdict", retry)).toEqual({ ...edited, state: "recovered" })
-      expect(await call("corvus_review_verdict", { ...retry, config: { max_nits: 4 } })).toEqual({ ok: false, reason: "stale-generation" })
       fs.writeFileSync(join(f.root, "candidate.json"), canonicalize({ ...f.candidate, body: f.candidate.body + "\nOther" }))
       expect(await call("corvus_review_verdict", retry)).toEqual({ ok: false, reason: "stale-generation" })
       fs.unlinkSync(join(f.root, "candidate.json"))
@@ -1139,10 +1153,7 @@ describe("registered tool-derived sealing", () => {
   test("candidate errors and ineligible revision edits preserve the last saved round", () => withFixture(async f => {
     fs.writeFileSync(join(f.root, "candidate.json"), "{broken")
     expect(await computeRound(f.args, f.opts)).toMatchObject({ ok: false, reason: "invalid-candidate" })
-    f.candidate.comments = [{ path: "file.ts", line: 1, side: "RIGHT", body: finding("logic-standards-plain-std-002") }]
-    f.restageCandidate(); f.args.config.max_minors = 1
-    expect(await computeRound(f.args, f.opts)).toMatchObject({ ok: false, reason: "presentation-caps-exceeded" })
-    f.args.config = {}; f.candidate.comments = []; f.restageCandidate()
+    f.restageCandidate()
     const first = await saved(f)
     f.candidate.event = "APPROVE"; f.restageCandidate()
     expect(await computeRound(revision(f, first), f.opts)).toMatchObject({ ok: false, reason: "event-action-mismatch" })

@@ -17,7 +17,6 @@ test("executor identity, operation and containment failures precede authenticati
       [{ ...args, reviewRoot: "../example__project__pr42" }, "path-outside-root"],
       [{ ...args, legacy_root: ".corvus/reviews/other__project__pr42" }, "invalid-review-identity"],
       [{ ...args, legacy_root: "../example__project__pr42" }, "path-outside-root"],
-      [{ ...args, config: { max_nits: -1 } }, "invalid-config"], [{ ...args, config: { max_minors: 0 } }, "invalid-config"],
     ] as const) expect(JSON.parse(await execute(input))).toEqual({ ok: false, reason })
     expect(calls).toBe(0)
     expect(fs.readdirSync(workspace)).toEqual([])

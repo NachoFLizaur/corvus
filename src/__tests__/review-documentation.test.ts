@@ -344,7 +344,7 @@ describe("full-review documentation matches prompt contracts", () => {
       expect(prose).toContain("(+k shared)")
       expect(prose).toMatch(/grand total counts distinct defects/i)
     }
-    for (const name of ["cross-dimension merging", "producer consumer proof", "sharing after filters before budgets", "cross-axis primary and context", "primary-axis counts and shared headlines", "local aliases only", "aliases preserve suppression", "presentation-only ADR-0010"]) {
+    for (const name of ["cross-dimension merging", "producer consumer proof", "sharing after filters", "cross-axis primary and context", "primary-axis counts and shared headlines", "local aliases only", "aliases preserve suppression", "presentation-only ADR-0010"]) {
       expect(detection).toContain(`\`${name}\``)
       expect(read("src/__tests__/review-dual-pass-contract.test.ts")).toContain(`name: "${name}"`)
     }

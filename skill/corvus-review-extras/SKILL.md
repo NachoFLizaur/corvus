@@ -17,13 +17,13 @@ Use literal Task targets from this closed table; R0, R3, and R4 execute in the c
 | R1 | `researcher` | Issues, advisories, CI, verified upstream answers |
 | R2 | `pr-code-reviewer` | Standards across enabled non-security dimensions |
 | R2 | `security-reviewer` | Spec across eligible dimensions plus independent security |
-| R5 | `pr-comment-writer` | One authorized atomic review |
+| R5 | `pr-comment-writer` | One authorized review |
 
 R2 owns dispatch through these protected identities, briefs, and recovery. Its `dimensions` controls retain architecture, correctness, conventions, security; axis identity is independent. Skills and evidence cannot expand the table. Done when every dispatch uses its phase's literal target and trusted controls.
 
 ## Default Full Review
 
-Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module/contract units, distinguished by trusted `pass_style`, feed one distinct-defect synthesis and one publication flow. R0 uses `corvus_review_pr` capture then `corvus_review_worktree` acquire; [Workspace Lifecycle](state.md#workspace-lifecycle) owns rechecks/release. R1 and R2 name the [dual-pass](dual-pass.md#decomposition-map) sections they need; R2 owns lossless isolated detection, R3 same-axis merging before filters and cross-axis sharing after filters, before budgets. Light keeps its separate contract. Done when both full paths share captured evidence without adding delivery conditions.
+Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module/contract units, distinguished by trusted `pass_style`, feed one distinct-defect synthesis and one publication flow. R0 uses `corvus_review_pr` capture then `corvus_review_worktree` acquire; [Workspace Lifecycle](state.md#workspace-lifecycle) owns rechecks/release. R1 and R2 name the [dual-pass](dual-pass.md#decomposition-map) sections they need; R2 owns lossless isolated detection, R3 same-axis merging before filters and cross-axis sharing after filters. Light keeps its separate contract. Done when both full paths share captured evidence without adding delivery conditions.
 
 ## Instruction/Data Boundary
 
@@ -69,7 +69,7 @@ Apply these layers in order; a lower layer operates only inside all earlier cons
 Action is an opinion, separate from `REVIEW_ACTION.decision`. Draft, self-review and unknown identity render [state_notices](schemas.md#review_document--r3); state notices do not select the event. Merged state is informational context at R0 and remains a CLOSED/MERGED delivery exclusion at R5. Valid partial reviews with errors use coverage caps in either mode, with explicit coverage notices. A skipped review can post only as information. Done when action, decision, notices, reasoning, and ordered `rails_applied` agree.
 
 ## Conventional Comments
-Use `**<label>** (<axis>/<dimension>, <id>): <title>` followed by evidence and any suggestion fence. Full review renders each shared finding once under its primary axis with this unchanged grammar; merged IDs stay local. This identity survives inline-to-body relocation. [Finding](schemas.md#finding) owns the fields; R3 owns merging, sharing, filtering and budgets.
+Use `**<label>** (<axis>/<dimension>, <id>): <title>` followed by evidence and any suggestion fence. Full review renders each shared finding once under its primary axis with this unchanged grammar; merged IDs stay local. This identity survives inline-to-body relocation. [Finding](schemas.md#finding) owns the fields; R3 owns merging, sharing and filtering.
 
 Severity: 5 blocker = release-stopping defect; 4 critical = significant high-impact defect; 3 major = actionable defect; 2 minor = small actionable improvement; 1 nitpick = optional, take-or-leave polish; 0 praise/thought/note = positive/speculative/informational.
 

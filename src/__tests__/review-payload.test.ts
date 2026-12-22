@@ -6,7 +6,7 @@ import * as fs from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { LIMITS, canonicalize, createReviewToolExecutors, freeze, measure, measureFile, preview, verify } from "../review-payload"
-import type { CandidateRequest, ReviewPayloadFs, ReviewPayloadOptions } from "../review-payload"
+import type { CandidateRequest, FreezeResult, PreviewResult, ReviewPayloadFs, ReviewPayloadOptions } from "../review-payload"
 import { post } from "../review-post"
 
 type Comment = CandidateRequest["comments"][number]
@@ -95,7 +95,6 @@ function totalBoundary(): CandidateRequest {
   const filler = 48000 - [...canonicalize(req)].length
   expect(filler).toBeGreaterThan(0)
   req.body += "x".repeat(filler)
-  expect(req.body.length).toBeLessThanOrEqual(24000)
   return req
 }
 
@@ -216,7 +215,6 @@ describe("review payload measure and canonicalize", () => {
     expect(result.canonical).toBe(expected)
     expect(result.measurements).toEqual({
       body: { codePoints: 5, utf8Bytes: 5 },
-      comments: [{ index: 0, codePoints: 6, utf8Bytes: 6 }],
       total: { codePoints: expected.length, utf8Bytes: Buffer.byteLength(expected, "utf8") },
     })
   })
@@ -225,7 +223,6 @@ describe("review payload measure and canonicalize", () => {
     const result = measured(candidate("éüñ", [comment("éüñ")]))
     expect(result.ok).toBe(true)
     expect(result.measurements.body).toEqual({ codePoints: 3, utf8Bytes: 6 })
-    expect(result.measurements.comments).toEqual([{ index: 0, codePoints: 3, utf8Bytes: 6 }])
     expect(result.measurements.total.utf8Bytes).toBe(result.measurements.total.codePoints + 6)
     expect(result.canonical).toContain("éüñ")
   })
@@ -235,7 +232,6 @@ describe("review payload measure and canonicalize", () => {
     const result = measured(candidate(body, [comment(body)]))
     expect(result.ok).toBe(true)
     expect(result.measurements.body).toEqual({ codePoints: 4, utf8Bytes: 15 })
-    expect(result.measurements.comments).toEqual([{ index: 0, codePoints: 4, utf8Bytes: 15 }])
     expect(body.length).toBe(7)
     expect(result.measurements.body.codePoints).not.toBe(body.length)
     expect(body.length).not.toBe(result.measurements.body.utf8Bytes)
@@ -256,7 +252,6 @@ describe("review payload measure and canonicalize", () => {
 
     expect(result.ok).toBe(true)
     expect(result.measurements.body).toEqual({ codePoints: 5, utf8Bytes: 5 })
-    expect(result.measurements.comments).toEqual([{ index: 0, codePoints: 5, utf8Bytes: 5 }])
     expect(result.canonical).toContain(`"body": ${encoded}`)
     expect(JSON.parse(result.canonical).body).toBe(body)
     expect(result.measurements.total).toEqual({
@@ -330,48 +325,6 @@ describe("review payload measure and canonicalize", () => {
 })
 
 describe("review payload limits", () => {
-  test("accepts a body of exactly 24,000 code points", () => {
-    expect(LIMITS).toEqual({ body: 24000, comment: 4000, total: 48000 })
-    const result = measured(candidate("a".repeat(24000)))
-    expect(result.ok).toBe(true)
-    expect(result.measurements.body).toEqual({ codePoints: 24000, utf8Bytes: 24000 })
-    expect(result.violations).toEqual([])
-  })
-
-  test("rejects a body of 24,001 code points with a codePoints violation", () => {
-    const result = measured(candidate("a".repeat(24001)))
-    expect(result.ok).toBe(false)
-    expect(result.violations).toEqual((["codePoints", "utf8Bytes"] as const).map(unit => ({
-      field: "body", unit, limit: 24000, actual: 24001, reason: "limit-exceeded",
-    })))
-  })
-
-  test("rejects 24,000 three-byte code points only in the utf8Bytes unit", () => {
-    const result = measured(candidate("€".repeat(24000)))
-    expect(result.ok).toBe(false)
-    expect(result.measurements.body).toEqual({ codePoints: 24000, utf8Bytes: 72000 })
-    expect(result.violations).toEqual([
-      { field: "body", unit: "utf8Bytes", limit: 24000, actual: 72000, reason: "limit-exceeded" },
-      { field: "total", unit: "utf8Bytes", limit: 48000, actual: result.measurements.total.utf8Bytes, reason: "limit-exceeded" },
-    ])
-    expect(result.violations.some(violation => violation.unit === "codePoints")).toBe(false)
-  })
-
-  test("accepts a comment of exactly 4,000 code points", () => {
-    const result = measured(candidate("Review body", [comment("c".repeat(4000))]))
-    expect(result.ok).toBe(true)
-    expect(result.measurements.comments).toEqual([{ index: 0, codePoints: 4000, utf8Bytes: 4000 }])
-    expect(result.violations).toEqual([])
-  })
-
-  test("rejects a comment of 4,001 code points with its indexed field", () => {
-    const result = measured(candidate("Review body", [comment(), comment("c".repeat(4001))]))
-    expect(result.ok).toBe(false)
-    expect(result.violations).toEqual((["codePoints", "utf8Bytes"] as const).map(unit => ({
-      field: "comments[1].body", unit, limit: 4000, actual: 4001, reason: "limit-exceeded",
-    })))
-  })
-
   test("accepts a computed canonical total of exactly 48,000 code points", () => {
     const result = measured(totalBoundary())
     expect(result.measurements.total.codePoints).toBe(48000)
@@ -524,9 +477,9 @@ describe("review payload freeze", () => {
     })
   })
 
-  test("keeps in-budget canonical bytes identical and returns fitted:false after successful read-back", () => withFixture(fixture => {
+  test.each([0, 24_134, 26_436])("a review that fits one post keeps its bytes, also with a body of %s characters", length => withFixture(fixture => {
     const { opts, candidatePath, artifactPath } = fixture
-    const req = candidate("é 👍\r\nReview", [comment("Inline")])
+    const req = candidate("é 👍\r\nReview".padEnd(length, "x"), [comment("Inline")])
     fs.writeFileSync(candidatePath, JSON.stringify(req, null, 4))
     const reads: string[] = []
     const io: ReviewPayloadFs = {
@@ -541,58 +494,11 @@ describe("review payload freeze", () => {
 
     expect(bytes.equals(Buffer.from(canonicalize(req), "utf8"))).toBe(true)
     expect(result).toEqual({
-      ok: true, artifactPath, sha256: sha256(bytes), measurements: measured(req).measurements,
-      fitted: false, omitted: { comments: 0, findings: 0 },
+      ok: true, artifactPath, sha256: sha256(bytes), measurements: measured(req).measurements, parts: 1,
     })
     expect(reads).toEqual([candidatePath, expect.stringMatching(/\.tmp$/), artifactPath])
     expect(fs.readFileSync(candidatePath, "utf8")).toBe(JSON.stringify(req, null, 4))
   }))
-
-  test("fits an oversized body instead of returning budget-violation and verify accepts the written digest", () => withFixture(({ opts, candidatePath, artifactPath }) => {
-    const req = candidate("Recognizable original summary: " + "a".repeat(24001), [comment("Inline")])
-    const original = canonicalize(req)
-    fs.writeFileSync(candidatePath, original)
-    const result = freeze(candidatePath, artifactPath, opts)
-    expect(result.ok).toBe(true)
-    if (!result.ok) throw new Error("Expected fitted artifact")
-    const bytes = fs.readFileSync(artifactPath)
-    const fitted = JSON.parse(bytes.toString("utf8")) as CandidateRequest
-    expect(result).toEqual({
-      ok: true, artifactPath, sha256: sha256(bytes), measurements: measured(fitted).measurements,
-      fitted: true, omitted: { comments: 1, findings: 0 },
-    })
-    expect(fitted.body.startsWith("Recognizable original summary: ")).toBe(true)
-    expect(fitted.body.endsWith("Review limits: 1 findings omitted for size")).toBe(true)
-    expect(fitted.comments).toEqual([])
-    expect(result.sha256).not.toBe(sha256(original))
-    expect(measured(fitted).violations).toEqual([])
-    expect(verify(artifactPath, result.sha256, opts)).toEqual({
-      ok: true, sha256Match: true, canonical: true, violations: [], measurements: result.measurements,
-    })
-    expect(fs.readFileSync(candidatePath, "utf8")).toBe(original)
-  }))
-
-  const oversizedCases: Array<[string, CandidateRequest]> = [
-    ["inline comment", candidate("Summary", [comment("a".repeat(4001))])],
-    ["multibyte body", candidate("界😀".repeat(24000))],
-    ["canonical escapes", candidate('"\\\n'.repeat(8000))],
-    ["notice", candidate("> " + "a".repeat(24001))],
-    ["headlines", candidate("## Standards\n" + "a".repeat(24001) + "\n## Spec\n" + "b".repeat(24001))],
-    ["unbounded marker prefix", candidate("<!-- corvus-review " + "a".repeat(24001))],
-    ["comment path", candidate("Summary", [{ ...comment(), path: '"'.repeat(48001) }])],
-  ]
-  for (const [name, req] of oversizedCases) {
-    test(`freezes oversized ${name} without a size rejection`, () => withFixture(({ opts, candidatePath, artifactPath }) => {
-      expect(measured(req).ok).toBe(false)
-      fs.writeFileSync(candidatePath, canonicalize(req))
-      const result = freeze(candidatePath, artifactPath, opts)
-      expect(result).toMatchObject({ ok: true, fitted: true })
-      expect(JSON.stringify(result)).not.toContain("budget-violation")
-      if (!result.ok) throw new Error("Expected fitted artifact")
-      expect(verify(artifactPath, result.sha256, opts)).toMatchObject({ ok: true, sha256Match: true, violations: [] })
-      expect(JSON.parse(fs.readFileSync(artifactPath, "utf8")).comments).toEqual([])
-    }))
-  }
 
   test("rejects a candidate BOM", () => withFixture(({ opts, candidatePath, artifactPath }) => {
     fs.writeFileSync(candidatePath, "\ufeff" + JSON.stringify(candidate()))
@@ -689,18 +595,6 @@ describe("review payload verify", () => {
     }))
   }
 
-  test("rejects an over-limit canonical artifact and reports its violations", () => withFixture(({ opts, artifactPath }) => {
-    const bytes = canonicalize(candidate("a".repeat(24001)))
-    fs.writeFileSync(artifactPath, bytes)
-    expect(verify(artifactPath, sha256(bytes), opts)).toMatchObject({
-      ok: false, sha256Match: true, canonical: true, reason: "budget-violation",
-      violations: [
-        { field: "body", unit: "codePoints", limit: 24000, actual: 24001, reason: "limit-exceeded" },
-        { field: "body", unit: "utf8Bytes", limit: 24000, actual: 24001, reason: "limit-exceeded" },
-      ],
-    })
-  }))
-
   test("rejects an artifact with an unknown key", () => withFixture(({ opts, artifactPath }) => {
     const bytes = JSON.stringify({ ...candidate(), extra: true }, null, 2) + "\n"
     fs.writeFileSync(artifactPath, bytes)
@@ -723,48 +617,42 @@ describe("review payload verify", () => {
 })
 
 describe("review payload preview", () => {
-  test("previews the fitted artifact body and empty comments rather than the over-budget candidate", () => withFixture(({ opts, candidatePath, artifactPath }) => {
-    const req = candidate([
-      `<!-- corvus-review v1 head:${"a".repeat(40)} -->`,
-      "> Draft review notice",
-      "## Standards", "Standards headline",
-      "## Spec", "Spec headline",
-      "Unbounded prose: " + "x".repeat(24001),
-    ].join("\n"), [comment("Omitted inline body")])
-    const source = canonicalize(req)
-    fs.writeFileSync(candidatePath, source)
-    const frozen = freeze(candidatePath, artifactPath, opts)
-    expect(frozen).toMatchObject({ ok: true, fitted: true })
-    if (!frozen.ok) throw new Error("Expected fitted artifact")
-    const bytes = fs.readFileSync(artifactPath)
-    const result = preview(artifactPath, frozen.sha256, opts)
-
-    expect(result).toEqual({ ok: true, ...JSON.parse(bytes.toString("utf8")), sha256: sha256(bytes), measurements: frozen.measurements })
-    if (!result.ok) throw new Error("Expected preview")
-    expect(result.body).not.toBe(req.body)
-    expect(result.body).toStartWith(req.body.split("\n")[0])
-    expect(result.body).toContain("> Draft review notice")
-    expect(result.body).toContain("Standards headline")
-    expect(result.body).toContain("Spec headline")
-    expect(result.body).toEndWith("Review limits: 1 findings omitted for size")
-    expect(result.comments).toEqual([])
-    expect(fs.readFileSync(candidatePath, "utf8")).toBe(source)
-    expect(fs.readFileSync(artifactPath)).toEqual(bytes)
+  const marker = (task = "t") => `<!-- corvus-review v2 path=.corvus/tasks/${task}/reviews/pr42 head=${"a".repeat(40)} round=3 -->`
+  const findings = Array.from({ length: 57 }, (_, index) => `**major** S${index}: Title\n${"detail ".repeat(140)}\n`).join("\n"), large = { ...comment("B".repeat(60_000)), start_line: 8, start_side: "RIGHT" as const }
+  test.each<[string, string, string, Comment[]?]>([
+    ["findings with unknown ids", marker(), findings], ["inline comments", marker(), "Summary\r\n", Array.from({ length: 40 }, (_, index) => ({ ...comment("d".repeat(2_500)), line: index + 1 }))],
+    ["one huge line", "", "z".repeat(150_000)], ["an unclosed fence", marker(), "Intro\n\n```ts\n" + "const x = 1\n".repeat(9_000)],
+    ["emoji and control characters", marker(), "😀\u0000\ud83d👩‍💻é\r\n".repeat(5_000)], ["a marker that is too long to move", "", marker("t".repeat(600)) + "\ntext\n".repeat(12_000)],
+    ["a comment that fits no post", marker(), "Summary\n", [comment("First"), large, comment("Last")]],
+  ])("a review above one post is previewed in parts without losing anything: %s", (_name, opening, text, comments = []) => withFixture(({ opts, candidatePath, artifactPath }) => {
+    fs.writeFileSync(candidatePath, canonicalize({ ...candidate(opening + (opening && "\n") + text, comments), event: "REQUEST_CHANGES" }))
+    const frozen = freeze(candidatePath, artifactPath, opts) as Extract<FreezeResult, { ok: true }>, inline: Comment[] = [], shown: string[] = []
+    expect(frozen.parts).toBeGreaterThan(1)
+    for (let part = 1; part <= frozen.parts; part++) {
+      const post = preview(artifactPath, frozen.sha256, opts, part) as Extract<PreviewResult, { ok: true }>, last = part === frozen.parts
+      expect(Buffer.byteLength(JSON.stringify(post))).toBeLessThanOrEqual(51_200)
+      const [first, label, blank, ...rest] = post.body.split("\n")
+      expect({ ...post, first, label, blank }).toMatchObject({ part, parts: frozen.parts, event: last ? "REQUEST_CHANGES" : "COMMENT", label: `**Part ${part} of ${frozen.parts}**`, blank: "",
+        first: last && opening ? opening : expect.stringMatching(/^<!-- corvus-review part=[a-f0-9]{64} -->$/) })
+      shown.push(rest.join("\n")); inline.push(...post.comments)
+    }
+    expect([shown.join("") === text + (comments.includes(large) ? "`src/example.ts:8-10` (RIGHT)\n\n" + large.body : ""), inline]).toEqual([true, comments.filter(item => item !== large)])
+    expect(preview(artifactPath, frozen.sha256, opts, frozen.parts + 1)).toEqual({ ...verify(artifactPath, frozen.sha256, opts), ok: false, reason: "part-out-of-range" })
   }))
 
-  test("previews an unfitted artifact with decoded body, all comment anchors and bodies in order", () => withFixture(({ opts, candidatePath, artifactPath }) => {
+  test("previews a one-post artifact with decoded body, all comment anchors and bodies in order", () => withFixture(({ opts, candidatePath, artifactPath }) => {
     const req: CandidateRequest = { ...candidate('Résumé 🚀\r\n"Review"\\', [
       { ...comment('Range\n"body"'), start_line: 8, start_side: "RIGHT" },
       { path: 'src/quoted"name.ts', line: 3, side: "LEFT", body: "Other\t👍" },
     ]), event: "REQUEST_CHANGES" }
     fs.writeFileSync(candidatePath, JSON.stringify(req))
     const frozen = freeze(candidatePath, artifactPath, opts)
-    expect(frozen).toMatchObject({ ok: true, fitted: false })
-    if (!frozen.ok) throw new Error("Expected unfitted artifact")
+    expect(frozen).toMatchObject({ ok: true, parts: 1 })
+    if (!frozen.ok) throw new Error("Expected frozen artifact")
     const before = fs.readFileSync(artifactPath)
 
     expect(preview(artifactPath, frozen.sha256, opts)).toEqual({
-      ok: true, ...req, sha256: sha256(before), measurements: frozen.measurements,
+      ok: true, ...req, sha256: sha256(before), measurements: frozen.measurements, part: 1, parts: 1,
     })
     expect(fs.readFileSync(artifactPath)).toEqual(before)
   }))
@@ -785,7 +673,7 @@ describe("review payload preview", () => {
     }
 
     expect(preview(artifactPath, sha256(bytes), { ...opts, fs: io })).toEqual({
-      ok: true, ...req, sha256: sha256(bytes), measurements: measured(req).measurements,
+      ok: true, ...req, sha256: sha256(bytes), measurements: measured(req).measurements, part: 1, parts: 1,
     })
     expect(reads).toEqual([artifactPath])
     expect(writes).toBe(0)
@@ -839,7 +727,7 @@ describe("review payload result hygiene", () => {
   test("does not expose body text in measurement diagnostics, freeze or verify results", () => withFixture(({ opts, candidatePath, artifactPath }) => {
     const sentinel = "BODY_TEXT_MUST_NOT_APPEAR_IN_RESULTS"
     for (const overLimit of [false, true]) {
-      const req = candidate(sentinel + (overLimit ? "x".repeat(24001) : ""), [comment(sentinel)])
+      const req = candidate(sentinel + (overLimit ? "x".repeat(48001) : ""), [comment(sentinel)])
       const { canonical, ...diagnostics } = measured(req)
       expect(canonical).toContain(sentinel)
       expect(JSON.stringify(diagnostics)).not.toContain(sentinel)
@@ -850,12 +738,11 @@ describe("review payload result hygiene", () => {
       expect(fileMeasurement.ok).toBe(!overLimit)
       expect(JSON.stringify(fileMeasurement)).not.toContain(sentinel)
       const frozen = freeze(candidatePath, artifactPath, opts)
-      expect(frozen).toMatchObject({ ok: true, fitted: overLimit })
+      expect(frozen).toMatchObject({ ok: true, parts: overLimit ? 2 : 1 })
       expect(JSON.stringify(frozen)).not.toContain(sentinel)
 
       fs.writeFileSync(artifactPath, canonical)
       const verified = verify(artifactPath, sha256(canonical), opts)
-      expect(verified.ok).toBe(!overLimit)
       expect(JSON.stringify(verified)).not.toContain(sentinel)
     }
   }))

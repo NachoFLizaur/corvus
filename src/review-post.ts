@@ -2,7 +2,9 @@ import { Buffer } from "node:buffer"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import * as nodeFs from "node:fs"
 import { isAbsolute, resolve, sep } from "node:path"
-import { verify, type CandidateRequest, type ReviewPayloadFs } from "./review-payload"
+import { canonicalize, verify, type CandidateRequest, type ReviewPayloadFs } from "./review-payload"
+import { identity, reviewMark, reviews, type PrOptions } from "./review-pr"
+import { splitReview } from "./review-split"
 import { isReviewCallerAllowed } from "./review-callers"
 import { classifyReviewPath, LIGHT_REVIEW_DIRECTORY } from "./review-storage-class"
 import { lightReviewDirectory } from "./review-worktree"
@@ -18,7 +20,7 @@ export type PostInput = {
 }
 
 export type PostExecResult = { code: number; stdout: string; stderr: string }
-export type PostExec = (argv: string[]) => Promise<PostExecResult>
+export type PostExec = (argv: string[], stdin?: string) => Promise<PostExecResult>
 export type PostOptions = {
   reviewStateRoot: string
   directory?: string
@@ -31,11 +33,13 @@ export type TransportResult = {
   http_status?: number
   review_url?: string
   reason?: string
+  inline_comments_posted?: number // Only for a review sent in parts: the inline comments that this call sent.
   tool_api_calls: number
 }
 
 const DEFAULT_TIMEOUT_MS = 60_000
 const RETRY_DELAY_MS = 2_000
+const PART_DELAY_MS = 1_000 // GitHub asks for at least one second between posts.
 const INPUT_KEYS = ["artifactPath", "expectedSha256", "repo", "prNumber", "headSha", "event"]
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -64,7 +68,7 @@ function invalidInput(input: unknown): string | undefined {
 type ArtifactResult = { ok: true; path: string; request: CandidateRequest } | { ok: false; reason: string }
 
 /**
- * verify owns containment, schema, canonical-byte, digest and budget checks.
+ * verify owns containment, schema, canonical-byte and digest checks.
  * Prefix relative paths with the captured host directory before verification;
  * preserve traversal segments so containment rejects them rather than normalizing.
  * Capture its read so commit/event checks inspect those same bytes, not a second
@@ -148,7 +152,7 @@ class ExecTimeout extends Error {}
  * get the same deadline but own cancellation of their work; no option disables
  * the deadline. PATH and the inherited environment select gh, never a shell.
  */
-function execute(argv: string[], exec: PostExec | undefined, timeoutMs: number): Promise<PostExecResult> {
+function execute(argv: string[], exec: PostExec | undefined, timeoutMs: number, stdin?: string): Promise<PostExecResult> {
   return new Promise((resolve, reject) => {
     let child: ChildProcessWithoutNullStreams | undefined
     const timer = setTimeout(() => {
@@ -159,7 +163,7 @@ function execute(argv: string[], exec: PostExec | undefined, timeoutMs: number):
     const failed = (error: unknown) => { clearTimeout(timer); reject(error) }
     try {
       if (exec) {
-        exec(argv).then(done, failed)
+        exec(argv, stdin).then(done, failed)
         return
       }
       child = spawn("gh", argv.slice(1), { stdio: "pipe", env: process.env })
@@ -173,7 +177,7 @@ function execute(argv: string[], exec: PostExec | undefined, timeoutMs: number):
         else done({ code, stdout, stderr })
       })
       child.stdin.on("error", failed)
-      child.stdin.end()
+      child.stdin.end(stdin)
     } catch (error) {
       failed(error)
     }
@@ -250,6 +254,52 @@ function reviewUrl(stdout: string): string | undefined {
   }
 }
 
+const REVIEW_STATES = { APPROVE: "APPROVED", REQUEST_CHANGES: "CHANGES_REQUESTED", COMMENT: "COMMENTED" }
+/** Each part's URL, or null while nothing settled its POST. GitHub's list can lag behind a POST, so null blocks sending until the list shows
+ * the part. Kept for the life of the process and never saved: after a restart the complete list decides. */
+const sentParts = new Map<string, string | null>()
+
+/** Sends the parts that are not on GitHub yet, in order. The last one carries the verdict, so once it is there the review was delivered.
+ * Every stop says how many parts are known to be posted; an identical later call continues from there. */
+async function postParts(parts: CandidateRequest[], input: PostInput, opts: PostOptions): Promise<TransportResult> {
+  const { repo, prNumber, headSha } = input, readOptions: PrOptions = { timeoutMs: opts.timeoutMs, exec: opts.exec && (argv => opts.exec!(argv)) }
+  const keyOf = (body: string, state: string) => JSON.stringify([`${repo.owner}/${repo.name}`.toLowerCase(), prNumber, headSha, state, reviewMark(body)])
+  const keys = parts.map(part => keyOf(part.body, REVIEW_STATES[part.event])), last = keys.length - 1
+  let calls = 0, inline_comments_posted = 0, wait = 0, retried = false
+  const stop = (cause: Partial<TransportResult>, index?: number): TransportResult => {
+    const posted = keys.filter(key => sentParts.get(key)).length, open = index !== undefined && sentParts.get(keys[index]) === null
+    const known = keys.some(key => sentParts.has(key)) ? `partial: ${posted} of ${keys.length} posted; ` : ""
+    const place = index === undefined ? "parts unverified: " : known && `part ${index + 1}${open ? " unconfirmed" : ""}: `
+    return { outcome: place ? "unknown" : cause.outcome!, ...(cause.http_status ? { http_status: cause.http_status } : {}),
+      reason: known + place + cause.reason, inline_comments_posted, tool_api_calls: calls }
+  }
+  if (!sentParts.get(keys[last])) {
+    const listing = await reviews({ ...repo, pr: prNumber }, readOptions); calls += listing.api_calls
+    if (!listing.ok) return stop(listing)
+    const listed = listing.reviews.map(row => ({ ...row, key: keyOf(row.body, row.state) }))
+      .filter(row => row.commit_id === headSha && keys.includes(row.key) && !sentParts.get(row.key) && row.html_url.startsWith("https://github.com/"))
+    if (listed.length) { // Anyone can copy a marker or key, so only the posting account's own reviews count.
+      const viewer = await identity(readOptions); calls += viewer.api_calls
+      if (!viewer.ok) return stop(viewer)
+      for (const row of listed) if (row.user?.toLowerCase() === viewer.login.toLowerCase()) sentParts.set(row.key, row.html_url)
+    }
+  }
+  for (let index = 0; index <= last && !sentParts.get(keys[last]);) {
+    const key = keys[index], part = parts[index]
+    if (sentParts.get(key)) { index++; continue }
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait))
+    let reserved = false // Set together with the mark and without an await, so two running calls never send the same part.
+    const result = await post(input, opts, { part, reserve: () => !sentParts.has(key) && (sentParts.set(key, null), reserved = true) })
+    calls += result.tool_api_calls; wait = result.http_status === 429 ? RETRY_DELAY_MS : PART_DELAY_MS
+    if (result.outcome === "posted") { sentParts.set(key, result.review_url!); inline_comments_posted += part.comments.length; continue }
+    if (reserved && result.outcome === "rejected" && sentParts.get(key) === null) sentParts.delete(key) // Another call may have found it in the list.
+    // A call that ran at the same time may have sent the part meanwhile. Otherwise only one 429 is tried again.
+    if (!sentParts.get(key) && (!reserved || result.http_status !== 429 || retried)) return stop(result, index)
+    retried ||= reserved
+  }
+  return { outcome: "posted", review_url: sentParts.get(keys[last])!, inline_comments_posted, tool_api_calls: calls }
+}
+
 /**
  * The validated descriptor, verified file bytes and live GET code head are the posting
  * oracles, read before POST. Preflight failures reject; HTTP 4xx reject, while
@@ -261,8 +311,9 @@ function reviewUrl(stdout: string): string | undefined {
  * atomic, and the GET head is not a lock against later head movement.
  * Exact-tip commit headers and complete namespace-only paths preserve state-only identity;
  * incomplete verification rejects as code-head-unverified without POST.
+ * Above the one-post limit, postParts comes back here for each attempt, so all checks repeat. reserve claims the part right before its POST.
  */
-export async function post(input: PostInput, opts: PostOptions): Promise<TransportResult> {
+export async function post(input: PostInput, opts: PostOptions, attempt?: { part: CandidateRequest; reserve(): boolean }): Promise<TransportResult> {
   const invalid = invalidInput(input)
   if (invalid) return rejected(`invalid-input:${invalid}`)
   if (!opts || typeof opts.reviewStateRoot !== "string" || !opts.reviewStateRoot.trim()) return rejected("invalid-review-state-root")
@@ -272,12 +323,14 @@ export async function post(input: PostInput, opts: PostOptions): Promise<Transpo
   const options: PostOptions = { ...opts }
   let artifact = readArtifact(descriptor, options)
   if (!artifact.ok) return rejected(artifact.reason)
+  const parts = attempt ? [attempt.part] : splitReview(artifact.request)
+  if (parts.length > 1) return postParts(parts, descriptor, options)
   const endpoint = `repos/${descriptor.repo.owner}/${descriptor.repo.name}/pulls/${descriptor.prNumber}`
   const accept = ["-H", "Accept: application/vnd.github+json"]
   let calls = 0
-  const run = (argv: string[]) => {
+  const run = (argv: string[], stdin?: string) => {
     calls++
-    return execute(argv, options.exec, timeoutMs)
+    return execute(argv, options.exec, timeoutMs, stdin)
   }
   try {
     const head = await run(["gh", "api", "--method", "GET", endpoint, ...accept])
@@ -291,13 +344,14 @@ export async function post(input: PostInput, opts: PostOptions): Promise<Transpo
     for (;;) {
       artifact = readArtifact(descriptor, options)
       if (!artifact.ok) return rejected(artifact.reason, calls)
-      const result = await run(["gh", "api", "--method", "POST", `${endpoint}/reviews`, "--input", artifact.path, ...accept])
+      if (attempt && !attempt.reserve()) return { outcome: "unknown", reason: "sent earlier, not listed yet", tool_api_calls: calls }
+      const result = await run(["gh", "api", "--method", "POST", `${endpoint}/reviews`, "--input", attempt ? "-" : artifact.path, ...accept], attempt && canonicalize(attempt.part))
       if (result.code === 0) {
         const url = reviewUrl(result.stdout)
         return url ? { outcome: "posted", review_url: url, tool_api_calls: calls }
           : { outcome: "unknown", reason: "invalid-post-response", tool_api_calls: calls }
       }
-      if (httpStatus(result) !== 429 || retried) return failure(result, artifact.request, calls)
+      if (httpStatus(result) !== 429 || retried || attempt) return failure(result, parts[0], calls)
       retried = true
       await new Promise(resolve => setTimeout(resolve, RETRY_DELAY_MS))
     }

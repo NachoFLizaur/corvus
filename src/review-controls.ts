@@ -46,8 +46,6 @@ export type ReviewControls = {
     coverage_warning: string | null
     ledger_condensed: boolean
     ledger_limitation: string | null
-    max_nits: number
-    max_minors: number
     history: { source: "fetched" | "local" | "unavailable"; complete: boolean; disclosures: string[] }
     aliases: Array<{ alias_id: string; presented_id: string; kind: "same_axis" | "cross_axis" }>
   }
@@ -88,7 +86,7 @@ export function validateControls(value: unknown): { ok: true; controls: ReviewCo
       "coverage_record", "degradation", "omissions", "local_snapshot_id", "delta_base",
       "evidence_id", "mode", "owner", "repo", "pr_number", "branch", "base_sha", "observed_head", "dirty", "action", "event", "reviewability", "autonomous", "delta", "scope",
       "coverage_gaps", "unit_results", "coverage_complete", "sampled", "reduced_scope", "coverage_warning", "ledger_condensed", "ledger_limitation",
-      "max_nits", "max_minors", "history", "aliases",
+      "history", "aliases",
     ])
     check(a.local_snapshot_id === null || isReviewDigest(a.local_snapshot_id), "$.analysis.local_snapshot_id")
     texts(a.degradation, "$.analysis.degradation", Number.MAX_SAFE_INTEGER)
@@ -112,8 +110,6 @@ export function validateControls(value: unknown): { ok: true; controls: ReviewCo
     for (const key of ["autonomous", "coverage_complete", "sampled", "reduced_scope", "ledger_condensed"]) check(typeof a[key] === "boolean", `$.analysis.${key}`)
     for (const key of ["coverage_warning", "ledger_limitation"]) check(a[key] === null || shortText(a[key]), `$.analysis.${key}`)
     check(a.ledger_condensed !== true || shortText(a.ledger_limitation), "$.analysis.ledger_limitation")
-    check(integer(a.max_nits), "$.analysis.max_nits")
-    check(integer(a.max_minors, 1), "$.analysis.max_minors")
     const delta = object(a.delta, "$.analysis.delta", ["available", "reviewed_head_sha"])
     check(typeof delta.available === "boolean", "$.analysis.delta.available")
     check(delta.reviewed_head_sha === null || sha(delta.reviewed_head_sha), "$.analysis.delta.reviewed_head_sha")
@@ -205,7 +201,7 @@ export function candidateConvergedOpening(candidate: CandidateRequest): boolean 
 export function assembleControls(input: { decisions: FreshDecisions; attempt: string; head: string; identity: Identity; candidate: CandidateRequest;
   name: string; branch: string | null;
   evidence: ReferenceEvidence; resolvedIdentity?: EvidenceIdentity; plan?: UnitTuple[]; planReason?: string; history: HistoryView;
-  delta: ReviewControls["analysis"]["delta"]; config: { max_nits?: number; max_minors?: number }; autonomous: boolean;
+  delta: ReviewControls["analysis"]["delta"]; config: Record<string, unknown>; autonomous: boolean;
   stateDirectory: string; runId: string; coverageSource?: CoverageSource | null }): ReviewControls {
   const d = input.decisions, limits = FRESH_DECISION_BOUNDS, reasons: string[] = [], e = input.resolvedIdentity
   if (FRESH_DECISION_KEYS.some(key => key !== "delta_base" && !Object.hasOwn(d, key))) reasons.push("decisions-absent")
@@ -254,7 +250,6 @@ export function assembleControls(input: { decisions: FreshDecisions; attempt: st
       coverage_gaps: (d.coverage_gaps ?? []).slice(0, limits.coverageGaps).filter(gap => gap.length <= limits.disclosure), unit_results,
       coverage_complete: complete, sampled: d.sampled ?? false, reduced_scope: d.reduced_scope ?? false, coverage_warning: null,
       ledger_condensed: ledger !== null, ledger_limitation: ledger,
-      max_nits: input.config.max_nits ?? 3, max_minors: input.config.max_minors ?? 6,
       history: { source: input.history.history_source, complete: input.history.history_source !== "unavailable",
         disclosures: input.history.history_diagnostic ? [input.history.history_diagnostic.reason] : [] }, aliases: invalidAliases ? [] : aliases },
     presentation: { verdict_claim: "not_converged", converged_opening: candidateConvergedOpening(input.candidate) } }

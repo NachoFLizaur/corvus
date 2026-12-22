@@ -568,9 +568,10 @@ describe("review PR reviews and threads", () => {
     ["sec-standards-v3-security-001", "standards", "security"],
     ["arch-standards-v3-m001-001", "standards", "architecture"],
     ["conv-standards-v3-x001-001", "standards", "conventions"],
-  ])("preserves legacy and dual-pass IDs in prior-thread lineage: %s", async (id, axis, dimension) => {
+    ["conv-standards-001", "standards", "conventions", `<!-- corvus-review part=${"c".repeat(64)} -->\n**Part 1 of 2**\n\nText`],
+  ])("preserves legacy and dual-pass IDs in prior-thread lineage: %s", async (id, axis, dimension, body = MARKER) => {
     const review = { id: 123, user: { login: "reviewer" }, state: "COMMENTED", commit_id: HEAD_SHA,
-      submitted_at: "2026-01-02T12:00:00Z", html_url: REVIEW_URL, body: MARKER }
+      submitted_at: "2026-01-02T12:00:00Z", html_url: REVIEW_URL, body }
     const root = { id: 456, pull_request_review_id: 123, html_url: THREAD_URL, path: "src/example.ts", line: 10, original_line: 8,
       user: { login: "reviewer" }, commit_id: HEAD_SHA, original_commit_id: BASE_SHA,
       body: `**major** (${axis}/${dimension}, ${id}): Validate the boundary.\nRepeated reference: ${id}.` }

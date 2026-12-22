@@ -6,7 +6,6 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import yaml from "js-yaml"
 import { createReviewToolExecutors, verify, type CandidateRequest } from "../review-payload"
-import { freeze } from "../review-payload"
 import {
   abort, append, begin, finalize, status, type StagingResult,
   createPersistExecutor, read_facts, write_candidate, write_facts, write_input, write_meta,
@@ -535,7 +534,7 @@ describe("review persist candidate staging", () => {
     const measured = JSON.parse(payload({ op: "measure", candidatePath: result.path }))
     expect(measured).toMatchObject({ ok: true, sha256: result.sha256 })
     const frozen = JSON.parse(payload({ op: "freeze", candidatePath: result.path, artifactPath: join(reviewPath, "post-request.json") }))
-    expect(frozen).toMatchObject({ ok: true, fitted: false, sha256: result.sha256 })
+    expect(frozen).toMatchObject({ ok: true, parts: 1, sha256: result.sha256 })
     const shown = JSON.parse(payload({ op: "preview", artifactPath: frozen.artifactPath, expectedSha256: frozen.sha256 }))
     expect(shown).toMatchObject({ ok: true, ...expected, sha256: frozen.sha256 })
     expect(fs.readFileSync(frozen.artifactPath)).toEqual(bytes)
@@ -564,19 +563,11 @@ describe("review persist candidate staging", () => {
     expect(result.sha256).toBe(sha256(bytes))
     const payload = createReviewToolExecutors(workspace).payload
     const frozen = JSON.parse(payload({ op: "freeze", candidatePath: result.path, artifactPath: join(reviewPath, ".light/post-request.json") }, "corvus-review-light"))
-    expect(frozen).toMatchObject({ ok: true, fitted: false, sha256: result.sha256 })
+    expect(frozen).toMatchObject({ ok: true, parts: 1, sha256: result.sha256 })
     expect(JSON.parse(payload({ op: "preview", artifactPath: frozen.artifactPath, expectedSha256: frozen.sha256 }, "corvus-review-light")))
       .toMatchObject({ ok: true, ...labelled })
     expect(fs.readFileSync(frozen.artifactPath)).toEqual(bytes)
   }))
-
-  test("stages an oversized body without a document checkpoint, writes canonical bytes, then freeze fits", () => withFixture(fixture => {
-    const request = { ...candidate, body: "Summary " + "x".repeat(30_000), comments: [] }
-    const result = roundtripStagedCandidate(request, fixture)
-    expect(fs.existsSync(join(fixture.reviewPath, HEAD_SHA))).toBe(false)
-    expect(freeze(result.path, join(fixture.reviewPath, "artifact.json"), { reviewStateRoot: fixture.opts.reviewStateRoot }))
-      .toMatchObject({ ok: true, fitted: true, omitted: { comments: 0, findings: 0 } })
-  }, true))
 
   test("stages an oversized inline body with its range anchor and comment position preserved", () => withFixture(fixture => {
     const oversized = { path: "src/range.ts", line: 20, side: "LEFT" as const, start_line: 12, start_side: "LEFT" as const, body: "inline 👍\r\n".repeat(1_000) }
@@ -886,7 +877,7 @@ describe("review persist structured data", () => {
     expect(measured).toMatchObject({ ok: true, sha256: write.sha256, violations: [] })
     const frozen = JSON.parse(payload.payload({ op: "freeze", candidatePath: write.path, artifactPath: join(reviewPath, "post-request.json") }))
     expect(frozen).toEqual({ ok: true, artifactPath: join(reviewPath, "post-request.json"), sha256: write.sha256, measurements: measured.measurements,
-      fitted: false, omitted: { comments: 0, findings: 0 }, candidate_sha256: write.sha256, sealed: "unknown", sealed_reason: "candidate-marker-unavailable" })
+      parts: 1, candidate_sha256: write.sha256, sealed: "unknown", sealed_reason: "candidate-marker-unavailable" })
     const verified = verify(frozen.artifactPath, frozen.sha256, { reviewStateRoot: opts.reviewStateRoot })
     expect(verified).toEqual({ ok: true, sha256Match: true, canonical: true, violations: [], measurements: measured.measurements })
     expect(JSON.parse(fs.readFileSync(frozen.artifactPath, "utf8"))).toEqual(candidate)

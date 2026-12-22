@@ -68,14 +68,14 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
   user model configuration, both passes inherit one configured model per identity with no
   dispatch-time override.
 - The plain pass does not see v3 packets or findings. Both passes get the same revision, scope,
-  dimensions, exclusions, policy and prior-review controls from one common reference input.
+  dimensions, exclusions and prior-review controls from one common reference input.
   [ADR-0012](0012-revision-bound-evidence-and-snapshot-workspaces.md) moves capture to R0,
   R1 maps capture-qualified coordinates, and detectors retrieve indexed evidence pages
   with tool-recorded delivery settled by `coverage`, not model-authored receipts;
   briefs carry controls only, because independence must not depend on copied hunk transport.
   Independence makes the union worth its cost.
 - R3 merges equivalent defects across passes and dimensions within an axis, then shares
-  surviving cross-axis equivalents after each axis's filters/suppressions and before budgets,
+  surviving cross-axis equivalents after each axis's filters/suppressions,
   under [ADR-0010](0010-full-review-distinct-defect-presentation.md). Only presented findings
   change; detection, source axis maps and unit references stay lossless and axis-separated in-session ([ADR-0013](0013-durable-saved-rounds.md) owns compact persistence),
   because distinct-defect counts should not discard either pass's evidence. Singletons,

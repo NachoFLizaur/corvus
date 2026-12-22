@@ -166,8 +166,6 @@ describe("plugin.setup", () => {
       },
       required: ["op"],
     })
-    expect(fake.tools.get("corvus_review_payload")!.description).toContain("Freeze fits over-budget candidates mechanically")
-    expect(fake.tools.get("corvus_review_payload")!.description).toContain("preview(artifactPath, expectedSha256)")
     expect(fake.tools.get("corvus_review_payload")!.description).toContain("JSON-decoded frozen artifact")
     expect(fake.tools.has("corvus_review_verify")).toBe(false)
     for (const [name, ops, required] of [

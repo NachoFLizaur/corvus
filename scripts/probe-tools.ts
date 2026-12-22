@@ -21,7 +21,7 @@ import { createFakeContext } from "../src/__tests__/fake-context"
  * FUNCTIONAL LEG: in a throwaway workspace the probe writes a valid candidate
  * under a PR review namespace, then drives measure → freeze → preview through
  * registered executors for both in-budget and over-budget candidates. The latter
- * must fit, then a wrong-digest post must reject with zero tool API calls. A PATH
+ * must split without loss, then a wrong-digest post must reject with zero tool API calls. A PATH
  * gh sentinel is installed before v2 is probed: any exec is recorded and
  * blocked without forwarding. Its empty audit independently attests to no gh exec,
  * even if a broken post tool reports zero. The sentinel is not a general network sandbox.
@@ -41,7 +41,6 @@ const CONTRACTS = {
   corvus_review_verdict: { ops: ["compute"], required: ["op", "reviewRoot", "config", "intent"], caller: "corvus-review-auto" },
   corvus_review_worktree: { ops: ["locate", "create", "remove", "acquire", "release"], required: ["op"], caller: "corvus-review-light" },
 } as const
-const LIMIT_BODY = 24000
 const LIMIT_TOTAL = 48000
 
 const messages: string[] = []
@@ -91,7 +90,7 @@ function checkToolSchema(host: string, name: ToolName, schema: unknown): void {
     check(op.type === "string" && sameStrings(op.enum, contract.ops), `${host}: ${name} op enum = ${contract.ops.join(", ")}`)
   }
   if (name === "corvus_review_payload") {
-    check(sameStrings(Object.keys(properties), ["op", "candidatePath", "artifactPath", "expectedSha256"])
+    check(sameStrings(Object.keys(properties), ["op", "candidatePath", "artifactPath", "expectedSha256", "part"])
       && ["candidatePath", "artifactPath", "expectedSha256"].every(key => record(properties[key]).type === "string")
       && input.additionalProperties === false, `${host}: payload exposes measure/freeze/preview fields without extra arguments`)
   }
@@ -180,46 +179,25 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
   check(bytes.toString("utf8") === JSON.stringify(candidate, null, 2) + "\n", `${host}: artifact is canonical 2-space JSON`)
 
   const preview = await call("corvus_review_payload", { op: "preview", artifactPath, expectedSha256: frozen.sha256 })
-  check(frozen.fitted === false && preview.ok === true && preview.sha256 === frozen.sha256 && preview.body === candidate.body
+  check(frozen.parts === 1 && preview.ok === true && preview.sha256 === frozen.sha256 && preview.body === candidate.body
     && preview.commit_id === candidate.commit_id && preview.event === candidate.event
     && JSON.stringify(preview.comments) === JSON.stringify(candidate.comments), `${host}: in-budget preview returns the unchanged frozen request and digest`)
 
-  const overPath = candidatePath
-  writeFileSync(join(workspace, overPath), JSON.stringify({ ...candidate, body: "x".repeat(LIMIT_BODY + 1) }))
-  const over = await call("corvus_review_payload", { op: "measure", candidatePath: overPath })
-  const violations = over.violations as Array<{ field: string; unit: string; limit: number; actual: number; reason: string }>
-  check(over.ok === false && Array.isArray(violations) && violations.length === 2
-    && violations.every(v => v.field === "body" && v.reason === "limit-exceeded" && v.limit === LIMIT_BODY && v.actual === LIMIT_BODY + 1)
-    && violations.map(v => v.unit).sort().join(",") === "codePoints,utf8Bytes",
-  `${host}: over-limit body → violation on body (${violations?.map(v => v.unit).join(", ")})`)
-
-  const fittedPath = artifactPath
-  const fitted = await call("corvus_review_payload", { op: "freeze", candidatePath: overPath, artifactPath: fittedPath })
-  check(fitted.ok === true && fitted.fitted === true && typeof fitted.sha256 === "string", `${host}: over-budget measure → fitted freeze`)
-  const fittedBytes = readFileSync(join(workspace, fittedPath))
-  check(sha256(fittedBytes) === fitted.sha256 && fitted.sha256 !== over.sha256, `${host}: fitted artifact has its own independently checked digest`)
-  const fittedPreview = await call("corvus_review_payload", { op: "preview", artifactPath: fittedPath, expectedSha256: fitted.sha256 })
-  check(fittedPreview.ok === true && fittedPreview.sha256 === fitted.sha256
-    && fittedPreview.commit_id === candidate.commit_id && fittedPreview.event === candidate.event
-    && Array.isArray(fittedPreview.comments) && fittedPreview.comments.length === 0,
-    `${host}: fitted preview keeps identity/event and drops inline comments`)
-  const body = fittedPreview.body
-  const omitted = record(fitted.omitted)
-  check(omitted.comments === 1 && omitted.findings === 0 && typeof body === "string" && body.startsWith("x")
-    && body.split("\n").filter(line => line.startsWith("Review limits:")).length === 1
-    && body.endsWith("Review limits: 1 findings omitted for size"), `${host}: fitted preview retains leading prose and the exact omission footer`)
-  check(typeof body === "string" && [...body].length <= LIMIT_BODY && Buffer.byteLength(body) <= LIMIT_BODY
-    && [...fittedBytes.toString("utf8")].length <= LIMIT_TOTAL && fittedBytes.length <= LIMIT_TOTAL,
-    `${host}: fitted artifact meets body/total ceilings in code points and UTF-8 bytes`)
-  check(fittedBytes.toString("utf8") === JSON.stringify({ ...candidate, body, comments: [] }, null, 2) + "\n",
-    `${host}: fitted preview matches the canonical artifact bytes`)
-  for (const result of [measured, frozen, over, fitted]) {
+  const whole = { ...candidate, body: "x".repeat(LIMIT_TOTAL) }; writeFileSync(join(workspace, candidatePath), JSON.stringify(whole))
+  const over = await call("corvus_review_payload", { op: "measure", candidatePath })
+  check(over.ok === false && JSON.stringify(over.violations).includes('"field":"total"'), `${host}: a review above one post is reported on its total`)
+  const split = await call("corvus_review_payload", { op: "freeze", candidatePath, artifactPath }), parts = Number(split.parts)
+  check(split.ok === true && parts > 1 && readFileSync(join(workspace, artifactPath), "utf8") === JSON.stringify(whole, null, 2) + "\n", `${host}: freeze keeps the whole review in ${parts} parts`)
+  const posts = await Promise.all(Array.from({ length: parts }, (_, index) => call("corvus_review_payload", { op: "preview", artifactPath, expectedSha256: split.sha256, part: index + 1 })))
+  check(posts.every(post => post.ok === true && Buffer.byteLength(JSON.stringify(post)) <= 51_200) && posts.map(post => post.body).join("").split("x").length > LIMIT_TOTAL
+    && JSON.stringify(posts.flatMap(post => post.comments)) === JSON.stringify(whole.comments), `${host}: the previewed parts carry all review text and comments`)
+  for (const result of [measured, frozen, over, split]) {
     check(!["canonical", "body", "comments"].some(key => key in result), `${host}: measure/freeze result contains no review text`)
   }
 
   // The digest is deliberately different, not merely assumed to differ from a constant.
-  const wrongDigest = (String(fitted.sha256).startsWith("0") ? "1" : "0") + String(fitted.sha256).slice(1)
-  const rejected = await call("corvus_review_post", { artifactPath: fittedPath, expectedSha256: wrongDigest,
+  const wrongDigest = (String(split.sha256).startsWith("0") ? "1" : "0") + String(split.sha256).slice(1)
+  const rejected = await call("corvus_review_post", { artifactPath, expectedSha256: wrongDigest,
     repo: { owner: "probe-owner", name: "probe-repo" }, prNumber: 1, headSha: candidate.commit_id, event: candidate.event })
   check(rejected.outcome === "rejected" && rejected.reason === "artifact-verify-failed:sha256-mismatch"
     && rejected.tool_api_calls === 0, `${host}: wrong digest → artifact-verify-failed:sha256-mismatch; tool_api_calls=0`)

@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { canonicalize, freeze, measure, type CandidateRequest } from "../review-payload"
 import { REVIEW_CALLER_POLICY } from "../review-callers"
+import { splitReview } from "../review-split"
 import { registerAgents } from "../v2/register-agents"
 import { registerTools } from "../v2/register-tools"
 import { createFakeContext } from "./fake-context"
@@ -492,6 +493,24 @@ describe("review tool hooks", () => {
     })
   })
 
+  test("a review in three parts reaches gh through stdin in order, with the approved event last", async () => {
+    await withReviewTools(async (directory, call) => {
+      const candidatePath = ".corvus/reviews/pr1/candidate.json", artifactPath = ".corvus/reviews/pr1/post-request.json", gh = join(directory, "gh"), headSha = "a".repeat(40), path = process.env.PATH
+      const candidate: CandidateRequest = { commit_id: headSha, event: "APPROVE", body: "text\n\n".repeat(17_000), comments: [] }, parts = splitReview(candidate)
+      writeFileSync(join(directory, candidatePath), canonicalize(candidate))
+      writeFileSync(gh, `#!/bin/sh\ncase "$*" in *POST*) /bin/cat >> "$0.posts"; echo '{"html_url":"https://github.com/o/r/pull/1#last"}';; */reviews*|*/comments*) echo '[]';;
+        */commits/*) echo '[{"sha":"${headSha}","parents":[],"commit":{"message":"Change"},"files":[]}]';; *) echo '{"head":{"sha":"${headSha}"}}';; esac\n`, { mode: 0o755 })
+      const frozen = await call("corvus_review_payload", { op: "freeze", candidatePath, artifactPath }, "corvus-review")
+      const timer = globalThis.setTimeout, pause = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number) => timer(run, ms === 1_000 ? 0 : ms)) as typeof setTimeout)
+      process.env.PATH = `${directory}:${path}`
+      try {
+        expect(await call("corvus_review_post", { artifactPath, expectedSha256: frozen.sha256, repo: { owner: "o", name: "r" }, prNumber: 1, headSha, event: "APPROVE" }, "pr-comment-writer"))
+          .toEqual({ outcome: "posted", review_url: "https://github.com/o/r/pull/1#last", inline_comments_posted: 0, tool_api_calls: 11 })
+      } finally { process.env.PATH = path; pause.mockRestore() }
+      expect([parts.map(part => part.event), readFileSync(`${gh}.posts`, "utf8")]).toEqual([["COMMENT", "COMMENT", "APPROVE"], parts.map(canonicalize).join("")])
+    })
+  })
+
   test("rejects unauthorized valid requests without altering review state", async () => {
     await withReviewTools(async (directory, call) => {
       const reviewRoot = join(directory, ".corvus/reviews/pr1")
@@ -683,22 +702,19 @@ describe("review tool hooks", () => {
         const absoluteArtifact = join(directory, artifactPath)
         for (const overLimit of [false, true]) {
           const candidate: CandidateRequest = {
-            commit_id: "a".repeat(40), event: "COMMENT", body: "Résumé 🚀\n" + (overLimit ? "x".repeat(24001) : "Unfitted body"),
+            commit_id: "a".repeat(40), event: "COMMENT", body: "Résumé 🚀\n" + (overLimit ? "x".repeat(24001) : "Short body"),
             comments: [{ path: "src/example.ts", line: 10, side: "RIGHT", start_line: 8, start_side: "RIGHT", body: 'Inline\n"body"' }],
           }
           const source = canonicalize(candidate)
           writeFileSync(candidatePath, source)
           const frozen = await call("corvus_review_payload", { op: "freeze", candidatePath, artifactPath }, "corvus-review")
-          expect(frozen).toMatchObject({ ok: true, fitted: overLimit })
+          expect(frozen).toMatchObject({ ok: true, parts: 1 })
           const before = readFileSync(absoluteArtifact)
           const decoded = JSON.parse(before.toString("utf8"))
           for (const agent of ["corvus-review", "corvus-review-auto"]) {
             for (const path of [artifactPath, absoluteArtifact]) {
               const result = await call("corvus_review_payload", { op: "preview", artifactPath: path, expectedSha256: frozen.sha256 }, agent)
-              expect(result).toEqual({ ok: true, ...decoded, sha256: frozen.sha256, measurements: frozen.measurements })
-              expect(result.comments).toEqual(overLimit ? [] : candidate.comments)
-              if (overLimit) expect(result.body).toContain("Review limits:")
-              else expect(result.body).toBe(candidate.body)
+              expect(result).toEqual({ ok: true, ...decoded, ...candidate, sha256: frozen.sha256, measurements: frozen.measurements, part: 1, parts: 1 })
               expect(readFileSync(absoluteArtifact)).toEqual(before)
             }
           }
@@ -776,13 +792,10 @@ describe("review tool hooks", () => {
         writeFileSync(join(directory, candidatePath), bytes)
         expect(await call("corvus_review_payload", { op: "measure", candidatePath }, "corvus-review")).toEqual({ ok: false, reason })
       }
-      writeFileSync(join(directory, candidatePath), JSON.stringify({ commit_id: "a".repeat(40), event: "COMMENT", body: "x".repeat(24001), comments: [] }))
+      writeFileSync(join(directory, candidatePath), JSON.stringify({ commit_id: "a".repeat(40), event: "COMMENT", body: "x".repeat(48001), comments: [] }))
       const result = await call("corvus_review_payload", { op: "measure", candidatePath }, "corvus-review")
       expect(result.ok).toBe(false)
-      expect(result.violations).toEqual([
-        { field: "body", unit: "codePoints", limit: 24000, actual: 24001, reason: "limit-exceeded" },
-        { field: "body", unit: "utf8Bytes", limit: 24000, actual: 24001, reason: "limit-exceeded" },
-      ])
+      expect(result.violations).toMatchObject([{ field: "total", unit: "codePoints", limit: 48000 }, { field: "total", unit: "utf8Bytes", limit: 48000 }])
       expect(result).not.toHaveProperty("canonical")
     })
   })

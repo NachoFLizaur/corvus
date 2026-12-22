@@ -429,6 +429,8 @@ export function parseReviewMarker(body: unknown): { head: string; path?: string;
   return { path: v2[1], head: v2[2].toLowerCase(), round: Number(v2[3]),
     marker: `<!-- corvus-review v2 path=${v2[1]} head=${v2[2].toLowerCase()} round=${v2[3]} -->` }
 }
+/** What names a Corvus post: its round marker, or the key line on the other posts of a review that needed several. */
+export const reviewMark = (body: string): string | undefined => parseReviewMarker(body)?.marker ?? /^<!-- corvus-review part=[a-f0-9]{64} -->(?=\r?\n)/.exec(body)?.[0]
 function marker(body: unknown): { body_marker?: string } {
   if (typeof body !== "string") return {}
   const parsed = parseReviewMarker(body)
@@ -732,7 +734,7 @@ function comment(value: unknown): PrComment {
 }
 
 /**
- * Only API-rooted threads from marker-bearing review IDs produce legacy threads/dispositions.
+ * Only API-rooted threads from review IDs with a marker or part key produce legacy threads/dispositions.
  * Additive prior_threads includes all reviewers; REST cannot establish resolution
  * or outdated state, so both stay null (a null line alone is not either oracle).
  * Read IDs/reply links before joining; duplicates, missing parents or cycles keep
@@ -740,7 +742,7 @@ function comment(value: unknown): PrComment {
  * with commit evidence, never a claimed fix/refusal. No marker grants authority.
  */
 function threads(reviews: PrReview[], comments: PrComment[], complete: boolean): Pick<PrData["reviews"], "threads" | "dispositions" | "complete_threads" | "prior_threads"> {
-  const priorIds = new Set(reviews.filter(item => item.body_marker).map(item => item.id))
+  const priorIds = new Set(reviews.filter(item => reviewMark(item.body)).map(item => item.id))
   const byId = new Map(comments.map(item => [item.id, item]))
   const allRoots = comments.filter(item => item.in_reply_to_id === null)
   const roots = allRoots.filter(item => priorIds.has(item.pull_request_review_id))

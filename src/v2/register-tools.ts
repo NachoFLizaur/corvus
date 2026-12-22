@@ -41,11 +41,11 @@ export const registerTools: Registrar = async (ctx) => {
       description: [
         "Measure, freeze or preview under .corvus/reviews or .corvus/tasks/<task>/reviews.",
         "Paths are relative to the main working tree (light: selected repository/session) or absolute.",
-        "Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256).",
-        "Freeze fits over-budget candidates mechanically. Full uses root candidate.json/post-request.json only; LOCAL freeze refuses.",
+        "Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256, part?).",
+        "Freeze writes the whole review and drops nothing. Above 48,000 characters or bytes in total it needs several posts: parts says how many, measure returns ok:false. Full uses root candidate.json/post-request.json only; LOCAL freeze refuses.",
         "Full freeze returns candidate_sha256, sealed (sealed/unsealed/unknown), sealed_reason and, when sealed, generation_id/manifest_digest.",
         "Seal I/O reasons: controls-read-error,receipt-read-error,generation-read-error,seal-read-error; these never imply a sealed candidate.",
-        "Read-only preview verifies the digest and returns the JSON-decoded frozen artifact (commit_id, event, body, comments), sha256 and measurements.",
+        "Read-only preview verifies the digest and returns one post of the JSON-decoded frozen artifact (commit_id, event, body, comments; part defaults to 1), part, parts, sha256 and whole-artifact measurements.",
         "Only preview returns review text; failures never do. The module validates operation-specific arguments.",
       ].join(" "),
       input: {
@@ -55,6 +55,7 @@ export const registerTools: Registrar = async (ctx) => {
           candidatePath: { type: "string", minLength: 1 },
           artifactPath: { type: "string", minLength: 1 },
           expectedSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+          part: { type: "integer", minimum: 1 },
         },
         required: ["op"],
         additionalProperties: false,
@@ -69,7 +70,7 @@ export const registerTools: Registrar = async (ctx) => {
     })
     draft.add({
       name: "corvus_review_post",
-      description: "Post a frozen review artifact under .corvus/reviews or .corvus/tasks/<task>/reviews after verifying its digest and current PR code_head. Paths are relative to the main working tree (light: selected repository/session) or absolute.",
+      description: "Post a frozen review artifact under .corvus/reviews or .corvus/tasks/<task>/reviews after verifying its digest and current PR code_head. A review that needs several posts is sent in order, its event last; an identical call sends only what is missing, and inline_comments_posted counts only what this call sent. Paths are relative to the main working tree (light: selected repository/session) or absolute.",
       input: {
         type: "object",
         properties: {

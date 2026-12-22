@@ -95,7 +95,7 @@ Amended by [ADR-0017](0017-shared-review-state-hidden-ref.md): opt-in now syncs 
   `measure` carrying size violations (not `ok:true`) is admitted as the predecessor of a fitted
   `freeze`. When freeze reports `fitted`, a conditional `size fit` row checks the artifact's limits,
   empty comments, identity/event, footer count equal to the omitted sum, disclosure in the terminal
-  summary and the artifact digest. Read-only `preview` calls between freeze and decision are permitted.
+  summary and the artifact digest. Retired by [ADR-0018](0018-split-large-reviews-into-posts.md) with its tests below: every part must be previewed after its freeze and before its approval instead. Read-only `preview` calls between freeze and decision are permitted.
 - On the writer-not-exposed route an inert, validated frozen artifact is permitted (freeze now
   precedes preview); writer dispatch and post remain forbidden there.
 - A v1 marker passes when round is unavailable and disclosed; v2 is required when a saved round exists, because [ADR-0013](0013-durable-saved-rounds.md) binds sealing to the allocated round without changing marker grammar.

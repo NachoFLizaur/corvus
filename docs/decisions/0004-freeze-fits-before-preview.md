@@ -17,6 +17,7 @@ scope:
 # ADR-0004: Freeze fits an over-budget candidate mechanically and precedes preview
 
 Host scope: since [ADR-0011](0011-opencode-v2-only.md), Corvus supports OpenCode 2 only; host references below mean OpenCode 2.
+Partially superseded by [ADR-0018](0018-split-large-reviews-into-posts.md): freeze no longer fits, so the fitting rule, `fitted`/`omitted`, `size_fit` and the size footer are gone. Freeze before preview, and preview before authorization, stay.
 
 ## Context and Problem
 
