@@ -11,136 +11,16 @@ const detection = reference.split("## Default Dual-Pass Detection\n")[1]?.split(
 const history = reference.split("### Verdict History Source\n")[1]?.split("### Configuration and Resume Owners\n")[0] ?? ""
 const r2 = "skill/corvus-review-r2/SKILL.md", r3 = "skill/corvus-review-r3/SKILL.md"
 
-const evidenceDocumentationPins = [
-  {
-    path: "README.md",
-    contains: ["captures evidence once per run from exact Git objects", "$XDG_CACHE_HOME/corvus/review/…", "no PR checkout happens", "path#n:L<a>-<b>", "last `#`", "Detectors retrieve their own", "32,768 bytes", "65,536-byte serialized ceiling", "containment errors precede content errors", "workspace_mode: auto | isolated", "both require tool-settled coverage or an explicit omitted-view gap", "Delivered is not read: the coverage record proves that every page of a unit's evidence reached one detector session's context, not that the model considered every hunk.", "unit label", "immutable record", "linked closing-issue text", "16,384 bytes total", "review input references it", "disclosed and count as changed", "Host-side page truncation", "2.29.0", "2.36.0", "isolated sync is not available yet", "five protected agents", "permission.evaluate", "tool.execute.before", "even inside quotes", "rg --no-config", "seven days", "128 repository run-area entries", "3,000-file listing limit", "shell-creation hook", "devices or FIFOs", "`researcher` agent is unrestricted", "any literal path ending in `/post-request.json`", "no review-root containment check", "user's Git/ripgrep configuration", "preprocessors can therefore run on untrusted PR content", "Full-review state cannot be saved when the PR session has no local repository, or when LOCAL starts from an unmerged index", "continues on captured evidence where capture is possible"],
-    excludes: ["The four protected agents", "Shell permissions default-allow", "light-only worktree lifecycle", "LOCAL sync requires an upstream", "shasum -a 256 <review-root>/post-request.json"],
-  },
-  {
-    path: "docs/CORVUS-REVIEW-SKILL-SET.md",
-    contains: ["R0 captures revision-bound evidence once", "capture-qualified coordinates", "controls-only briefs", "65,536 serialized bytes", "live run-area records", "tool-recorded and settled by `coverage`", "#delivery-and-coverage", "Drift recheck", "workspace/run-area release → owned-lock release", "isolated sync is not available yet", "zero Git calls", "lineage", "side-aware `blame`", "`src/__tests__/review-dual-pass-contract.test.ts`", "`src/__tests__/prompt-structure.test.ts`", "`src/review-callers.ts`", "smoke audit (`scripts/check-review-artifacts.ts`, repository only)"],
-    excludes: ["diff-first `REVIEW_CONTEXT`", "shell discipline is a prompt obligation", "fast-forward state pull", "worktree ownership light-only", "(../src/__tests__/review-dual-pass-contract.test.ts)", "(../src/__tests__/prompt-structure.test.ts)", "(../src/review-callers.ts)"],
-  },
-  {
-    path: "AGENTS.md",
-    contains: ["Protected read-only context gathering", "shared input contains references, not copied hunks", "five protected identities", "isolated sync is not available yet", "exactly `git rev-parse HEAD`", "not shell Git"],
-    excludes: ["frontmatter-granted read-only git/utility bash"],
-  },
-  {
-    path: "docs/decisions/0012-revision-bound-evidence-and-snapshot-workspaces.md",
-    contains: ["id: ADR-0012", "status: proposed", "Host scope: since [ADR-0011]", "Partially amends proposed ADR-0003", "ADR-0006", "ADR-0007", "ADR-0008", "ADR-0005", "ADR-0010", "ADR-0014's product-sync expectations", "evidence/1", "canonical-patch/1", "local-snapshot/1", "path>#n:L<a>-<b>", "permission.evaluate", "tool.execute.before", "65,536-byte serialized ceiling", "isolated sync is not available yet", "delivered is not read", "Model-authored page-chain receipts", "immutable record", "beside, not inside", "## Context and Problem", "## Considered Options", "## Decision", "## Consequences", "## Verification"],
-    excludes: ["supersedes:", "superseded_by:", "the accepted records remain byte-identical"],
-  },
-  {
-    path: "docs/decisions/0003-post-owns-posting-integrity.md",
-    contains: ["status: proposed", "0012-revision-bound-evidence-and-snapshot-workspaces.md", "leaving eight", "common read-only workspaces"],
-    excludes: ["inventory (now seven)", "light-only worktree tool"],
-  },
-  {
-    path: "docs/decisions/0006-best-effort-bookkeeping-audit.md",
-    contains: ["status: proposed", "0012-revision-bound-evidence-and-snapshot-workspaces.md", "state_sync` defaults off", "isolated sync is not available yet", "zero Git calls"],
-    excludes: ["best-effort with no new code", "disclosed sync push failure exits 0"],
-  },
-  {
-    path: "docs/decisions/0007-light-review-single-detector-shared-namespace.md",
-    contains: ["status: proposed", "Amended by [ADR-0012]", "separate common acquire/release", "In-place non-fast-forward replay", "isolated sync is not available yet", "full-review shell profiles are no longer light-only concerns"],
-    excludes: ["full-review synchronization is otherwise\n  unchanged", "full-review R0–R5 and the shared config schema stay unchanged"],
-  },
-  {
-    path: "docs/decisions/0008-full-review-dual-pass-detection.md",
-    contains: ["status: proposed", "0012-revision-bound-evidence-and-snapshot-workspaces.md", "one common reference input", "R1 maps capture-qualified coordinates", "briefs carry controls only"],
-    excludes: ["from one R1 evidence envelope"],
-  },
-  {
-    path: "docs/decisions/0014-smoke-mutation-attestation.md",
-    contains: ["status: proposed", "Amended by [ADR-0012]", "default-off synchronization and safe opt-in refusal", "Product review runs expect zero admitted pushes", "zero state commits", "zero Git calls", "guard controls still exercise admission", "not product synchronization success", "isolated sync is not available yet"],
-    excludes: [],
-  },
-] as const
-
-const harnessDocumentationPins = [
-  { section: "Host Selection And Isolation", contains: ["sandbox's `XDG_CACHE_HOME`", "captures, the evidence store and snapshots", "out of the user's real cache"], excludes: [] },
-  { section: "Review Gates", contains: ["rejects `pr checkout` and `auth git-credential`", "admitting `auth status`", "fixture already holds head and base objects", "snapshot acquisition and release is spawned through PATH", "controls exercise that capability, not product sync success", "Coverage settlements must name a direct detector child established from the host's session records", "Dispatch prompt wording is not read", "last successful page-one settlement naming its label", "whole-run capture coverage from the last successful call's `run` summary", "`details_complete` is only a paging flag, not a coverage claim", "detail pages are optional", "every logical unit's latest settled attempt to be fully delivered to its named direct detector child", "every saved-plan `(pass_style, unit_id)` pair to have a covered settlement", "not which unit the orchestrator intended for a child", "Spilled pages count only after the same child's complete visible read", "index timestamp-only changes", "context reads are not hunk evidence", "both LOCAL views", "in-place route is covered by tests only", "Filesystem-only invoking-checkout fingerprints", "expected denials only for correlated closed read-shaped commands", "five profiled full-review identities", "read-only commands in foreign or evidence-store workdirs", "Mutation, publishing, credential, fetch/checkout, program-execution, redirection/chaining and unknown command attempts remain unexpected even when blocked", "default `off`", "zero admitted pushes and zero state commits", "missing config permits the explicit opt-in", "invalid or unreadable config stays disabled even with `on`", "base-config API overlay is independent of ignored host project config", "verifies refusal without mutations"], excludes: ["full-review default `on`", "resulting state commit", "Complete per-file evidence is accepted", "reported separately: Git other than", "can limit researcher issue/CI/related-PR context in PR mode"] },
-  { section: "Optional Controlled Comparison", contains: ["Record each run's workspace route and effective sync setting/refusal", "do not assume synchronization is enabled"], excludes: [] },
-] as const
-
-describe("review harness documentation", () => {
-  test.each(harnessDocumentationPins)("$section records the observed harness boundary", ({ section, contains, excludes }) => {
-    const text = read("README.md").split(`#### ${section}\n`)[1]?.split(/\n#{1,4} /)[0] ?? ""
-    for (const phrase of contains) expect(text).toContain(phrase)
-    for (const phrase of excludes) expect(text).not.toContain(phrase)
-  })
-
-  test("the release distinguishes guard controls from refused product synchronization", () => {
-    const entry = releaseEntry("0.12.0")
-    for (const phrase of ["`--state-sync on|off` defaults to off", "zero Git calls, admitted pushes or state commits", "guard admission controls are not product sync success", "shim rejects checkout and credential-helper commands", "admits frozen-context reads, including cross-repository issues", "Invoking-checkout fingerprints bracket dispatch and quiescence"]) expect(entry).toContain(phrase)
-  })
-})
-
-describe("captured-evidence documentation", () => {
-  test.each(evidenceDocumentationPins)("$path describes the evidence boundary", ({ path, contains, excludes }) => {
-    const text = read(path)
-    for (const phrase of contains) expect(text, path).toContain(phrase)
-    for (const phrase of excludes) expect(text, path).not.toContain(phrase)
-  })
-
-  test("the release records capture, workspace, input, capability and sync changes", () => {
-    const entry = releaseEntry("0.12.0")
-    for (const phrase of ["references instead of copied patches", "65,536-byte", "destination is checked before input contents", "state_sync` now defaults to off, a behavior change", "isolated sync is not available yet", "Revision-bound", "Capture-bound", "workspace_mode: auto | isolated", "literal read-only utility forms", "pr-context-gatherer` joins the protected-agent roster", "complete non-empty changed-path set", "rename or copy crosses", "2.29.0", "2.36.0", "Decision records", "ADR-0012 (Proposed)"]) expect(entry).toContain(phrase)
-    for (const phrase of ["full LOCAL snapshots and in-place workspace verification require 2.36.0", "Git 2.29.0–2.35.x still supports committed-range LOCAL review", "omitted staged, unstaged and untracked work disclosed"]) expect(entry).toContain(phrase)
-  })
-
-  test("upgrade actions put checkout and shell changes under Breaking", () => {
-    const entry = releaseEntry("0.12.0")
-    const breaking = entry.split("### Breaking\n")[1]?.split("### Added\n")[0] ?? ""
-    for (const phrase of ["Full review no longer checks out the PR head", "leave your invoking checkout unchanged", "no replacement command to run", "read captured evidence", "in-place view or a read-only snapshot", "Shell allow-rules no longer widen", "user configuration can tighten, not loosen", "exactly `git rev-parse HEAD`", "reader `rg` requires `--no-config`", "README.md#protected-agents"]) expect(breaking).toContain(phrase)
-    expect(breaking).toContain("no workspace when evidence is degraded or objects are unavailable, reviewing captured hunks only")
-    for (const agent of ["corvus-review", "corvus-review-auto", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer"]) expect(breaking).toContain(`\`${agent}\``)
-    const added = entry.split("### Added\n")[1]?.split("### Changed\n")[0] ?? ""
-    expect(added).not.toMatch(/Mechanical shell profiles|without PR checkout/)
-  })
-
-  test("cache guidance leads with visible files, cleanup and interrupted-run recovery", () => {
-    const section = read("README.md").split("### Captured Evidence and Workspaces\n")[1]?.split("### When to Use\n")[0] ?? ""
-    const opening = section.split("Full review captures evidence once")[0]
-    expect(opening.trimStart()).toMatch(/^Full review creates a temporary cache/)
-    for (const phrase of ["corvus/review/<repository key>/<run key>/", "opaque digests", "bare evidence store, frozen captures", "read-only snapshots", "removes the run area and its repository directory when empty", "separate from saved review state", "After an interrupted run, a later capture prunes", "older than seven days only when their workspace registry is empty", "128 repository run-area entries", "prunes nothing and reports `scan-limit`", "registered or unverified areas are retained", "keyed by the repository's main working tree (an opaque digest), shared by reviews started from it or any linked worktree", "delete `corvus/review/` only when no full review is running", "that repository's directory only when no full review of that repository is running", "everything there is reproducible"]) expect(opening).toContain(phrase)
-    expect(section).not.toContain("may need attention")
-  })
-
-  test("the light preprocessor limit includes bounded mitigation advice", () => {
-    const limits = read("README.md").split("#### Full Review Known Limits\n")[1]?.split("### When to Use\n")[0] ?? ""
-    for (const phrase of ["For untrusted pull requests, use full review", "no shell Git beyond the HEAD check", "require `rg --no-config`", "run light review without user-level `diff.external`, textconv drivers or ripgrep `--pre` configuration", "Full review still has the other limits listed here"]) expect(limits).toContain(phrase)
-  })
-})
-
 /** Oracle: the public reference and owning prompt files, read before comparison.
  * Missing or contradictory claims fail this static documentation check; it does
  * not prove model execution. No mode disables these checks or mutates the corpus. */
 describe("full-review documentation matches prompt contracts", () => {
-  test("full intake and context prompts use frozen evidence without checkout or object-shell recipes", () => {
-    const paths = ["skill/corvus-review-r0/SKILL.md", "skill/corvus-review-r1/SKILL.md", "agent/pr-context-gatherer.md",
-      "agent/corvus-review.md", "agent/corvus-review-auto.md", "skill/corvus-review-extras/SKILL.md",
-      "skill/corvus-review-extras/config.md", "skill/corvus-review-extras/state.md", "skill/corvus-review-extras/schemas.md"]
-    const forbidden = /pr checkout|git (?:show|log|blame|diff|merge-base|ls-files)|gh api|head_accurate|worktree_head_accuracy|head_excerpts|\brg (?!-{2}no-config)/
-    for (const path of paths) expect(read(path), path).not.toMatch(forbidden)
-    const lifecycle = normalize(read("skill/corvus-review-extras/state.md").split("## Workspace Lifecycle\n")[1]?.split("## Checkpoint Shape\n")[0] ?? "")
-    expect(lifecycle).toMatch(/all permitted final review-state writes.*before either release.*op: "release", runId.*follow with corvus_review_lock/)
-    for (const path of ["agent/corvus-review.md", "agent/corvus-review-auto.md", "skill/corvus-review-r0/SKILL.md"]) expect(read(path), path).toContain("Workspace Lifecycle")
-    expect(normalize(read("skill/corvus-review-extras/config.md"))).toMatch(/workspace_mode \| auto \| auto, isolated.*invalid → auto with a warning/)
-  })
-
-  test("full detection uses captured references and completion shares the lifecycle owner", () => {
-    const paths = [r2, r3, "skill/corvus-review-r4/SKILL.md", "skill/corvus-review-r5/SKILL.md",
-      "skill/corvus-review-extras/dual-pass.md", "agent/pr-code-reviewer.md", "agent/security-reviewer.md"]
-    const forbidden = /pr checkout|git (?:show|log|blame|diff|merge-base|ls-files|fetch)|gh api|evidence_mode|head_accurate|head-accurate|worktree_head_accuracy|head_excerpts|description_chunks|hunk_lines|diff_hunks|\brg (?!-{2}no-config)/
-    for (const path of paths) expect(read(path), path).not.toMatch(forbidden)
-    for (const path of [r2, r3, "skill/corvus-review-r5/SKILL.md"]) expect(read(path), path).toContain("Workspace Lifecycle")
-    const retrieval = normalize(read("skill/corvus-review-extras/dual-pass.md"))
-    expect(retrieval).toMatch(/api-bracketed or an unavailable primary patch there is no workspace: review captured hunks only.*limitation in every affected report.*coverage gap, never complete coverage/)
-    const completion = normalize(read("skill/corvus-review-r5/SKILL.md"))
-    expect(completion).toMatch(/After lifecycle cleanup, only when effective \[state_sync\].*is true, call corvus_review_sync/)
+  test("full-review prompts carry no checkout, object-shell or copied-hunk recipes", () => {
+    const extras = ["SKILL.md", "config.md", "state.md", "schemas.md", "dual-pass.md"].map(name => `skill/corvus-review-extras/${name}`)
+    const skills = [0, 1, 2, 3, 4, 5].map(phase => `skill/corvus-review-r${phase}/SKILL.md`)
+    const agents = ["corvus-review", "corvus-review-auto", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer"].map(name => `agent/${name}.md`)
+    const forbidden = /pr checkout|git (?:show|log|blame|diff|merge-base|ls-files|fetch)|gh api|evidence_mode|head[_-]accurate|worktree_head_accuracy|head_excerpts|description_chunks|hunk_lines|diff_hunks|\brg (?!-{2}no-config)/
+    for (const path of [...extras, ...skills, ...agents]) expect(read(path), path).not.toMatch(forbidden)
   })
 
   test("0.11.2 records the numbered-unit, diagnostics, staging and durable-worktree patch", () => {

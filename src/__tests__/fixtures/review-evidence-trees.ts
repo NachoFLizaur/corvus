@@ -1,6 +1,8 @@
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { commitFiles, createFixtureRepository, hostileEnvironment, installHostileConfig, type FixtureRepository } from "./review-repo-preservation"
+import { createPrExecutor } from "../../review-pr"
+import { withLocalEnvironment } from "./review-local-states"
+import { commitFiles, createFixtureRepository, hostileEnvironment, installHostileConfig, withTemporaryDirectory, type FixtureRepository } from "./review-repo-preservation"
 
 type Entry = { path: string; mode?: string; content?: string | Buffer; oid?: string }
 
@@ -29,7 +31,7 @@ function commit(repo: FixtureRepository, tree: string, parents: string[], messag
 
 export const LITERAL_PATHS = ["with space.txt", "with\ttab.txt", "with\nnewline.txt", 'with"quote.txt', "unicode-é.txt", "literal#1.txt", "literal*.txt", "-leading.txt", "with\\slash.txt"]
 
-export function createEvidenceTrees(): { repo: FixtureRepository; base: string; head: string; mergeBases: string[]; oldTree: string; newTree: string } {
+export function createEvidenceTrees(): { repo: FixtureRepository; base: string; head: string; oldTree: string; newTree: string } {
   const repo = createFixtureRepository({ initialCommit: false })
   try {
     const seedTree = tree(repo, [{ path: "seed.txt", content: "seed\n" }]), seed = commit(repo, seedTree, [], "Seed")
@@ -60,7 +62,7 @@ export function createEvidenceTrees(): { repo: FixtureRepository; base: string; 
     repo.git(["update-ref", "refs/heads/main", head])
     repo.git(["read-tree", head])
     writeFileSync(join(repo.root, "modified.txt"), "dirty disk content\n")
-    return { repo, base, head, mergeBases: [left, right], oldTree, newTree }
+    return { repo, base, head, oldTree, newTree }
   } catch (error) { repo.cleanup(); throw error }
 }
 
@@ -92,4 +94,22 @@ export function createBoundaryRenameTrees(): { repo: FixtureRepository; base: st
     })
     return { repo, base, head, content }
   } catch (error) { repo.cleanup(); throw error }
+}
+
+export type EvidenceCall = (input: Record<string, unknown>) => Promise<any>
+export type CapturedRepository = { repo: FixtureRepository; base: string; head: string; capture: string; call: EvidenceCall; directory: string }
+
+/** Captures the pull request range `base..HEAD` from local objects alone; any API request fails. The repository is removed afterwards. */
+export async function withCapturedRepository(repo: FixtureRepository, base: string, verify: (captured: CapturedRepository) => Promise<void>): Promise<void> {
+  try {
+    const head = repo.git(["rev-parse", "HEAD"]).toString().trim()
+    repo.git(["remote", "add", "origin", "https://github.com/example/project.git"])
+    await withTemporaryDirectory(directory => withLocalEnvironment({ ...repo.env, XDG_CACHE_HOME: directory }, async () => {
+      const executor = createPrExecutor({ stateDirectory: repo.root, cwd: repo.root, exec: async () => ({ code: 1, stdout: "", stderr: "HTTP 404" }) })
+      const call: EvidenceCall = async input => JSON.parse(await executor(input))
+      const captured = await call({ op: "capture", owner: "example", name: "project", pr: 1, runId: "captured", head_sha: head, base_sha: base })
+      if (captured.source !== "git-objects") throw new Error(`Expected captured objects: ${captured.reason}`)
+      await verify({ repo, base, head, capture: captured.capture, call, directory })
+    }))
+  } finally { repo.cleanup() }
 }

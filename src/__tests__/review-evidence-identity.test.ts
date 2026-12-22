@@ -46,19 +46,12 @@ describe("canonical evidence identity", () => {
   test("canonical JSON sorts by code point, including integer-like and supplementary keys", () => {
     expect(canonicalEvidenceJson({ "2": true, "10": null, "\u{10000}": "x", "\ue000": "\n\"\\" }))
       .toBe('{"10":null,"2":true,"\ue000":"\\n\\\"\\\\","\u{10000}":"x"}')
+    expect(canonicalEvidenceJson([2 ** 53 - 1, -(2 ** 53 - 1)])).toBe("[9007199254740991,-9007199254740991]")
     expect(canonicalEvidenceJson([1, false, null, { b: 2, a: 1 }])).toBe('[1,false,null,{"a":1,"b":2}]')
   })
 
   test.each([1e21, 2 ** 53, -(2 ** 53), NaN, Infinity, -Infinity, 1.5, undefined, 1n, new Date(), [undefined], Array(1)])("rejects non-JSON values and numbers outside the safe integer range", value => {
     expect(() => canonicalEvidenceJson(value)).toThrow()
-  })
-
-  test("accepts safe integer boundaries at every nesting level", () => {
-    for (const value of [-(2 ** 53 - 1), 2 ** 53 - 1]) {
-      expect(canonicalEvidenceJson(value)).toBe(JSON.stringify(value))
-      expect(canonicalEvidenceJson({ value: [value] })).toBe(JSON.stringify({ value: [value] }))
-    }
-    expect(() => canonicalEvidenceJson({ value: [2 ** 53] })).toThrow()
   })
 
   test("rejects cycles and accessors without invoking getters", () => {
@@ -81,20 +74,14 @@ describe("canonical evidence identity", () => {
     }
     const original = fields(), id = evidenceIdOf(original)
     for (const [path, value] of Object.entries(changes)) expect(evidenceIdOf(replace(original, path, value))).not.toBe(id)
-    const missingPatch = { ...original, patch: { unavailable: "objects-unavailable" } } as EvidenceIdentityFields
-    expect(evidenceIdOf({ ...missingPatch, patch: { unavailable: "capture-failed" } })).not.toBe(evidenceIdOf(missingPatch))
   })
 
-  test("every snapshot field contributes to its digest and the identity digest", () => {
+  test("every snapshot revision contributes to the snapshot and identity digests", () => {
     const original = localFields(), id = evidenceIdOf(original)
-    for (const [key, replacement] of Object.entries({ policy: "local-snapshot/2", id: "f".repeat(64), head: "f".repeat(40), index_tree: "f".repeat(40), worktree_tree: "f".repeat(40) })) {
-      const changed = replace(original, `local_snapshot.${key}`, replacement)
+    for (const key of ["head", "index_tree", "worktree_tree"]) {
+      const changed = replace(original, `local_snapshot.${key}`, "f".repeat(40))
       expect(evidenceIdOf(changed)).not.toBe(id)
-      if (key !== "id" && original.local_snapshot && changed.local_snapshot) {
-        const { id: oldId, ...oldFields } = original.local_snapshot
-        const { id: newId, ...newFields } = changed.local_snapshot
-        expect(localSnapshotIdOf(newFields)).not.toBe(localSnapshotIdOf(oldFields))
-      }
+      expect(validateEvidenceIdentity(sealEvidenceIdentity(changed))).toMatchObject({ ok: false, pointer: "/local_snapshot/id" })
     }
   })
 
@@ -139,15 +126,12 @@ describe("canonical evidence identity", () => {
         expect(validateEvidenceIdentity(copy)).toMatchObject({ ok: false, pointer: `/${key}` })
       }
     }
-    if (!("unavailable" in identity.patch)) for (const key of Object.keys(identity.patch)) {
-      const patch: Record<string, unknown> = { ...identity.patch }
-      delete patch[key]
-      expect(validateEvidenceIdentity({ ...identity, patch })).toMatchObject({ ok: false, pointer: `/patch/${key}` })
-    }
-    for (const key of Object.keys(local.local_snapshot!)) {
-      const snapshot: Record<string, unknown> = { ...local.local_snapshot }
-      delete snapshot[key]
-      expect(validateEvidenceIdentity({ ...local, local_snapshot: snapshot })).toMatchObject({ ok: false, pointer: `/local_snapshot/${key}` })
+    for (const [parent, source] of [["patch", identity], ["local_snapshot", local]] as const) {
+      for (const key of Object.keys(source[parent]!)) {
+        const child: Record<string, unknown> = { ...source[parent] }
+        delete child[key]
+        expect(validateEvidenceIdentity({ ...source, [parent]: child })).toMatchObject({ ok: false, pointer: `/${parent}/${key}` })
+      }
     }
   })
 

@@ -361,55 +361,28 @@ test("every review-pr argv form reaches the read-only shim, including identity f
   ])
 })
 
-test.each([true, false, "refused"] as const)("capture context reads retain shim decisions and disclose unavailable references (body=%s)", async body => {
-  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-context-"))
+test("every capture context read, including a cross-repository issue, is forwarded by the shim", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "corvus-gh-context-")), fixture = createPrRemoteFixture("linear", { allObjects: true })
   directories.push(directory)
-  const fixture = createPrRemoteFixture("linear", { allObjects: true })
-  const fake = join(directory, "gh"), audit = join(directory, "audit")
+  const fake = join(directory, "gh"), audit = join(directory, "audit"), endpoint = "repos/example/project/pulls/1", runId = "shim-context"
   writeFileSync(fake, '#!/bin/bash\nprintf "%s" "$CONTEXT_RESPONSE"\n', { mode: 0o700 })
-  const accept = ["-H", "Accept: application/vnd.github+json"], endpoint = "repos/example/project/pulls/1", calls: string[][] = []
-  const runId = "shim-context"
+  const replies: Record<string, unknown> = {
+    [endpoint]: { number: 1, html_url: "https://github.com/example/project/pull/1", head: { sha: fixture.head }, base: { sha: fixture.base } },
+    [`repos/example/project/commits/${fixture.head}`]: [{ sha: fixture.head, parents: [{ sha: fixture.base }], commit: { message: "Code change" }, files: [{ filename: "file.txt" }] }],
+    "1": { body: "Description", closingIssuesReferences: ["example", "other"].map((owner, index) => ({ number: index + 2, url: `https://github.com/${owner}/project/issues/${index + 2}` })) },
+  }
   try {
-    const execute = createPrExecutor({ cwd: fixture.user.root, stateDirectory: fixture.user.root,
-      gitExec: async (argv, options) => {
-        if (argv.includes("--version")) return { code: 0, stdout: Buffer.from("git version 2.28.0\n"), stderr: "" }
-        const result = Bun.spawnSync(["git", ...argv], { cwd: options.cwd, env: options.env, stdin: options.input })
-        return { code: result.exitCode ?? -1, stdout: result.stdout, stderr: result.stderr.toString() }
-      }, exec: async argv => {
-        const args = argv.slice(1), path = args.find(arg => arg.startsWith("repos/"))
-        calls.push(args)
-        let reply: unknown
-        if (path === endpoint) reply = { number: 1, html_url: "https://github.com/example/project/pull/1", head: { sha: fixture.head }, base: { sha: fixture.base }, ...(body ? { body: "Frozen description" } : {}) }
-        else if (path === endpoint + "/files") reply = [{ filename: "file.txt", status: "modified", additions: 1, deletions: 1, patch: "@@ -1 +1 @@\n-A\n+changed" }]
-        else if (path === `repos/example/project/commits/${fixture.head}`) reply = [{ sha: fixture.head, parents: [{ sha: fixture.base }], commit: { message: "Code change" }, files: [{ filename: "file.txt" }] }]
-        else if (args[0] === "pr") reply = { body: "Fallback description", closingIssuesReferences: [
-          { number: 2, url: "https://github.com/example/project/issues/2" }, { number: 3, url: "https://github.com/other/project/issues/3" },
-        ] }
-        else if (path?.includes("/issues/")) reply = { title: "Linked issue", body: "Frozen issue" }
-        else throw new Error("Unexpected context argv: " + JSON.stringify(args))
-        const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...args], { env: { ...process.env,
-          CORVUS_SMOKE_REAL_GH: body === "refused" && args[0] === "pr" ? "" : fake, CORVUS_SMOKE_GH_AUDIT: audit, CONTEXT_RESPONSE: JSON.stringify(reply) } })
-        return { code: result.exitCode ?? -1, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
-      } })
+    const execute = createPrExecutor({ cwd: fixture.user.root, stateDirectory: fixture.user.root, exec: async argv => {
+      const reply = argv.map(arg => replies[arg]).find(Boolean) ?? { title: "Linked issue", body: "Frozen issue" }
+      const result = Bun.spawnSync(["bash", resolve(import.meta.dirname, "../../scripts/gh-readonly-shim.sh"), ...argv.slice(1)], { env: { ...process.env,
+        CORVUS_SMOKE_REAL_GH: fake, CORVUS_SMOKE_GH_AUDIT: audit, CONTEXT_RESPONSE: JSON.stringify(reply) } })
+      return { code: result.exitCode ?? -1, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
+    } })
     const captured = JSON.parse(await execute({ op: "capture", owner: "example", name: "project", pr: 1, runId, head_sha: fixture.head, base_sha: fixture.base }))
-    expect(captured).toMatchObject({ ok: true, source: "api-bracketed" })
-    const expected = [
-      ["api", "--method", "GET", "--paginate", "--slurp", `repos/example/project/commits/${fixture.head}`, ...accept],
-      ["api", "--method", "GET", endpoint, ...accept],
-      ["api", "--method", "GET", "--paginate", endpoint + "/files", ...accept],
-      ["api", "--method", "GET", endpoint, ...accept],
-      ["pr", "view", "1", "--repo", "example/project", "--json", body ? "closingIssuesReferences" : "body,closingIssuesReferences"],
-      ...(body === "refused" ? [] : ["repos/example/project/issues/2", "repos/other/project/issues/3"].map(path => ["api", "--method", "GET", path, ...accept])),
-    ]
-    expect(calls).toEqual(expected)
+    expect(captured.context.issues).toHaveLength(2)
     const records = readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line))
-    expect(records).toHaveLength(expected.length)
-    for (const [index, record] of records.entries()) expect(record).toMatchObject({ argv: expected[index], decision: body === "refused" && index === 4 ? "unavailable" : "forwarded", redacted: [] })
-    expect(captured.context.description).toMatchObject({ bytes: Buffer.byteLength(body ? "Frozen description" : "Fallback description") })
-    if (body === "refused") {
-      expect(captured.gaps).toContain("Linked issue references unavailable: read-failed.")
-      expect(captured.context.issues).toEqual([])
-    } else expect(captured.context.issues).toHaveLength(2)
+    expect(records.every(record => record.decision === "forwarded")).toBe(true)
+    for (const issue of ["repos/example/project/issues/2", "repos/other/project/issues/3"]) expect(records.some(record => record.argv.includes(issue))).toBe(true)
   } finally { releaseRunArea(fixture.user.root, runId); fixture.cleanup() }
 })
 

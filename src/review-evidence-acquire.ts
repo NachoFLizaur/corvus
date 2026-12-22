@@ -11,7 +11,7 @@ export const MERGE_BASE_UNVERIFIED_GAP = "The compare API selected this merge ba
 export const MERGE_BASE_UNAVAILABLE_GAP = "The merge base is unavailable."
 export type AcquireSource = { commonDir: string | null; fetchUrl: string | null }
 export type AcquireResult =
-  | { ok: true; rung: "local-objects" | "exact-fetch" | "pull-ref" | "api-compare"; code_head: string
+  | { ok: true; code_head: string
       merge_base: string | null; merge_base_source: "local" | "api-compare" | null
       patch_unavailable?: PatchUnavailableReason; gaps: string[] }
   | { ok: false; route: "api-bracketed"; code_head: string | null; merge_base: string | null; merge_base_source: "api-compare" | null; gaps: string[] }
@@ -149,16 +149,14 @@ export async function acquirePrObjects(input: AcquireInput, api: PrHeadsApi & Pr
       return degraded(code, result.merge_base)
     }
     gap(MERGE_BASE_UNVERIFIED_GAP)
-    return { ok: true, rung: "api-compare", code_head: code, merge_base: result.merge_base, merge_base_source: "api-compare", gaps }
+    return { ok: true, code_head: code, merge_base: result.merge_base, merge_base_source: "api-compare", gaps }
   }
-  let rung: "local-objects" | "exact-fetch" | "pull-ref" = "local-objects"
   let headPresent = await readable(observed), basePresent = await readable(base), fetchedComplete = false
   if (!headPresent || !basePresent) {
     const fetched = await fetch([observed, base])
     headPresent = await readable(observed)
     basePresent = await readable(base)
     fetchedComplete = fetched && headPresent && basePresent
-    rung = "exact-fetch"
     if (!headPresent) {
       const pulled = await fetch([`+pull/${input.pr}/head:${HEAD_REF}`])
       let equal = false
@@ -169,8 +167,7 @@ export async function acquirePrObjects(input: AcquireInput, api: PrHeadsApi & Pr
         } catch { equal = false }
       }
       headPresent = equal && await readable(observed)
-      if (headPresent) rung = "pull-ref"
-      else gap("The admitted head could not be obtained; a different PR ref tip is never substituted.")
+      if (!headPresent) gap("The admitted head could not be obtained; a different PR ref tip is never substituted.")
       const fetchedBase = await fetch([base])
       basePresent = await readable(base)
       fetchedComplete = headPresent && basePresent && pulled && fetchedBase
@@ -193,12 +190,12 @@ export async function acquirePrObjects(input: AcquireInput, api: PrHeadsApi & Pr
   }
   if (!outcome.ok && outcome.reason === "multiple-merge-bases") {
     gap("Multiple local merge bases prevent a canonical patch.")
-    return { ok: true, rung, code_head: code, merge_base: null, merge_base_source: null, patch_unavailable: outcome.reason, gaps }
+    return { ok: true, code_head: code, merge_base: null, merge_base_source: null, patch_unavailable: outcome.reason, gaps }
   }
-  if (outcome.ok) return { ok: true, rung, code_head: code, merge_base: outcome.merge_base, merge_base_source: "local", gaps }
+  if (outcome.ok) return { ok: true, code_head: code, merge_base: outcome.merge_base, merge_base_source: "local", gaps }
   if (outcome.reason === "unrelated-histories") {
     gap("Unrelated histories prevent a canonical patch.")
-    return { ok: true, rung, code_head: code, merge_base: null, merge_base_source: null, patch_unavailable: outcome.reason, gaps }
+    return { ok: true, code_head: code, merge_base: null, merge_base_source: null, patch_unavailable: outcome.reason, gaps }
   }
   gap("Local merge-base history is unavailable.")
   return compare(code)

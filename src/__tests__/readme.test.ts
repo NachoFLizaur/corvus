@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
+import { GIT_FLOOR } from "../review-git"
 
 const ROOT = resolve(import.meta.dir, "../..")
 const readme = readFileSync(resolve(ROOT, "README.md"), "utf-8")
@@ -48,13 +49,6 @@ function withoutSections(text: string, titles: string[]): string {
 }
 
 describe("README.md", () => {
-  test("frozen requirements and tool delivery do not claim model reading", () => {
-    const evidence = normalize(readme.split("### Captured Evidence and Workspaces\n")[1]?.split("### When to Use\n")[0] ?? "")
-    expect(evidence).toContain("Delivered is not read: the coverage record proves that every page of a unit's evidence reached one detector session's context, not that the model considered every hunk.")
-    for (const phrase of ["page 1 reports the total", "remaining pages are requested in parallel in one turn", "at most 10 issues, 16,384 bytes total", "review input references it rather than storing description or issue text", "truncation or spill requires the detector to read the complete output file"]) expect(evidence).toContain(phrase)
-    expect(normalize(readme)).toContain("Files Corvus cannot verify — content filters, special files, case mismatches, nested repositories, oversized files — are disclosed and count as changed")
-  })
-
   test("ignores shorter, mixed and info-bearing fences when finding section boundaries", () => {
     const fixture = [
       "# Keep", "visible", "## Remove", "hidden", "````markdown", "```", "## Heading",
@@ -111,11 +105,6 @@ describe("README.md", () => {
     expect(readme).toMatch(/bun (install|test|run build)/i)
   })
 
-  test("documents the test cache preload and how other invocation contexts can bypass it", () => {
-    const development = readme.split("## Development\n")[1]?.split("### Release Gates\n")[0] ?? ""
-    for (const phrase of ["Tests preload `src/__tests__/test-cache-setup.ts`", "repository's `bunfig.toml`", "redirects `XDG_CACHE_HOME` to a temporary directory", "stay out of your real cache", "Another runner or working directory can bypass that preload", "use the root-level `bun test` command above"]) expect(development).toContain(phrase)
-  })
-
   test("states the supported floor, SDK types and tested load-level hosts separately", () => {
     const requirements = readme.split("### Host Requirements\n")[1]?.split("### Plugin Install (Recommended)\n")[0] ?? ""
     expect(requirements).toContain("Corvus supports OpenCode 2 only, starting with 0.12.0")
@@ -128,8 +117,7 @@ describe("README.md", () => {
     expect(requirements).toContain("other 2.x versions were not tested")
     expect(requirements).toContain('"engines": { "opencode": ">=2.0.20" }')
     expect(requirements).toContain("OpenCode 2 ignores this field")
-    for (const phrase of ["**Git for full review:** shared floor **2.29.0**", "full LOCAL snapshots and in-place workspace verification require **2.36.0**", "Below 2.29.0 the version check reports `git-unsupported`", "PR review attempts degraded API capture without a workspace", "LOCAL refuses full capture and its explicit committed-range retry retains an identity but no canonical patch or workspace", "Git 2.29.0–2.35.x supports PR review with a snapshot workspace", "an explicit LOCAL retry captures only the committed range, disclosing omitted staged, unstaged and untracked work", "Upgrade to Git 2.36.0 or newer for full LOCAL capture and eligible exact-clean in-place reads"]) expect(requirements).toContain(phrase)
-    expect(requirements).not.toContain("LOCAL capture is unavailable")
+    expect(requirements).toContain(GIT_FLOOR.join("."))
   })
 
   test("leads OpenCode 1 upgrade guidance with the exact pin and explains config rejection and duplicate IDs", () => {

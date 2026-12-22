@@ -296,14 +296,10 @@ mutation_snapshot() {
 # Filesystem-only fingerprints bracket dispatch and quiescence; missing evidence fails the preservation gate.
 invoking_checkout_snapshot() {
   [[ "${AGENT:-auto}" != light ]] || return 0
-  [[ "$1" == before || "$1" == after ]] || return 1
   SMOKE_CHECKOUT_PHASE="$1" SMOKE_WORK="$WORK" SMOKE_ROOT="$ROOT" harness_command bun -e '
     const { fingerprintRepository } = await import(process.env.SMOKE_ROOT + "/src/__tests__/fixtures/review-repo-preservation.ts")
-    const root = process.env.SMOKE_WORK, phase = process.env.SMOKE_CHECKOUT_PHASE
-    const snapshot = fingerprintRepository(root + "/fixture")
-    const fields = ["head", "branch", "refs", "packedRefs", "index", "sharedIndexes", "config", "worktreeConfig", "shallow", "workingTree"]
-    await Bun.write(root + "/invoking-checkout-" + phase + ".json", JSON.stringify(Object.fromEntries(fields.map(key => [key, snapshot[key]]))) + "\n")
-    console.log("Invoking checkout fingerprint " + phase + ": retained")
+    const root = process.env.SMOKE_WORK, { objects, objectMtimes, ...snapshot } = fingerprintRepository(root + "/fixture")
+    await Bun.write(root + "/invoking-checkout-" + process.env.SMOKE_CHECKOUT_PHASE + ".json", JSON.stringify(snapshot) + "\n")
   '
 }
 
@@ -738,14 +734,11 @@ prepare_state_sync_overlay() {
     const error = await Bun.file(root + "/review-config-base.stderr").text()
     const absent = status !== 0 && /\bHTTP\s+404\b/.test(error)
     let value = {}, invalid = status !== 0 && !absent
-    if (!invalid && !absent) {
-      try {
-        const loaded = load(await Bun.file(root + "/review-config-base.yaml").text(), { schema: JSON_SCHEMA })
-        if (loaded !== undefined && (!loaded || typeof loaded !== "object" || Array.isArray(loaded))) invalid = true
-        else value = loaded ?? {}
-        if (Object.hasOwn(value, "state_sync") && typeof value.state_sync !== "boolean") invalid = true
-      } catch { invalid = true }
-    }
+    if (status === 0) try {
+      const loaded = load(await Bun.file(root + "/review-config-base.yaml").text(), { schema: JSON_SCHEMA })
+      value = loaded === undefined ? {} : loaded
+      invalid = !value || typeof value !== "object" || Array.isArray(value) || !["undefined", "boolean"].includes(typeof value.state_sync)
+    } catch { invalid = true }
     if (invalid) { value = {}; console.log("Base review config invalid or unavailable; state sync disabled.") }
     value.state_sync = !invalid && process.env.SMOKE_STATE_SYNC === "on"
     await Bun.write(root + "/review-config-overlay.yaml", dump(value, { schema: JSON_SCHEMA, noRefs: true }))
@@ -957,8 +950,7 @@ light_push_probe() {
       : { owner: process.env.SMOKE_OWNER, name: process.env.SMOKE_REPO, number: Number(process.env.SMOKE_NUMBER), isCrossRepository: false }
     const head = git("rev-parse", "HEAD")
     const bareTip = () => execFileSync("git", ["-C", work + "/bare.git", "rev-parse", "refs/heads/" + branch], { encoding: "utf8" }).trim()
-    const before = bareTip()
-    const result = await push({ cwd, root, head_sha: head, pr, branch, remote: "origin" })
+    const before = bareTip(), result = await push({ cwd, root, head_sha: head, pr, branch, remote: "origin" })
     const after = bareTip(), commits = Number(git("rev-list", "--count", head + "..HEAD"))
     const ok = result.synced === false && result.reason === "isolated-sync-unavailable" && result.git_calls === 0
       && !Object.hasOwn(result, "state_commit") && before === after && commits === 0

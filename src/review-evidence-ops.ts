@@ -38,7 +38,7 @@ type Item = Record<string, unknown> & { text?: string }
 type CoordinateIssue = { coordinate: string; error: string; reason?: string; expected?: string }
 export type ReadFailure = { ok: false; reason: string; pages?: number }
 export type InventorySuccess = { ok: true; capture: string; source: string; complete: boolean; next?: string; files: Item[]; totals: Totals; gaps: string[] }
-export type EvidenceSuccess = { ok: true; capture: string; complete: boolean; next?: string; items: Item[]; errors: CoordinateIssue[]; bytes: number; page: number; pages: number; receipt?: string }
+export type EvidenceSuccess = { ok: true; capture: string; complete: boolean; next?: string; items: Item[]; errors: CoordinateIssue[]; bytes: number; page: number; pages: number }
 type Position = { index: number; offset: number; part: number; old?: number; right?: number; kept?: boolean }
 const remembered = new Map<string, string>()
 const totals = (manifest: CaptureManifest): Totals => ({ files: manifest.files.length, reviewable_files: manifest.reviewable_files, hunks: manifest.hunks, bytes: manifest.bytes })
@@ -451,8 +451,7 @@ export function readEvidence(input: EvidenceInput, options: EvidenceOptions): Ev
     }
     if (!input.resolve_only) {
       const delivery = recordDelivery(input, page, layout.pages, options)
-      if ("ok" in delivery) return delivery
-      Object.assign(result, delivery)
+      if (delivery) return delivery
     }
     return result
   } catch { return { ok: false, reason: "capture-unavailable" } }
@@ -485,7 +484,7 @@ function loadEvidenceLayout(input: EvidenceInput, options: EvidenceOptions, rebu
       } catch { discardLayout(file) }
     }
     const issues: LayoutIssue[] = []
-    const envelope = { ok: true, capture: input.capture, complete: false, next: cursor(input.capture, request, { index: Number.MAX_SAFE_INTEGER, offset: 0, part: 0 }), items: [], errors: [], bytes: Number.MAX_SAFE_INTEGER, page: Number.MAX_SAFE_INTEGER, pages: Number.MAX_SAFE_INTEGER, receipt: "0".repeat(24), api_calls: 0 }
+    const envelope = { ok: true, capture: input.capture, complete: false, next: cursor(input.capture, request, { index: Number.MAX_SAFE_INTEGER, offset: 0, part: 0 }), items: [], errors: [], bytes: Number.MAX_SAFE_INTEGER, page: Number.MAX_SAFE_INTEGER, pages: Number.MAX_SAFE_INTEGER, api_calls: 0 }
     const rowBudget = EVIDENCE_RESPONSE_MAX_BYTES - size(envelope) - 1
     function* rows(): Generator<Row> {
       for (const [index, resolved] of resolveCoordinates(view, input.coordinates).entries()) {

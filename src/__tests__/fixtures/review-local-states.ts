@@ -80,13 +80,6 @@ export function createLocalState(state: LocalState): LocalStateFixture {
   } catch (error) { fixture.cleanup(); throw error }
 }
 
-export function populateIgnoredTree(repo: FixtureRepository, ignoredFiles: number, trackedFiles: number): void {
-  commitFiles(repo, { ".gitignore": "ignored/\n", ...Object.fromEntries(Array.from({ length: trackedFiles }, (_, i) => [`tracked/file-${String(i).padStart(4, "0")}.txt`, "tracked content\n"])) })
-  const directory = join(repo.root, "ignored")
-  fs.mkdirSync(directory)
-  for (let i = 0; i < ignoredFiles; i++) fs.writeFileSync(join(directory, `cache-${i}.txt`), "ignored content\n")
-}
-
 export async function withLocalEnvironment<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>): Promise<T> {
   const previous = { ...process.env }
   for (const name of Object.keys(process.env)) delete process.env[name]

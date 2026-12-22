@@ -193,29 +193,10 @@ function storeProfiles(area: RunArea): EvidenceStore {
   }
 }
 
-function bareConfiguration(path: string): void {
-  let section = ""
-  const values = new Map<string, string>()
-  for (const line of file(path).toString("utf8").split(/\r?\n/)) {
-    const text = line.trim()
-    if (!text || text.startsWith("#") || text.startsWith(";")) continue
-    const heading = /^\[(core|receive)\]$/i.exec(text)
-    if (heading) { section = heading[1].toLowerCase(); continue }
-    const entry = /^([A-Za-z][A-Za-z0-9]*)\s*=\s*([A-Za-z0-9]+)$/.exec(text)
-    const key = `${section}.${entry?.[1].toLowerCase()}`
-    if (!entry || values.has(key) || ![
-      "core.repositoryformatversion", "core.filemode", "core.bare", "core.sharedrepository", "receive.denynonfastforwards",
-      "core.ignorecase", "core.precomposeunicode", "core.symlinks",
-    ].includes(key)) throw new AreaFailure()
-    values.set(key, entry[2].toLowerCase())
-  }
-  if (values.get("core.repositoryformatversion") !== "0" || values.get("core.bare") !== "true"
-    || !["true", "false"].includes(values.get("core.filemode") ?? "")
-    || !["0600", "600", "0700", "700"].includes(values.get("core.sharedrepository") ?? "")
-    || values.get("receive.denynonfastforwards") !== "true") throw new AreaFailure()
-  for (const key of ["core.ignorecase", "core.precomposeunicode", "core.symlinks"]) {
-    if (values.has(key) && !["true", "false"].includes(values.get(key)!)) throw new AreaFailure()
-  }
+/** Fixed bytes plus the filesystem settings Git probed at creation; the working-tree listing relies on those. */
+function storeConfig(text: string): string {
+  return "[receive]\n\tdenyNonFastforwards = true\n[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tsharedrepository = 0600\n"
+    + (text.match(/^\t(?:filemode|ignorecase|precomposeunicode|symlinks) = (?:true|false)\n/gm) ?? []).join("")
 }
 
 function checkedStore(area: RunArea, sourceObjects?: string | null): EvidenceStore {
@@ -225,7 +206,8 @@ function checkedStore(area: RunArea, sourceObjects?: string | null): EvidenceSto
   for (const path of [join(gitDir, "commondir"), join(gitDir, "gitdir"), join(gitDir, "config.worktree"), join(gitDir, "objects", "info", "http-alternates"), join(toolObjects, "info", "alternates"), join(toolObjects, "info", "http-alternates")]) {
     if (exists(path)) throw new AreaFailure()
   }
-  bareConfiguration(join(gitDir, "config"))
+  const config = file(join(gitDir, "config")).toString("utf8")
+  if (config !== storeConfig(config)) throw new AreaFailure()
   const head = file(join(gitDir, "HEAD")).toString("utf8")
   if (!/^(?:ref: refs\/[A-Za-z0-9_./-]+|[a-f0-9]{40})\n$/.test(head)
     || head.includes("..") || head.includes("//")) throw new AreaFailure()
@@ -264,6 +246,7 @@ async function openOrCreateStore(area: RunArea, runner: GitRunner, source: { com
     }
   }
   secureTree(gitDir)
+  fs.writeFileSync(join(gitDir, "config"), storeConfig(file(join(gitDir, "config")).toString("utf8")))
   const info = childDirectory(area, "store.git", "objects", "info")
   fs.writeFileSync(join(info, "alternates"), [...(sourceObjects === null ? [] : [sourceObjects]), toolObjects].join("\n") + "\n", { flag: "wx", mode: 0o600 })
   return checkedStore(area, sourceObjects)
@@ -457,25 +440,21 @@ function liveAreas(stateDirectory: string, env?: NodeJS.ProcessEnv, limit?: numb
     .filter(name => KEY.test(name)).map(runKey => ({ root: join(parent, runKey), repoKey, runKey, runId: "" }))
 }
 
-function repositoryResources(stateDirectory: string, env?: NodeJS.ProcessEnv): {
-  stores: string[]; workspaces: { area: RunArea; registration: WorkspaceRegistration; storeGitDir: string | null }[]
-} {
-  const stores: string[] = [], workspaces: { area: RunArea; registration: WorkspaceRegistration; storeGitDir: string | null }[] = []
+/** Each fs-only scan rechecks markers, store shape and records; exceeding either scan cap revokes the whole result without override. */
+export function listRepositoryWorkspaces(stateDirectory: string, env?: NodeJS.ProcessEnv): { area: RunArea; registration: WorkspaceRegistration; storeGitDir: string | null }[] {
+  const workspaces: ReturnType<typeof listRepositoryWorkspaces> = []
   let remaining = WORKSPACE_SCAN_LIMIT
   try {
     for (const area of liveAreas(stateDirectory, env, RUN_AREA_SCAN_LIMIT)) {
       try {
         marker(area)
         const parent = join(area.root, "workspaces")
-        let names: string[] = []
-        if (exists(parent)) {
-          directory(parent)
-          names = boundedEntries(parent, remaining)
-          remaining -= names.length
-        }
+        if (!exists(parent)) continue
+        directory(parent)
+        const names = boundedEntries(parent, remaining)
+        remaining -= names.length
         let storeGitDir: string | null = null
         try { storeGitDir = checkedStore(area).gitDir } catch {}
-        if (storeGitDir !== null) stores.push(storeGitDir)
         for (const name of names) {
           if (!name.endsWith(".json")) continue
           const result = readWorkspace(area, name.slice(0, -5))
@@ -483,18 +462,8 @@ function repositoryResources(stateDirectory: string, env?: NodeJS.ProcessEnv): {
         }
       } catch (error) { if (error instanceof ScanLimitFailure) throw error }
     }
-    return { stores, workspaces }
-  } catch { return { stores: [], workspaces: [] } }
-}
-
-/** Each fs-only scan rechecks markers, store shape and records; exceeding either scan cap revokes the whole result without override. */
-export function listRepositoryWorkspaces(stateDirectory: string, env?: NodeJS.ProcessEnv): { area: RunArea; registration: WorkspaceRegistration; storeGitDir: string | null }[] {
-  return repositoryResources(stateDirectory, env).workspaces
-}
-
-/** Store authority includes runs without workspaces and uses the same ownership checks and fail-closed scan caps. */
-export function listRepositoryStores(stateDirectory: string, env?: NodeJS.ProcessEnv): string[] {
-  return repositoryResources(stateDirectory, env).stores
+    return workspaces
+  } catch { return [] }
 }
 
 /** Synchronous lookup admits only live owner markers and validated filename-bound identities; corrupt records fail closed. */

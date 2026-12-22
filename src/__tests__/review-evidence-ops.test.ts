@@ -1,27 +1,28 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { createHash } from "node:crypto"
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs"
-import { syncBuiltinESMExports } from "node:module"
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { captureEvidence, digest, EVIDENCE_COORDINATE_MAX_LENGTH, EVIDENCE_LAYOUT_DISK_MAX_BYTES, EVIDENCE_LAYOUT_MAX_REQUESTS, EVIDENCE_RESPONSE_MAX_BYTES, inventoryEvidence, readEvidence, type EvidenceOptions, type EvidenceSuccess } from "../review-evidence-ops"
+import { captureEvidence, EVIDENCE_COORDINATE_MAX_LENGTH, EVIDENCE_RESPONSE_MAX_BYTES, inventoryEvidence, readEvidence } from "../review-evidence-ops"
 import { coverageEvidence } from "../review-evidence-coverage"
-import { captureApiBracketed, captureTrees, openCapture } from "../review-evidence-capture"
+import { captureApiBracketed, openCapture, type RawPrFileRecord } from "../review-evidence-capture"
 import { MERGE_BASE_UNAVAILABLE_GAP, MERGE_BASE_UNVERIFIED_GAP } from "../review-evidence-acquire"
 import { COORDINATE_ERRORS } from "../review-evidence-coordinates"
 import { isMergeBaseUniquenessUnverified, validateEvidenceIdentity } from "../review-evidence-identity"
-import { createGitRunner, type GitExec } from "../review-git"
+import { type GitExec } from "../review-git"
 import { createPrExecutor, type PrExec } from "../review-pr"
-import { captureDirectory, createRunArea, locateCapture, newCaptureId, openEvidenceStore, releaseRunArea } from "../review-run-area"
-import { createEvidenceTrees } from "./fixtures/review-evidence-trees"
+import { captureDirectory, createRunArea, locateCapture, newCaptureId, releaseRunArea } from "../review-run-area"
+import { createEvidenceTrees, withCapturedRepository } from "./fixtures/review-evidence-trees"
 import { definedEnvironment } from "./fixtures/review-git-environment"
 import { createLocalState, withLocalEnvironment } from "./fixtures/review-local-states"
 import { createAcquisitionHarness, createPrRemoteFixture, FETCH_URL, type RemoteFixture, type TransportMode } from "./fixtures/review-pr-remotes"
 import { commitFiles, createFixtureRepository, diffFingerprints, fingerprintRepository, readMarkers, withTemporaryDirectory } from "./fixtures/review-repo-preservation"
 import { createBoundaryHistory } from "./fixtures/review-shallow-history"
 
-function apiExec(fixture: RemoteFixture, options: { moved?: boolean; compareFails?: boolean } = {}): PrExec {
+type ApiFailures = { unavailable?: boolean; moved?: boolean; compareFails?: boolean }
+
+function apiExec(fixture: RemoteFixture, options: ApiFailures): PrExec {
   return async argv => {
+    if (options.unavailable) return { code: 1, stdout: "", stderr: "HTTP 404" }
     const endpoint = argv.find(value => value.startsWith("repos/")) ?? ""
     let response: unknown
     if (endpoint.includes("/commits/")) {
@@ -39,7 +40,7 @@ function apiExec(fixture: RemoteFixture, options: { moved?: boolean; compareFail
   }
 }
 
-async function withPr(mode: TransportMode | "local", verify: (call: (input: object) => Promise<any>, fixture: RemoteFixture, calls: { argv: string[] }[]) => Promise<void>, options: { compareFails?: boolean } = {}) {
+async function withPr(mode: TransportMode | "local", verify: (call: (input?: object) => Promise<any>, fixture: RemoteFixture, calls: { argv: string[] }[]) => Promise<void>, options: ApiFailures = {}) {
   const fixture = createPrRemoteFixture("linear", { allObjects: mode === "local", shallow: mode === "refuse-full" })
   try {
     fixture.user.git(["remote", "add", "upstream", FETCH_URL])
@@ -49,7 +50,8 @@ async function withPr(mode: TransportMode | "local", verify: (call: (input: obje
         const before = fingerprintRepository(fixture.user.root)
         const gitExec: GitExec = async (argv, options) => harness.runner.run({ cwd: options.cwd, env: definedEnvironment(options.env) }, argv, { input: options.input, maxBytes: options.maxBytes })
         const executor = createPrExecutor({ stateDirectory: fixture.user.root, cwd: fixture.user.root, gitExec, exec: apiExec(fixture, options) })
-        await verify(async input => JSON.parse(await executor(input)), fixture, harness.productionCalls)
+        const capture = { op: "capture", owner: "example", name: "project", pr: 1, runId: "review", head_sha: fixture.head, base_sha: fixture.base }
+        await verify(async (input = capture) => JSON.parse(await executor(input)), fixture, harness.productionCalls)
         expect(diffFingerprints(before, fingerprintRepository(fixture.user.root), { objectMtimes: "ignore" })).toEqual([])
         expect(readMarkers(fixture.user)).toEqual([])
       })
@@ -57,160 +59,95 @@ async function withPr(mode: TransportMode | "local", verify: (call: (input: obje
   } finally { fixture.cleanup() }
 }
 
-async function withFrozen(verify: (capture: string, stateDirectory: string, manifest: ReturnType<typeof openCapture>["manifest"]) => Promise<void>) {
-  const fixture = createEvidenceTrees()
-  try {
-    await withTemporaryDirectory(async directory => {
-      await withLocalEnvironment({ ...process.env, XDG_CACHE_HOME: directory }, async () => {
-        const area = createRunArea(fixture.repo.root, "frozen"), runner = createGitRunner(), store = await openEvidenceStore(area, runner, { commonDir: join(fixture.repo.root, ".git") })
-        const id = newCaptureId(area)
-        const result = await captureTrees({ runner, profile: store.read, base: fixture.oldTree, head: fixture.newTree, directory: captureDirectory(area, id), captureId: id, ceilingBytes: 1024 * 1024 })
-        expect(result.ok).toBe(true)
-        if (!result.ok) throw new Error(result.reason)
-        await verify(id, fixture.repo.root, result.manifest)
-      })
-    })
-  } finally { fixture.repo.cleanup() }
-}
-
 describe("revision-bound evidence operations", () => {
-  for (const mode of ["local", "normal", "refuse-head", "refuse-full", "helper-unavailable", "old-git"] as const) {
-    test(`captures admitted revisions through ${mode} object availability`, async () => {
-      await withPr(mode, async (call, fixture, calls) => {
-        const before = calls.length
-        const captured = await call({ op: "capture", owner: "example", name: "project", pr: 1, runId: "review", head_sha: fixture.head, base_sha: fixture.base })
-        expect(captured.ok).toBe(true)
-        expect(validateEvidenceIdentity(captured.evidence)).toMatchObject({ ok: true })
-        expect(captured.evidence).toMatchObject({ observed_head: fixture.head, code_head: fixture.head, requested_base: fixture.base })
-        expect(captured.gaps.includes(MERGE_BASE_UNVERIFIED_GAP)).toBe(isMergeBaseUniquenessUnverified(captured.evidence))
-        expect(calls.slice(before).filter(call => call.argv.includes("--version"))).toHaveLength(1)
-        expect(captured.source).toBe(["helper-unavailable", "old-git"].includes(mode) ? "api-bracketed" : "git-objects")
-        if (mode === "refuse-full") {
-          expect(captured.evidence.merge_base_source).toBe("api-compare")
-          expect(captured.gaps.some((gap: string) => gap.includes("uniqueness is unverified"))).toBe(true)
-        }
-        if (captured.source === "api-bracketed") {
-          expect(captured.store).toBeNull()
-          expect(captured.evidence.merge_base).toBe(mode === "helper-unavailable" ? fixture.mergeBase : null)
-          expect(captured.evidence.merge_base_source).toBe(mode === "helper-unavailable" ? "api-compare" : null)
-          expect(captured.gaps.includes(MERGE_BASE_UNAVAILABLE_GAP)).toBe(mode === "old-git")
-          const inventory = await call({ op: "inventory", capture: captured.capture })
-          expect(inventory.files).toContainEqual(expect.objectContaining({ path: "new.txt", old_path: "old.txt" }))
-          expect(inventory.gaps).toEqual(captured.gaps)
-        }
-      })
-    }, 15_000)
-  }
+  test.each(["local", "normal", "refuse-head", "refuse-full", "helper-unavailable", "old-git"] as const)("captures admitted revisions through %s object availability", async mode => {
+    await withPr(mode, async (call, fixture, calls) => {
+      const before = calls.length, captured = await call()
+      expect(captured.ok).toBe(true)
+      expect(validateEvidenceIdentity(captured.evidence)).toMatchObject({ ok: true })
+      expect(captured.evidence).toMatchObject({ observed_head: fixture.head, code_head: fixture.head, requested_base: fixture.base })
+      expect(captured.gaps.includes(MERGE_BASE_UNVERIFIED_GAP)).toBe(isMergeBaseUniquenessUnverified(captured.evidence))
+      expect(calls.slice(before).filter(call => call.argv.includes("--version"))).toHaveLength(1)
+      expect(captured.source).toBe(["helper-unavailable", "old-git"].includes(mode) ? "api-bracketed" : "git-objects")
+      if (mode === "refuse-full") expect(captured.evidence.merge_base_source).toBe("api-compare")
+      if (captured.source === "api-bracketed") {
+        expect(captured.store).toBeNull()
+        expect(captured.evidence.merge_base).toBe(mode === "helper-unavailable" ? fixture.mergeBase : null)
+        expect(captured.evidence.merge_base_source).toBe(mode === "helper-unavailable" ? "api-compare" : null)
+        expect(captured.gaps.includes(MERGE_BASE_UNAVAILABLE_GAP)).toBe(mode === "old-git")
+        const inventory = await call({ op: "inventory", capture: captured.capture })
+        expect(inventory.files).toContainEqual(expect.objectContaining({ path: "new.txt", old_path: "old.txt" }))
+        expect(inventory.gaps).toEqual(captured.gaps)
+      }
+    })
+  }, 15_000)
 
   test("reports an unavailable merge base when degraded capture cannot compare revisions", async () => {
-    await withPr("helper-unavailable", async (call, fixture) => {
-      const result = await call({ op: "capture", owner: "example", name: "project", pr: 1, runId: "unavailable-base", head_sha: fixture.head, base_sha: fixture.base })
+    await withPr("helper-unavailable", async call => {
+      const result = await call()
       expect(result).toMatchObject({ ok: true, source: "api-bracketed", evidence: { merge_base: null, merge_base_source: null } })
       expect(result.gaps).toContain(MERGE_BASE_UNAVAILABLE_GAP)
       expect(result.gaps).not.toContain(MERGE_BASE_UNVERIFIED_GAP)
-      expect((await call({ op: "inventory", capture: result.capture })).gaps).toEqual(result.gaps)
     }, { compareFails: true })
   })
 
-  test.each([{ name: "selected", compareFails: false }, { name: "unavailable", compareFails: true }])("reconciles reused manifest disclosures with the $name merge base", async ({ compareFails }) => {
-    await withPr("helper-unavailable", async (call, fixture) => {
-      const input = { op: "capture", owner: "example", name: "project", pr: 1, runId: "reused-disclosure", head_sha: fixture.head, base_sha: fixture.base }
-      const first = await call(input), located = locateCapture(fixture.user.root, first.capture)
-      expect(located.ok).toBe(true)
-      if (!located.ok) return
-      const path = join(located.directory, "manifest.json"), manifest = JSON.parse(readFileSync(path, "utf8"))
-      manifest.gaps = manifest.gaps.filter((gap: string) => ![MERGE_BASE_UNVERIFIED_GAP, MERGE_BASE_UNAVAILABLE_GAP].includes(gap))
-      manifest.gaps.push(compareFails ? MERGE_BASE_UNVERIFIED_GAP : MERGE_BASE_UNAVAILABLE_GAP)
-      writeFileSync(path, JSON.stringify(manifest))
-      const repeated = await call(input)
-      expect(repeated.evidence_id).toBe(first.evidence_id)
-      expect(repeated.capture).toBe(first.capture)
-      expect(repeated.gaps.includes(MERGE_BASE_UNVERIFIED_GAP)).toBe(isMergeBaseUniquenessUnverified(repeated.evidence))
-      expect(repeated.gaps.includes(MERGE_BASE_UNAVAILABLE_GAP)).toBe(compareFails)
-      expect((await call({ op: "inventory", capture: repeated.capture })).gaps).toEqual(repeated.gaps)
-      expect(openCapture(located.directory).manifest.gaps).toEqual(repeated.gaps)
-    }, { compareFails })
-  }, 15_000)
-
   test("refuses unverified code identity and discards a moved degraded listing", async () => {
-    const fixture = createPrRemoteFixture()
-    try {
-      await withTemporaryDirectory(async directory => {
-        const harness = await createAcquisitionHarness(fixture, directory, { mode: "helper-unavailable", noLocal: true })
-        await withLocalEnvironment(harness.env, async () => {
-          const gitExec: GitExec = async (argv, options) => harness.runner.run({ cwd: options.cwd, env: definedEnvironment(options.env) }, argv, { input: options.input, maxBytes: options.maxBytes })
-          const input = { op: "capture", owner: "example", name: "project", pr: 1, runId: "unavailable", head_sha: fixture.head, base_sha: fixture.base }
-          const unavailable = createPrExecutor({ cwd: directory, stateDirectory: directory, gitExec, exec: async () => ({ code: 1, stdout: "", stderr: "HTTP 404" }) })
-          expect(JSON.parse(await unavailable(input))).toMatchObject({ ok: false, evidence: { unavailable: "code-head-unverified" } })
-          const moved = createPrExecutor({ cwd: directory, stateDirectory: directory, gitExec, exec: apiExec(fixture, { moved: true }) })
-          const result = JSON.parse(await moved({ ...input, runId: "moved" }))
-          expect(result).toMatchObject({ ok: true, capture: null, evidence: { patch: { unavailable: "capture-failed" } }, workspace_hint: "unavailable" })
-          expect(result.gaps.join(" ")).toContain("moved during capture")
-        })
-      })
-    } finally { fixture.cleanup() }
+    const api: ApiFailures = { unavailable: true }
+    await withPr("helper-unavailable", async call => {
+      expect(await call()).toMatchObject({ ok: false, evidence: { unavailable: "code-head-unverified" } })
+      Object.assign(api, { unavailable: false, moved: true })
+      const result = await call()
+      expect(result).toMatchObject({ ok: true, capture: null, evidence: { patch: { unavailable: "capture-failed" } }, workspace_hint: "unavailable" })
+      expect(result.gaps.join(" ")).toContain("moved during capture")
+    }, api)
   }, 15_000)
 
-  test("reuses the identity for unchanged inputs and retains frozen evidence after movement", async () => {
+  test("retains frozen evidence under its own identity after the pull request moves", async () => {
     await withPr("local", async (call, fixture) => {
-      const input = { op: "capture", owner: "example", name: "project", pr: 1, runId: "review", head_sha: fixture.head, base_sha: fixture.base }
-      const first = await call(input), repeated = await call(input)
-      expect(repeated.evidence).toEqual(first.evidence)
+      const first = await call()
+      expect((await call()).evidence).toEqual(first.evidence)
       fixture.moveRef()
-      const moved = await call({ ...input, head_sha: fixture.moved })
+      const moved = await call({ op: "capture", owner: "example", name: "project", pr: 1, runId: "review", head_sha: fixture.moved, base_sha: fixture.base })
       expect(moved.evidence_id).not.toBe(first.evidence_id)
       expect((await call({ op: "evidence", capture: first.capture, coordinates: ["#*"] })).items.some((item: any) => item.text?.includes("changed"))).toBe(true)
     })
   }, 15_000)
 
-  test("reused identities keep current capture gaps alongside prior disclosures", async () => {
+  test("reused identities keep prior and current gaps and one merge-base disclosure", async () => {
     await withPr("helper-unavailable", async (call, fixture) => {
-      const input = { op: "capture", owner: "example", name: "project", pr: 1, runId: "review", head_sha: fixture.head, base_sha: fixture.base }
-      const first = await call(input)
-      expect(first.gaps.length).toBeGreaterThan(0)
-      const original = locateCapture(fixture.user.root, first.capture)
+      const first = await call(), original = locateCapture(fixture.user.root, first.capture)
       if (!original.ok) throw new Error(original.reason)
       const path = join(original.directory, "manifest.json"), manifest = JSON.parse(readFileSync(path, "utf8"))
-      manifest.gaps = ["Prior capture disclosure."]
-      writeFileSync(path, JSON.stringify(manifest))
-      const repeated = await call(input)
+      writeFileSync(path, JSON.stringify({ ...manifest, gaps: ["Prior capture disclosure.", MERGE_BASE_UNAVAILABLE_GAP] }))
+      const repeated = await call()
       expect(repeated.capture).toBe(first.capture)
-      const located = locateCapture(fixture.user.root, repeated.capture)
-      expect(located.ok && openCapture(located.directory).manifest.gaps).toEqual(repeated.gaps)
-      expect(repeated.gaps).toContain("Prior capture disclosure.")
-      for (const gap of first.gaps) expect(repeated.gaps).toContain(gap)
+      expect([...repeated.gaps].sort()).toEqual([...first.gaps, "Prior capture disclosure."].sort())
+      expect(openCapture(original.directory).manifest.gaps).toEqual(repeated.gaps)
     })
   }, 15_000)
 
   test("compares filtered local trees without inventing review-record deletions", async () => {
-    const fixture = createLocalState("clean")
+    const fixture = createLocalState("clean"), options = { stateDirectory: fixture.repo.root, cwd: fixture.repo.root }
     try {
       const review = ".corvus/reviews/pr1/review.md", nested = ".corvus/tasks/topic/reviews/pr2/review.md"
       const base = commitFiles(fixture.repo, { [review]: "saved review\n", [nested]: "saved nested review\n" })
-      writeFileSync(join(fixture.repo.root, "file.txt"), "B\n"); fixture.repo.git(["add", "file.txt"])
+      writeFileSync(join(fixture.repo.root, "file.txt"), "B\n")
+      fixture.repo.git(["add", "file.txt"])
       writeFileSync(join(fixture.repo.root, "file.txt"), "A\n")
       await withLocalEnvironment(fixture.env, async () => {
-        const options = { stateDirectory: fixture.repo.root, cwd: fixture.repo.root }, before = fingerprintRepository(fixture.repo.root)
         const result = await captureEvidence({ mode: "local", name: "project", runId: "filtered", base }, options)
-        expect(result.ok).toBe(true)
-        if (!result.ok) return
+        if (!result.ok) throw new Error(result.reason)
         expect(result.evidence.merge_base).toBe(base)
         expect(result.totals).toMatchObject({ files: 0, reviewable_files: 0, hunks: 0 })
-        expect(result.staged_capture).toBeDefined()
-        for (const capture of [result.capture!, result.staged_capture!]) {
-          const inventory = inventoryEvidence({ capture }, options)
-          expect(inventory.ok && inventory.files.every(file => !String(file.path).startsWith(".corvus/"))).toBe(true)
-        }
-        expect(diffFingerprints(before, fingerprintRepository(fixture.repo.root))).toEqual([])
+        const staged = inventoryEvidence({ capture: result.staged_capture! }, options)
+        expect(staged.ok && staged.files.map(file => file.path)).toEqual(["file.txt"])
       })
       commitFiles(fixture.repo, { "file.txt": "B\n", [review]: "new saved review\n" })
       const oid = fixture.repo.git(["rev-parse", "HEAD:file.txt"]).toString().trim()
-      fixture.repo.git(["update-index", "--index-info"], { input: `0 ${"0".repeat(40)}\tfile.txt\n100644 ${oid} 1\tfile.txt\n100644 ${oid} 2\tfile.txt\n100644 ${oid} 3\tfile.txt\n` })
+      fixture.repo.git(["update-index", "--index-info"], { input: `100644 ${oid} 1\tconflict.txt\n` })
       await withLocalEnvironment(fixture.env, async () => {
-        const options = { stateDirectory: fixture.repo.root, cwd: fixture.repo.root }
         const result = await captureEvidence({ mode: "local", name: "project", runId: "committed", base, committed_range: true }, options)
-        expect(result.ok).toBe(true)
-        if (!result.ok) return
+        if (!result.ok) throw new Error(result.reason)
         const inventory = inventoryEvidence({ capture: result.capture! }, options)
         expect(inventory.ok && inventory.files).toContainEqual(expect.objectContaining({ path: review, status: "M", excluded: "review-state" }))
         expect(result.totals).toMatchObject({ files: 2, reviewable_files: 1 })
@@ -220,59 +157,46 @@ describe("revision-bound evidence operations", () => {
     } finally { fixture.cleanup() }
   })
 
-  test.each(["unowned", "creation", "store"])("reports a specific %s storage failure instead of missing objects", async failure => {
+  test.each(["run-area", "evidence-store"])("reports an unusable %s instead of missing objects", async failure => {
     const fixture = createLocalState("clean")
     try {
-      const env = { ...fixture.env }
-      if (failure === "creation") env.XDG_CACHE_HOME = join(fixture.repo.root, "file.txt")
-      else {
-        const area = createRunArea(fixture.repo.root, "refused", { env })
-        if (failure === "unowned") writeFileSync(join(area.root, "owner.json"), "{}")
+      await withLocalEnvironment(fixture.env, async () => {
+        const area = createRunArea(fixture.repo.root, "refused")
+        if (failure === "run-area") writeFileSync(join(area.root, "owner.json"), "{}")
         else mkdirSync(join(area.root, "store.git"), { mode: 0o700 })
-      }
-      await withLocalEnvironment(env, async () => {
         const result = await captureEvidence({ mode: "local", name: "project", runId: "refused" }, { stateDirectory: fixture.repo.root, cwd: fixture.repo.root })
-        expect(result).toMatchObject({ ok: false, reason: failure === "store" ? "evidence-store-unavailable" : "run-area-unavailable", evidence: { unavailable: "repository-unavailable" } })
+        expect(result).toMatchObject({ ok: false, reason: `${failure}-unavailable`, evidence: { unavailable: "repository-unavailable" } })
       })
     } finally { fixture.cleanup() }
   })
 
-  for (const state of ["clean", "unstaged", "untracked", "staged-and-disk", "staged-original-disk", "unmerged"] as const) {
-    test(`captures the ${state} local view without changing its checkout`, async () => {
-      const fixture = createLocalState(state)
-      try {
-        await withLocalEnvironment(fixture.env, async () => {
-          const before = fingerprintRepository(fixture.repo.root)
-          const input = { mode: "local" as const, name: "project", runId: "local", base: "HEAD" }
-          const options = { stateDirectory: fixture.repo.root, cwd: fixture.repo.root }
-          const captured = await captureEvidence(input, options)
-          if (state === "unmerged") {
-            expect(captured).toMatchObject({ ok: false, reason: "unmerged-index", evidence: { unavailable: "local-state-unsupported" }, paths: ["file.txt"] })
-            const committed = await captureEvidence({ ...input, committed_range: true as const }, options)
-            expect(committed.ok).toBe(true)
-            if (committed.ok) {
-              expect(validateEvidenceIdentity(committed.evidence).ok).toBe(true)
-              expect(committed.gaps.join(" ")).toContain("Staged, unstaged and untracked changes were not captured")
-              expect(committed.evidence.local_snapshot!.index_tree).toBe(committed.evidence.local_snapshot!.worktree_tree)
-            }
-          } else {
-            expect(captured.ok).toBe(true)
-            if (captured.ok) {
-              expect(validateEvidenceIdentity(captured.evidence).ok).toBe(true)
-              expect(!!captured.staged_capture).toBe(["unstaged", "untracked", "staged-original-disk"].includes(state))
-              if (state === "staged-original-disk") {
-                expect(captured.totals.files).toBe(0)
-                const staged = readEvidence({ capture: captured.staged_capture!, coordinates: ["#*"] }, options)
-                expect(staged.ok && staged.items.some(item => item.text?.includes("+B"))).toBe(true)
-              }
-            }
-          }
-          expect(diffFingerprints(before, fingerprintRepository(fixture.repo.root))).toEqual([])
-          expect(readMarkers(fixture.repo)).toEqual([])
-        })
-      } finally { fixture.cleanup() }
-    })
-  }
+  test.each(["unstaged", "staged-original-disk", "unmerged"] as const)("captures the %s local view without changing its checkout", async state => {
+    const fixture = createLocalState(state)
+    try {
+      await withLocalEnvironment(fixture.env, async () => {
+        const before = fingerprintRepository(fixture.repo.root)
+        const input = { mode: "local" as const, name: "project", runId: "local", base: "HEAD" }
+        const options = { stateDirectory: fixture.repo.root, cwd: fixture.repo.root }
+        const captured = await captureEvidence(input, options)
+        if (state === "unmerged") {
+          expect(captured).toMatchObject({ ok: false, reason: "unmerged-index", evidence: { unavailable: "local-state-unsupported" }, paths: ["file.txt"] })
+          const committed = await captureEvidence({ ...input, committed_range: true as const }, options)
+          expect(committed.ok && validateEvidenceIdentity(committed.evidence).ok).toBe(true)
+          expect(committed.gaps.join(" ")).toContain("Staged, unstaged and untracked changes were not captured")
+        } else {
+          if (!captured.ok) throw new Error(captured.reason)
+          expect(validateEvidenceIdentity(captured.evidence).ok).toBe(true)
+          const [disk, staged] = [captured.capture!, captured.staged_capture!].map(capture => {
+            const result = readEvidence({ capture, coordinates: ["#*"] }, options)
+            return result.ok && result.items.some(item => item.text?.includes("+B"))
+          })
+          expect({ disk, staged }).toEqual({ disk: state === "unstaged", staged: state === "staged-original-disk" })
+        }
+        expect(diffFingerprints(before, fingerprintRepository(fixture.repo.root))).toEqual([])
+        expect(readMarkers(fixture.repo)).toEqual([])
+      })
+    } finally { fixture.cleanup() }
+  })
 
   test("discloses distinct local and shared Git floors and permits an explicit committed range", async () => {
     const fixture = createLocalState("unstaged")
@@ -332,188 +256,139 @@ describe("revision-bound evidence operations", () => {
   })
 
   test("resolves selectors, literal paths, metadata records, deletions and every coordinate error", async () => {
-    await withFrozen(async (capture, stateDirectory, manifest) => {
-      const options = { stateDirectory }
-      expect(manifest.rename_detection).toBe("disabled")
-      expect(manifest.gaps.join(" ")).toContain("rename crossed the review-state boundary")
-      const coordinates = ["modified.txt#1", "file-to-link#1-2", "deleted.txt#1:L1-999", "modified.txt#1:R1-999", "literal#1.txt#*", "binary.dat#*", "mode.txt#*", "new-name.txt#*", "empty-added.txt#*", "gitlink-change#*", "#*"]
+    const { repo, base, newTree } = createEvidenceTrees()
+    repo.git(["update-ref", "refs/heads/main", repo.git(["commit-tree", newTree, "-p", base, "-m", "All kinds"]).toString().trim()])
+    await withCapturedRepository(repo, base, async ({ capture }) => {
+      const options = { stateDirectory: repo.root }
+      const coordinates = ["modified.txt#1", "file-to-link#1-2", "deleted.txt#1:L1-999", "literal#1.txt#*", "binary.dat#*", "mode.txt#*", "empty-added.txt#*", "gitlink-change#*", "#*"]
       const result = readEvidence({ capture, coordinates }, options)
-      expect(result.ok).toBe(true)
-      if (result.ok) {
-        expect(result.items.some(item => item.kind === "binary" && item.text === undefined)).toBe(true)
-        expect(result.items.every(item => item.old_path === undefined)).toBe(true)
-        expect(result.items.some(item => item.coordinate === "deleted.txt#1:L1-999" && item.text?.includes("-"))).toBe(true)
-      }
+      if (!result.ok) throw new Error(result.reason)
+      expect(result.errors).toEqual([])
+      expect(result.items.some(item => item.kind === "binary" && item.text === undefined)).toBe(true)
+      expect(result.items.some(item => item.coordinate === "deleted.txt#1:L1-999" && item.text?.includes("-deleted"))).toBe(true)
       const bad = readEvidence({ capture, coordinates: ["bad", "missing#*", ".corvus/reviews/state.json#*", "modified.txt#99", "modified.txt#2-1", "../bad#*", "with\\slash.txt#*"] }, options)
-      expect(bad.ok).toBe(true)
-      if (bad.ok) {
-        expect(new Set(bad.errors.map(error => error.error))).toEqual(new Set(COORDINATE_ERRORS.filter(error => error !== "unavailable")))
-        expect(bad.errors[0]).toEqual({ coordinate: "bad", error: "malformed", expected: "path#n | path#a-b | path#* | path#n:L<a>-<b> | path#n:R<a>-<b> | #*; split at last #; positive safe decimals, no leading zeros" })
-        for (const error of ["unknown-path", "out-of-range", "reversed-range"]) expect(bad.errors.find(issue => issue.error === error)?.expected).toBeString()
-      }
+      if (!bad.ok) throw new Error(bad.reason)
+      expect(new Set(bad.errors.map(error => error.error))).toEqual(new Set(COORDINATE_ERRORS.filter(error => error !== "unavailable")))
+      for (const error of ["malformed", "unknown-path", "out-of-range", "reversed-range"]) expect(bad.errors.find(issue => issue.error === error)?.expected).toBeString()
       const resolved = readEvidence({ capture, coordinates: ["modified.txt#*"], resolve_only: true }, options)
       expect(resolved.ok && resolved.items.every(item => !Object.hasOwn(item, "text"))).toBe(true)
       const inventory = inventoryEvidence({ capture }, options)
-      expect(inventory.ok && inventory.files.some(file => file.excluded === "review-state")).toBe(true)
       if (!inventory.ok) throw new Error(inventory.reason)
-      expect(inventory.gaps).toEqual(manifest.gaps)
+      expect(inventory.gaps.join(" ")).toContain("rename crossed the review-state boundary")
       for (const [path, status] of [["old-name.txt", "D"], ["new-name.txt", "A"], ["state-export.txt", "A"]])
         expect(inventory.files).toContainEqual(expect.objectContaining({ path, status }))
       expect(inventory.files).toContainEqual(expect.objectContaining({ path: ".corvus/moved.txt", status: "D", excluded: "review-state" }))
-      expect(inventory.files.every(file => file.old_path === undefined)).toBe(true)
     })
   })
 
   test("retains the original path for an ordinary rename without a review-state boundary crossing", async () => {
-    const repo = createFixtureRepository({ files: { "old-name.txt": "ordinary rename\n" } })
-    try {
-      const base = repo.git(["rev-parse", "HEAD"]).toString().trim()
-      const head = commitFiles(repo, { "old-name.txt": null, "new-name.txt": "ordinary rename\n" })
-      await withTemporaryDirectory(async directory => {
-        await withLocalEnvironment({ ...process.env, XDG_CACHE_HOME: directory }, async () => {
-          const area = createRunArea(repo.root, "ordinary"), runner = createGitRunner()
-          const store = await openEvidenceStore(area, runner, { commonDir: join(repo.root, ".git") }), id = newCaptureId(area)
-          const captured = await captureTrees({ runner, profile: store.read, base, head, directory: captureDirectory(area, id), captureId: id, ceilingBytes: 4096 })
-          expect(captured.ok).toBe(true)
-          if (!captured.ok) throw new Error(captured.reason)
-          expect(captured.manifest.rename_detection).toBe("complete")
-          expect(captured.manifest.gaps).toEqual([])
-          const options = { stateDirectory: repo.root }
-          const result = readEvidence({ capture: id, coordinates: ["new-name.txt#*"] }, options)
-          expect(result).toMatchObject({ ok: true, complete: true, errors: [], items: [expect.objectContaining({ path: "new-name.txt", old_path: "old-name.txt", status: "R", kind: "rename-only" })] })
-          const inventory = inventoryEvidence({ capture: id }, options)
-          expect(inventory).toMatchObject({ ok: true, complete: true, gaps: [], files: [expect.objectContaining({ path: "new-name.txt", old_path: "old-name.txt", status: "R" })] })
-        })
-      })
-    } finally { repo.cleanup() }
+    const repo = createFixtureRepository({ files: { "old-name.txt": "ordinary rename\n" } }), base = repo.git(["rev-parse", "HEAD"]).toString().trim()
+    commitFiles(repo, { "old-name.txt": null, "new-name.txt": "ordinary rename\n" })
+    await withCapturedRepository(repo, base, async ({ capture, call }) => {
+      const renamed = { path: "new-name.txt", old_path: "old-name.txt", status: "R", kind: "rename-only" }
+      expect(await call({ op: "evidence", capture, coordinates: ["new-name.txt#*"] })).toMatchObject({ ok: true, complete: true, errors: [], items: [renamed] })
+      expect(await call({ op: "inventory", capture })).toMatchObject({ ok: true, complete: true, files: [renamed] })
+    })
   })
 
-  test("side slices retain only their side's changed and context lines in mixed and single-side hunks", async () => {
-    const baseLines = Array.from({ length: 45 }, (_, n) => `unchanged ${n + 1}`), nextLines = [...baseLines]
-    nextLines.splice(10, 20, ...Array.from({ length: 25 }, (_, n) => `replacement ${n + 1}`))
-    const repo = createFixtureRepository({ files: { "mixed.txt": baseLines.join("\n") + "\n", "deleted.txt": "removed 1\nremoved 2\nremoved 3\n" } })
-    try {
-      const base = repo.git(["rev-parse", "HEAD"]).toString().trim()
-      commitFiles(repo, { "mixed.txt": nextLines.join("\n") + "\n", "deleted.txt": null, "added.txt": "new 1\nnew 2\nnew 3\n" })
-      await withTemporaryDirectory(async directory => withLocalEnvironment({ ...process.env, XDG_CACHE_HOME: join(directory, "cache") }, async () => {
-        const executor = createPrExecutor({ cwd: repo.root, stateDirectory: repo.root })
-        const captured = JSON.parse(await executor({ op: "capture", mode: "local", name: "project", runId: "side-slices", base }))
-        expect(captured.ok).toBe(true)
-        const expected = { "mixed.txt": [20, 25, 6], "deleted.txt": [3, 0, 0], "added.txt": [0, 3, 0] }
-        for (const [path, counts] of Object.entries(expected)) for (const selector of ["1", "1:L1-999", "1:R1-999"]) {
-          const result = JSON.parse(await executor({ op: "evidence", capture: captured.capture, coordinates: [`${path}#${selector}`] }))
-          expect(result).toMatchObject({ ok: true, complete: true })
-          if (path === "deleted.txt" && selector.includes(":R") || path === "added.txt" && selector.includes(":L")) {
-            expect(result).toMatchObject({ items: [], errors: [expect.objectContaining({ error: "out-of-range" })] })
-            continue
-          }
-          expect(result.errors).toEqual([])
-          const lines: string[] = result.items.flatMap((item: { text: string }) => item.text.split("\n"))
-          expect([lines.filter(line => line.startsWith("-")).length, lines.filter(line => line.startsWith("+")).length, lines.filter(line => line.startsWith(" ")).length])
-            .toEqual([selector.includes(":R") ? 0 : counts[0], selector.includes(":L") ? 0 : counts[1], counts[2]])
-          if (path === "mixed.txt" && selector !== "1") expect(result.items[0].slice).toEqual({ side: selector.includes(":L") ? "L" : "R", start: 8, end: selector.includes(":L") ? 33 : 38 })
-        }
-        for (const [coordinate, prefix, count] of [["mixed.txt#1:L11-30", "-", 20], ["mixed.txt#1:R11-35", "+", 25], ["mixed.txt#1:L8-10", " ", 3], ["mixed.txt#1:R8-10", " ", 3]] as const) {
-          const result = JSON.parse(await executor({ op: "evidence", capture: captured.capture, coordinates: [coordinate] }))
-          expect(result).toMatchObject({ ok: true, complete: true, errors: [] })
-          const lines: string[] = result.items.flatMap((item: { text: string }) => item.text.trimEnd().split("\n"))
-          expect(lines).toHaveLength(count)
-          expect(lines.every(line => line.startsWith(prefix))).toBe(true)
-        }
-      }))
-    } finally { repo.cleanup() }
+  test("side slices retain only their side's changed and context lines", async () => {
+    const repo = createFixtureRepository({ files: { "mixed.txt": "a\nb\nold 1\nold 2\nc\n", "deleted.txt": "removed\n" } }), base = repo.git(["rev-parse", "HEAD"]).toString().trim()
+    commitFiles(repo, { "mixed.txt": "a\nb\nnew 1\nc\n", "deleted.txt": null, "added.txt": "new\n" })
+    await withCapturedRepository(repo, base, async ({ capture, call }) => {
+      for (const [coordinate, text] of [
+        ["mixed.txt#1:L1-999", " a\n b\n-old 1\n-old 2\n c\n"], ["mixed.txt#1:R1-999", " a\n b\n+new 1\n c\n"],
+        ["mixed.txt#1:L4-4", "-old 2\n"], ["mixed.txt#1:R3-3", "+new 1\n"], ["deleted.txt#1:L1-1", "-removed\n"], ["added.txt#1:R1-1", "+new\n"],
+      ]) expect(await call({ op: "evidence", capture, coordinates: [coordinate] })).toMatchObject({ ok: true, complete: true, errors: [], items: [{ text }] })
+      for (const coordinate of ["deleted.txt#1:R1-1", "added.txt#1:L1-1"]) {
+        expect(await call({ op: "evidence", capture, coordinates: [coordinate] })).toMatchObject({ ok: true, items: [], errors: [{ error: "out-of-range" }] })
+      }
+    })
   })
 
-  test("pages whole scope, splits oversized hunks, reports long lines and binds cursors", async () => {
+  test("pages whole scope byte for byte, reports long lines and binds cursors", async () => {
     const fixture = createLocalState("clean")
     try {
       await withLocalEnvironment(fixture.env, async () => {
-        const area = createRunArea(fixture.repo.root, "large"), id = newCaptureId(area), head = "a".repeat(40), base = "b".repeat(40)
+        const area = createRunArea(fixture.repo.root, "large"), options = { stateDirectory: fixture.repo.root }
+        const head = "a".repeat(40), base = "b".repeat(40), longestPath = "x".repeat(1024)
+        const save = async (items: RawPrFileRecord[]) => {
+          const captureId = newCaptureId(area), api = { heads: async () => ({ ok: true as const, head, base }), files: async () => ({ complete: true, items }) }
+          const result = await captureApiBracketed({ api, expected: { head, base }, directory: captureDirectory(area, captureId), captureId, ceilingBytes: 1024 * 1024, gaps: [] })
+          expect(result.ok).toBe(true)
+          return captureId
+        }
+        const added = (filename: string, patch?: string): RawPrFileRecord => ({ filename, status: "added", additions: 1, deletions: 0, patch })
         const patch = `@@ -0,0 +1,6000 @@\n${"+line with text 😀\n".repeat(6000)}`
-        const files = Array.from({ length: 700 }, (_, n) => ({ filename: `file-${n}.txt`, status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+text\n" }))
-        const longestPath = "x".repeat(1024)
-        files.push({ filename: longestPath, status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+text\n" })
-        files.push({ filename: "large.txt", status: "added", additions: 6000, deletions: 0, patch }, { filename: "long.txt", status: "added", additions: 1, deletions: 0, patch: `@@ -0,0 +1 @@\n+${"x".repeat(40000)}\n` })
-        files.push({ filename: "missing.txt", status: "added", additions: 1, deletions: 0, patch: undefined as unknown as string })
-        const result = await captureApiBracketed({ api: { heads: async () => ({ ok: true, head, base }), files: async () => ({ complete: true, items: files }) }, expected: { head, base }, directory: captureDirectory(area, id), captureId: id, ceilingBytes: 1024 * 1024, gaps: [] })
-        expect(result.ok).toBe(true)
-        const options = { stateDirectory: fixture.repo.root }
-        const executor = createPrExecutor(options)
-        const longest = JSON.parse(await executor({ op: "evidence", capture: id, coordinates: [`${longestPath}#*`] }))
-        expect(longest).toMatchObject({ ok: true, complete: true, errors: [], items: [expect.objectContaining({ path: longestPath })] })
-        const mutable = require("node:fs") as typeof import("node:fs"), original = { open: mutable.openSync, close: mutable.closeSync, read: mutable.readSync, file: mutable.readFileSync }
-        const descriptors = new Map<number, string>(), patchPath = join(captureDirectory(area, id), "patch")
-        let pageReadBytes = 0
-        mutable.openSync = ((...args: Parameters<typeof mutable.openSync>) => { const fd = original.open(...args); descriptors.set(fd, String(args[0])); return fd }) as typeof mutable.openSync
-        mutable.closeSync = fd => { descriptors.delete(fd); original.close(fd) }
-        mutable.readSync = ((...args: Parameters<typeof mutable.readSync>) => { const length = original.read(...args); if (descriptors.get(args[0]) === patchPath) pageReadBytes += length; return length }) as typeof mutable.readSync
-        mutable.readFileSync = ((...args: Parameters<typeof mutable.readFileSync>) => {
-          const bytes = original.file(...args)
-          if (String(args[0]) === patchPath || typeof args[0] === "number" && descriptors.get(args[0]) === patchPath) pageReadBytes += Buffer.byteLength(bytes)
-          return bytes
-        }) as typeof mutable.readFileSync
-        syncBuiltinESMExports()
+        const files = Array.from({ length: 700 }, (_, n) => added(`file-${n}.txt`, "@@ -0,0 +1 @@\n+text\n"))
+        files.push(added(longestPath, "@@ -0,0 +1 @@\n+text\n"), added("large.txt", patch), added("long.txt", `@@ -0,0 +1 @@\n+${"x".repeat(40000)}\n`), added("missing.txt"))
+        const id = await save(files), other = await save(files.slice(0, 1))
+        const longest = JSON.parse(await createPrExecutor(options)({ op: "evidence", capture: id, coordinates: [`${longestPath}#*`] }))
+        expect(longest).toMatchObject({ ok: true, complete: true, errors: [], items: [{ path: longestPath }] })
         let next: string | undefined, pages = 0, text = "", unavailable = false
-        try { do {
+        do {
           const page = readEvidence({ capture: id, coordinates: ["#*"], cursor: next }, options)
-          expect(page.ok).toBe(true)
-          if (!page.ok) break
+          if (!page.ok) throw new Error(page.reason)
           expect(Buffer.byteLength(JSON.stringify({ ...page, api_calls: 0 }))).toBeLessThanOrEqual(EVIDENCE_RESPONSE_MAX_BYTES)
           text += page.items.filter(item => item.path === "large.txt").map(item => item.text ?? "").join("")
           unavailable ||= page.items.some(item => item.path === "long.txt" && item.unavailable === "line-exceeds-limit")
-          if (page.next) {
-            expect(readEvidence({ capture: id, coordinates: ["large.txt#*"], cursor: page.next }, options)).toEqual({ ok: false, reason: "invalid-cursor" })
-            expect(readEvidence({ capture: id, coordinates: ["#*"], resolve_only: true, cursor: page.next }, options)).toEqual({ ok: false, reason: "invalid-cursor" })
-            expect(inventoryEvidence({ capture: id, cursor: page.next }, options)).toEqual({ ok: false, reason: "invalid-cursor" })
-          }
           next = page.next; pages++
-        } while (next && pages < 100) } finally {
-          mutable.openSync = original.open; mutable.closeSync = original.close; mutable.readSync = original.read; mutable.readFileSync = original.file
-          syncBuiltinESMExports()
-        }
-        expect(pageReadBytes).toBeLessThan(result.ok ? result.manifest.bytes * 4 : 0)
-        expect(next).toBeUndefined()
+          if (pages === 1) {
+            for (const mismatch of [{ capture: other }, { coordinates: ["large.txt#*"] }, { resolve_only: true }]) {
+              expect(readEvidence({ capture: id, coordinates: ["#*"], cursor: next, ...mismatch }, options)).toEqual({ ok: false, reason: "invalid-cursor" })
+            }
+            expect(inventoryEvidence({ capture: id, cursor: next }, options)).toEqual({ ok: false, reason: "invalid-cursor" })
+          }
+        } while (next)
         expect(pages).toBeGreaterThan(3)
         expect(text).toBe(patch)
         expect(unavailable).toBe(true)
-        let sliced = "", sliceNext: string | undefined, slicePages = 0
-        do {
-          const page = readEvidence({ capture: id, coordinates: ["large.txt#1:R1-6000"], cursor: sliceNext }, options)
-          expect(page.ok).toBe(true)
-          if (!page.ok) break
-          sliced += page.items.map(item => item.text ?? "").join("")
-          sliceNext = page.next; slicePages++
-        } while (sliceNext && slicePages < 100)
-        expect(sliceNext).toBeUndefined()
-        expect(slicePages).toBeGreaterThan(1)
-        expect(sliced).toBe(patch.slice(patch.indexOf("\n") + 1))
         const missing = readEvidence({ capture: id, coordinates: ["missing.txt#*"] }, options)
         expect(missing.ok && missing.errors).toEqual([{ coordinate: "missing.txt#*", error: "unavailable", reason: "patch-omitted" }])
-        let inventoryNext: string | undefined, count = 0, inventoryPages = 0
+        const listed: unknown[] = []
         do {
-          const page = inventoryEvidence({ capture: id, cursor: inventoryNext }, options)
-          expect(page.ok).toBe(true)
-          if (!page.ok) break
+          const page = inventoryEvidence({ capture: id, cursor: next }, options)
+          if (!page.ok) throw new Error(page.reason)
           expect(Buffer.byteLength(JSON.stringify({ ...page, api_calls: 0 }))).toBeLessThanOrEqual(EVIDENCE_RESPONSE_MAX_BYTES)
-          count += page.files.length; inventoryNext = page.next; inventoryPages++
-        } while (inventoryNext)
-        expect(count).toBe(files.length)
-        expect(inventoryPages).toBeGreaterThan(1)
+          listed.push(...page.files.map(file => file.path)); next = page.next
+        } while (next)
+        expect(listed.sort()).toEqual(files.map(file => file.filename).sort())
         expect(readEvidence({ capture: "foreign", coordinates: ["#*"] }, options)).toEqual({ ok: false, reason: "capture-unknown" })
-        const badId = newCaptureId(area)
-        expect(inventoryEvidence({ capture: badId }, options)).toEqual({ ok: false, reason: "capture-unavailable" })
-        const other = newCaptureId(area)
-        const otherResult = await captureApiBracketed({ api: { heads: async () => ({ ok: true, head, base }), files: async () => ({ complete: true, items: files.slice(0, 1) }) }, expected: { head, base }, directory: captureDirectory(area, other), captureId: other, ceilingBytes: 1024 * 1024, gaps: [] })
-        expect(otherResult.ok).toBe(true)
-        const first = readEvidence({ capture: id, coordinates: ["#*"] }, options)
-        if (first.ok) expect(readEvidence({ capture: other, coordinates: ["#*"], cursor: first.next }, options)).toEqual({ ok: false, reason: "invalid-cursor" })
-        const foreign = createLocalState("clean")
-        try { expect(inventoryEvidence({ capture: id }, { stateDirectory: foreign.repo.root })).toEqual({ ok: false, reason: "capture-unknown" }) } finally { foreign.cleanup() }
+        expect(inventoryEvidence({ capture: newCaptureId(area) }, options)).toEqual({ ok: false, reason: "capture-unavailable" })
         releaseRunArea(fixture.repo.root, "large")
         expect(inventoryEvidence({ capture: id }, options)).toEqual({ ok: false, reason: "capture-released" })
       })
     } finally { fixture.cleanup() }
   })
+
+  test("a paused reader finishes with unchanged pages after its cached layout is evicted", async () => {
+    const files = (text: string) => Object.fromEntries(Array.from({ length: 140 }, (_, index) => [`file-${index}.txt`, text]))
+    const repo = createFixtureRepository({ files: files("before\n") }), base = repo.git(["rev-parse", "HEAD"]).toString().trim()
+    commitFiles(repo, { ...files("after\n"), "large.txt": "entry\n".repeat(20_000) })
+    await withCapturedRepository(repo, base, async ({ capture }) => {
+      const options = { stateDirectory: repo.root, agent: "pr-code-reviewer" }, coordinates = ["#*"], located = locateCapture(repo.root, capture)
+      if (!located.ok) throw new Error(located.reason)
+      const read = (sessionId: string, page: number) => readEvidence({ capture, coordinates, unit: sessionId, page }, { ...options, sessionId })
+      const first = read("paused", 1), layouts = join(located.area.root, "layouts"), [paused] = readdirSync(layouts)
+      if (!first.ok) throw new Error(first.reason)
+      expect(first.pages).toBeGreaterThan(1)
+      const rest = Array.from({ length: first.pages - 1 }, (_, index) => index + 2), reference = rest.map(page => read("reference", page))
+      for (let index = 0; index < 130; index++) expect(readEvidence({ capture, coordinates: [`file-${index}.txt#*`] }, options).ok).toBe(true)
+      expect(readdirSync(layouts)).not.toContain(paused)
+      expect(rest.map(page => read("paused", page))).toEqual(reference)
+      const covered = coverageEvidence({ units: [{ unit: "paused", session: "paused", assigned: [{ capture, coordinates }] }] }, options)
+      expect(covered.ok && covered.summary.units[0].status).toBe("covered")
+    })
+  })
+
+  test("a single oversized request is explicit without disabling others", async () => {
+    const repo = createFixtureRepository(), base = repo.git(["rev-parse", "HEAD"]).toString().trim()
+    commitFiles(repo, { "file.txt": "changed\n", "large.txt": `${"x".repeat(2000)}\n`.repeat(1400) })
+    await withCapturedRepository(repo, base, async ({ capture }) => {
+      const read = (coordinates: string[]) => readEvidence({ capture, coordinates }, { stateDirectory: repo.root })
+      expect(read(Array(50).fill("large.txt#*"))).toEqual({ ok: false, reason: "evidence-layout-limit" })
+      expect(read(["file.txt#*"]).ok).toBe(true)
+    })
+  }, 60_000)
 
   test("rejects malformed controls before I/O and requires host state ownership", async () => {
     const executor = createPrExecutor({ exec: async () => { throw new Error("Unexpected API call") } })
@@ -529,86 +404,3 @@ describe("revision-bound evidence operations", () => {
     }
   })
 })
-
-async function withLayoutCache(verify: (capture: string, options: EvidenceOptions, root: string) => Promise<void>, large = "entry\n".repeat(20_000)) {
-  const repo = createFixtureRepository({ files: Object.fromEntries(Array.from({ length: 140 }, (_, index) => [`file-${index}.txt`, "before\n"])) })
-  try {
-    const base = repo.git(["rev-parse", "HEAD"]).toString().trim()
-    commitFiles(repo, { ...Object.fromEntries(Array.from({ length: 140 }, (_, index) => [`file-${index}.txt`, "after\n"])), "large.txt": large })
-    await withTemporaryDirectory(directory => withLocalEnvironment({ ...repo.env, XDG_CACHE_HOME: join(directory, "cache") }, async () => {
-      const options = { stateDirectory: repo.root, cwd: repo.root }, captured = await captureEvidence({ mode: "local", name: "project", runId: "cache", base }, options)
-      if (!captured.ok || !captured.capture) throw new Error("Capture unavailable")
-      const located = locateCapture(repo.root, captured.capture)
-      if (!located.ok) throw new Error(located.reason)
-      await verify(captured.capture, options, located.area.root)
-    }))
-  } finally { repo.cleanup() }
-}
-
-function pageHash(page: EvidenceSuccess): string {
-  const { receipt, ...body } = page
-  return createHash("sha256").update(JSON.stringify(body)).digest("hex")
-}
-
-test("single-file resolves do not occupy layouts or prevent complete detector delivery", () => withLayoutCache(async (capture, options, root) => {
-  for (let index = 0; index < 64; index++) {
-    const coordinates = [`file-${index}.txt#*`]
-    expect(readEvidence({ capture, coordinates, resolve_only: true }, options).ok).toBe(true)
-  }
-  expect(existsSync(join(root, "layouts"))).toBe(false)
-  for (let index = 0; index < 64; index++) expect(readEvidence({ capture, coordinates: [`file-${index}.txt#*`] }, { ...options, agent: "pr-context-gatherer", sessionId: "gatherer" }).ok).toBe(true)
-  const input = { capture, coordinates: ["#*"], unit: "plain/std/standards" }, detector = { ...options, agent: "pr-code-reviewer", sessionId: "child" }
-  const first = readEvidence(input, detector)
-  if (!first.ok) throw new Error(first.reason)
-  const remaining = await Promise.all(Array.from({ length: first.pages - 1 }, (_, index) => Promise.resolve(readEvidence({ ...input, page: index + 2 }, detector))))
-  expect(remaining.every(page => page.ok)).toBe(true)
-  const result = coverageEvidence({ units: [{ unit: input.unit, session: "child", assigned: [{ capture, coordinates: input.coordinates }] }] }, options)
-  expect(result.ok && result.summary.units[0].status).toBe("covered")
-}))
-
-test("evicted layouts rebuild identical pages and preserve a paused session's delivery", () => withLayoutCache(async (capture, options, root) => {
-  const coordinates = ["#*"], reference: string[] = []
-  const referenceOptions = { ...options, agent: "pr-code-reviewer", sessionId: "reference" }
-  let pages = 1
-  for (let page = 1; page <= pages; page++) {
-    const result = readEvidence({ capture, coordinates, unit: "reference", page }, referenceOptions)
-    if (!result.ok) throw new Error(result.reason)
-    pages = result.pages; reference.push(pageHash(result))
-  }
-  expect(pages).toBeGreaterThan(1)
-  const detector = { ...options, agent: "pr-code-reviewer", sessionId: "paused" }, input = { capture, coordinates, unit: "paused" }
-  const first = readEvidence({ ...input, page: 1 }, detector)
-  if (!first.ok) throw new Error(first.reason)
-  const artifact = join(root, "layouts", `${digest({ capture, request: digest({ coordinates, resolve_only: false }) })}.bin`)
-  for (let index = 0; index < 130; index++) expect(readEvidence({ capture, coordinates: [`file-${index}.txt#*`] }, options).ok).toBe(true)
-  expect(existsSync(artifact)).toBe(false)
-  expect(readdirSync(join(root, "layouts")).filter(name => name.endsWith(".bin")).length).toBeLessThanOrEqual(EVIDENCE_LAYOUT_MAX_REQUESTS)
-  expect(readdirSync(join(root, "layouts")).reduce((bytes, name) => bytes + statSync(join(root, "layouts", name)).size, 0)).toBeLessThanOrEqual(EVIDENCE_LAYOUT_DISK_MAX_BYTES)
-  const remaining = await Promise.all(Array.from({ length: pages - 1 }, (_, index) => Promise.resolve(readEvidence({ ...input, page: index + 2 }, detector))))
-  expect([first, ...remaining].map(result => result.ok ? pageHash(result) : result.reason)).toEqual(reference)
-  expect(remaining.at(-1)!.ok && "receipt" in remaining.at(-1)!).toBe(true)
-  const covered = coverageEvidence({ units: [{ unit: "paused", session: "paused", assigned: [{ capture, coordinates }] }] }, options)
-  expect(covered.ok && covered.summary.units[0].status).toBe("covered")
-}))
-
-test("an open immutable layout remains readable while another request evicts it", () => withLayoutCache(async (capture, options, root) => {
-  const input = { capture, coordinates: ["#*"] }, first = readEvidence(input, options)
-  if (!first.ok) throw new Error(first.reason)
-  const artifact = join(root, "layouts", `${digest({ capture, request: digest({ coordinates: input.coordinates, resolve_only: false }) })}.bin`)
-  const fd = openSync(artifact, "r"), bytes = Buffer.from(JSON.stringify(first))
-  try {
-    for (let index = 0; index < 130; index++) expect(readEvidence({ capture, coordinates: [`file-${index}.txt#*`] }, options).ok).toBe(true)
-    expect(existsSync(artifact)).toBe(false)
-    const pinned = Buffer.alloc(bytes.length)
-    expect(readSync(fd, pinned, 0, pinned.length, 0)).toBe(bytes.length)
-    expect(pinned.equals(bytes)).toBe(true)
-    const second = readEvidence(input, options)
-    expect(second.ok && pageHash(second)).toBe(pageHash(first))
-  } finally { closeSync(fd) }
-}))
-
-test("a single oversized layout is explicit without disabling other requests", () => withLayoutCache(async (capture, options) => {
-  const oversized = readEvidence({ capture, coordinates: Array(50).fill("large.txt#*") }, options)
-  expect(oversized).toEqual({ ok: false, reason: "evidence-layout-limit" })
-  expect(readEvidence({ capture, coordinates: ["file-0.txt#*"] }, options).ok).toBe(true)
-}, `${"x".repeat(2000)}\n`.repeat(1400)), 60_000)

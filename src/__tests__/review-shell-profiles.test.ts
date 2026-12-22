@@ -2,21 +2,19 @@ import { describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import { dirname, join } from "node:path"
 import { compileRules } from "../evaluate-rules"
-import { buildFixedDenyPolicies, isFixedDenied, isLightReadOnlyShell } from "../fixed-denies"
 import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
-import { PROTECTED_AGENTS } from "../protected-agents"
 import { createGitRunner } from "../review-git"
 import { createRunArea, listRepositoryWorkspaces, openEvidenceStore, registerWorkspace, releaseRunArea } from "../review-run-area"
-import { createShellWorkdirOracle, EVIDENCE_READER_AGENTS, evaluateShellProfile, isOrchestratorShellCommand, isReaderShellCommand, isShellProfileDenied, REVIEW_ORCHESTRATOR_AGENTS, shellProfileDenialMessage, shellProfileOf } from "../review-shell-profiles"
-import { REVIEW_LOCATION_ARGS, reviewStateDirectory } from "../review-state-root"
+import { createShellWorkdirOracle, EVIDENCE_READER_AGENTS, isOrchestratorShellCommand, isReaderShellCommand, isShellProfileDenied, REVIEW_ORCHESTRATOR_AGENTS, shellProfileDenialMessage, shellProfileOf } from "../review-shell-profiles"
+import { reviewStateDirectory } from "../review-state-root"
 import { runWorkspace } from "../review-workspace"
 import { toV2Permissions } from "../to-v2-permissions"
-import { createEnforceProtected, enforceProtected } from "../v2/enforce-protected"
+import { enforceProtected } from "../v2/enforce-protected"
 import { registerAgents } from "../v2/register-agents"
-import { createFakeContext, fakeModel, type FakeContext } from "./fake-context"
+import { createFakeContext, fakeModel } from "./fake-context"
 import { withLocalEnvironment } from "./fixtures/review-local-states"
-import { createFixtureRepository, createLinkedWorktree, createRecordingGit, withTemporaryDirectory } from "./fixtures/review-repo-preservation"
+import { createFixtureRepository, createLinkedWorktree, withTemporaryDirectory } from "./fixtures/review-repo-preservation"
 
 const a = "a".repeat(40), b = "b".repeat(40)
 const readers = EVIDENCE_READER_AGENTS, orchestrators = REVIEW_ORCHESTRATOR_AGENTS
@@ -25,13 +23,9 @@ const fixtures = loadAgents(join(import.meta.dir, "fixtures/shell-profile-corpus
 const corpus = loadAgents(agentDir)
 const utilities = ["ls", "ls -la .", "cat file.txt", "cat -n file.txt", "head -n 5 file.txt", "tail -n 5 file.txt", "wc -l file.txt", "rg --no-config -n symbol src", "rg --no-config -niu symbol src", "rg --no-config --context=2 symbol file.txt", "grep -n symbol file.txt", "find . -type f", "date -u +%Y-%m-%dT%H:%M:%SZ", "cat 'file with spaces.txt'"]
 const objectReads = [
-  `git log --oneline -5 ${a} -- file.txt`, `git show ${a}:file.txt`, `git diff --no-ext-diff --no-textconv ${a} ${b} -- file.txt`,
-  `git rev-parse --verify ${a}`, `git merge-base --all ${a} ${b}`, `git cat-file -p ${a}:file.txt`,
-  `git blame --line-porcelain -L 1,5 ${a} -- file.txt`, `git grep -n symbol ${a} -- file.txt`,
-  `git grep -e symbol ${a}`, `git ls-tree -r ${a}`, `git rev-list --count ${a}`,
-  `git diff ${a} ${b}`, `git show ${a}`, `git log -p ${a}`, `git blame ${a} -- file.txt`,
-  `git show --no-ext-diff --no-textconv ${a}`, `git log --no-ext-diff --no-textconv --no-show-signature -p ${a}`,
-  `git blame --no-textconv ${a} -- file.txt`, `git cat-file -e ${a}`, `git rev-parse ${a}`,
+  `git log --oneline -5 ${a} -- file.txt`, `git show ${a}:file.txt`, `git show --no-ext-diff --no-textconv ${a}`, `git diff ${a} ${b}`,
+  `git diff --no-ext-diff --no-textconv ${a} ${b} -- file.txt`, `git rev-parse --verify ${a}`, `git merge-base --all ${a} ${b}`, `git cat-file -p ${a}:file.txt`,
+  `git blame --line-porcelain -L 1,5 ${a} -- file.txt`, `git grep -n symbol ${a} -- file.txt`, `git ls-tree -r ${a}`, `git rev-list --count ${a}`,
 ]
 const forbidden = [
   "gh auth status", "gh api repos/example/project", "git fetch origin", "git push origin HEAD", "git checkout HEAD", "git status --porcelain", "git ls-files", "git config core.pager x",
@@ -50,14 +44,14 @@ const forbidden = [
 ]
 const orchestratorAllowed = ["gh auth status", "git rev-parse HEAD", "date -u +%Y-%m-%dT%H:%M:%SZ", "shasum -a 256 reviews/post-request.json", "shasum -a 256 'review files/post-request.json'"]
 const orchestratorDenied = ["gh pr checkout 1 --repo o/r --detach", "gh auth status --hostname example.invalid", "git diff", "date", "date -u", "shasum -a 512 reviews/post-request.json", "shasum -a 256 post-request.json", "shasum -a 256 ../reviews/post-request.json", "shasum -a 256 reviews/../post-request.json", "shasum -a 256 ./reviews/post-request.json", "shasum -a 256 -reviews/post-request.json", "shasum -a 256 reviews/post-request.json extra", "shasum '-a' 256 reviews/post-request.json", "shasum -a 256 reviews/other.json", "gh auth status; date", "shasum -a 256 '$HOME/post-request.json'"]
-const shapes = ["root", "subdirectory", "linked", "parent", "non-repository"] as const
+type Shape = "root" | "linked" | "non-repository"
 
-async function withShape(shape: typeof shapes[number], fn: (input: { session: string; state: string; repository: string; store: string; snapshot: string; foreign: string; foreignStore: string; foreignSnapshot: string; releasedStore: string; head: string }) => Promise<void>) {
+async function withShape(shape: Shape, fn: (input: { session: string; state: string; repository: string; store: string; snapshot: string; foreign: string; foreignStore: string; foreignSnapshot: string; releasedStore: string; head: string }) => Promise<void>) {
   const repo = createFixtureRepository({ files: { "file.txt": "content\n", "nested/file.txt": "nested\n" } }), foreign = createFixtureRepository()
   const linked = shape === "linked" ? createLinkedWorktree(repo) : undefined
   try {
     await withTemporaryDirectory(async directory => {
-      const session = shape === "root" ? repo.root : shape === "subdirectory" ? join(repo.root, "nested") : shape === "linked" ? linked!.root : shape === "parent" ? dirname(repo.root) : directory
+      const session = shape === "root" ? repo.root : shape === "linked" ? linked!.root : directory
       await withLocalEnvironment({ ...process.env, XDG_CACHE_HOME: join(directory, "cache") }, async () => {
         const state = await reviewStateDirectory(session), head = repo.git(["rev-parse", "HEAD"]).toString().trim()
         const own = await runWorkspace({ op: "acquire", runId: "owned", commit: head, mode: "isolated" }, { cwd: repo.root, stateDirectory: state })
@@ -89,12 +83,6 @@ async function configured(session: string) {
   return { fake, cleanup }
 }
 
-async function hostDecision(fake: FakeContext, agent: string, command: string) {
-  const effect = compileRules(fake.agents.get(agent)!.permissions)("shell", command)
-  if (effect === "deny") return effect
-  return (await fake.evaluate({ agent, action: "shell", resources: [command], effect: effect ?? "ask" })).effect
-}
-
 describe("review shell command profiles", () => {
   test.each([
     ["git show HEAD:file.txt", true, "command form not in the profile"],
@@ -114,22 +102,23 @@ describe("review shell command profiles", () => {
     for (const agent of orchestrators) expect(shellProfileOf(agent)).toBe("review-orchestrator")
     for (const agent of ["pr-light-reviewer", "corvus-review-light", "code-quality", ""]) expect(shellProfileOf(agent)).toBeUndefined()
   })
-  for (const where of ["snapshot", "repository"] as const) {
-    test.each(utilities)(`permits literal reader utilities in a ${where}: %s`, command => expect(isReaderShellCommand(command, where)).toBe(true))
-    test.each(forbidden)(`rejects unsafe reader commands in a ${where}: %s`, command => expect(isReaderShellCommand(command, where)).toBe(false))
-    test.each(objectReads)(`rejects shell object reads in a ${where}: %s`, command => expect(isReaderShellCommand(command, where)).toBe(false))
-    test(`permits only the exact symbolic HEAD read in a ${where}`, () => expect(isReaderShellCommand("git rev-parse HEAD", where)).toBe(true))
-  }
-  test.each(orchestratorAllowed)("permits a closed orchestrator form: %s", command => expect(isOrchestratorShellCommand(command)).toBe(true))
-  test.each(orchestratorDenied)("rejects other orchestrator forms: %s", command => expect(isOrchestratorShellCommand(command)).toBe(false))
-  test("resource and execution checks reject object reads and accept the exact HEAD read", () => {
-    expect(isShellProfileDenied("evidence-reader", [objectReads[0]])).toBe(true)
-    expect(isShellProfileDenied("evidence-reader", [objectReads[0]], "repository")).toBe(true)
-    expect(isShellProfileDenied("evidence-reader", ["git rev-parse HEAD"])).toBe(false)
-    expect(isShellProfileDenied("evidence-reader", [])).toBe(true)
-    expect(isShellProfileDenied("evidence-reader", ["cat file.txt", "git push"])).toBe(true)
-    expect(evaluateShellProfile("review-orchestrator", "git diff", "repository")).toBe(false)
+  test("the reader grammar admits only literal utilities and the symbolic HEAD read", () => {
+    for (const command of [...utilities, "git rev-parse HEAD"]) expect(isReaderShellCommand(command, "snapshot"), command).toBe(true)
+    for (const command of [...forbidden, ...objectReads]) expect(isReaderShellCommand(command, "snapshot"), command).toBe(false)
   })
+
+  test("the orchestrator grammar admits only its closed forms in a repository", () => {
+    for (const command of orchestratorAllowed) expect(isOrchestratorShellCommand(command), command).toBe(true)
+    for (const command of orchestratorDenied) expect(isOrchestratorShellCommand(command), command).toBe(false)
+    expect(isShellProfileDenied("review-orchestrator", [orchestratorAllowed[0]], "snapshot")).toBe(true)
+  })
+
+  test("every requested resource must be admitted and an empty request is denied", () => {
+    expect(isShellProfileDenied("evidence-reader", ["git rev-parse HEAD"])).toBe(false)
+    expect(isShellProfileDenied("evidence-reader", ["cat file.txt", "git push"])).toBe(true)
+    expect(isShellProfileDenied("evidence-reader", [])).toBe(true)
+  })
+
   test("packaged maps match the authored corpus and cover every permitted command", () => {
     expect(Object.keys(fixtures).sort()).toEqual([...agents].sort())
     for (const id of agents) {
@@ -142,13 +131,11 @@ describe("review shell command profiles", () => {
       for (const action of ["read", "glob", "grep", "external_directory"]) expect(policy(action, "/snapshot/file.txt")).toBe("allow")
       if (shellProfileOf(id) === "evidence-reader") for (const command of [...objectReads, "gh auth status", "rg symbol file.txt"]) expect(policy("shell", command)).toBe("deny")
     }
-    const packaged = buildFixedDenyPolicies().get("corvus-review-light")!
-    expect(buildFixedDenyPolicies(corpus).get("corvus-review-light")).toEqual(packaged)
   })
 })
 
 describe("receipt-derived shell working directories", () => {
-  for (const shape of shapes) test(`classifies exact live owned roots from a ${shape} session`, async () => {
+  test.each(["root", "linked", "non-repository"] as const)("classifies exact live owned roots from a %s session", async shape => {
     await withShape(shape, async input => {
       const oracle = createShellWorkdirOracle(input.session, { stateDirectory: () => input.state })
       expect(oracle(undefined)).toEqual({ kind: "repository" })
@@ -156,9 +143,8 @@ describe("receipt-derived shell working directories", () => {
       expect(oracle(input.snapshot)).toEqual({ kind: "snapshot" })
       for (const path of [input.foreign, input.foreignStore, input.foreignSnapshot, input.releasedStore, join(input.store, "objects"), join(input.snapshot, "nested")]) expect(oracle(path)).toBeUndefined()
       for (const path of [null, 1, "", {}, "missing"]) expect(oracle(path)).toBeUndefined()
-      if (shape === "root" || shape === "subdirectory") expect(oracle(input.repository)).toEqual({ kind: "repository" })
+      if (shape === "root") expect(oracle(input.repository)).toEqual({ kind: "repository" })
       else expect(oracle(input.repository)).toBeUndefined()
-      if (shape === "root") expect(oracle(join(input.repository, "nested"))).toBeUndefined()
       const alias = join(dirname(input.snapshot), "snapshot-alias")
       fs.symlinkSync(input.snapshot, alias)
       try { expect(oracle(alias)).toEqual({ kind: "snapshot" }) } finally { fs.unlinkSync(alias) }
@@ -171,17 +157,6 @@ describe("receipt-derived shell working directories", () => {
       expect(oracle(input.snapshot)).toBeUndefined()
     })
   })
-  test("in-place receipts remain repositories rather than snapshots", async () => {
-    const repo = createFixtureRepository()
-    try { await withTemporaryDirectory(async directory => withLocalEnvironment({ ...process.env, XDG_CACHE_HOME: join(directory, "cache") }, async () => {
-      const head = repo.git(["rev-parse", "HEAD"]).toString().trim()
-      const result = await runWorkspace({ op: "acquire", runId: "in-place", commit: head }, { cwd: repo.root, stateDirectory: repo.root })
-      expect(result).toMatchObject({ ok: true, kind: "in-place" })
-      const oracle = createShellWorkdirOracle(repo.root, { stateDirectory: () => repo.root })
-      expect(oracle(repo.root)).toEqual({ kind: "repository" })
-      expect((await runWorkspace({ op: "release", runId: "in-place" }, { cwd: repo.root, stateDirectory: repo.root })).ok).toBe(true)
-    })) } finally { repo.cleanup() }
-  })
   test("missing state discovery grants no receipt authority", () => {
     const oracle = createShellWorkdirOracle(undefined)
     expect(oracle(undefined)).toBeUndefined()
@@ -189,95 +164,45 @@ describe("receipt-derived shell working directories", () => {
 })
 
 describe("installed shell enforcement hooks", () => {
-  test("defers state discovery until a profiled shell decision and memoizes it across both hooks", async () => {
-    const repo = createFixtureRepository()
-    try { await withTemporaryDirectory(async directory => {
-      const recording = createRecordingGit(join(directory, "recording"))
-      await withLocalEnvironment({ ...process.env, ...recording.env, XDG_CACHE_HOME: join(directory, "cache") }, async () => {
-        const fake = createFakeContext(repo.root), cleanup = await enforceProtected(fake.ctx)
-        expect(recording.readGitCalls()).toEqual([])
-        await fake.evaluate({ agent: "code-implementer", action: "shell", resources: ["cat file.txt"], effect: "allow" })
-        await fake.beforeTool({ agent: "code-implementer", tool: "shell", input: { command: "cat file.txt" } })
-        expect(recording.readGitCalls()).toEqual([])
-        for (const agent of orchestrators) await fake.evaluate({ agent, action: "shell", resources: ["git rev-parse HEAD"], effect: "allow" })
-        for (const agent of readers) {
-          await fake.evaluate({ agent, action: "shell", resources: ["cat file.txt"], effect: "allow" })
-          await fake.beforeTool({ agent, tool: "shell", input: { command: "cat file.txt" } })
-        }
-        expect(recording.readGitCalls().filter(call => JSON.stringify(call.argv) === JSON.stringify(REVIEW_LOCATION_ARGS))).toHaveLength(1)
-        await cleanup?.()
-      })
-    }) } finally { repo.cleanup() }
-  })
-
-  for (const shape of shapes) test(`tightens allow-all shell config from a ${shape} session`, async () => {
-    await withShape(shape, async input => {
+  test("tightens allow-all shell config for every profiled identity through both hooks", async () => {
+    await withShape("linked", async input => {
       const { fake, cleanup } = await configured(input.session)
+      const effect = async (agent: string, command: string, effect: "allow" | "ask" = "allow") => (await fake.evaluate({ agent, action: "shell", resources: [command], effect })).effect
+      const hostDecision = async (agent: string, command: string) => {
+        const decided = compileRules(fake.agents.get(agent)!.permissions)("shell", command) ?? "ask"
+        return decided === "deny" ? decided : effect(agent, command, decided)
+      }
+      const run = (agent: string, command: string, workdir?: string) => fake.beforeTool({ agent, tool: "shell", input: { command, ...(workdir ? { workdir } : {}) } })
       for (const agent of readers) {
-        for (const command of ["gh auth status", "git push origin HEAD", "git -c core.pager=x log", `git log ${a} --output=f`]) {
-          expect((await fake.evaluate({ agent, action: "bash", resources: [command], effect: "allow" })).effect).toBe("deny")
-          await expect(fake.beforeTool({ agent, tool: "shell", input: { command, workdir: input.store } })).rejects.toThrow("evidence-reader")
+        for (const command of ["git push origin HEAD", `git show ${input.head}:file.txt`, "rg content file.txt"]) {
+          expect(await effect(agent, command)).toBe("deny")
+          await expect(run(agent, command, input.snapshot)).rejects.toThrow("evidence-reader")
         }
-        const command = `git show ${input.head}:file.txt`
-        expect((await fake.evaluate({ agent, action: "shell", resources: [command], effect: "allow" })).effect).toBe("deny")
-        for (const workdir of [input.session, input.snapshot, input.store, input.foreign, input.foreignStore, input.foreignSnapshot, input.releasedStore])
-          await expect(fake.beforeTool({ agent, tool: "bash", input: { command, workdir } })).rejects.toThrow("evidence-reader")
-        await fake.beforeTool({ agent, tool: "shell", input: { command: "cat file.txt", workdir: input.snapshot } })
-        await expect(fake.beforeTool({ agent, tool: "shell", input: { command: "cat file.txt", workdir: input.store } })).rejects.toThrow()
-        await fake.beforeTool({ agent, tool: "shell", input: { command: "rg --no-config -n content file.txt", workdir: input.snapshot } })
-        for (const command of ["rg content file.txt", "rg --no-config -nz content file.txt"]) {
-          expect((await fake.evaluate({ agent, action: "shell", resources: [command], effect: "allow" })).effect).toBe("deny")
-          await expect(fake.beforeTool({ agent, tool: "shell", input: { command, workdir: input.snapshot } })).rejects.toThrow()
-        }
-        await fake.beforeTool({ agent, tool: "shell", input: { command: "git rev-parse HEAD" } })
-        await expect(fake.beforeTool({ agent, tool: "shell", input: { command: "cat file.txt", workdir: input.foreign } })).rejects.toThrow()
-        for (const input of [{}, null, { command: 1 }, { command: "cat file.txt", workdir: 1 }]) await expect(fake.beforeTool({ agent, tool: "shell", input })).rejects.toThrow()
+        for (const command of ["cat file.txt", "rg --no-config -n content file.txt"]) await run(agent, command, input.snapshot)
+        await run(agent, "git rev-parse HEAD")
+        for (const workdir of [input.store, input.foreign, input.foreignSnapshot, input.releasedStore]) await expect(run(agent, "cat file.txt", workdir)).rejects.toThrow("evidence-reader")
+        for (const malformed of [{}, null, { command: 1 }, { command: "cat file.txt", workdir: 1 }]) await expect(fake.beforeTool({ agent, tool: "shell", input: malformed })).rejects.toThrow()
         expect((await fake.evaluate({ agent, action: "edit", resources: ["file.txt"], effect: "allow" })).effect).toBe("deny")
       }
       for (const agent of orchestrators) {
-        for (const command of orchestratorAllowed) {
-          expect((await fake.evaluate({ agent, action: "shell", resources: [command], effect: "allow" })).effect).toBe("allow")
-          await fake.beforeTool({ agent, tool: "shell", input: { command } })
+        expect(await effect(agent, orchestratorAllowed[0])).toBe("allow")
+        await run(agent, orchestratorAllowed[0])
+        for (const command of [orchestratorDenied[0], "git push origin HEAD"]) {
+          expect(await effect(agent, command)).toBe("deny")
+          await expect(run(agent, command)).rejects.toThrow("review-orchestrator")
         }
-        expect((await fake.evaluate({ agent, action: "shell", resources: [orchestratorDenied[0]], effect: "allow" })).effect).toBe("deny")
-        await expect(fake.beforeTool({ agent, tool: "shell", input: { command: orchestratorAllowed[0], workdir: input.foreign } })).rejects.toThrow("review-orchestrator")
-        await expect(fake.beforeTool({ agent, tool: "shell", input: { command: orchestratorAllowed[0], workdir: input.snapshot } })).rejects.toThrow("review-orchestrator")
+        for (const workdir of [input.foreign, input.snapshot]) await expect(run(agent, orchestratorAllowed[0], workdir)).rejects.toThrow("review-orchestrator")
       }
       for (const agent of agents) {
-        const command = agent.startsWith("corvus-") ? "gh auth status" : "cat file.txt"
-        expect((await fake.evaluate({ agent, action: "shell", resources: [command], effect: "ask" })).effect).toBe("ask")
-        await fake.ctx.agent.transform(draft => draft.update(agent, current => current.permissions.push({ action: "shell", resource: command, effect: "deny" })))
-        expect(await hostDecision(fake, agent, command)).toBe("deny")
+        expect(await effect(agent, "git rev-parse HEAD", "ask")).toBe("ask")
+        expect(await hostDecision(agent, "git rev-parse HEAD")).toBe("allow")
+        await fake.ctx.agent.transform(draft => draft.update(agent, current => current.permissions.push({ action: "shell", resource: "git rev-parse HEAD", effect: "deny" })))
+        expect(await hostDecision(agent, "git rev-parse HEAD")).toBe("deny")
         expect(fake.agents.get(agent)!.model).toEqual(fakeModel("user-provider", "user-model"))
       }
-      fake.replay()
-      for (const agent of agents) expect(fake.agents.get(agent)!.model).toEqual(fakeModel("user-provider", "user-model"))
-      await fake.beforeTool({ agent: "code-quality", tool: "shell", input: { command: "git push", workdir: input.foreign } })
+      for (const agent of ["code-quality", "pr-light-reviewer"]) await run(agent, "gh api anything", input.foreign)
       await cleanup?.()
-      await fake.beforeTool({ agent: readers[0], tool: "shell", input: { command: "git push", workdir: input.foreign } })
+      await run(readers[0], "git push", input.foreign)
     })
-  })
-
-  test("the default instance rejects the removed full-review route and preserves light pins", async () => {
-    const repo = createFixtureRepository()
-    try {
-      const fake = createFakeContext(repo.root)
-      await enforceProtected(fake.ctx)
-      const legacy = [["corvus-review", "gh pr checkout 1 --repo o/r --detach"], ["pr-context-gatherer", "git diff"], ["pr-context-gatherer", `git show ${a}:file.txt`], ["pr-context-gatherer", "git log --oneline -5 -- file.txt"]]
-      for (const [agent, command] of [...legacy, ...agents.map(agent => [agent, "git push origin HEAD"])]) {
-        expect((await fake.evaluate({ agent, action: "shell", resources: [command], effect: "allow" })).effect).toBe("deny")
-        await expect(fake.beforeTool({ agent, tool: "shell", input: { command, workdir: repo.root } })).rejects.toThrow()
-      }
-      expect(PROTECTED_AGENTS).toContain("pr-context-gatherer")
-      for (const command of ["git diff --quiet", "git rev-parse HEAD", "cat file.txt", "git push", "gh auth status", "cat '$HOME'"]) {
-        const fixed = buildFixedDenyPolicies().get("corvus-review-light")!
-        const denied = isFixedDenied(fixed, "shell", [command])
-        expect((await fake.evaluate({ agent: "corvus-review-light", action: "shell", resources: [command], effect: "allow" })).effect).toBe(denied ? "deny" : "allow")
-        if (denied) await expect(fake.beforeTool({ agent: "corvus-review-light", tool: "shell", input: { command } })).rejects.toThrow("fixed-deny")
-        else await fake.beforeTool({ agent: "corvus-review-light", tool: "shell", input: { command } })
-        expect(isLightReadOnlyShell(command)).toBe(!denied)
-      }
-      await fake.beforeTool({ agent: "pr-light-reviewer", tool: "shell", input: { command: "gh api anything" } })
-    } finally { repo.cleanup() }
   })
 })

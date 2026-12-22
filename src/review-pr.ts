@@ -975,49 +975,12 @@ async function localChanges(target: Target, context: Context): Promise<Operation
     }
     const patchPath = join(area.root, "local.patch")
     const patchPair = [...pair, ".", ":(top,exclude).corvus/**"]
-    const patchInventory = parseRawRecords(await runner.read(profile, ["diff", ...flags, "--raw", "-z", ...patchPair]))
-    const excludedSections = patchInventory.flatMap(record => Array<boolean>(record.status === "T" ? 2 : 1).fill(false))
     const streamed = await runner.stream(profile, ["diff", ...flags, "-p", "-U3", ...patchPair], { path: patchPath, ceilingBytes: MAX_DIFF_BYTES })
     const result = (bounded: { diff: string; oversized: boolean }): OperationResult<"local"> => ({ ok: true, branch, head_sha: captured.observed_head, code_head, default_branch, merge_base,
       ahead: captured.ahead!, changed_files, stat, ...bounded, dirty, disclosures, excluded_corvus: changed_files.filter(isCorvusFile).length })
     if (streamed.exceeded) return result({ diff: "", oversized: true })
     if (streamed.code !== 0) return fail("git-read-failed")
-    const fd = fs.openSync(patchPath, "r"), buffer = Buffer.alloc(1024 * 1024), kept: Buffer[] = []
-    const separator = Buffer.from("\ndiff --git ")
-    let pending: Buffer = Buffer.alloc(0), needsHeader = true, excluded = false, bytes = 0, oversized = false, section = 0
-    const retain = (data: Buffer) => {
-      if (excluded) return
-      bytes += data.length
-      if (bytes > MAX_DIFF_BYTES) oversized = true
-      else kept.push(Buffer.from(data))
-    }
-    try {
-      let length: number
-      while (!oversized && (length = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
-        if (!runner.remainingMs()) return fail("timeout")
-        pending = Buffer.concat([pending, buffer.subarray(0, length)])
-        while (!oversized) {
-          if (needsHeader) {
-            const end = pending.indexOf(10)
-            if (end < 0) break
-            const header = pending.subarray(0, end + 1)
-            if (section >= excludedSections.length) return fail("invalid-response")
-            excluded = excludedSections[section++]
-            retain(header); pending = pending.subarray(end + 1); needsHeader = false
-          }
-          const next = pending.indexOf(separator)
-          if (next >= 0) { retain(pending.subarray(0, next + 1)); pending = pending.subarray(next + 1); needsHeader = true }
-          else {
-            const end = Math.max(0, pending.length - separator.length)
-            retain(pending.subarray(0, end)); pending = Buffer.from(pending.subarray(end)); break
-          }
-        }
-      }
-      if (!oversized) retain(pending)
-    } finally { fs.closeSync(fd) }
-    if (!oversized && section !== excludedSections.length) return fail("invalid-response")
-    const bounded = oversized ? { diff: "", oversized: true } : boundedDiff({ code: 0, stderr: "", stdout: Buffer.concat(kept).toString("utf8") })
-    return result(bounded)
+    return result(boundedDiff({ code: 0, stdout: fs.readFileSync(patchPath, "utf8"), stderr: "" }))
   }
   let operationFailure: { error: unknown } | undefined
   try {

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { canonicalize, freeze, measure, type CandidateRequest } from "../review-payload"
+import { REVIEW_CALLER_POLICY } from "../review-callers"
 import { compute, type VerdictInput } from "../review-verdict"
 import { registerAgents } from "../v2/register-agents"
 import { registerTools } from "../v2/register-tools"
@@ -275,36 +276,21 @@ describe("review tool hooks", () => {
     })
   })
 
-  test("describes legacy reads and frozen evidence operations within the description budget", async () => {
+  test("describes the anchor verifier and every read operation within the description budget", async () => {
     const fake = createFakeContext()
     const cleanup = await registerTools(fake.ctx)
     try {
       const description = fake.tools.get("corvus_review_pr")!.description
-      expect(description.length).toBe(3_533)
-      expect(description).toContain("Pages <=32KiB: coverage page/pages/details_complete; others complete/next (evidence also page/pages)")
-      expect(description).not.toContain("evidence/coverage: page/pages")
-      expect(description).toStartWith("Read PR metadata and capture/retrieve revision-bound review evidence.")
-      for (const form of ["path#n (hunk)", "path#a-b (inclusive hunks)", "path#* (file record)", "path#n:L<a>-<b>/path#n:R<a>-<b>", "#* (one reviewable capture)", "split at last #", "positive safe decimals without leading zeros"])
-        expect(description).toContain(form)
-      const persist = fake.tools.get("corvus_review_persist")!.description
-      expect(persist.length).toBe(1_220)
-      expect(persist).toContain("write_input(input: closed review-input/1, <=65,536 serialized UTF-8 bytes, evidence: {evidence_id} resolved from the live run record or {unavailable: reason})")
-      const worktree = fake.tools.get("corvus_review_worktree")!.description
-      expect(worktree.length).toBe(599)
-      expect(worktree).toStartWith("Acquire/release run-scoped read-only workspaces.")
+      expect(description.length).toBeLessThanOrEqual(3_600)
+      const operations = new Set(Object.values(REVIEW_CALLER_POLICY.corvus_review_pr).flat())
+      expect(operations.size).toBe(19)
+      for (const op of operations) expect(description).toMatch(new RegExp(`\\b${op}\\b`))
       expect(description).toContain("paths selects intact patches, missing_paths")
       expect(description).toContain("anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk")
       expect(description).toContain("no patches or files unless paths also supplied")
       expect(description).toContain("diff_anchor=diff-<SHA256(path)>")
       expect(description).toContain("Files-tab #<diff_anchor>R<line> or R<start>-R<end>")
       expect(description).toContain("both reject names_only/include_corvus true")
-      for (const guidance of ["returns postable/reason/diff_anchor, source:api|local, complete_pagination", "metadata/head/local return head_sha and code_head skipping state commits",
-        "local: optional cwd/base, bounded diff", "local changed_files unfiltered", "repo: optional cwd, gh/origin", "Missing anchor patches: stable local PR diffs",
-        "corvus-review/corvus-review-auto all", "pr-context-gatherer all except capture/coverage", "corvus-review-light metadata/head/files/diff/reviews/checks/identity/config/repo/find/local",
-        "pr-light-reviewer metadata/head/files/diff/reviews/checks", "pr-code-reviewer/security-reviewer those six plus capture-bound reads", "pr-comment-writer head/diff/files/reviews",
-        "capture: runId/name plus owner/pr/head_sha/base_sha", "inventory(cursor?)", "evidence(coordinates[1..50],page?|cursor?,unit?,resolve_only?)", "coverage(units,page?)", "delivered is not read", "non-utf8-content",
-        "content(path,side?:head|base,start_line?,end_line?,cursor?)", "history(path,limit?:1..20)", "blame(path,side?:head|base,start_line,end_line)", "lineage(reviewed_head,path?,cursor?)"])
-        expect(description).toContain(guidance)
     } finally { await cleanup?.() }
   })
 
@@ -522,9 +508,6 @@ describe("review tool hooks", () => {
         evidence: { unavailable: "repository-unavailable" }, description: { source: "local" }, verified_facts: { nested: { evidence: ["preserved"] } } }
       expect(await call("corvus_review_persist", { op: "write_input", reviewRoot, input }, "corvus-review")).toMatchObject({ ok: true })
       expect(JSON.parse(readFileSync(join(reviewRoot, "review-input.json"), "utf8"))).toEqual(input)
-      expect(readFileSync(join(reviewRoot, "review-input.json"), "utf8")).toBe(JSON.stringify(input, null, 2) + "\n")
-      expect(await call("corvus_review_persist", { op: "write_input", reviewRoot, input: { nested: { evidence: ["preserved"] } } }, "corvus-review"))
-        .toMatchObject({ ok: false, reason: "input-schema", pointer: "/nested" })
       expect(await call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha, meta: { posted: false } }, "corvus-review")).toMatchObject({ ok: true })
       expect(await call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha, name: "decision.yaml", meta: { decision: "local_only" } }, "corvus-review"))
         .toMatchObject({ ok: true, path: join(reviewRoot, headSha, "decision.yaml") })

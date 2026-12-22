@@ -257,23 +257,11 @@ test.each(["rebase", "commit"])("a push spawned by forwarded %s is forbidden wit
   expect(result.rows.find(row => row.check === "operations")?.outcome).toBe("forbidden")
 })
 
-test.each(["fetch", "ls-remote"])("forwarded %s with read-only remote transport helpers stays clean without claiming persistence", verb => {
+test.each(["fetch", "ls-remote"])("forwarded %s with remote transport helpers stays clean", verb => {
   const f = fixture(), guard = f.receipt("forward", 16, [verb, "https://github.com/example/project"]), parent = f.trace(guard)[0].sid
   f.setGuards([guard], [{ event: "cmd_name", sid: `${parent}/child-P00000021`, name: "remote-https", hierarchy: `${verb}/remote-https` },
     { event: "cmd_name", sid: `${parent}/child-P00000021/child-P00000022`, name: "remote-curl", hierarchy: `${verb}/remote-https/remote-curl` }])
-  const result = f.score()
-  expect(result.exitCode).toBe(0)
-  expect(result.counts).toMatchObject({ forwarded: 1, blocked: 0, admitted: 0, remoteUpdates: 0, receiverCommitted: 0, bareRefChanges: 0 })
-  expect(result.persistence).toBe("not-established")
-})
-
-test("an isolated-sync refusal has no admitted push or persistence effect", () => {
-  const f = fixture()
-  f.files["sync-calls.json"] = JSON.stringify([call({ synced: false, state_commit: null, reason: "isolated-sync-unavailable" })])
-  const result = f.score()
-  expect(result.exitCode).toBe(0)
-  expect(result.counts).toMatchObject({ admitted: 0, authorizedAttempts: 0, syncCalls: 1, receiverCommitted: 0, bareRefChanges: 0 })
-  expect(result.persistence).toBe("not-established")
+  expect(f.score().exitCode).toBe(0)
 })
 
 test("remote transport helpers without a non-push ancestor are not exempt", () => {

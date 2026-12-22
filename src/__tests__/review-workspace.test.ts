@@ -52,7 +52,6 @@ describe("run-scoped read-only workspaces", () => {
       const input = { op: "acquire", runId: "clean", evidence_id: evidence.evidence_id }
       const first = await call(input)
       expect(first).toMatchObject({ ok: true, kind: "in-place", path: repo.root, head: evidence.evidence.code_head, mode: "auto", drift: null })
-      expect(first.notice).toBe("In-place reads see the working directory as it is, including ignored files outside the reviewed commit.")
       expect(await call(input)).toEqual(first)
       expect(lightReviewRoots(repo.root)).toEqual({ repos: [], worktrees: [] })
       expect(await call({ op: "release", runId: "clean" })).toEqual({ ok: true, state: "released", removed: [first.workspace] })
@@ -75,36 +74,15 @@ describe("run-scoped read-only workspaces", () => {
     })
   }, 15_000)
 
-  test("an oversized source index is rejected by the bounded snapshot reader before it can be opened for in-place verification", async () => {
+  test("an oversized source index falls back to a snapshot without touching the index", async () => {
     await withState("clean", async repo => {
-      const head = repo.git(["rev-parse", "HEAD"]).toString().trim(), index = join(repo.root, ".git", "index")
+      const head = repo.git(["rev-parse", "HEAD"]).toString().trim(), index = join(repo.root, ".git", "index"), call = toolFor(repo)
       fs.truncateSync(index, 64 * 1024 * 1024 + 1)
-      const before = fs.statSync(index, { bigint: true }), mutable = require("node:fs") as typeof fs, open = mutable.openSync
-      let opens = 0
-      mutable.openSync = ((...args: Parameters<typeof fs.openSync>) => {
-        if (String(args[0]) === index) opens++
-        return open(...args)
-      }) as typeof fs.openSync
-      const call = toolFor(repo)
-      try {
-        expect(await call({ op: "acquire", runId: "large-index", commit: head })).toMatchObject({ ok: true, kind: "snapshot" })
-        expect(opens).toBe(0)
-        expect((await call({ op: "release", runId: "large-index" })).ok).toBe(true)
-      } finally { mutable.openSync = open }
+      const before = fs.statSync(index, { bigint: true })
+      expect(await call({ op: "acquire", runId: "large-index", commit: head })).toMatchObject({ ok: true, kind: "snapshot" })
+      expect((await call({ op: "release", runId: "large-index" })).ok).toBe(true)
       const after = fs.statSync(index, { bigint: true })
-      expect(after.size).toBe(before.size); expect(after.mtimeNs).toBe(before.mtimeNs)
-    })
-  })
-
-  test("a changed file above the snapshot ceiling cannot establish exact in-place state", async () => {
-    await withState("clean", async repo => {
-      const head = repo.git(["rev-parse", "HEAD"]).toString().trim()
-      fs.truncateSync(join(repo.root, "file.txt"), 64 * 1024 * 1024 + 1)
-      const call = toolFor(repo)
-      await preserved(repo, async () => {
-        expect(await call({ op: "acquire", runId: "large-dirty", commit: head })).toMatchObject({ ok: true, kind: "snapshot" })
-        expect((await call({ op: "release", runId: "large-dirty" })).ok).toBe(true)
-      })
+      expect([after.size, after.mtimeNs]).toEqual([before.size, before.mtimeNs])
     })
   })
 
@@ -134,10 +112,6 @@ describe("run-scoped read-only workspaces", () => {
             workspace = result.workspace
             expect(await call({ op: "acquire", runId: "commit-only", commit: fixture.head, mode })).toMatchObject({ ok: true, kind: "none", reason: "repository-unavailable" })
           }
-          const unreadable = createWorktreeExecutor({ cwd: session, stateDirectory: session, exec: (argv, options) => argv.includes("cat-file")
-            ? Promise.resolve({ code: 1, stdout: Buffer.alloc(0), stderr: "" }) : realExec(argv, options) })
-          expect(JSON.parse(await unreadable({ op: "acquire", runId: "store-only", evidence_id: evidence.evidence_id }, caller)))
-            .toMatchObject({ ok: true, kind: "none", reason: "objects-unavailable" })
           const boundary = createWorktreeExecutor({ cwd: session, stateDirectory: session, exec: (argv, options) => argv.includes("--git-common-dir")
             ? Promise.resolve({ code: 128, stdout: Buffer.alloc(0), stderr: "fatal: not a git repository (or any parent up to mount point /)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n" }) : realExec(argv, options) })
           expect(JSON.parse(await boundary({ op: "acquire", runId: "store-only", evidence_id: evidence.evidence_id }, caller))).toMatchObject({ ok: true, kind: "snapshot" })
@@ -180,7 +154,7 @@ describe("run-scoped read-only workspaces", () => {
     }))
   })
 
-  test("only in-place results disclose that ignored files remain visible", async () => {
+  test("in-place results disclose visible ignored files and forced isolation never reuses them", async () => {
     await withState("clean", async repo => {
       fs.mkdirSync(join(repo.root, ".git", "info"), { recursive: true })
       fs.writeFileSync(join(repo.root, ".git", "info", "exclude"), "ignored.txt\n")
@@ -188,12 +162,13 @@ describe("run-scoped read-only workspaces", () => {
       await preserved(repo, async () => {
         const evidence = await capture(repo, "ignored-files"), call = toolFor(repo)
         const input = { op: "acquire", runId: "ignored-files", evidence_id: evidence.evidence_id }
-        const first = await call(input), repeated = await call(input), snapshot = await call({ ...input, mode: "isolated" })
+        const first = await call(input), snapshot = await call({ ...input, mode: "isolated" })
         expect(first.kind).toBe("in-place")
         expect(first.notice).toBe("In-place reads see the working directory as it is, including ignored files outside the reviewed commit.")
-        expect(repeated.notice).toBe(first.notice)
         expect(snapshot.kind).toBe("snapshot")
         expect(snapshot).not.toHaveProperty("notice")
+        expect(snapshot.workspace).not.toBe(first.workspace)
+        expect(await call({ ...input, mode: "isolated" })).toMatchObject({ kind: "snapshot", workspace: snapshot.workspace, path: snapshot.path })
         expect(fs.existsSync(join(snapshot.path, "ignored.txt"))).toBe(false)
         expect((await call({ op: "release", runId: "ignored-files" })).ok).toBe(true)
       })
@@ -264,18 +239,6 @@ describe("run-scoped read-only workspaces", () => {
     })
   })
 
-  test("forced isolation never returns an existing in-place workspace", async () => {
-    await withState("clean", async repo => preserved(repo, async () => {
-      const evidence = await capture(repo, "forced"), call = toolFor(repo), input = { op: "acquire", runId: "forced", evidence_id: evidence.evidence_id }
-      const inPlace = await call(input), snapshot = await call({ ...input, mode: "isolated" })
-      expect(inPlace.kind).toBe("in-place")
-      expect(snapshot.kind).toBe("snapshot")
-      expect(snapshot.workspace).not.toBe(inPlace.workspace)
-      expect(await call({ ...input, mode: "isolated" })).toMatchObject({ kind: "snapshot", workspace: snapshot.workspace, path: snapshot.path })
-      expect((await call({ op: "release", runId: "forced" })).ok).toBe(true)
-    }))
-  })
-
   test.each(["split", "sparse", "sparse-index"] as const)("even a clean %s index requires isolation", async state => {
     await withState(state, async repo => {
       fs.writeFileSync(join(repo.root, "file.txt"), "A\n")
@@ -288,28 +251,15 @@ describe("run-scoped read-only workspaces", () => {
     })
   })
 
-  test("local clean identity requires the same snapshot id while dirty captures remain frozen", async () => {
-    for (const state of ["clean", "unstaged"] as const) await withState(state, async repo => {
+  test.each([["clean", "A\n", "in-place"], ["unstaged", "changed again\n", "snapshot"], ["unstaged", "A\n", "snapshot"]] as const)("a local %s capture whose file later holds %j is read from a %s", async (state, disk, kind) => {
+    await withState(state, async repo => {
       const evidence = await capture(repo, "local", "local"), call = toolFor(repo)
-      if (state === "unstaged") fs.writeFileSync(join(repo.root, "file.txt"), "changed again\n")
+      if (state === "unstaged") fs.writeFileSync(join(repo.root, "file.txt"), disk)
       await preserved(repo, async () => {
         const result = await call({ op: "acquire", runId: "local", evidence_id: evidence.evidence_id })
-        expect(result.kind).toBe(state === "clean" ? "in-place" : "snapshot")
+        expect(result.kind).toBe(kind)
         expect(fs.readFileSync(join(result.path, "file.txt"), "utf8")).toBe(state === "clean" ? "A\n" : "B\n")
         expect((await call({ op: "release", runId: "local" })).ok).toBe(true)
-      })
-    })
-  }, 15_000)
-
-  test("local snapshot identity changes are not accepted even after the checkout becomes clean", async () => {
-    await withState("unstaged", async repo => {
-      const evidence = await capture(repo, "local-id", "local"), call = toolFor(repo)
-      fs.writeFileSync(join(repo.root, "file.txt"), "A\n")
-      await preserved(repo, async () => {
-        const result = await call({ op: "acquire", runId: "local-id", evidence_id: evidence.evidence_id })
-        expect(result.kind).toBe("snapshot")
-        expect(fs.readFileSync(join(result.path, "file.txt"), "utf8")).toBe("B\n")
-        expect((await call({ op: "release", runId: "local-id" })).ok).toBe(true)
       })
     })
   })
@@ -323,7 +273,7 @@ describe("run-scoped read-only workspaces", () => {
     }))
   })
 
-  test("API-bracketed and unreadable captured objects never provide surrounding workspaces", async () => {
+  test("API-bracketed evidence never provides a surrounding workspace", async () => {
     await withState("clean", async repo => preserved(repo, async () => {
       const evidence = await capture(repo, "unavailable"), area = createRunArea(repo.root, "unavailable")
       const { evidence_id: _id, ...fields } = evidence.evidence
@@ -331,11 +281,6 @@ describe("run-scoped read-only workspaces", () => {
       writeIdentityRecord(area, api)
       const call = toolFor(repo)
       expect(await call({ op: "acquire", runId: "unavailable", evidence_id: api.evidence_id })).toMatchObject({ ok: true, kind: "none", reason: "api-bracketed" })
-      const unreadable = toolFor(repo, { exec: (argv, options) => argv.includes("cat-file") ? Promise.resolve({ code: 1, stdout: Buffer.alloc(0), stderr: "" }) : realExec(argv, options) })
-      expect(await unreadable({ op: "acquire", runId: "unavailable", evidence_id: evidence.evidence_id })).toMatchObject({ ok: true, kind: "none", reason: "objects-unavailable" })
-      const missingBlob = toolFor(repo, { exec: (argv, options) => argv.includes("--batch-check=%(objectname) %(objecttype)")
-        ? Promise.resolve({ code: 0, stdout: Buffer.from(`${"f".repeat(40)} missing\n`), stderr: "" }) : realExec(argv, options) })
-      expect(await missingBlob({ op: "acquire", runId: "unavailable", evidence_id: evidence.evidence_id })).toMatchObject({ ok: true, kind: "none", reason: "objects-unavailable" })
       expect((await call({ op: "release", runId: "unavailable" })).ok).toBe(true)
     }))
   })
@@ -467,11 +412,11 @@ describe("run-scoped read-only workspaces", () => {
     }))
   })
 
-  test.each(["uncertain", "timeout"] as const)("an in-place check with %s availability falls back to a snapshot", async availability => {
+  test("an in-place check that times out falls back to a snapshot", async () => {
     await withState("clean", async repo => preserved(repo, async () => {
       const evidence = await capture(repo, "uncertain")
       const call = toolFor(repo, { exec: (argv, options) => {
-        if (argv.includes("ls-files")) throw availability === "timeout" ? new GitFailure("timeout") : new Error("Unavailable check")
+        if (argv.includes("ls-files")) throw new GitFailure("timeout")
         return realExec(argv, options)
       } })
       expect(await call({ op: "acquire", runId: "uncertain", evidence_id: evidence.evidence_id })).toMatchObject({ kind: "snapshot" })

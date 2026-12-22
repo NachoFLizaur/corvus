@@ -4,26 +4,18 @@ import { join } from "node:path"
 import { parseCoordinate, resolveCoordinate } from "./review-evidence-coordinates"
 import type { openCapture } from "./review-evidence-capture"
 import { canonicalEvidenceJson, type EvidenceIdentity } from "./review-evidence-identity"
-import { captured, evidenceLayout, EVIDENCE_COORDINATE_MAX_LENGTH, EVIDENCE_RESPONSE_MAX_BYTES, readCaptureViews, resolveEvidenceRecord, size, type CaptureViews, type EvidenceOptions, type ReadFailure } from "./review-evidence-ops"
+import { captured, digest, evidenceLayout, EVIDENCE_COORDINATE_MAX_LENGTH, EVIDENCE_RESPONSE_MAX_BYTES, readCaptureViews, resolveEvidenceRecord, size, type CaptureViews, type EvidenceOptions, type ReadFailure } from "./review-evidence-ops"
 import { cacheRoot, locateCapture, locateCaptureArea, locateIdentityArea, repositoryKey, RUN_AREA_SCAN_LIMIT, type RunArea } from "./review-run-area"
 
 export const COVERAGE_MAX_UNITS = 64
-export const COVERAGE_PLANNED_COORDINATES = 256
 export const COVERAGE_MAX_ARGUMENT_BYTES = 65_536
 export const DELIVERY_MAX_RECORDS = 65_536
-export const DELIVERY_MAX_RECORD_BYTES = 2048
-export const DELIVERY_MAX_REQUESTS = DELIVERY_MAX_RECORDS
 export const DELIVERY_MAX_REQUEST_BYTES = 256 * 1024
-export const DELIVERY_REQUEST_SPACE_BYTES = 64 * 1024 * 1024
-const DELIVERY_REQUEST_BLOCK_BYTES = 1024
-const LEGACY_DELIVERY_MAX_REQUESTS = 256
 export const COVERAGE_RESULT_MAX_BYTES = 16 * 1024 * 1024
 export const COVERAGE_RECORD_SCHEMA = "coverage/1"
 export const COVERAGE_MAX_SETTLEMENTS = 4096
-export const COVERAGE_JOURNAL_ENTRY_MAX_BYTES = 64 * 1024
 export type CoverageInput = { units: { unit: string; session?: string; assigned: { capture: string; coordinates: string[] }[] }[]; page?: number }
-export type Delivery = { session: string; agent: string; unit: string | null; capture: string; request: string; page: number; pages: number; binding?: "first-label/1" }
-type Request = { key: string; coordinates: string[] }
+type Delivery = { session: string; agent: string; unit: string; capture: string; request: string; page: number; pages: number }
 type Gap = { capture: string; coordinate: string; reason: "not-retrieved" | "coordinate-error" | "unavailable" | "limitation"; error?: string; unavailable?: string; limitation?: string }
 type UnitSummary = { unit: string; status: "covered" | "gaps" | "no-delivery"; sessions: number; assigned: number; covered: number; gaps: Record<string, number>; other_sessions: string[]; other_sessions_omitted: number }
 type CaptureSummary = { capture: string; view: "primary" | "staged"; source: string; reviewable_files: number; hunks: number; covered_hunks: number; uncovered_hunks: number; uncovered_records: number }
@@ -41,11 +33,9 @@ type Detail = { unit: string; session: string; agent: string; status: "covered" 
   | ({ capture: string } & Uncovered)
   | { capture: string; coordinate: string; excluded: string }
 export type CoverageSuccess = { ok: true; settled: true; coverage_id: string; run: RunSummary; page: number; pages: number; details_complete: boolean; totals: { units: number; covered_units: number; units_with_gaps: number; units_without_delivery: number }; summary: { units: UnitSummary[]; captures: CaptureCounts[] }; summary_complete: true; details: Detail[] }
-const coverageLocations = new Map<string, string>()
-const runLocations = new Map<string, string>()
+const locations = new Map<string, string>()
 type CaptureScope = { view: ReturnType<typeof openCapture>; binding: { evidence_id: string; view: "primary" | "staged" }; unavailable: Map<string, string>; unavailableReason?: string }
-type CaptureState = CaptureScope & { deliveries: Delivery[]; requests: Request[] }
-type Settlement = { sequence: number; coverage_id: string; units: string[]; settled_at: string }
+type Settlement = { request: string; call: string; run: string; settled_at: string }
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 const recordId = ({ coverage_id, settled_at, ...record }: CoverageRecord) => createHash("sha256").update(canonicalEvidenceJson(record)).digest("hex").slice(0, 24)
 const runRecordId = ({ coverage_id, settled_at, ...record }: CoverageRecord) => createHash("sha256").update("run\0").update(canonicalEvidenceJson(record)).digest("hex").slice(0, 24)
@@ -62,13 +52,6 @@ function captureCounts(capture: CoverageRecord["captures"][number]): CaptureCoun
 
 function runSummary(record: CoverageRecord): RunSummary {
   return { coverage_id: record.coverage_id, totals: record.totals, captures: record.captures.map(captureCounts) }
-}
-
-function maximumCounts(run: RunSummary): RunSummary {
-  const maximum = (counts: Record<string, number>) => Object.fromEntries(Object.keys(counts).map(key => [key, Number.MAX_SAFE_INTEGER]))
-  return { coverage_id: run.coverage_id, totals: maximum(run.totals) as RunSummary["totals"], captures: run.captures.map(capture => ({ ...capture,
-    reviewable_files: Number.MAX_SAFE_INTEGER, hunks: Number.MAX_SAFE_INTEGER, covered_hunks: Number.MAX_SAFE_INTEGER, uncovered_hunks: Number.MAX_SAFE_INTEGER, uncovered_records: Number.MAX_SAFE_INTEGER,
-    uncovered_by_reason: maximum(capture.uncovered_by_reason) as CaptureCounts["uncovered_by_reason"] })) }
 }
 
 function checkDirectory(path: string): void {
@@ -196,335 +179,105 @@ function coverageView(stateDirectory: string | undefined, id: string): ReturnTyp
   return view
 }
 
-function validRecord(value: unknown, id: string, run = false): value is CoverageRecord {
-  try {
-    const record = value as CoverageRecord
-    const keys = (value: object, expected: string) => value && Object.keys(value).sort().join(",") === expected
-    const natural = (value: number) => Number.isSafeInteger(value) && value >= 0
-    const reasons = ["not-retrieved", "coordinate-error", "unavailable", "limitation"]
-    const validGap = (gap: Gap) => gap && typeof gap.capture === "string" && typeof gap.coordinate === "string" && reasons.includes(gap.reason)
-      && Object.keys(gap).every(key => ["capture", "coordinate", "reason", "error", "unavailable", "limitation"].includes(key))
-      && [gap.error, gap.unavailable, gap.limitation].every(value => value === undefined || typeof value === "string")
-      && (gap.reason !== "coordinate-error" || typeof gap.error === "string") && (gap.reason !== "unavailable" || typeof gap.unavailable === "string")
-      && (gap.reason !== "limitation" || gap.limitation === "api-bracketed")
-    if (!record || record.schema !== COVERAGE_RECORD_SCHEMA || record.coverage_id !== id || (run ? runRecordId(record) : recordId(record)) !== id
-      || !keys(record, "captures,coverage_id,schema,settled_at,totals,units")
-      || new Date(record.settled_at).toISOString() !== record.settled_at || !Array.isArray(record.captures) || !record.captures.length
-      || !Array.isArray(record.units) || !record.units.every(unit => validCoverageInput({ units: [{ unit: unit.unit, assigned: unit.assigned }] }))) return false
-    const counts = [record.totals.units, record.totals.covered_units, record.totals.units_with_gaps, record.totals.units_without_delivery]
-    if (!keys(record.totals, "covered_units,units,units_with_gaps,units_without_delivery") || !counts.every(natural)
-      || counts[0] !== record.units.length || counts[0] !== counts[1] + counts[2] + counts[3]
-      || counts[1] !== record.units.filter(unit => unit.status === "covered").length || counts[2] !== record.units.filter(unit => unit.status === "gaps").length
-      || counts[3] !== record.units.filter(unit => unit.status === "no-delivery").length) return false
-    const captures = [...new Set(record.units.flatMap(unit => unit.assigned.map(group => group.capture)))]
-    return record.units.every(unit => keys(unit, "assigned,assigned_count,covered_count,gaps,sessions,settled_session,status,unit")
-      && ["covered", "gaps", "no-delivery"].includes(unit.status) && natural(unit.assigned_count) && natural(unit.covered_count)
-      && unit.assigned_count === unit.assigned.reduce((count, group) => count + group.coordinates.length, 0) && unit.covered_count <= unit.assigned_count
-      && unit.gaps && Object.entries(unit.gaps).every(([reason, count]) => reasons.includes(reason) && natural(count))
-      && Object.values(unit.gaps).reduce((count, value) => count + value, 0) === unit.assigned_count - unit.covered_count
-      && Array.isArray(unit.sessions) && unit.sessions.every(session => keys(session, "agent,covered_count,gaps,session,status")
-        && typeof session.session === "string" && session.session !== "unattributed" && detector(session.agent) && Array.isArray(session.gaps) && session.gaps.every(validGap)
-        && session.gaps.every(gap => unit.assigned.some(group => group.capture === gap.capture && group.coordinates.includes(gap.coordinate)))
-        && session.covered_count === unit.assigned_count - session.gaps.length && session.status === (session.gaps.length ? "gaps" : "covered"))
-      && unit.covered_count <= Math.max(0, ...unit.sessions.map(session => session.covered_count))
-      && (unit.status !== "no-delivery" || unit.covered_count === 0)
-      && (unit.status === "covered" ? unit.sessions.some(session => session.session === unit.settled_session && session.status === "covered") : unit.settled_session === null))
-      && new Set(record.captures.map(capture => capture.capture)).size === record.captures.length && captures.every(id => record.captures.some(capture => capture.capture === id))
-      && record.captures.every(capture => keys(capture, "capture,covered_hunks,evidence_id,excluded,hunks,reviewable_files,source,uncovered,uncovered_hunks,uncovered_records,view")
-        && /^[a-f0-9]{64}$/.test(capture.evidence_id) && ["primary", "staged"].includes(capture.view)
-        && ["git-objects", "api-bracketed"].includes(capture.source) && Array.isArray(capture.uncovered) && Array.isArray(capture.excluded)
-        && [capture.reviewable_files, capture.hunks, capture.covered_hunks, capture.uncovered_hunks, capture.uncovered_records].every(natural)
-        && capture.covered_hunks + capture.uncovered_hunks === capture.hunks && capture.uncovered_records <= capture.reviewable_files
-        && capture.uncovered.every(row => keys(row, "coordinate,detail,reason") && typeof row.coordinate === "string" && typeof row.detail === "string"
-          && ["not-covered", "base-side-uncovered", "head-side-uncovered", "unavailable", "limitation"].includes(row.reason))
-        && capture.excluded.every(row => keys(row, "coordinate,reason") && typeof row.coordinate === "string" && typeof row.reason === "string"))
-  } catch { return false }
+function remember(stateDirectory: string, id: string, root: string): void {
+  const key = `${repositoryKey(stateDirectory)}\0${id}`
+  locations.delete(key)
+  while (locations.size >= 1024) locations.delete(locations.keys().next().value!)
+  locations.set(key, root)
 }
 
-function readRecordFile(path: string, id: string, run = false): CoverageRecord {
+function readJson<T>(path: string, bound: number): T {
   const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
     const stat = fs.fstatSync(fd)
-    if (!stat.isFile() || stat.size > COVERAGE_RESULT_MAX_BYTES) throw new Error("coverage-record-invalid")
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(fd)), value: unknown = JSON.parse(text)
-    if (!validRecord(value, id, run) || canonicalEvidenceJson(value) !== text) throw new Error("coverage-record-invalid")
-    return value
+    if (!stat.isFile() || stat.size > bound) throw new Error("ledger-unavailable")
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(fd))) as T
   } finally { fs.closeSync(fd) }
 }
 
-function rememberCoverage(stateDirectory: string, record: CoverageRecord, root: string): void {
-  const key = `${repositoryKey(stateDirectory)}\0${record.coverage_id}`
-  coverageLocations.delete(key)
-  while (coverageLocations.size >= 1024) coverageLocations.delete(coverageLocations.keys().next().value!)
-  coverageLocations.set(key, root)
-}
-
-function publishRecord(area: RunArea, record: CoverageRecord, options: EvidenceOptions, collection = "coverage"): void {
-  const bytes = canonicalEvidenceJson(record)
-  if (Buffer.byteLength(bytes) > COVERAGE_RESULT_MAX_BYTES) throw new Error("coverage-result-limit")
-  const directory = join(area.root, collection), path = join(directory, `${record.coverage_id}.json`), temporary = join(directory, `pending-${randomUUID()}`)
-  try {
-    const live = locateCapture(options.stateDirectory!, record.captures[0].capture)
-    if (!live.ok || live.area.root !== area.root) throw new Error("coverage-record-unavailable")
-    privateDirectory(directory)
-    if (collection === "coverage-run" && !fs.existsSync(path) && boundedNames(directory, COVERAGE_MAX_SETTLEMENTS + 1).length >= COVERAGE_MAX_SETTLEMENTS) throw new Error("coverage-result-limit")
-    fs.writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 })
-    try { fs.linkSync(temporary, path) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      const prior = readRecordFile(path, record.coverage_id, collection === "coverage-run")
-      if (canonicalEvidenceJson({ ...prior, settled_at: "" }) !== canonicalEvidenceJson({ ...record, settled_at: "" })) throw new Error("coverage-record-invalid")
-    }
-    rememberCoverage(options.stateDirectory!, record, area.root)
-  } catch (error) {
-    if (error instanceof Error && ["coverage-record-invalid", "coverage-result-limit"].includes(error.message)) throw error
-    throw new Error("coverage-record-unavailable")
-  } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary) }
-}
-
-function journalFiles(area: RunArea): string[] {
-  const directory = join(area.root, "coverage-order")
+function entries(directory: string): string[] {
   if (!fs.existsSync(directory)) return []
   checkDirectory(directory)
-  const opened = fs.opendirSync(directory), paths: string[] = []
-  let count = 0, scanned = 0
-  try {
-    let entry: fs.Dirent | null
-    while ((entry = opened.readSync()) !== null) {
-      if (++scanned > COVERAGE_MAX_SETTLEMENTS * 2 + 1) throw new Error("coverage-journal-invalid")
-      if (entry.name.startsWith("pending-")) continue
-      const match = /^([0-9]{8})\.json$/.exec(entry.name), sequence = Number(match?.[1])
-      if (!match || sequence < 1 || sequence > COVERAGE_MAX_SETTLEMENTS || ++count > COVERAGE_MAX_SETTLEMENTS) throw new Error("coverage-journal-invalid")
-      paths[sequence - 1] = join(directory, entry.name)
-    }
-  } finally { opened.closeSync() }
-  if (paths.length !== count) throw new Error("coverage-journal-invalid")
-  for (let index = 0; index < count; index++) if (!paths[index]) throw new Error("coverage-journal-invalid")
-  return paths
+  return fs.readdirSync(directory).filter(name => !name.startsWith("pending-")).sort()
 }
 
-function settleRecord(area: RunArea, record: CoverageRecord, options: EvidenceOptions): void {
-  const prior = journalFiles(area)
-  if (prior.length >= COVERAGE_MAX_SETTLEMENTS) throw new Error("coverage-journal-limit")
-  publishRecord(area, record, options)
-  const directory = join(area.root, "coverage-order")
+/** Publishes complete bytes once: linking is the atomic claim, and false means the name was already taken. Files are never replaced or removed. */
+function publish(directory: string, name: string, value: unknown, limit: number): boolean {
   privateDirectory(directory)
-  const temporary = join(directory, `pending-${randomUUID()}`)
-  let committed = false
+  const path = join(directory, name), temporary = join(directory, `pending-${randomUUID()}`)
+  if (fs.existsSync(path)) return false
+  if (fs.readdirSync(directory).length >= limit) throw new Error("publication-limit")
   try {
-    for (let sequence = prior.length + 1; sequence <= COVERAGE_MAX_SETTLEMENTS; sequence++) {
-      const entry: Settlement = { sequence, coverage_id: record.coverage_id, units: record.units.map(unit => unit.unit), settled_at: new Date().toISOString() }
-      const bytes = canonicalEvidenceJson(entry)
-      if (Buffer.byteLength(bytes) > COVERAGE_JOURNAL_ENTRY_MAX_BYTES) throw new Error("coverage-journal-limit")
-      fs.writeFileSync(temporary, bytes, { mode: 0o600 })
-      try { fs.linkSync(temporary, join(directory, `${String(sequence).padStart(8, "0")}.json`)); committed = true; return }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
-    }
-    throw new Error("coverage-journal-limit")
+    fs.writeFileSync(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 })
+    fs.linkSync(temporary, path)
+    return true
   } catch (error) {
-    if (error instanceof Error && error.message === "coverage-journal-limit") throw error
-    throw new Error("coverage-journal-unavailable")
-  } finally {
-    try { if (fs.existsSync(temporary)) fs.unlinkSync(temporary) } catch (error) { if (!committed) throw error }
-  }
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+    return false
+  } finally { fs.rmSync(temporary, { force: true }) }
 }
 
-function readSettlement(path: string, sequence: number): Settlement {
-  const entry = readJson<Settlement>(path, COVERAGE_JOURNAL_ENTRY_MAX_BYTES, true)
-  if (Object.keys(entry).sort().join(",") !== "coverage_id,sequence,settled_at,units" || entry.sequence !== sequence || !/^[a-f0-9]{24}$/.test(entry.coverage_id)
-    || new Date(entry.settled_at).toISOString() !== entry.settled_at || !Array.isArray(entry.units) || !entry.units.length || entry.units.length > COVERAGE_MAX_UNITS
-    || !entry.units.every(validUnit) || new Set(entry.units).size !== entry.units.length) throw new Error("coverage-journal-invalid")
-  return entry
+/** The name is recomputed from the content on every read; a mismatch rejects the record. */
+function readRecord(root: string, id: string): CoverageRecord {
+  const directory = join(root, "coverage")
+  checkDirectory(directory)
+  const record = readJson<CoverageRecord>(join(directory, `${id}.json`), COVERAGE_RESULT_MAX_BYTES)
+  if (record.schema !== COVERAGE_RECORD_SCHEMA || record.coverage_id !== id || ![recordId(record), runRecordId(record)].includes(id)) throw new Error("coverage-record-invalid")
+  return record
+}
+
+/** One file per settlement, in commit order; the last names the current run record. */
+function settlements(root: string, evidenceId: string): Settlement[] {
+  const directory = join(root, "coverage-order")
+  return entries(directory).filter(name => name.startsWith(evidenceId)).map(name => readJson<Settlement>(join(directory, name), 1024))
+}
+
+/** Stored views must match the live declared ones, so foreign or altered captures reject; the current run carries the latest settlement time. */
+function ownedRecord(record: CoverageRecord, evidenceId: string, scopes: Map<string, CaptureScope>, latest?: Settlement): CoverageRecord {
+  if (record.captures.some(capture => capture.evidence_id !== evidenceId || scopes.get(capture.capture)?.binding.view !== capture.view)) throw new Error("coverage-record-invalid")
+  return latest?.run === record.coverage_id ? { ...record, settled_at: latest.settled_at } : record
 }
 
 /** Live identity lookup and capture ownership gate each repository-scoped read; invalid records reject and release has no bypass. */
 export function readCoverageRecord(stateDirectory: string, coverageId: string): { ok: true; record: CoverageRecord } | { ok: false; reason: "coverage-unknown" | "coverage-released" | "coverage-invalid" } {
   if (typeof coverageId !== "string" || !/^[a-f0-9]{24}$/.test(coverageId)) return { ok: false, reason: "coverage-invalid" }
   try {
-    const repo = repositoryKey(stateDirectory), parent = join(cacheRoot(), repo), remembered = coverageLocations.get(`${repo}\0${coverageId}`)
-    const absent = () => ({ ok: false as const, reason: remembered && !fs.existsSync(remembered) ? "coverage-released" as const : "coverage-unknown" as const })
-    if (!fs.existsSync(parent)) return absent()
-    for (const run of boundedNames(parent, RUN_AREA_SCAN_LIMIT)) {
-      if (!/^[a-f0-9]{64}$/.test(run)) continue
-      const root = join(parent, run)
-      const collection = ["coverage-run", "coverage"].find(name => fs.existsSync(join(root, name, `${coverageId}.json`)))
-      if (!collection) continue
-      const directory = join(root, collection), path = join(directory, `${coverageId}.json`)
-      checkDirectory(root); checkDirectory(directory)
-      let record = readRecordFile(path, coverageId, collection === "coverage-run")
-      for (const capture of record.captures) {
-        const identity = resolveEvidenceRecord(stateDirectory, capture.evidence_id), area = locateCaptureArea(stateDirectory, capture.capture), view = coverageView(stateDirectory, capture.capture)
-        if (!identity.ok || !area || area.root !== root || "ok" in view || identityView(identity.identity, capture.capture, view, { stateDirectory }) !== capture.view) return { ok: false, reason: "coverage-invalid" }
-      }
-      if (collection === "coverage-run") {
-        const current = computeRunCoverage(stateDirectory, record.captures[0].evidence_id)
-        if (!current.ok) return { ok: false, reason: "coverage-invalid" }
-        if (current.record.coverage_id === coverageId) record = current.record
-      }
-      rememberCoverage(stateDirectory, record, root)
-      return { ok: true, record }
-    }
-    return absent()
+    const repo = repositoryKey(stateDirectory), parent = join(cacheRoot(), repo), remembered = locations.get(`${repo}\0${coverageId}`)
+    const run = fs.existsSync(parent) && boundedNames(parent, RUN_AREA_SCAN_LIMIT).find(name => /^[a-f0-9]{64}$/.test(name) && fs.existsSync(join(parent, name, "coverage", `${coverageId}.json`)))
+    if (!run) return { ok: false, reason: remembered && !fs.existsSync(remembered) ? "coverage-released" : "coverage-unknown" }
+    const root = join(parent, run), record = readRecord(root, coverageId), { capture, evidence_id } = record.captures[0]
+    const identity = resolveEvidenceRecord(stateDirectory, evidence_id), area = locateCaptureArea(stateDirectory, capture)
+    if (!identity.ok || area?.root !== root) return { ok: false, reason: "coverage-invalid" }
+    const owned = ownedRecord(record, evidence_id, identityCaptures(stateDirectory, identity.identity, area), settlements(root, evidence_id).at(-1))
+    remember(stateDirectory, coverageId, root)
+    return { ok: true, record: owned }
   } catch { return { ok: false, reason: "coverage-invalid" } }
 }
-function readJson<T>(path: string, bound: number, canonical = false): T {
-  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
-  try {
-    const stat = fs.fstatSync(fd)
-    if (!stat.isFile() || stat.size > bound) throw new Error("ledger-unavailable")
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(fd)), value = JSON.parse(text) as T
-    if (canonical && canonicalEvidenceJson(value) !== text) throw new Error("coverage-record-invalid")
+
+/** Content-derived names are recomputed on every read, so an altered entry rejects the ledger. */
+function ledger<T>(directory: string, key: (value: T) => unknown = value => value): T[] {
+  return entries(directory).map(name => {
+    const value = readJson<T>(join(directory, name), DELIVERY_MAX_REQUEST_BYTES)
+    if (name !== `${hash(key(value))}.json`) throw new Error("ledger-unavailable")
     return value
-  } finally { fs.closeSync(fd) }
+  })
 }
 
-function records<T>(directory: string, limit: number, bound: number): T[] {
-  if (!fs.existsSync(directory)) return []
-  privateDirectory(directory)
-  const names = fs.readdirSync(directory).filter(name => /^[0-9]+\.json$/.test(name)).sort((a, b) => Number(a.split(".")[0]) - Number(b.split(".")[0]))
-  if (names.length > limit || names.some(name => Number(name.split(".")[0]) >= limit)) throw new Error("ledger-limit")
-  return names.map(name => readJson<T>(join(directory, name), bound))
-}
-
-function credited(delivery: Delivery): boolean {
-  return delivery.session !== "unattributed" && !!delivery.session && detector(delivery.agent) && delivery.unit !== null && validUnit(delivery.unit)
-}
-
-function delivered(root: string): Delivery[] {
-  return [...records<Delivery>(join(root, "pages"), DELIVERY_MAX_RECORDS, DELIVERY_MAX_RECORD_BYTES).filter(credited),
-    ...records<Delivery>(join(root, "detector-pages"), DELIVERY_MAX_RECORDS, DELIVERY_MAX_RECORD_BYTES)]
-}
-
-function deliveryRequests(root: string, deliveries: Delivery[]): Request[] {
-  const keys = new Set(deliveries.map(delivery => delivery.request))
-  const directory = join(root, "request-data"), current: Request[] = []
-  let bytes = 0
-  for (const key of keys) {
-    if (!/^[a-f0-9]{64}$/.test(key)) continue
-    const path = join(directory, `${key}.json`)
-    if (!fs.existsSync(path)) continue
-    bytes += fs.lstatSync(path).size
-    if (bytes > DELIVERY_REQUEST_SPACE_BYTES) throw new Error("ledger-limit")
-    const request = readJson<Request>(path, DELIVERY_MAX_REQUEST_BYTES)
-    if (request.key !== key || hash(request.coordinates) !== key) throw new Error("ledger-unavailable")
-    current.push(request)
-  }
-  const known = new Set(current.map(request => request.key))
-  if ([...keys].some(key => !known.has(key))) {
-    for (const request of [...records<Request>(join(root, "requests"), LEGACY_DELIVERY_MAX_REQUESTS, DELIVERY_MAX_REQUEST_BYTES),
-      ...records<Request>(join(root, "detector-requests"), LEGACY_DELIVERY_MAX_REQUESTS, DELIVERY_MAX_REQUEST_BYTES)]) if (keys.has(request.key) && !known.has(request.key)) {
-      current.push(request); known.add(request.key)
-    }
-  }
-  return current
-}
-
-function insertRequest(root: string, request: Request): void {
-  const directory = join(root, "request-data"), space = join(root, "request-space"), bytes = JSON.stringify(request)
-  if (Buffer.byteLength(bytes) > DELIVERY_MAX_REQUEST_BYTES) throw new Error("ledger-limit")
-  privateDirectory(directory)
-  const path = join(directory, `${request.key}.json`)
-  if (fs.existsSync(path)) {
-    if (JSON.stringify(readJson<Request>(path, DELIVERY_MAX_REQUEST_BYTES)) !== bytes) throw new Error("ledger-unavailable")
-    return
-  }
-  privateDirectory(space)
-  const marker = join(space, `pending-${randomUUID()}`), temporary = join(directory, `pending-${randomUUID()}`), claimed: string[] = []
-  const slots = DELIVERY_REQUEST_SPACE_BYTES / DELIVERY_REQUEST_BLOCK_BYTES, needed = Math.ceil(Buffer.byteLength(bytes) / DELIVERY_REQUEST_BLOCK_BYTES)
-  if (fs.readdirSync(space).filter(name => /^[0-9]+$/.test(name)).length + needed > slots) throw new Error("ledger-limit")
-  fs.writeFileSync(marker, request.key, { flag: "wx", mode: 0o600 })
-  let published = false
-  try {
-    const start = Number.parseInt(request.key.slice(0, 8), 16) % slots
-    for (let offset = 0; offset < slots && claimed.length < needed; offset++) {
-      const claim = join(space, `${(start + offset) % slots}`)
-      try { fs.linkSync(marker, claim); claimed.push(claim) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
-    }
-    if (claimed.length !== needed) throw new Error("ledger-limit")
-    fs.writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 })
-    try { fs.linkSync(temporary, path); published = true } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-      if (JSON.stringify(readJson<Request>(path, DELIVERY_MAX_REQUEST_BYTES)) !== bytes) throw new Error("ledger-unavailable")
-    }
-  } finally {
-    if (fs.existsSync(temporary)) fs.unlinkSync(temporary)
-    if (!published) for (const claim of claimed) fs.unlinkSync(claim)
-    fs.unlinkSync(marker)
-  }
-}
-
-function insert<T>(directory: string, record: T, limit: number, bound: number): void {
-  privateDirectory(directory)
-  const bytes = JSON.stringify(record)
-  if (Buffer.byteLength(bytes) > bound) throw new Error("ledger-limit")
-  const temporary = join(directory, `pending-${randomUUID()}`)
-  fs.writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 })
-  try {
-    const start = Number.parseInt(hash(record).slice(0, 8), 16) % limit
-    for (let offset = 0; offset < limit; offset++) {
-      const path = join(directory, `${(start + offset) % limit}.json`)
-      try { fs.linkSync(temporary, path); return } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
-        if (JSON.stringify(readJson<T>(path, bound)) === bytes) return
-      }
-    }
-    throw new Error("ledger-limit")
-  } finally { fs.unlinkSync(temporary) }
-}
-
-/** The first atomic host-session claim fixes its label before receipt return; ambiguous older labels reject credit, without an opt-out. */
-function firstLabel(root: string, session: string, attempted?: string): string | undefined {
-  const directory = join(root, "session-labels"), path = join(directory, `${hash(session)}.json`)
-  const existing = () => {
-    const value = readJson<{ session: string; unit: string }>(path, DELIVERY_MAX_RECORD_BYTES, true)
-    if (value.session !== session || !validUnit(value.unit)) throw new Error("ledger-unavailable")
-    return value.unit
-  }
-  if (fs.existsSync(path)) return existing()
-  let legacy: string | undefined, ambiguous = false
-  for (const collection of ["pages", "detector-pages"]) {
-    const parent = join(root, collection)
-    if (!fs.existsSync(parent)) continue
-    for (const name of boundedNames(parent, DELIVERY_MAX_RECORDS + 1)) {
-      if (!/^[0-9]+\.json$/.test(name)) continue
-      const file = join(parent, name), delivery = readJson<Delivery>(file, DELIVERY_MAX_RECORD_BYTES)
-      if (delivery.session !== session || delivery.binding || !credited(delivery)) continue
-      if (legacy !== undefined && legacy !== delivery.unit) ambiguous = true
-      legacy ??= delivery.unit!
-    }
-  }
-  if (ambiguous) return undefined
-  const unit = legacy ?? attempted
-  if (!unit || attempted === undefined) return unit
-  privateDirectory(directory)
-  if (boundedNames(directory, DELIVERY_MAX_RECORDS + 1).length >= DELIVERY_MAX_RECORDS) throw new Error("ledger-limit")
-  const temporary = join(directory, `pending-${randomUUID()}`)
-  try {
-    fs.writeFileSync(temporary, canonicalEvidenceJson({ session, unit }), { flag: "wx", mode: 0o600 })
-    try { fs.linkSync(temporary, path) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
-    return existing()
-  } finally { fs.rmSync(temporary, { force: true }) }
-}
-
-/** Live capture ownership gates immutable slot publication before returning evidence; failures reject, with no attribution bypass. */
-export function recordDelivery(input: { capture: string; coordinates: string[]; unit?: string }, page: number, pages: number, options: EvidenceOptions): { receipt?: string } | ReadFailure {
-  if (!validUnit(input.unit) || !options.agent || !detector(options.agent) || !options.sessionId || options.sessionId === "unattributed" || options.sessionId.length > 256) return {}
-  const located = options.stateDirectory && locateCapture(options.stateDirectory, input.capture)
+/** Live capture ownership gates publication before evidence returns; failures reject, with no attribution bypass.
+ * The first atomic claim fixes a host session's label; later labels stay recorded but earn no credit. */
+export function recordDelivery(input: { capture: string; coordinates: string[]; unit?: string }, page: number, pages: number, options: EvidenceOptions): ReadFailure | undefined {
+  const { capture, coordinates, unit } = input, { agent, sessionId: session } = options
+  if (!validUnit(unit) || !agent || !detector(agent) || !session || session === "unattributed" || session.length > 256) return
+  const located = options.stateDirectory && locateCapture(options.stateDirectory, capture)
   if (!located || !located.ok) return { ok: false, reason: located ? `capture-${located.reason}` : "state-directory-unavailable" }
+  if (size(coordinates) > DELIVERY_MAX_REQUEST_BYTES) return { ok: false, reason: "ledger-limit" }
   try {
-    const root = join(located.area.root, "delivery")
+    const root = join(located.area.root, "delivery"), request = hash(coordinates), delivery: Delivery = { session, agent, unit, capture, request, page, pages }
     privateDirectory(root)
-    const request = hash(input.coordinates)
-    insertRequest(root, { key: request, coordinates: input.coordinates })
-    const session = typeof options.sessionId === "string" && options.sessionId.length > 0 && options.sessionId.length <= 256 ? options.sessionId : "unattributed"
-    const agent = typeof options.agent === "string" && options.agent.length <= 128 ? options.agent : "unattributed"
-    const record: Delivery = { session, agent, unit: input.unit ?? null, capture: input.capture, request, page, pages, binding: "first-label/1" }
-    insert(join(root, "detector-pages"), record, DELIVERY_MAX_RECORDS, DELIVERY_MAX_RECORD_BYTES)
-    if (firstLabel(root, session, input.unit) !== input.unit) return {}
-    const received = new Set(delivered(root)
-      .filter(value => value.capture === input.capture && value.session === session && value.agent === agent && value.unit === record.unit && value.request === request && value.pages === pages).map(value => value.page))
-    return received.size === pages && Array.from({ length: pages }, (_, index) => index + 1).every(index => received.has(index))
-      ? { receipt: hash([session, agent, record.unit, input.capture, request]).slice(0, 24) } : {}
-  } catch (error) { return { ok: false, reason: error instanceof Error && error.message === "ledger-limit" ? "ledger-limit" : "ledger-unavailable" } }
+    publish(join(root, "coordinates"), `${request}.json`, coordinates, DELIVERY_MAX_RECORDS)
+    publish(join(root, "deliveries"), `${hash(delivery)}.json`, delivery, DELIVERY_MAX_RECORDS)
+    publish(join(root, "labels"), `${hash(session)}.json`, { session, unit }, DELIVERY_MAX_RECORDS)
+  } catch (error) { return { ok: false, reason: error instanceof Error && error.message === "publication-limit" ? "ledger-limit" : "ledger-unavailable" } }
 }
 
 /** Closed assignments are checked before capture reads; no supplied status can establish delivery. */
@@ -678,91 +431,38 @@ function aggregateCaptures(scopes: Map<string, CaptureScope>, units: CoverageRec
   return result
 }
 
-/** Live identity ownership gates journal-ordered settlement reads; invalid state rejects, and only latest covered assignments enter the union. */
+/** Live identity ownership gates the read; the last settlement names one immutable record, and only latest covered assignments are in its union. */
 export function readRunCoverage(stateDirectory: string, evidenceId: string): { ok: true; record: CoverageRecord } | { ok: false; reason: "coverage-unknown" | "coverage-released" | "coverage-invalid" } {
-  const result = computeRunCoverage(stateDirectory, evidenceId)
-  if (result.ok) return result
-  return { ok: false, reason: result.reason === "coverage-unknown" || result.reason === "coverage-released" ? result.reason : "coverage-invalid" }
-}
-
-function computeRunCoverage(stateDirectory: string, evidenceId: string, pending?: CoverageRecord): { ok: true; record: CoverageRecord } | ReadFailure {
   if (typeof evidenceId !== "string" || !/^[a-f0-9]{64}$/.test(evidenceId)) return { ok: false, reason: "coverage-unknown" }
   try {
-    const key = `${repositoryKey(stateDirectory)}\0${evidenceId}`, resolved = resolveEvidenceRecord(stateDirectory, evidenceId)
+    const resolved = resolveEvidenceRecord(stateDirectory, evidenceId)
     if (!resolved.ok) {
-      const remembered = runLocations.get(key)
+      const remembered = locations.get(`${repositoryKey(stateDirectory)}\0${evidenceId}`)
       return { ok: false, reason: resolved.reason === "released" || remembered && !fs.existsSync(remembered) ? "coverage-released" : resolved.reason === "invalid" ? "coverage-invalid" : "coverage-unknown" }
     }
     const area = locateIdentityArea(stateDirectory, evidenceId)
     if (!area) return { ok: false, reason: "coverage-invalid" }
-    runLocations.delete(key)
-    while (runLocations.size >= 1024) runLocations.delete(runLocations.keys().next().value!)
-    runLocations.set(key, area.root)
-    const scopes = identityCaptures(stateDirectory, resolved.identity, area), journal = journalFiles(area)
-    const latest = new Map<string, string>(), expected = new Map<string, string>()
-    let settledAt = readJson<{ created: string }>(join(area.root, "owner.json"), 1024).created, labelBytes = 0
-    for (const [index, path] of journal.entries()) {
-      const entry = readSettlement(path, index + 1), labels = hash(entry.units), prior = expected.get(entry.coverage_id)
-      if (prior !== undefined && prior !== labels) throw new Error("coverage-record-invalid")
-      expected.set(entry.coverage_id, labels)
-      for (const label of entry.units) {
-        if (!latest.has(label)) labelBytes += Buffer.byteLength(label) + 64
-        if (labelBytes > COVERAGE_RESULT_MAX_BYTES) throw new Error("coverage-result-limit")
-        latest.set(label, entry.coverage_id)
-      }
-      settledAt = entry.settled_at
-    }
-    if (pending) for (const unit of pending.units) latest.set(unit.unit, pending.coverage_id)
-    const selected = new Map<string, CoverageRecord["units"][number]>(), seen = new Set<string>(), used = new Set(latest.values())
-    let unitBytes = 0
-    const directory = join(area.root, "coverage")
-    if (fs.existsSync(directory)) {
-      checkDirectory(directory)
-      const opened = fs.opendirSync(directory)
-      let count = 0, scanned = 0
-      try {
-        let file: fs.Dirent | null
-        while ((file = opened.readSync()) !== null) {
-          if (++scanned > COVERAGE_MAX_SETTLEMENTS * 2 + 1) throw new Error("coverage-record-invalid")
-          if (file.name.startsWith("pending-")) continue
-          if (!/^[a-f0-9]{24}\.json$/.test(file.name) || ++count > COVERAGE_MAX_SETTLEMENTS) throw new Error("coverage-record-invalid")
-          const id = file.name.slice(0, -5), record = readRecordFile(join(directory, file.name), id)
-          if (record.captures.some(capture => capture.evidence_id !== evidenceId || !scopes.has(capture.capture))) throw new Error("coverage-record-invalid")
-          const labels = expected.get(id)
-          if (labels !== undefined && labels !== hash(record.units.map(unit => unit.unit))) throw new Error("coverage-record-invalid")
-          seen.add(id)
-          for (const unit of record.units) if (latest.get(unit.unit) === id) {
-            unitBytes += size(unit)
-            if (unitBytes > COVERAGE_RESULT_MAX_BYTES) throw new Error("coverage-result-limit")
-            selected.set(unit.unit, unit)
-          }
-          if (used.has(id)) retainUnavailable(scopes, record)
-        }
-      } finally { opened.closeSync() }
-    }
-    if ([...expected.keys()].some(id => !seen.has(id))) throw new Error("coverage-record-invalid")
-    if (pending) {
-      if (pending.captures.some(capture => capture.evidence_id !== evidenceId || !scopes.has(capture.capture))) throw new Error("coverage-record-invalid")
-      for (const unit of pending.units) {
-        unitBytes += size(unit) - (selected.has(unit.unit) ? size(selected.get(unit.unit)) : 0)
-        if (unitBytes > COVERAGE_RESULT_MAX_BYTES) throw new Error("coverage-result-limit")
-        selected.set(unit.unit, unit)
-      }
-      retainUnavailable(scopes, pending)
-      settledAt = pending.settled_at
-    }
-    const units = [...latest.keys()].map(label => { const unit = selected.get(label); if (!unit) throw new Error("coverage-record-invalid"); return unit })
-    const totals = { units: units.length, covered_units: 0, units_with_gaps: 0, units_without_delivery: 0 }
-    for (const unit of units) {
-      if (unit.status === "covered") totals.covered_units++
-      else if (unit.status === "gaps") totals.units_with_gaps++
-      else totals.units_without_delivery++
-    }
-    const record: CoverageRecord = { schema: COVERAGE_RECORD_SCHEMA, coverage_id: "", settled_at: settledAt, totals, units, captures: aggregateCaptures(scopes, units) }
-    record.coverage_id = runRecordId(record)
-    if (size(record) > COVERAGE_RESULT_MAX_BYTES) throw new Error("coverage-result-limit")
-    return { ok: true, record }
-  } catch (error) { return { ok: false, reason: error instanceof Error && error.message === "coverage-result-limit" ? error.message : "coverage-invalid" } }
+    remember(stateDirectory, evidenceId, area.root)
+    const scopes = identityCaptures(stateDirectory, resolved.identity, area), latest = settlements(area.root, evidenceId).at(-1)
+    if (latest) return { ok: true, record: ownedRecord(readRecord(area.root, latest.run), evidenceId, scopes, latest) }
+    return { ok: true, record: mergeRun(scopes, readJson<{ created: string }>(join(area.root, "owner.json"), 1024).created) }
+  } catch { return { ok: false, reason: "coverage-invalid" } }
+}
+
+function sealRecord(units: CoverageRecord["units"], captures: CoverageRecord["captures"], settled_at: string, id: typeof recordId): CoverageRecord {
+  const count = (status: UnitSummary["status"]) => units.filter(unit => unit.status === status).length
+  const record: CoverageRecord = { schema: COVERAGE_RECORD_SCHEMA, coverage_id: "", settled_at, units, captures,
+    totals: { units: units.length, covered_units: count("covered"), units_with_gaps: count("gaps"), units_without_delivery: count("no-delivery") } }
+  record.coverage_id = id(record)
+  if (size(record) > COVERAGE_RESULT_MAX_BYTES) throw new Error("coverage-result-limit")
+  return record
+}
+
+/** Labels keep their first position and take their latest unit; captures are recomputed from the merged units. */
+function mergeRun(scopes: Map<string, CaptureScope>, settledAt: string, prior?: CoverageRecord, call?: CoverageRecord): CoverageRecord {
+  const units = [...new Map([...prior?.units ?? [], ...call?.units ?? []].map(unit => [unit.unit, unit])).values()]
+  if (prior) retainUnavailable(scopes, prior)
+  return sealRecord(units, aggregateCaptures(scopes, units), settledAt, runRecordId)
 }
 
 function retainUnavailable(scopes: Map<string, CaptureScope>, record: CoverageRecord): void {
@@ -779,56 +479,93 @@ function retainUnavailable(scopes: Map<string, CaptureScope>, record: CoverageRe
   }
 }
 
-type ResponseIndex = { response_id: string; pages: number; sha256: string[] }
-const responseDigest = (value: unknown) => createHash("sha256").update(canonicalEvidenceJson(value)).digest("hex")
+type Read = { coordinates: string[]; issues: Exclude<ReturnType<typeof evidenceLayout>, ReadFailure>["issues"] }
 
-function responseDirectory(area: RunArea, units: CoverageInput["units"]): string {
-  return join(area.root, "coverage-responses", responseDigest(units))
-}
-
-function writeResponse(area: RunArea, units: CoverageInput["units"], pages: CoverageSuccess[], activate: boolean): void {
-  const parent = join(area.root, "coverage-responses"), request = responseDirectory(area, units), responseId = responseDigest(pages)
-  privateDirectory(parent)
-  if (!fs.existsSync(request) && boundedNames(parent, COVERAGE_MAX_SETTLEMENTS + 1).length >= COVERAGE_MAX_SETTLEMENTS) throw new Error("coverage-result-limit")
-  privateDirectory(request)
-  const directory = join(request, responseId)
-  if (!fs.existsSync(directory)) {
-    if (boundedNames(request, COVERAGE_MAX_SETTLEMENTS + 2).filter(name => /^[a-f0-9]{64}$/.test(name)).length >= COVERAGE_MAX_SETTLEMENTS) throw new Error("coverage-result-limit")
-    const staging = join(request, `pending-${randomUUID()}`)
-    fs.mkdirSync(staging, { mode: 0o700 })
-    try {
-      for (const [index, page] of pages.entries()) fs.writeFileSync(join(staging, `${index + 1}.json`), canonicalEvidenceJson(page), { flag: "wx", mode: 0o600 })
-      try { fs.renameSync(staging, directory) } catch (error) { if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error }
-    } finally { fs.rmSync(staging, { recursive: true, force: true }) }
+/** Only complete page sets in one host session under its first label count; degraded captures always yield limitation gaps. */
+function settleUnits(input: CoverageInput, scopes: Map<string, CaptureScope>, root: string, options: EvidenceOptions): CoverageRecord["units"] | ReadFailure {
+  const deliveries = ledger<Delivery>(join(root, "deliveries")), requests = new Map(ledger<string[]>(join(root, "coordinates")).map(coordinates => [hash(coordinates), coordinates]))
+  const labels = new Map(ledger<{ session: string; unit: string }>(join(root, "labels"), label => label.session).map(label => [label.session, label.unit]))
+  const reads = new Map<string, Read>(), received = new Map<string, number>(), completed = new Map<string, Read[]>()
+  for (const { page, ...delivery } of deliveries) {
+    const { session, agent, unit, capture, request, pages } = delivery, scope = scopes.get(capture), coordinates = requests.get(request)
+    if (!scope || !coordinates) continue
+    const id = JSON.stringify([capture, request]), group = JSON.stringify(delivery), reader = JSON.stringify([session, agent, unit, capture])
+    let read = reads.get(id)
+    if (!read) {
+      const layout = scope.unavailableReason ? { issues: [] } : evidenceLayout({ capture, coordinates }, options)
+      if ("ok" in layout) return layout
+      for (const issue of layout.issues) if (issue.path && issue.unavailable) scope.unavailable.set(`${issue.path}#${issue.hunk ?? "*"}`, issue.unavailable)
+      reads.set(id, read = { coordinates, issues: layout.issues })
+    }
+    received.set(group, (received.get(group) ?? 0) + 1)
+    if (received.get(group) === pages) completed.set(reader, [...completed.get(reader) ?? [], read])
   }
-  if (activate) {
-    const temporary = join(request, `pending-${randomUUID()}`), index: ResponseIndex = { response_id: responseId, pages: pages.length, sha256: pages.map(responseDigest) }
-    try {
-      fs.writeFileSync(temporary, canonicalEvidenceJson(index), { flag: "wx", mode: 0o600 })
-      fs.renameSync(temporary, join(request, "current.json"))
-    } finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary) }
+  const captureOrder = [...scopes.keys()], fileOrder = new Map([...scopes].map(([id, scope]) => [id, new Map(scope.view.manifest.files.map((file, index) => [file.path, index]))]))
+  const position = (gap: Gap): number[] => {
+    const parsed = parseCoordinate(gap.coordinate), capture = captureOrder.indexOf(gap.capture)
+    if (!parsed.ok) return [capture, Number.MAX_SAFE_INTEGER, 0]
+    const { path, selector } = parsed.coordinate
+    return [capture, path === "" ? -1 : fileOrder.get(gap.capture)!.get(path) ?? Number.MAX_SAFE_INTEGER, selector.kind === "all" ? 0 : selector.kind === "range" ? selector.start : selector.n]
   }
+  const gapOf = (capture: string, coordinate: string, reads: Read[]): Gap | undefined => {
+    const base = { capture, coordinate }, scope = scopes.get(capture)!, complete = reads.filter(read => read.coordinates.includes(coordinate))
+    if (!complete.length) return { ...base, reason: "not-retrieved" }
+    const resolved = resolveCoordinate(scope.view, coordinate)
+    if (!resolved.ok) return resolved.error === "unavailable" ? { ...base, reason: "unavailable", unavailable: resolved.reason ?? "unavailable" } : { ...base, reason: "coordinate-error", error: resolved.error }
+    const unavailable = resolved.files.find(value => value.file.unavailable)?.file.unavailable
+      ?? complete.flatMap(read => read.issues).find(issue => issue.coordinate === coordinate && issue.unavailable)?.unavailable
+    if (unavailable) return { ...base, reason: "unavailable", unavailable }
+    return scope.view.manifest.source === "api-bracketed" ? { ...base, reason: "limitation", limitation: "api-bracketed" } : undefined
+  }
+  return input.units.map(({ unit, session: dispatched, assigned }) => {
+    const total = assigned.reduce((count, group) => count + group.coordinates.length, 0)
+    const readers = new Map(deliveries.filter(delivery => delivery.unit === unit).map(({ session, agent }) => [JSON.stringify([session, agent]), { session, agent }]))
+    const sessions = [...readers.values()].sort((a, b) => a.session.localeCompare(b.session) || a.agent.localeCompare(b.agent)).map(({ session, agent }) => {
+      const gaps = assigned.flatMap(({ capture, coordinates }) => {
+        const reads = labels.get(session) === unit ? completed.get(JSON.stringify([session, agent, unit, capture])) ?? [] : []
+        return coordinates.flatMap(coordinate => gapOf(capture, coordinate, reads) ?? [])
+      }).map(gap => ({ gap, at: position(gap) }))
+        .sort((a, b) => a.at[0] - b.at[0] || a.at[1] - b.at[1] || a.at[2] - b.at[2] || a.gap.coordinate.localeCompare(b.gap.coordinate)).map(({ gap }) => gap)
+      return { session, agent, status: gaps.length ? "gaps" as const : "covered" as const, covered_count: total - gaps.length, gaps }
+    })
+    const best = labels.get(dispatched!) === unit ? sessions.filter(result => result.session === dispatched).sort((a, b) => a.gaps.length - b.gaps.length)[0] : undefined
+    const gaps: Record<string, number> = best ? {} : { "not-retrieved": total }
+    for (const gap of best?.gaps ?? []) gaps[gap.reason] = (gaps[gap.reason] ?? 0) + 1
+    return { unit, status: best?.status ?? "no-delivery", assigned: assigned.map(({ capture, coordinates }) => ({ capture, coordinates })), assigned_count: total, covered_count: best?.covered_count ?? 0,
+      gaps, settled_session: best?.status === "covered" ? best.session : null, sessions }
+  })
 }
 
-function readResponsePage(area: RunArea, units: CoverageInput["units"], page: number): CoverageSuccess | ReadFailure {
-  try {
-    const request = responseDirectory(area, units)
-    checkDirectory(request)
-    const index = readJson<ResponseIndex>(join(request, "current.json"), COVERAGE_RESULT_MAX_BYTES, true)
-    if (!/^[a-f0-9]{64}$/.test(index.response_id) || !Number.isSafeInteger(index.pages) || index.pages < 1 || !Array.isArray(index.sha256) || index.sha256.length !== index.pages) throw new Error("coverage-record-invalid")
-    if (page > index.pages) return { ok: false, reason: "page-out-of-range", pages: index.pages }
-    const directory = join(request, index.response_id)
-    checkDirectory(directory)
-    const result = readJson<CoverageSuccess>(join(directory, `${page}.json`), EVIDENCE_RESPONSE_MAX_BYTES, true)
-    if (!result.ok || result.settled !== true || result.page !== page || result.pages !== index.pages || responseDigest(result) !== index.sha256[page - 1]) throw new Error("coverage-record-invalid")
-    return result
-  } catch { return { ok: false, reason: "coverage-record-unavailable" } }
+/** Every page derives from the same stored call and run records, so later pages repeat the original settlement. */
+function coverageResponse(input: CoverageInput, call: CoverageRecord, run: CoverageRecord): CoverageSuccess | ReadFailure {
+  const others = call.units.map((unit, index) => [...new Set(unit.sessions.map(result => result.session))].filter(session => session !== input.units[index].session))
+  const units = call.units.map((unit, index): UnitSummary => ({ unit: unit.unit, status: unit.status, sessions: unit.sessions.length, assigned: unit.assigned_count, covered: unit.covered_count, gaps: unit.gaps,
+    other_sessions: [], other_sessions_omitted: others[index].length }))
+  const response: CoverageSuccess = { ok: true, settled: true, coverage_id: call.coverage_id, run: runSummary(run), page: Number.MAX_SAFE_INTEGER, pages: Number.MAX_SAFE_INTEGER, details_complete: false,
+    totals: call.totals, summary: { units, captures: call.captures.map(captureCounts) }, summary_complete: true, details: [] }
+  const envelope = () => size({ ...response, api_calls: 0 })
+  if (envelope() > EVIDENCE_RESPONSE_MAX_BYTES) throw new Error("coverage-result-limit")
+  for (const [index, [other]] of others.entries()) if (other) {
+    const { other_sessions_omitted } = units[index]
+    Object.assign(units[index], { other_sessions: [other], other_sessions_omitted: other_sessions_omitted - 1 })
+    if (envelope() + 4096 > EVIDENCE_RESPONSE_MAX_BYTES) Object.assign(units[index], { other_sessions: [], other_sessions_omitted })
+  }
+  const details: Detail[] = [
+    ...call.units.flatMap(unit => unit.sessions.flatMap(({ session, agent, status, covered_count, gaps }) => (gaps.length ? gaps.map(gap => [gap]) : [[]])
+      .map(gaps => ({ unit: unit.unit, session, agent, status, assigned: unit.assigned_count, covered: covered_count, gaps })))),
+    ...call.captures.flatMap(({ capture, uncovered, excluded }) => [...uncovered.map(row => ({ capture, ...row })), ...excluded.map(row => ({ capture, coordinate: row.coordinate, excluded: row.reason }))]),
+  ]
+  const pages = indexedPages(details, envelope()), page = input.page ?? 1
+  if (page > pages.length) return { ok: false, reason: "page-out-of-range", pages: pages.length }
+  return { ...response, page, pages: pages.length, details_complete: page === pages.length, details: pages[page - 1] }
 }
 
-/** Only prior, labelled detector deliveries in one host session count; degraded captures always yield limitation gaps. */
+/** Page one settles; later pages only read. Linking the next settlement number is the compare-and-swap: it succeeds only when the
+ * run that was merged is still the last one, otherwise the newer run is merged again. A crashed writer leaves no lock. */
 export function coverageEvidence(input: CoverageInput, options: EvidenceOptions): CoverageSuccess | ReadFailure {
   const invalid = coverageInputReason(input)
   if (invalid) return { ok: false, reason: invalid }
+  let failure = "ledger-unavailable"
   try {
     const named = new Map<string, ReturnType<typeof openCapture>>()
     let area: RunArea | undefined
@@ -842,141 +579,34 @@ export function coverageEvidence(input: CoverageInput, options: EvidenceOptions)
       area = owner
       named.set(group.capture, view)
     }
-    if ((input.page ?? 1) > 1) return readResponsePage(area!, input.units, input.page!)
     const bindings = [...named].map(([id, view]) => captureBinding(area!, id, view, new Set(named.keys()), options))
     if (new Set(bindings.map(binding => binding.evidence_id)).size !== 1) throw new Error("coverage-identity-unavailable")
-    const identity = resolveEvidenceRecord(options.stateDirectory!, bindings[0].evidence_id)
+    const { root } = area!, evidenceId = bindings[0].evidence_id, identity = resolveEvidenceRecord(options.stateDirectory!, evidenceId)
     if (!identity.ok) throw new Error("coverage-identity-unavailable")
-    const scopes = identityCaptures(options.stateDirectory!, identity.identity, area!), captures = new Map<string, CaptureState>()
-    const root = join(area!.root, "delivery"), runDeliveries = delivered(root)
-    const runRequests = deliveryRequests(root, runDeliveries)
-    const labels = new Map([...new Set(runDeliveries.map(delivery => delivery.session))].map(session => [session, firstLabel(root, session)]))
-    for (const [id, scope] of scopes) {
-      const deliveries = runDeliveries.filter(delivery => delivery.capture === id)
-      const keys = new Set(deliveries.map(delivery => delivery.request))
-      captures.set(id, { ...scope, deliveries, requests: runRequests.filter(request => keys.has(request.key)) })
+    const scopes = identityCaptures(options.stateDirectory!, identity.identity, area!), request = digest(input.units)
+    if ([...named.keys()].some(id => !scopes.has(id))) throw new Error("coverage-identity-unavailable")
+    if ((input.page ?? 1) > 1) {
+      failure = "coverage-record-unavailable"
+      const settled = settlements(root, evidenceId).findLast(settlement => settlement.request === request)
+      return settled ? coverageResponse(input, readRecord(root, settled.call), readRecord(root, settled.run)) : { ok: false, reason: failure }
     }
-    if ([...named.keys()].some(id => !captures.has(id))) throw new Error("coverage-identity-unavailable")
-    for (const [id, capture] of captures) if (!capture.unavailableReason) for (const request of capture.requests) {
-      const layout = evidenceLayout({ capture: id, coordinates: request.coordinates }, options)
-      if ("ok" in layout) return layout
-      for (const issue of layout.issues) if (issue.path && issue.unavailable) capture.unavailable.set(`${issue.path}#${issue.hunk ?? "*"}`, issue.unavailable)
-    }
-    const units: UnitSummary[] = [], summaries: CaptureCounts[] = [], details: Detail[] = []
-    const recordUnits: CoverageRecord["units"] = []
-    const captureOrder = new Map([...captures.keys()].map((id, index) => [id, index]))
-    const fileOrder = new Map([...captures].map(([id, value]) => [id, new Map(value.view.manifest.files.map((file, index) => [file.path, index]))]))
-    const gapPosition = (gap: Gap): number[] => {
-      const parsed = parseCoordinate(gap.coordinate)
-      if (!parsed.ok) return [captureOrder.get(gap.capture)!, Number.MAX_SAFE_INTEGER, 0]
-      const { path, selector } = parsed.coordinate
-      return [captureOrder.get(gap.capture)!, path === "" ? -1 : fileOrder.get(gap.capture)!.get(path) ?? Number.MAX_SAFE_INTEGER,
-        selector.kind === "all" ? 0 : selector.kind === "range" ? selector.start : selector.n]
-    }
-    let detailBytes = 0
-    const addDetail = (detail: Detail) => {
-      detailBytes += size(detail)
-      if (detailBytes > COVERAGE_RESULT_MAX_BYTES) throw new Error("coverage-result-limit")
-      details.push(detail)
-    }
-    for (const unit of input.units) {
-      const sessions = new Map<string, Delivery>()
-      for (const delivery of runDeliveries) {
-        if (delivery.unit === unit.unit && delivery.session !== "unattributed" && detector(delivery.agent)) sessions.set(JSON.stringify([delivery.session, delivery.agent]), delivery)
+    const units = settleUnits(input, scopes, join(root, "delivery"), options)
+    if ("ok" in units) return units
+    const call = sealRecord(units, aggregateCaptures(scopes, units), new Date().toISOString(), recordId)
+    failure = "coverage-record-unavailable"
+    // Each lost claim means another settlement committed, so the settlement limit bounds the retries.
+    for (;;) {
+      const settled = settlements(root, evidenceId), latest = settled.at(-1), prior = latest && ownedRecord(readRecord(root, latest.run), evidenceId, scopes)
+      const run = mergeRun(scopes, new Date().toISOString(), prior, call), response = coverageResponse(input, call, run)
+      for (const record of [call, run]) {
+        if (!publish(join(root, "coverage"), `${record.coverage_id}.json`, record, DELIVERY_MAX_RECORDS)) readRecord(root, record.coverage_id)
+        remember(options.stateDirectory!, record.coverage_id, root)
       }
-      const assigned = unit.assigned.reduce((count, group) => count + group.coordinates.length, 0)
-      const results: { session: string; agent: string; gaps: Gap[] }[] = []
-      for (const delivery of [...sessions.values()].sort((a, b) => a.session.localeCompare(b.session) || a.agent.localeCompare(b.agent))) {
-        const gaps: Gap[] = []
-        for (const group of unit.assigned) {
-          const capture = captures.get(group.capture)!
-          const requests = labels.get(delivery.session) === unit.unit ? capture.requests.filter(request => {
-            const received = capture.deliveries.filter(value => value.session === delivery.session && value.agent === delivery.agent && value.unit === unit.unit && value.request === request.key)
-            const pages = received[0]?.pages ?? 0, indexes = new Set(received.filter(value => value.pages === pages).map(value => value.page))
-            return pages > 0 && indexes.size === pages && Array.from({ length: pages }, (_, index) => index + 1).every(index => indexes.has(index))
-          }) : []
-          for (const coordinate of group.coordinates) {
-            const base = { capture: group.capture, coordinate }
-            const completed = requests.filter(request => request.coordinates.includes(coordinate))
-            if (!completed.length) { gaps.push({ ...base, reason: "not-retrieved" }); continue }
-            const resolved = resolveCoordinate(capture.view, coordinate)
-            if (!resolved.ok) {
-              gaps.push(resolved.error === "unavailable" ? { ...base, reason: "unavailable", unavailable: resolved.reason ?? "unavailable" } : { ...base, reason: "coordinate-error", error: resolved.error }); continue
-            }
-            let unavailable = resolved.files.find(value => value.file.unavailable)?.file.unavailable
-            if (!capture.unavailableReason) for (const request of completed) {
-              const layout = evidenceLayout({ capture: group.capture, coordinates: request.coordinates }, options)
-              if ("ok" in layout) return layout
-              unavailable ??= layout.issues.find(issue => issue.coordinate === coordinate && issue.unavailable)?.unavailable
-            }
-            if (unavailable) gaps.push({ ...base, reason: "unavailable", unavailable })
-            else if (capture.view.manifest.source === "api-bracketed") gaps.push({ ...base, reason: "limitation", limitation: "api-bracketed" })
-          }
-        }
-        gaps.sort((a, b) => {
-          const left = gapPosition(a), right = gapPosition(b)
-          return left[0] - right[0] || left[1] - right[1] || left[2] - right[2] || a.coordinate.localeCompare(b.coordinate)
-        })
-        results.push({ session: delivery.session, agent: delivery.agent, gaps })
-      }
-      const matching = unit.session && labels.get(unit.session) === unit.unit ? results.filter(result => result.session === unit.session) : []
-      const winner = matching.find(result => result.gaps.length === 0)
-      const best = winner ?? [...matching].sort((a, b) => a.gaps.length - b.gaps.length)[0]
-      const gaps: Record<string, number> = {}
-      for (const gap of best?.gaps ?? []) gaps[gap.reason] = (gaps[gap.reason] ?? 0) + 1
-      if (!best) gaps["not-retrieved"] = assigned
-      const others = [...new Set(results.map(result => result.session))].filter(session => session !== unit.session)
-      units.push({ unit: unit.unit, status: winner ? "covered" : best ? "gaps" : "no-delivery", sessions: results.length, assigned, covered: best ? assigned - best.gaps.length : 0, gaps,
-        other_sessions: [], other_sessions_omitted: others.length })
-      recordUnits.push({ unit: unit.unit, status: winner ? "covered" : best ? "gaps" : "no-delivery", assigned: unit.assigned.map(group => ({ capture: group.capture, coordinates: [...group.coordinates] })),
-        assigned_count: assigned, covered_count: best ? assigned - best.gaps.length : 0, gaps, settled_session: winner?.session ?? null,
-        sessions: results.map(result => ({ session: result.session, agent: result.agent, status: result.gaps.length ? "gaps" : "covered", covered_count: assigned - result.gaps.length, gaps: result.gaps })) })
-      for (const result of results) {
-        if (!result.gaps.length) addDetail({ unit: unit.unit, session: result.session, agent: result.agent, status: "covered", assigned, covered: assigned, gaps: [] })
-        else for (const gap of result.gaps) addDetail({ unit: unit.unit, session: result.session, agent: result.agent, status: "gaps", assigned, covered: assigned - result.gaps.length, gaps: [gap] })
-      }
+      const next: Settlement = { request, call: call.coverage_id, run: run.coverage_id, settled_at: run.settled_at }
+      if (publish(join(root, "coverage-order"), `${evidenceId}-${String(settled.length + 1).padStart(8, "0")}.json`, next, COVERAGE_MAX_SETTLEMENTS)) return response
     }
-    const recordCaptures = aggregateCaptures(captures, recordUnits)
-    for (const capture of recordCaptures) {
-      const { uncovered, excluded } = capture
-      summaries.push(captureCounts(capture))
-      const byPath = new Map<string, Detail[]>()
-      for (const row of [...uncovered.map(gap => ({ capture: capture.capture, ...gap })), ...excluded.map(row => ({ capture: capture.capture, coordinate: row.coordinate, excluded: row.reason }))]) {
-        const path = row.coordinate.slice(0, row.coordinate.lastIndexOf("#")), rows = byPath.get(path) ?? []
-        rows.push(row); byPath.set(path, rows)
-      }
-      for (const file of captures.get(capture.capture)!.view.manifest.files) for (const row of byPath.get(file.path) ?? []) addDetail(row)
-    }
-    const totals = { units: units.length, covered_units: units.filter(unit => unit.status === "covered").length, units_with_gaps: units.filter(unit => unit.status === "gaps").length, units_without_delivery: units.filter(unit => unit.status === "no-delivery").length }
-    const record: CoverageRecord = { schema: COVERAGE_RECORD_SCHEMA, coverage_id: "", settled_at: new Date().toISOString(), totals, units: recordUnits, captures: recordCaptures }
-    record.coverage_id = recordId(record)
-    if (size(record) > COVERAGE_RESULT_MAX_BYTES) return { ok: false, reason: "coverage-result-limit" }
-    if (journalFiles(area!).length >= COVERAGE_MAX_SETTLEMENTS) return { ok: false, reason: "coverage-journal-limit" }
-    const recordDirectory = join(area!.root, "coverage")
-    if (fs.existsSync(recordDirectory) && !fs.lstatSync(recordDirectory).isDirectory()) return { ok: false, reason: "coverage-record-unavailable" }
-    const preview = computeRunCoverage(options.stateDirectory!, identity.identity.evidence_id, record)
-    if (!preview.ok) return { ok: false, reason: preview.reason === "coverage-result-limit" ? preview.reason : "coverage-record-invalid" }
-    const summary = { units, captures: summaries }, run = runSummary(preview.record)
-    const envelope = { ok: true, settled: true, coverage_id: record.coverage_id, run: maximumCounts(run), page: Number.MAX_SAFE_INTEGER, pages: Number.MAX_SAFE_INTEGER, details_complete: false, totals, summary, summary_complete: true, details: [], api_calls: 0 }
-    if (size(envelope) > EVIDENCE_RESPONSE_MAX_BYTES || size(run) > EVIDENCE_RESPONSE_MAX_BYTES) return { ok: false, reason: "coverage-result-limit" }
-    for (const [index, unit] of input.units.entries()) {
-      const other = [...new Set(recordUnits[index].sessions.map(session => session.session))].find(session => session !== unit.session)
-      if (!other) continue
-      units[index].other_sessions = [other]; units[index].other_sessions_omitted--
-      if (size(envelope) + 4096 > EVIDENCE_RESPONSE_MAX_BYTES) { units[index].other_sessions = []; units[index].other_sessions_omitted++ }
-    }
-    const pages = indexedPages(details, size(envelope))
-    const results: CoverageSuccess[] = pages.map((details, index) => ({ ok: true, settled: true, coverage_id: record.coverage_id, run, page: index + 1, pages: pages.length, details_complete: index + 1 === pages.length, totals, summary, summary_complete: true, details }))
-    if (results.reduce((count, value) => count + size(value), 0) > COVERAGE_RESULT_MAX_BYTES) return { ok: false, reason: "coverage-result-limit" }
-    writeResponse(area!, input.units, results, false)
-    settleRecord(area!, record, options)
-    const settled = computeRunCoverage(options.stateDirectory!, identity.identity.evidence_id)
-    if (!settled.ok) return { ok: false, reason: settled.reason === "coverage-result-limit" ? settled.reason : "coverage-record-invalid" }
-    const settledRun = runSummary(settled.record)
-    publishRecord(area!, settled.record, options, "coverage-run")
-    for (const result of results) result.run = settledRun
-    if (results.some(result => size({ ...result, api_calls: 0 }) > EVIDENCE_RESPONSE_MAX_BYTES)) return { ok: false, reason: "coverage-result-limit" }
-    writeResponse(area!, input.units, results, true)
-    return readResponsePage(area!, input.units, 1)
-  } catch (error) { return { ok: false, reason: error instanceof Error && error.message === "page-item-exceeds-limit" ? "coverage-result-limit" : error instanceof Error && ["ledger-limit", "coverage-result-limit", "coverage-record-unavailable", "coverage-record-invalid", "coverage-identity-unavailable", "coverage-journal-limit", "coverage-journal-invalid", "coverage-journal-unavailable"].includes(error.message) ? error.message : "ledger-unavailable" } }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : ""
+    return { ok: false, reason: reason.endsWith("-limit") ? "coverage-result-limit" : reason.startsWith("coverage-") ? reason : failure }
+  }
 }

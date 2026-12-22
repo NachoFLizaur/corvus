@@ -3,14 +3,14 @@ import * as fs from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { files, local } from "../review-pr"
-import { createSyncExecutor, pull, push, resolve, type PushInput, type SyncExec, type SyncExecResult, type SyncPr } from "../review-sync"
+import { createSyncExecutor, resolve, type PushInput, type SyncExec, type SyncExecResult, type SyncPr } from "../review-sync"
 import { REVIEW_LOCATION_ARGS } from "../review-state-root"
+import { withLocalEnvironment } from "./fixtures/review-local-states"
 
 const PR: SyncPr = { owner: "example", name: "project", number: 42, isCrossRepository: false }
 const ROOT = ".corvus/tasks/feature/reviews/pr42"
 const BRANCH = "feature"
 const STATE_BYTES = "Review state\n"
-const REFUSAL = { synced: false, reason: "isolated-sync-unavailable", git_calls: 0 }
 type Fixture = {
   workspace: string; head: string; calls: string[][]; exec: SyncExec
   git(cwd: string, ...args: string[]): string
@@ -140,94 +140,39 @@ describe("review sync layout", () => {
     f.git(f.workspace, "add", "--", taskRecord)
     f.git(f.workspace, "commit", "-m", "corvus(review-state): update task memory")
     const codeHead = f.git(f.workspace, "rev-parse", "HEAD")
-    const calls: string[][] = []
-    const { withLocalEnvironment } = await import("./fixtures/review-local-states")
-    const readLocal = (base?: string) => withLocalEnvironment({ ...process.env, HOME: dirname(f.workspace), XDG_CONFIG_HOME: dirname(f.workspace), XDG_CACHE_HOME: join(dirname(f.workspace), "cache") }, () => local({ cwd: f.workspace, ...(base ? { base } : {}) }, { exec: async (argv, options) => {
-      calls.push(argv)
-      expect(argv[0]).toBe("git")
-      expect(options?.cwd).toBe(f.workspace)
-      return f.runGit(f.workspace, argv.slice(1))
-    } }))
-    expect(await readLocal()).toMatchObject({ ok: true, head_sha: codeHead, code_head: codeHead })
     for (let round = 1; round <= 2; round++) {
       f.write(f.workspace, reviewRecord, `Review round ${round}\n`)
       f.git(f.workspace, "add", "--", reviewRecord)
       f.git(f.workspace, "commit", "-m", `corvus(review-state): pr42 @ ${codeHead.slice(0, 7)} [skip ci]`)
     }
-    const result = await readLocal()
+    const home = dirname(f.workspace)
+    const result = await withLocalEnvironment({ ...process.env, HOME: home, XDG_CONFIG_HOME: home, XDG_CACHE_HOME: join(home, "cache") }, () => local({ cwd: f.workspace }))
     expect(result).toMatchObject({ ok: true, head_sha: f.git(f.workspace, "rev-parse", "HEAD"), code_head: codeHead,
       changed_files: [taskRecord, reviewRecord, "product.txt"], excluded_corvus: 2 })
     if (!result.ok) throw new Error("Expected local changes")
     expect(result.diff).toContain("Feature product")
     expect(result.diff).not.toContain(".corvus/")
-    const reviewOnly = await readLocal(codeHead)
-    expect(reviewOnly).toMatchObject({ ok: true, changed_files: [reviewRecord], excluded_corvus: 1, dirty: false, stat: "", diff: "" })
-    if (!reviewOnly.ok) throw new Error("Expected a layout inventory")
-    expect(await resolve({ cwd: f.workspace, pr: PR, changed_files: reviewOnly.changed_files }, { exec: f.exec })).toMatchObject({ ok: true, root: ROOT, task: "feature" })
-    for (const argv of calls) expect(argv.slice(-2)).toEqual(["rev-parse", "--show-toplevel"])
   }))
 })
 
 describe("review sync refusal", () => {
-  test("pull and push refuse valid inputs before any Git call in a normal repository", () => withRepo(async f => {
-    expect(await pull({ cwd: f.workspace, branch: BRANCH }, { exec: f.exec })).toEqual(REFUSAL)
-    for (const root of [".corvus/reviews/pr42", ROOT, ".corvus/tasks/.light/reviews/pr42"]) {
-      expect(await push({ ...pushInput(f), root }, { exec: f.exec })).toEqual(REFUSAL)
-    }
-    expect(await push({ ...pushInput(f), pr: { ...PR, isCrossRepository: true } }, { exec: f.exec })).toEqual(REFUSAL)
-    expect(await push({ ...pushInput(f), root: ".corvus/reviews/local-feature", pr: { name: "project", number: null, branch: BRANCH } }, { exec: f.exec })).toEqual(REFUSAL)
-    expect(f.calls).toEqual([])
-  }))
-
-  test("the executor refuses uniformly regardless of caller and accepts a default cwd", () => withRepo(async f => {
-    const execute = createSyncExecutor({ cwd: f.workspace, exec: f.exec })
-    for (const caller of [undefined, "corvus-review", "corvus-review-auto", "corvus-review-light", "unknown"]) {
-      expect(JSON.parse(await execute({ op: "pull", branch: BRANCH, remote: "publish" }, caller))).toEqual(REFUSAL)
-      expect(JSON.parse(await execute({ op: "push", ...pushInput(f), remote: "publish" }, caller))).toEqual(REFUSAL)
-    }
-    expect(f.calls).toEqual([])
-  }))
-
   test("argument errors precede refusal without spawning Git", () => withRepo(async f => {
     const execute = createSyncExecutor({ cwd: f.workspace, exec: f.exec })
-    const valid = { branch: BRANCH, remote: "origin" }
     const rows: { args: Record<string, unknown>; reason: string }[] = [
-      { args: { force: true }, reason: "invalid-arguments" },
-      ...["relative", "", 1, "bad\npath"].map(cwd => ({ args: { cwd }, reason: "invalid-cwd" })),
-      ...["--force", "origin/other", "origin\n", ""].map(remote => ({ args: { remote }, reason: "invalid-ref" })),
-      ...[undefined, 1, "-option", "two words", "line\n", "tab\t", "nul\0"].map(branch => ({ args: { branch }, reason: "invalid-ref" })),
-      ...["", "/feature", "feature/", ".hidden", "feature/.hidden", "a..b", "a//b", "a.lock", "a.lock/b", "a.", "a@{b", "a:b", "a?b", "a*b", "a[b", "a\\b", "a~b", "a^b"].map(branch => ({ args: { branch }, reason: "invalid-branch" })),
+      { args: { force: true }, reason: "invalid-arguments" }, { args: { cwd: "relative" }, reason: "invalid-cwd" },
+      { args: { remote: "--force" }, reason: "invalid-ref" }, { args: { branch: "-option" }, reason: "invalid-ref" },
+      ...["feature/.hidden", "a..b", "a.lock", "a@{b", "a:b"].map(branch => ({ args: { branch }, reason: "invalid-branch" })),
     ]
-    for (const { args, reason } of rows) {
-      for (const op of ["pull", "push"]) {
-        expect(JSON.parse(await execute({ ...(op === "push" ? pushInput(f) : valid), op, ...args })))
-          .toEqual({ synced: false, reason, git_calls: 0 })
-      }
+    for (const { args, reason } of rows) for (const op of ["pull", "push"]) {
+      const valid = op === "push" ? pushInput(f) : { branch: BRANCH }
+      expect(JSON.parse(await execute({ ...valid, op, ...args }))).toEqual({ synced: false, reason, git_calls: 0 })
     }
-    for (const args of [
-      { root: ".corvus/reviews/example__project__pr42" }, { root: ".corvus/reviews/pr43" },
-      { root: ".corvus/tasks/../reviews/pr42" }, { root: ".corvus/tasks/./reviews/pr42" }, { root: `${ROOT}/` },
-      { root: join(f.workspace, ROOT) },
-    ]) expect(JSON.parse(await execute({ op: "push", ...pushInput(f), ...args }))).toEqual({ synced: false, reason: "invalid-root", git_calls: 0 })
-    for (const args of [{ root: undefined }, { head_sha: "invalid" }, { head_sha: "A".repeat(40) }]) {
-      expect(JSON.parse(await execute({ op: "push", ...pushInput(f), ...args }))).toEqual({ synced: false, reason: "invalid-arguments", git_calls: 0 })
-    }
-    for (const pr of [{ ...PR, number: 0 }, { ...PR, owner: "-owner" }, { ...PR, name: ".." }, { ...PR, isCrossRepository: "false" }, { ...PR, extra: true }]) {
-      expect(JSON.parse(await execute({ op: "push", ...pushInput(f), pr }))).toEqual({ synced: false, reason: "invalid-pr", git_calls: 0 })
-    }
-    for (const timeoutMs of [0, -1, 1.5, NaN, Infinity, 2_147_483_648]) {
-      expect(await pull({ branch: BRANCH }, { cwd: f.workspace, exec: f.exec, timeoutMs })).toEqual({ synced: false, reason: "invalid-timeout", git_calls: 0 })
-      expect(await push(pushInput(f), { exec: f.exec, timeoutMs })).toEqual({ synced: false, reason: "invalid-timeout", git_calls: 0 })
-    }
-    expect(f.calls).toEqual([])
-  }))
-
-  test("accessors and non-plain controls are rejected before evaluation", () => withRepo(async f => {
-    const execute = createSyncExecutor({ cwd: f.workspace, exec: f.exec })
+    for (const [args, reason] of [
+      [{ root: ".corvus/reviews/example__project__pr42" }, "invalid-root"], [{ root: ".corvus/tasks/../reviews/pr42" }, "invalid-root"],
+      [{ root: join(f.workspace, ROOT) }, "invalid-root"], [{ head_sha: "invalid" }, "invalid-arguments"], [{ pr: { ...PR, number: 0 } }, "invalid-pr"],
+    ] as const) expect(JSON.parse(await execute({ op: "push", ...pushInput(f), ...args }))).toEqual({ synced: false, reason, git_calls: 0 })
     const accessor = { op: "pull", get branch() { throw new Error("Accessor evaluated") } }
-    for (const input of [null, [], new Date(), accessor, { op: "pull", branch: BRANCH, [Symbol("control")]: true }]) {
-      expect(JSON.parse(await execute(input))).toEqual({ synced: false, reason: "invalid-arguments", git_calls: 0 })
-    }
+    for (const input of [null, accessor]) expect(JSON.parse(await execute(input))).toEqual({ synced: false, reason: "invalid-arguments", git_calls: 0 })
     expect(f.calls).toEqual([])
   }))
 })

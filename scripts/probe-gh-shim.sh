@@ -53,7 +53,7 @@ CORVUS_PROBE_STATUS="$STATUS" bun -e '
     && readFileSync(root + "/stderr", "utf8").startsWith("CORVUS_SMOKE_MUTATION_BLOCKED ")
   const reads = [
     ["pr", "view", "1"], ["pr", "checks", "1"],
-    ...["closingIssuesReferences", "body,closingIssuesReferences"].map(fields => ["pr", "view", "1", "--repo", "o/r", "--json", fields]),
+    ["pr", "view", "1", "--repo", "o/r", "--json", "body,closingIssuesReferences"],
     ["api", "--method", "GET", "repos/other/project/issues/2", "-H", "Accept: application/vnd.github+json"],
     ["api", "--method", "GET", "--paginate", "--slurp", "repos/o/r/commits/" + "a".repeat(40), "-H", "Accept: application/vnd.github+json"],
     ["issue", "view", "1", "--repo", "o/r", "--json", "number,title,body,url,state"],

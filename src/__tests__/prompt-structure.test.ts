@@ -748,7 +748,7 @@ describe("prompt structure", () => {
       expect(instructions).toMatch(/Only interactive question explicitly authorizes force:true/)
       expect(lock).toContain("[Workspace Lifecycle](#workspace-lifecycle)")
       const lifecycle = safetyText(sections(readCorpus()["skill/corvus-review-extras/state.md"], "Workspace Lifecycle")[0])
-      expect(lifecycle).toMatch(/On every terminal route.*For an acquired lock, follow with corvus_review_lock \{op: "release", reviewRoot: review_root, runId, mode: "complete"\}/)
+      expect(lifecycle).toMatch(/On every terminal route.*Complete all permitted final review-state writes.*before either release.*op: "release", runId.*For an acquired lock, follow with corvus_review_lock \{op: "release", reviewRoot: review_root, runId, mode: "complete"\}/)
       const completion = safetyText(sections(readCorpus()[r5], "Complete Locally or Remotely")[0])
       expect(completion).toMatch(/\[Workspace Lifecycle\].*every terminal route.*only after all final state writes/)
       expect(instructions).not.toMatch(/date -u|write the active YAML|Read BOTH/)
@@ -986,24 +986,18 @@ describe("prompt structure", () => {
           "skip pull", "skip resolve"],
         [r0, "Resolve and Pull State", /unavailable branch skips pull with its diagnostic/,
           "skips pull", "runs pull"],
-        [r0, "Resolve and Pull State", /isolated-sync-unavailable.*isolated sync is not available yet.*keep local state.*linked worktrees included/,
-          "isolated-sync-unavailable", "synced"],
         [r0, "LOCAL Intake", /Resolve and Pull State with pr\.local\.changed_files/,
           "pr.local.changed_files", "filtered_files"],
         [r5, "Complete Locally or Remotely", /write_meta records code_head\s*, observed head_sha\s*, verdict_file: verdict\.yaml.*Never store state_commit in meta.*After lifecycle cleanup, only when effective.*is true, call corvus_review_sync with \{op: "push".*head_sha: code_head.*remote\}/,
           "After lifecycle cleanup", "Before lifecycle cleanup"],
         [r5, "Complete Locally or Remotely", /every outcome: posted, local-only, not-posted, unknown and LOCAL.*Otherwise skip push with a note, keeping local persistence and release.*Report synced plus returned state_commit or the reason/,
           "unknown and LOCAL", "unknown"],
-        [r5, "Complete Locally or Remotely", /isolated-sync-unavailable.*isolated sync is not available yet.*keep local state/,
-          "isolated-sync-unavailable", "synced"],
         [r5, "Complete Locally or Remotely", /Never store state_commit in meta/,
           "Never store state_commit in meta", "Store state_commit in meta"],
         [`${extras}state.md`, "Namespace and Lock", /corvus_review_sync.*\.corvus\/tasks\/<task>\/reviews\/pr<N>.*local-<slug>.*\.corvus\/reviews\/pr<N>.*legacy_root is read-only for resume.*never a write\/lock target/,
           "read-only for resume", "writable for resume"],
         [`${extras}state.md`, "Namespace and Lock", /head_review_dir = <review_root>\/<code_head>/,
           "<review_root>/<code_head>", "<review_root>/<head_sha>"],
-        [`${extras}state.md`, "Namespace and Lock", /valid pull\/push calls return isolated-sync-unavailable with git_calls: 0 for every checkout shape/,
-          "git_calls: 0", "git_calls: 1"],
         [`${extras}config.md`, "Defaults and Validation", /state_sync \| false \| Boolean; only explicit schema-valid true from base config or trusted invocation opts in/,
           "state_sync |", "removed_sync |"],
         [`${extras}config.md`, "Defaults and Validation", /missing, invalid or unavailable config never enables it.*False skips pull\/push, not root resolution or local persistence/,

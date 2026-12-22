@@ -2,7 +2,6 @@ import { validateEvidenceKey } from "./review-evidence-identity"
 
 export const REVIEW_INPUT_SCHEMA = "review-input/1"
 export const REVIEW_INPUT_MAX_BYTES = 65_536
-export const INPUT_CEILING_GAP = "input-ceiling-reached"
 export type InputFieldSize = { field: string; bytes: number }
 
 export type ReviewInputValidation = { ok: true } | { ok: false; pointer: string; reason: string; expected?: string }

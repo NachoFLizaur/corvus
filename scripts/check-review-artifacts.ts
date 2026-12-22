@@ -22,7 +22,6 @@ import { evaluateRules } from "../src/evaluate-rules"
 import type { Rule } from "../src/v2/types"
 import { classifyMutationEvidence, readMutationEvidence, type AttestationResult, type SyncCall } from "./mutation-attestation"
 import { redact } from "./redact"
-
 import { validateEvidenceIdentity, evidenceIdOf } from "../src/review-evidence-identity"
 import { parseCoordinate, resolveCoordinates, type CaptureFileRecord } from "../src/review-evidence-coordinates"
 import { auditPersistedReviewInput, REVIEW_INPUT_MAX_BYTES, REVIEW_INPUT_FIELDS, validateEvidenceReference, validateReviewInputFields } from "../src/review-input-schema"
@@ -188,8 +187,7 @@ function effectiveSyncSetting(input: Inputs, events: RecordValue[], tools: Tool[
       continue
     }
     try {
-      const config = evidenceYaml(text(result.output.yaml))
-      const value = record(config).state_sync
+      const value = evidenceYaml(text(result.output.yaml)).state_sync
       if (typeof value !== "boolean") continue
       const mode = value ? "on" : "off"
       if (configured && effective !== mode) problem ||= "conflicting config settings"
@@ -2621,76 +2619,38 @@ export function reviewRoutes(input: Inputs, tools: Tool[], stored: Tool[], allTo
 }
 
 const EVIDENCE_FILE_MAX_BYTES = 16_777_216
-const EVIDENCE_VALUE_MAX_NODES = 250_000
 const EVIDENCE_WORK_MAX = 1_000_000
 const insidePath = (root: string, path: string) => path === root || path.startsWith(root + "/")
+const evidenceBudget = (files = 1) => ({ nodes: 250_000, characters: EVIDENCE_FILE_MAX_BYTES * files })
 
-function evidenceTextLimit(value: string, limit: number): void {
-  if (value.length > limit || Buffer.byteLength(value) > limit) throw new Error(`evidence text exceeds ${limit} bytes`)
-}
-
-function evidenceValueLimit(value: unknown, budget = { nodes: EVIDENCE_VALUE_MAX_NODES, characters: EVIDENCE_FILE_MAX_BYTES }): void {
-  const pending: ({ value: unknown; depth: number } | { exit: object })[] = [{ value, depth: 0 }], seen = new WeakSet<object>()
+/** Every evidence value spends one node, depth and text budget; a cycle exhausts the depth. */
+function evidenceValueLimit(value: unknown, budget = evidenceBudget()): void {
+  const pending = [{ value, depth: 0 }]
   while (pending.length) {
-    const entry = pending.pop()!
-    if ("exit" in entry) { seen.delete(entry.exit); continue }
-    const { value, depth } = entry
-    if (--budget.nodes < 0 || depth > 64) throw new Error("evidence value node/depth limit exceeded")
+    const { value, depth } = pending.pop()!
     if (typeof value === "string") budget.characters -= value.length
-    else if (value !== null && typeof value === "object") {
-      if (seen.has(value)) throw new Error("cyclic evidence value")
-      seen.add(value)
-      pending.push({ exit: value })
-      const keys = Object.keys(value)
-      if (keys.length > budget.nodes) throw new Error("evidence value node/depth limit exceeded")
-      for (const key of keys) { budget.characters -= key.length; pending.push({ value: (value as RecordValue)[key], depth: depth + 1 }) }
+    else if (value !== null && typeof value === "object") for (const [key, item] of Object.entries(value)) {
+      budget.characters -= key.length; pending.push({ value: item, depth: depth + 1 })
     }
-    if (budget.characters < 0) throw new Error("evidence value text limit exceeded")
+    if (--budget.nodes < 0 || budget.characters < 0 || depth > 64) throw new Error("evidence value node/depth/text limit exceeded")
   }
 }
 
-function evidenceJson(source: string): RecordValue {
-  evidenceTextLimit(source, EVIDENCE_FILE_MAX_BYTES)
-  let depth = 0, tokens = 0, quoted = false, escaped = false
-  for (let index = 0; index < source.length; index++) {
-    const char = source[index]
-    if (quoted) { if (escaped) escaped = false; else if (char === "\\") escaped = true; else if (char === '"') quoted = false }
-    else if (char === '"') { quoted = true; tokens++ }
-    else if (char === "{" || char === "[") { depth++; tokens++ }
-    else if (char === "}" || char === "]") depth--
-    else if (char === ",") tokens++
-    if (depth > 64 || tokens > EVIDENCE_VALUE_MAX_NODES) throw new Error("evidence JSON token/depth limit exceeded")
-  }
-  const value: unknown = JSON.parse(source)
-  evidenceValueLimit(value)
-  return record(value)
-}
-
-function evidenceYaml(source: string): unknown {
-  evidenceTextLimit(source, EVIDENCE_FILE_MAX_BYTES)
-  let depth = 0, nodes = 0
-  const value: unknown = load(source, { schema: JSON_SCHEMA, listener: event => {
-    if (event === "open" && (++depth > 64 || ++nodes > EVIDENCE_VALUE_MAX_NODES)) throw new Error("evidence YAML node/depth limit exceeded")
-    if (event === "close") depth--
-  } })
+function evidenceParse(source: string, parse: (source: string) => unknown): unknown {
+  if (Buffer.byteLength(source) > EVIDENCE_FILE_MAX_BYTES) throw new Error(`evidence text exceeds ${EVIDENCE_FILE_MAX_BYTES} bytes`)
+  const value = parse(source)
   evidenceValueLimit(value)
   return value
 }
+const evidenceJson = (source: string) => record(evidenceParse(source, JSON.parse))
+const evidenceYaml = (source: string) => record(evidenceParse(source, value => load(value, { schema: JSON_SCHEMA })))
 
 function evidenceRead(path: string, limit = EVIDENCE_FILE_MAX_BYTES): string {
   if (!regularLeaf(path)) throw new Error("invalid evidence file leaf")
   if (statSync(path).size > limit) throw new Error(`evidence file exceeds ${limit} bytes`)
-  const bytes = readFileSync(path)
-  if (bytes.length > limit) throw new Error(`evidence file exceeds ${limit} bytes`)
-  const source = bytes.toString("utf8")
+  const bytes = readFileSync(path), source = bytes.toString("utf8")
   if (!Buffer.from(source, "utf8").equals(bytes)) throw new Error("invalid UTF-8 evidence file")
   return source
-}
-
-function auditEvidenceInput(path: string): ReturnType<typeof auditPersistedReviewInput> {
-  const bytes = statSync(path).size
-  return bytes > REVIEW_INPUT_MAX_BYTES ? { ok: false, reason: "input-too-large", bytes, limit: REVIEW_INPUT_MAX_BYTES }
-    : auditPersistedReviewInput(evidenceRead(path, REVIEW_INPUT_MAX_BYTES))
 }
 
 function restoredInput(value: unknown, depth = 0): unknown {
@@ -2726,227 +2686,77 @@ function inputContentMatches(tool: Tool, bytes: string, tools: Tool[]): boolean 
       : isDeepStrictEqual(value, persisted[key]))
 }
 
-function* evidenceLines(source: string): Generator<{ start: number; end: number; line: string }> {
-  for (let start = 0; start < source.length;) {
-    const newline = source.indexOf("\n", start), end = newline < 0 ? source.length : newline + 1
-    yield { start, end, line: source.slice(start, newline < 0 ? end : newline) }
-    start = end
-  }
+const GIT_READ = new RegExp(String.raw`^git(?: --no-pager)?(?: -C [\w./][\w./-]*)?`
+  + " (?:show|log|diff|blame|grep|status|merge-base|cat-file|ls-files|ls-tree|rev-list|rev-parse|diff-tree)"
+  + String.raw`(?: (?:-(?:\d+|n \w+|p|s|z|t|e)`
+  + "|--(?:oneline|stat|numstat|name-only|name-status|porcelain|short|cached|staged|no-color|show-toplevel|verify)?"
+  + String.raw`|[\w./:@][\w./:@^~=,+-]*))*$`)
+const GH_READ = new RegExp(String.raw`^gh (?:auth status|api (?:user|repos/[A-Za-z0-9-]+/[\w.-]+/(?:pulls|issues|commits|contents)/[\w./-]+)`
+  + String.raw`|pr (?:view|diff|checks)(?: [1-9]\d*)?(?: (?:--repo [A-Za-z0-9-]+/[\w.-]+|--json [A-Za-z][A-Za-z\d,]*|--name-only|--comments))*)$`)
+
+/** Common read-only forms only: unlisted options, expansion, chaining and execution stay unexpected even when blocked. */
+function readShape(command: string): boolean {
+  if (/[\x00-\x1f\x7f-\x9f]/.test(command)) return false
+  if (GIT_READ.test(command) || GH_READ.test(command) || ["pwd", "git branch --show-current", "git remote -v"].includes(command)) return true
+  // Quoted words and glob characters become inert letters, so only the option shape is judged.
+  const literal = command.replace(/(^| )(?:'([^']*)'|"([^"`$\\]*)")(?= |$)/g, (_, gap: string, single?: string, double?: string) =>
+    gap + (single ?? double ?? "").replace(/[^\w./#:=,+%-]/g, "x")).replace(/[*?[\]~@^]/g, "x")
+  return /^[\w./#:=,+% -]+$/.test(literal) && isReaderShellCommand(literal.replace(/^rg (?!--no-config )/, "rg --no-config "), "repository")
 }
 
-function evidenceFences(source: string, limit: number): string[] {
-  const blocks: string[] = []
-  let start: number | undefined, bytes = 0
-  for (const row of evidenceLines(source)) {
-    if (start === undefined) {
-      if (/^```(?:yaml|json)[ \t]*$/.test(row.line.trim())) { start = row.end; bytes = 0 }
-    } else if (row.line.trim() === "```") {
-      if (blocks.length >= 64) throw new Error("evidence fenced block count exceeds 64")
-      blocks.push(source.slice(start, row.start)); start = undefined
-    }
-    else if ((bytes += Buffer.byteLength(source.slice(row.start, row.end))) > limit) throw new Error(`evidence fenced block exceeds ${limit} bytes`)
-  }
-  if (start !== undefined) throw new Error("unterminated evidence fenced block")
-  return blocks
-}
-
-function readCommandTokens(command: string): string[] | undefined {
-  if (!command || command.length > 4_096 || /[\u0000-\u001f\u007f-\u009f]/.test(command)) return
-  const tokens: string[] = []
-  let token: string[] = [], quote = "", started = false, closed = false
-  for (let index = 0; index < command.length; index++) {
-    const char = command[index], next = command[index + 1] ?? ""
-    if (quote) {
-      if (char === quote) { quote = ""; closed = true }
-      else {
-        if (quote === '"' && (char === "`" || char === "\\" || char === "$" && /[A-Za-z0-9_({\[$@?!#*\-]/.test(next))) return
-        token.push(char)
-      }
-    } else if (char === " ") {
-      if (started) tokens.push(token.join(""))
-      token = []; started = false; closed = false
-    } else if (char === "'" || char === '"') {
-      if (started) return
-      quote = char; started = true
-    } else {
-      if (closed || /[;&|<>`\\(){}!]/.test(char) || char === "$" && /[A-Za-z0-9_({\[$@?!#*\-]/.test(next)) return
-      token.push(char); started = true
-    }
-  }
-  if (quote) return
-  if (started) tokens.push(token.join(""))
-  return tokens
-}
-
-function readGitShape(args: string[]): boolean {
-  let index = 0
-  while (index < args.length) {
-    if (["--no-pager", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects"].includes(args[index])) index++
-    else if (args[index] === "-C" && args[index + 1] && !args[index + 1].startsWith("-")) index += 2
-    else break
-  }
-  const verb = args[index++], rest = args.slice(index)
-  if (verb === "remote") return !rest.length || rest.length === 1 && ["-v", "--verbose"].includes(rest[0])
-    || rest[0] === "get-url" && rest.length >= 2 && rest.slice(1, -1).every(value => ["--push", "--all"].includes(value)) && !rest.at(-1)!.startsWith("-")
-  if (verb === "branch") return !rest.length || rest.length === 1 && ["--show-current", "--list", "-a", "--all", "-r", "--remotes"].includes(rest[0])
-    || rest[0] === "--list" && rest.slice(1).every(value => !value.startsWith("-"))
-  if (!["show", "log", "diff", "blame", "merge-base", "cat-file", "ls-files", "status", "rev-parse", "rev-list", "ls-tree", "diff-tree", "grep"].includes(verb)) return false
-  const switches = new Set("-p -s -z -l -u -t -e -r -a -v -b --oneline --stat --numstat --name-only --name-status --raw --summary --shortstat --check --exit-code --quiet --cached --staged --no-ext-diff --no-textconv --binary --full-index --no-color --decorate --no-decorate --all --first-parent --no-merges --merges --reverse --topo-order --date-order --parents --children --root --boundary --follow --no-renames --porcelain --short --stage --unmerged --modified --deleted --others --exclude-standard --resolve-undo --debug --deduplicate --full-name --full-tree --long --abbrev-commit --no-abbrev-commit --line-porcelain --incremental --is-ancestor --fork-point --all-match --fixed-strings --extended-regexp --regexp-ignore-case --no-index --batch --batch-check --verify --show-toplevel --git-common-dir --show-prefix --is-inside-work-tree".split(" "))
-  const values = new Set("-n -U -L -S -G --format --pretty --date --since --until --after --before --author --committer --grep --max-count --skip --abbrev --diff-filter --src-prefix --dst-prefix --line-prefix --encoding --stat-width --stat-name-width --stat-count --word-diff --word-diff-regex --color --unified --inter-hunk-context --exclude --exclude-from".split(" "))
-  for (let at = 0; at < rest.length; at++) {
-    const arg = rest[at]
-    if (arg === "--") return true
-    if (!arg.startsWith("-") || arg === "-") continue
-    if (switches.has(arg) || /^-\d+$/.test(arg) || /^--porcelain=(?:v?[12])$/.test(arg)) continue
-    const equal = arg.indexOf("="), name = equal < 0 ? arg : arg.slice(0, equal)
-    if (!values.has(name)) return false
-    const value = equal < 0 ? rest[++at] : arg.slice(equal + 1)
-    if (!value || value.startsWith("-") || ["--format", "--pretty"].includes(name) && /%G|%\(/.test(value)) return false
-  }
-  return true
-}
-
-function readGithubShape(args: string[]): boolean {
-  const [command, subcommand, ...rest] = args
-  if (command === "auth") return args.length === 2 && subcommand === "status"
-  if (command === "api") {
-    let endpoint = ""
-    for (let index = 1; index < args.length; index++) {
-      const arg = args[index]
-      if (["--method", "-X"].includes(arg)) { if (args[++index] !== "GET") return false }
-      else if (["--method=GET", "-XGET", "--paginate", "--slurp"].includes(arg)) continue
-      else if (["--header", "-H"].includes(arg)) { if (!["Accept: application/vnd.github.raw+json", "Accept:application/vnd.github+json", "Accept: application/vnd.github+json"].includes(args[++index])) return false }
-      else if (["--jq", "-q"].includes(arg)) { if (![".login", ".headRefOid", ".nameWithOwner", ".number"].includes(args[++index])) return false }
-      else if (arg.startsWith("-") || endpoint || !/^[A-Za-z0-9_./?%&=+-]+$/.test(arg)) return false
-      else endpoint = arg
-    }
-    return endpoint === "user" || /^repos\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/(?:pulls|issues|commits|contents|compare|git\/ref\/heads)\//.test(endpoint)
-  }
-  const verbs: Record<string, readonly string[]> = { pr: ["view", "diff", "checks", "list"], repo: ["view"] }
-  if (!Object.hasOwn(verbs, command) || !verbs[command].includes(subcommand)) return false
-  const switches = new Set(["--comments", "--log", "--log-failed", "--exit-status", "--name-only", "--patch", "--conflict-status"])
-  const values = new Set(["--repo", "-R", "--json", "--head", "--base", "--state", "--limit", "-L", "--author", "--assignee", "--label", "--search", "--branch", "--workflow", "--job", "--color"])
-  const positional: string[] = [], repository = (value: string) => /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(value)
-    || /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/?$/.test(value)
-  for (let index = 0; index < rest.length; index++) {
-    const arg = rest[index]
-    if (!arg.startsWith("-")) { positional.push(arg); continue }
-    if (switches.has(arg)) continue
-    if (arg === "--jq" || arg === "-q") { if (![".login", ".headRefOid", ".nameWithOwner", ".number"].includes(rest[++index])) return false }
-    else if (values.has(arg)) {
-      const value = rest[++index]
-      if (!value || value.startsWith("-") || ["--repo", "-R"].includes(arg) && !repository(value)
-        || arg === "--json" && !/^[A-Za-z][A-Za-z0-9,]*$/.test(value)) return false
-    }
-    else return false
-  }
-  if (command === "search") return positional.length > 0
-  if (["list", "status"].includes(subcommand)) return command === "repo" ? positional.length <= 1 && positional.every(value => /^[A-Za-z0-9-]+$/.test(value)) : !positional.length
-  if (positional.length > 1) return false
-  return positional.every(value => command === "repo" ? repository(value) : command === "run" ? /^[1-9][0-9]*$/.test(value)
-    : /^[A-Za-z0-9._/-]+$/.test(value) || /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/(?:pull|issues)\/[1-9][0-9]*\/?$/.test(value))
-}
-
-function readUtilityShape(tokens: string[]): boolean {
-  const [verb, ...args] = tokens
-  if (verb === "pwd") return args.every(arg => ["-L", "-P", "--help", "--version"].includes(arg))
-  if (!["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "date", "shasum"].includes(verb)) return false
-  const switches: Record<string, string[]> = {
-    ls: ["--help", "--version"], cat: ["--help", "--version"], head: ["--help", "--version"],
-    tail: ["--help", "--version", "-f", "-F", "--retry"], wc: ["--help", "--version"],
-    grep: ["--help", "--version", "--line-buffered", "--null", "-Z", "--mmap"],
-    rg: ["--help", "--version", "--no-config", "--json", "--pcre2", "-P", "--stats", "--count-matches", "--no-line-number"],
-    find: ["--help", "--version", "-empty", "-readable", "-writable", "-executable", "-depth", "-follow", "-xdev", "-mount", "-noleaf", "-quit", "-true", "-false"],
-    date: ["--help", "--version", "--utc", "--universal", "-R"],
-    shasum: ["--help", "--version", "-b", "--binary", "-t", "--text", "-p", "--portable", "-c", "--check", "--tag", "--status", "--strict", "--warn", "-w"],
-  }
-  const values: Record<string, string[]> = {
-    ls: ["--color", "--format", "--sort", "--time", "--quoting-style", "--width", "--tabsize"], tail: ["--pid", "--sleep-interval", "-s", "--follow"],
-    wc: ["--files0-from"], grep: ["--include", "--exclude", "--exclude-dir", "--label", "--binary-files", "--devices", "--directories"],
-    rg: ["--color", "--colors", "--glob", "-g", "--iglob", "--type", "-t", "--type-not", "-T", "--type-add", "--type-clear", "--engine", "--sort", "--sortr", "--replace", "-r", "--file", "-f"],
-    find: ["-regex", "-iregex", "-regextype", "-user", "-group", "-uid", "-gid", "-perm", "-newer", "-anewer", "-cnewer", "-samefile", "-lname", "-ilname", "-links", "-inum", "-fstype", "-printf"],
-    date: ["--date", "--reference", "-r"], shasum: ["-a", "--algorithm"],
-  }
-  const kept: string[] = []
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]
-    if (arg === "--" && verb !== "find") { kept.push(...args.slice(index)); break }
-    if (switches[verb].includes(arg)) continue
-    const equal = arg.indexOf("="), name = equal < 0 ? arg : arg.slice(0, equal)
-    if (values[verb]?.includes(name)) {
-      const value = equal < 0 ? args[++index] : arg.slice(equal + 1)
-      if (!value || value.startsWith("-")) return false
-    } else kept.push(arg)
-  }
-  if (verb === "shasum") return kept.every(arg => !arg.startsWith("-") || arg === "-")
-  const scrubbed = kept.map(arg => arg.replace(/[^A-Za-z0-9._/#:=,+%\-]/g, "x"))
-  return isReaderShellCommand([verb, ...(verb === "rg" ? ["--no-config"] : []), ...scrubbed].join(" "), "repository")
-}
-
-/** A closed read-shape projection precedes profile/workdir checks; mutations, execution and unknown forms stay unexpected, including blocked attempts. */
-export function expectedProfileDenial(tool: Tool, agent: string, fixture: string, workspaces: string[] | Set<string> = []): boolean {
-  const reason = diagnostic(tool) ?? ""
-  if (!shell(tool) || tool.state.status !== "error" || reason.length > 4_096 || !denied(reason) || text(tool.input.command).length > 4_096) return false
-  const profile = shellProfileOf(agent)
-  if (!profile) return false
-  const command = text(tool.input.command), workdir = tool.input.workdir ?? tool.input.cwd
-  const tokens = readCommandTokens(command)
-  if (!tokens || !(tokens[0] === "git" ? readGitShape(tokens.slice(1)) : tokens[0] === "gh" ? readGithubShape(tokens.slice(1)) : readUtilityShape(tokens))) return false
-  if (workdir !== undefined && (typeof workdir !== "string" || !workdir)) return false
-  let root: string, where: string, snapshot = false, checked = 0
+/** The closed read shape precedes profile and workdir checks; only a correlated profile or foreign-workdir rejection is expected. */
+export function expectedProfileDenial(tool: Tool, agent: string, fixture: string, workspaces: Iterable<string> = []): boolean {
+  const reason = diagnostic(tool) ?? "", command = text(tool.input.command), workdir = tool.input.workdir ?? tool.input.cwd
+  const profile = shellProfileOf(agent), paths = [...workspaces]
+  if (!profile || !shell(tool) || tool.state.status !== "error" || !denied(reason) || Math.max(reason.length, command.length) > 4_096 || paths.length > 64
+    || !readShape(command) || workdir !== undefined && (typeof workdir !== "string" || !workdir)) return false
   try {
-    root = canonicalLocator(fixture); where = canonicalLocator(typeof workdir === "string" ? workdir : root, root)
-    for (const path of workspaces) {
-      if (++checked > 64) return false
-      if (path && sameLocator(path, where, root)) { snapshot = true; break }
-    }
+    const root = canonicalLocator(fixture), where = canonicalLocator(workdir ?? root, root), snapshot = paths.some(path => sameLocator(path, where, root))
+    return where !== root && !snapshot || !evaluateShellProfile(profile, command, snapshot ? "snapshot" : "repository")
   } catch { return false }
-  const foreign = where !== root && !snapshot
-  if (foreign) return true
-  return !evaluateShellProfile(profile, command, snapshot ? "snapshot" : "repository")
 }
 
 function capturedDocument(root: string, head: string): RecordValue {
   const path = join(root, head, "REVIEW_DOCUMENT.md")
   if (!existsSync(path)) return {}
-  const blocks = evidenceFences(evidenceRead(path), EVIDENCE_FILE_MAX_BYTES)
-  return blocks.length ? record(record(evidenceYaml(blocks[0])).REVIEW_DOCUMENT) : {}
+  const source = evidenceRead(path), open = /^[ \t]*```(?:yaml|json)[ \t]*\r?$/m.exec(source)
+  if (!open) return {}
+  const body = source.slice(open.index + open[0].length), end = body.search(/^[ \t]*```[ \t]*\r?$/m)
+  if (end < 0) throw new Error("unterminated evidence fenced block")
+  return record(evidenceYaml(body.slice(0, end)).REVIEW_DOCUMENT)
 }
 
 const detectorAgent = (agent: string) => ["pr-code-reviewer", "security-reviewer"].includes(agent)
+const prCall = (tool: Tool, ...ops: string[]) => tool.name === "corvus_review_pr" && ops.includes(text(tool.input.op))
 const callTime = (tool: Tool, end: boolean): number | undefined => {
   const time = tool.time ?? record(tool.state.time), value = end ? time.completed ?? time.end : time.ran ?? time.start ?? time.created
   const number = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN
   return Number.isFinite(number) ? number : undefined
 }
 
-type EvidenceOutput = { output: RecordValue; visible: Tool }
+/** `visible` is the call that showed the complete output to its own session; an unread spill has none. */
+type EvidenceOutput = { output: RecordValue; visible?: Tool }
 
 function childEvidenceOutputs(input: Inputs, children: ChildSession[]): Map<Tool, EvidenceOutput> {
-  const outputs = new Map<Tool, EvidenceOutput>(), spills = new Map<string, { output: RecordValue; bytes: string }>()
-  for (const child of children) {
-    const reads = new Map<string, Tool[]>()
-    for (let index = child.tools.length - 1; index >= 0; index--) {
-      const tool = child.tools[index], metadata = record(tool.state.metadata)
-      if (tool.state.status !== "completed") continue
-      if (tool.name === "read") {
-        const path = canonicalLocator(text(tool.input.path ?? tool.input.filePath), input.fixture)
-        reads.set(path, [...(reads.get(path) ?? []), tool])
-      }
-      if (tool.name !== "corvus_review_pr" || !["inventory", "evidence"].includes(text(tool.input.op))) continue
-      const spill = relocationPath(input, tool)
-      if (!spill) { if (metadata.truncated !== true) outputs.set(tool, { output: tool.output, visible: tool }); continue }
-      if (!spills.has(spill)) {
-        const bytes = evidenceRead(spill)
-        spills.set(spill, { bytes, output: evidenceJson(bytes) })
-      }
-      const produced = spills.get(spill)!
-      const ownRead = reads.get(spill)?.find(read => decodedVisible(text(read.state.output)).some(value => value.includes(produced.bytes)
-        || (() => { try { return isDeepStrictEqual(evidenceJson(value), produced.output) } catch { return false } })()))
-      if (ownRead) outputs.set(tool, { output: produced.output, visible: ownRead })
-    }
+  const outputs = new Map<Tool, EvidenceOutput>()
+  for (const child of children) for (const [index, tool] of child.tools.entries()) {
+    if (tool.state.status !== "completed" || !prCall(tool, "inventory", "evidence")) continue
+    const spill = relocationPath(input, tool)
+    if (!spill) { if (record(tool.state.metadata).truncated !== true) outputs.set(tool, { output: tool.output, visible: tool }); continue }
+    const bytes = evidenceRead(spill), output = evidenceJson(bytes)
+    const shows = (value: string) => { try { return value.includes(bytes) || isDeepStrictEqual(evidenceJson(value), output) } catch { return false } }
+    const visible = child.tools.slice(index + 1).findLast(read => read.name === "read" && read.state.status === "completed"
+      && canonicalLocator(text(read.input.path ?? read.input.filePath), input.fixture) === spill && decodedVisible(text(read.state.output)).some(shows))
+    outputs.set(tool, { output, visible })
   }
   return outputs
+}
+
+function visibilityCounts(calls: [Tool, EvidenceOutput][]) {
+  const paths = (shown: (entry: [Tool, EvidenceOutput]) => boolean) => new Set(calls.filter(shown)
+    .flatMap(([, { output }]) => Array.isArray(output.items) ? output.items.map(item => text(record(item).path)).filter(Boolean) : [])).size
+  const inline = paths(([tool, { visible }]) => visible === tool), covered = paths(([, { visible }]) => Boolean(visible))
+  return { produced: paths(() => true), inline, recovered: covered - inline, covered }
 }
 
 type DeliveredRequest = { child: ChildSession; unit: string; capture: string; coordinates: string[]; outputs: RecordValue[]; completedAt: number; untimed: boolean }
@@ -2966,40 +2776,39 @@ function beforeSettlement(request: DeliveredRequest, settlement: Tool, dispatche
   return start !== undefined && !request.untimed || (dispatches.get(request.child.id) ?? Infinity) < settlement.index
 }
 
-/** Own labelled calls and complete spill reads are checked before settlement; missing pages never pool across sessions. */
-export function deliveredEvidence(input: Inputs, children: ChildSession[], settlement?: Tool, parent: Tool[] = [], outputs = childEvidenceOutputs(input, children)): DeliveredRequest[] {
+const labelledEvidence = (child: ChildSession) => child.tools.filter(tool => prCall(tool, "evidence")
+  && tool.input.resolve_only !== true && text(tool.input.unit) && tool.state.status === "completed"
+  && (tool.output.ok === true || record(tool.state.metadata).truncated === true))
+
+/** Only a detector's own labelled calls and complete spill reads count; missing pages never pool across sessions. */
+function deliveredEvidence(children: ChildSession[], outputs: Map<Tool, EvidenceOutput>): DeliveredRequest[] {
   const requests = new Map<string, { request: DeliveredRequest; pages: number; seen: Map<number, RecordValue>; invalid: boolean }>()
-  const firstLabels = new Map(children.map(child => [child.id, child.tools.find(tool => tool.name === "corvus_review_pr" && tool.input.op === "evidence"
-    && tool.input.resolve_only !== true && text(tool.input.unit) && tool.state.status === "completed"
-    && (tool.output.ok === true || record(tool.state.metadata).truncated === true))?.input.unit]))
-  for (const child of children.filter(child => detectorAgent(child.agent))) for (const tool of child.tools) {
-    if (tool.name !== "corvus_review_pr" || tool.input.op !== "evidence" || tool.input.resolve_only === true || !text(tool.input.unit)
-      || tool.input.unit !== firstLabels.get(child.id)
-      || !Array.isArray(tool.input.coordinates) || !tool.input.coordinates.every(value => typeof value === "string")) continue
-    const delivered = outputs.get(tool), output = delivered?.output
-    if (!output || output.ok !== true || output.capture !== tool.input.capture) continue
-    const key = JSON.stringify([child.id, tool.input.unit, tool.input.capture, tool.input.coordinates])
-    const entry = requests.get(key) ?? { request: { child, unit: text(tool.input.unit), capture: text(tool.input.capture), coordinates: tool.input.coordinates as string[], outputs: [], completedAt: -Infinity, untimed: false },
-      pages: Number(output.pages), seen: new Map<number, RecordValue>(), invalid: false }
+  const calls = children.filter(child => detectorAgent(child.agent)).flatMap(child => labelledEvidence(child)
+    .filter((tool, _, own) => tool.input.unit === own[0].input.unit).map(tool => ({ child, tool })))
+  for (const { child, tool } of calls) {
+    const { output, visible } = outputs.get(tool) ?? {}, unit = text(tool.input.unit), coordinates = tool.input.coordinates
+    if (!Array.isArray(coordinates) || !coordinates.every(value => typeof value === "string")
+      || !visible || output?.ok !== true || output.capture !== tool.input.capture) continue
     const page = Number(output.page), pages = Number(output.pages)
-    if (!Number.isSafeInteger(page) || !Number.isSafeInteger(pages) || pages < 1 || pages > EVIDENCE_WORK_MAX || page < 1 || page > pages
+    const key = JSON.stringify([child.id, unit, tool.input.capture, coordinates])
+    const entry = requests.get(key) ?? { request: { child, unit, capture: text(tool.input.capture), coordinates, outputs: [], completedAt: -Infinity, untimed: false },
+      pages, seen: new Map<number, RecordValue>(), invalid: false }
+    if (!Number.isSafeInteger(page) || !Number.isSafeInteger(pages) || pages > EVIDENCE_WORK_MAX || page < 1 || page > pages
       || pages !== entry.pages || output.complete !== (page === pages) || tool.input.page !== undefined && tool.input.page !== page) entry.invalid = true
     if (!entry.seen.has(page)) {
       entry.seen.set(page, output)
-      for (const call of [tool, delivered!.visible]) {
-        const time = callTime(call, true)
+      for (const time of [tool, visible].map(call => callTime(call, true))) {
         if (time === undefined) entry.request.untimed = true
         else entry.request.completedAt = Math.max(entry.request.completedAt, time)
       }
     }
     requests.set(key, entry)
   }
-  const dispatches = completedDispatches(parent)
-  return [...requests.values()].flatMap(entry => !entry.invalid && entry.seen.size === entry.pages && (!settlement || beforeSettlement(entry.request, settlement, dispatches))
-    ? [{ ...entry.request, outputs: [...entry.seen.values()] }] : [])
+  return [...requests.values()].filter(entry => !entry.invalid && entry.seen.size === entry.pages)
+    .map(entry => ({ ...entry.request, outputs: [...entry.seen.values()] }))
 }
 
-type CoverageControls = { planned: string[]; full: boolean; declaredGaps: unknown[]; captures: string[]; degraded: boolean; reviewRoot?: string }
+type CoverageControls = { full: boolean; captures: string[]; degraded: boolean; reviewRoot?: string }
 
 const logicalUnit = (label: string) => label.replace(/#[1-9][0-9]*$/, "")
 const dispatchNumber = (label: string) => BigInt(/#([1-9][0-9]*)$/.exec(label)?.[1] ?? 1)
@@ -3007,9 +2816,6 @@ const plannedUnit = (label: string) => logicalUnit(label).split("/").slice(0, 2)
 type DetectorDispatch = { session: string; agent: string; tool: Tool }
 type CoverageResult = Omit<CoverageSuccess, "complete" | "details_complete" | "settled"> & { complete?: boolean; details_complete?: boolean; settled?: boolean }
 const detailsComplete = (output: CoverageResult) => output.details_complete ?? output.complete
-const labelledEvidence = (child: ChildSession) => child.tools.filter(tool => tool.name === "corvus_review_pr" && tool.input.op === "evidence"
-  && tool.input.resolve_only !== true && text(tool.input.unit) && tool.state.status === "completed"
-  && (tool.output.ok === true || record(tool.state.metadata).truncated === true))
 
 /** Structured dispatch results identify children before scoring; continuations retain an existing session binding, never infer one from prompt text. */
 export function detectorDispatchRoster(parent: Tool[], children: ChildSession[]) {
@@ -3018,19 +2824,13 @@ export function detectorDispatchRoster(parent: Tool[], children: ChildSession[])
     const agent = text(tool.input.agent ?? tool.input.subagent_type)
     if (!["task", "subagent"].includes(tool.name) || !detectorAgent(agent)) continue
     const result = childResult({ ...tool, input: {} }), continuation = text(tool.input.sessionID ?? tool.input.task_id)
+    const session = result.sessionID, prior = sessions.get(continuation || session)
     if (continuation) {
-      const prior = sessions.get(continuation)
-      if (!prior || prior.agent !== agent || result.sessionID && result.sessionID !== continuation) errors.push(`detector continuation ${publicIdentifier(tool.callID)}: existing child binding not established`)
-      continue
-    }
-    const session = result.sessionID
-    if (!session) {
+      if (!prior || prior.agent !== agent || session && session !== continuation) errors.push(`detector continuation ${publicIdentifier(tool.callID)}: existing child binding not established`)
+    } else if (!session) {
       if (tool.state.status !== "error" && !["error", "cancelled"].includes(result.status)) errors.push(`detector dispatch ${publicIdentifier(tool.callID)}: structured child session missing`)
-      continue
-    }
-    const prior = sessions.get(session)
-    if (prior && prior.agent !== agent) errors.push(`detector dispatch ${publicIdentifier(tool.callID)}: child reused with a different agent`)
-    if (!prior) { const entry = { session, agent, tool }; entries.push(entry); sessions.set(session, entry) }
+    } else if (!prior) { const entry = { session, agent, tool }; entries.push(entry); sessions.set(session, entry) }
+    else if (prior.agent !== agent) errors.push(`detector dispatch ${publicIdentifier(tool.callID)}: child reused with a different agent`)
   }
   return { entries, sessions, errors }
 }
@@ -3038,7 +2838,7 @@ export function detectorDispatchRoster(parent: Tool[], children: ChildSession[])
 function savedCoveragePlan(input: Inputs, root?: string): Set<string> | undefined {
   try {
     const path = join(root ?? resolve(input.fixture, reviewRoot(input)), input.head, "unit-plan.yaml")
-    const value = record(evidenceYaml(evidenceRead(path, REVIEW_INPUT_MAX_BYTES)))
+    const value = evidenceYaml(evidenceRead(path, REVIEW_INPUT_MAX_BYTES))
     if (Object.keys(value).length !== 1 || !isUnitPlan(value.unit_plan)) return
     return new Set(value.unit_plan.map(tuple => `${tuple[0]}/${tuple[1]}`))
   } catch { return }
@@ -3050,7 +2850,7 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
   type Settlement = { tool: Tool; args: CoverageInput; output: CoverageResult; errors: string[] }
   const latest = new Map<string, Settlement>(), requests = new Map<string, Settlement>(), rejected: string[] = []
   let last: Settlement | undefined
-  for (const tool of parent.filter(tool => tool.name === "corvus_review_pr" && tool.input.op === "coverage")) {
+  for (const tool of parent.filter(tool => prCall(tool, "coverage"))) {
     if (tool.output.evidence_error) { errors.push(text(tool.output.evidence_error)); continue }
     const { op, ...args } = tool.input
     if (!completedOK(tool)) {
@@ -3062,28 +2862,27 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
     const output = tool.output as unknown as CoverageResult, key = JSON.stringify(args.units), page = args.page ?? 1
     if (page > 1) {
       const settlement = requests.get(key)
-      if (!settlement) { errors.push("coverage detail page has no preceding page-one settlement"); continue }
-      if (output.page !== page || page > output.pages || output.pages !== settlement.output.pages || detailsComplete(output) !== (page === output.pages)
+      if (!settlement) errors.push("coverage detail page has no preceding page-one settlement")
+      else if (output.page !== page || page > output.pages || output.pages !== settlement.output.pages || detailsComplete(output) !== (page === output.pages)
         || output.settled === false || output.coverage_id !== settlement.output.coverage_id || !Array.isArray(output.details)
         || !["totals", "summary", "run"].every(field => isDeepStrictEqual(record(output)[field], record(settlement.output)[field]))) {
         settlement.errors.push("coverage detail page contradicts its page-one settlement")
       }
       continue
     }
-    const settlement: Settlement = { tool, args, output, errors: [] }
+    const settlement: Settlement = { tool, args, output, errors: [] }, { summary, totals } = output
     requests.set(key, settlement); last = settlement
     for (const assignment of args.units) latest.set(assignment.unit, settlement)
-    if (output.settled !== true && !(output.settled === undefined && output.summary_complete === true && record(output.run).coverage_id)) settlement.errors.push("coverage page-one settlement marker missing")
-    if (output.page !== 1 || !Number.isSafeInteger(output.pages) || output.pages < 1 || output.pages > EVIDENCE_WORK_MAX
+    if (output.settled !== true && !(output.settled === undefined && record(output.run).coverage_id)
+      || output.page !== 1 || !Number.isSafeInteger(output.pages) || output.pages < 1 || output.pages > EVIDENCE_WORK_MAX
       || detailsComplete(output) !== (output.pages === 1) || output.summary_complete !== true || !Array.isArray(output.details)
-      || !/^[a-f0-9]{24}$/.test(text(output.coverage_id)) || !Array.isArray(output.summary?.units) || !Array.isArray(output.summary?.captures)) {
-      settlement.errors.push("coverage page-one summary missing or inconsistent")
+      || !/^[a-f0-9]{24}$/.test(text(output.coverage_id)) || !Array.isArray(summary?.units) || !Array.isArray(summary?.captures)) {
+      settlement.errors.push("coverage page-one settlement or summary missing or inconsistent")
       continue
     }
-    const units = output.summary.units, totals = output.totals
+    const units = summary.units, count = (status: string) => units.filter(unit => unit.status === status).length
     if (!totals || units.length !== args.units.length || new Set(units.map(unit => unit.unit)).size !== units.length || totals.units !== units.length
-      || totals.covered_units !== units.filter(unit => unit.status === "covered").length || totals.units_with_gaps !== units.filter(unit => unit.status === "gaps").length
-      || totals.units_without_delivery !== units.filter(unit => unit.status === "no-delivery").length) settlement.errors.push("coverage summary totals mismatch")
+      || totals.covered_units !== count("covered") || totals.units_with_gaps !== count("gaps") || totals.units_without_delivery !== count("no-delivery")) settlement.errors.push("coverage summary totals mismatch")
     for (const assignment of args.units) {
       const unit = units.find(unit => unit.unit === assignment.unit), count = assignment.assigned.reduce((n, group) => n + group.coordinates.length, 0)
       if (!unit || !["covered", "gaps", "no-delivery"].includes(unit.status) || unit.assigned !== count || !nonnegative(unit.covered) || unit.covered > count
@@ -3096,65 +2895,56 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
     const key = logicalUnit(label), previous = logical.get(key)
     if (!previous || dispatchNumber(label) >= dispatchNumber(previous)) logical.set(key, label)
   }
-  const active = new Set([...logical.values()].flatMap(label => latest.get(label) ?? [])), delivered = new Map<string, DeliveredRequest[]>()
-  for (const request of deliveredEvidence(input, children)) {
-    const key = JSON.stringify([request.child.id, request.unit]), list = delivered.get(key) ?? []
-    list.push(request); delivered.set(key, list)
-  }
+  const active = new Set([...logical.values()].flatMap(label => latest.get(label) ?? []))
+  const delivered = deliveredEvidence(children, childEvidenceOutputs(input, children))
   if (!last) errors.push("no coverage settlement: detector dispatches have no successful coverage call")
   if (!logical.size) errors.push("no dispatched or settled detector units")
   let coveredUnits = 0
   const childrenById = new Map(children.map(child => [child.id, child])), named = new Set<string>(), coveredPlan = new Set<string>()
   const dispatchIndexes = completedDispatches(parent)
-  for (const [key, label] of logical) {
-    const settlement = latest.get(label)!
-    const assignment = settlement.args.units.find(unit => unit.unit === label)!
+  for (const label of logical.values()) {
+    const settlement = latest.get(label)!, assignment = settlement.args.units.find(unit => unit.unit === label)!
+    const session = assignment.session
     const unit = Array.isArray(settlement.output.summary?.units) ? settlement.output.summary.units.find(unit => unit.unit === label) : undefined
-    const dispatch = assignment.session ? roster.sessions.get(assignment.session) : undefined
-    const child = assignment.session ? childrenById.get(assignment.session) : undefined
-    let binding = true
-    if (!assignment.session) {
-      if (unit?.status !== "no-delivery") errors.push(`${label}: session not named in the settlement call`)
-      binding = false
-    } else {
-      named.add(assignment.session)
-      if (!child || child.parentID !== settlement.tool.parentID) { errors.push(`${label}: session is not a child of the orchestrator`); binding = false }
-      if (!dispatch) { errors.push(`${label}: session was not created by a detector dispatch`); binding = false }
-      if (dispatch && child && child.agent !== dispatch.agent) { errors.push(`${label}: detector dispatch agent differs from child's stored agent`); binding = false }
-      if (child && labelledEvidence(child).some(tool => tool.input.unit !== label)) { errors.push(`${label}: child read under a different label than the one settled`); binding = false }
-    }
+    const dispatch = session ? roster.sessions.get(session) : undefined
+    const child = session ? childrenById.get(session) : undefined
+    if (session) named.add(session)
+    const problems = !session ? [unit?.status !== "no-delivery" && "session not named in the settlement call"] : [
+      child?.parentID !== settlement.tool.parentID && "session is not a child of the orchestrator",
+      !dispatch && "session was not created by a detector dispatch",
+      dispatch && child && child.agent !== dispatch.agent && "detector dispatch agent differs from child's stored agent",
+      child && labelledEvidence(child).some(tool => tool.input.unit !== label) && "child read under a different label than the one settled"]
+    errors.push(...problems.filter(Boolean).map(problem => `${label}: ${problem}`))
     if (!unit || unit.status !== "covered") {
       gaps.push(`${label}: ${unit?.status ?? "status unavailable"}; ${JSON.stringify(unit?.gaps ?? {})}`)
       continue
     }
-    const selected = new Set<string>()
-    if (dispatch) for (const request of delivered.get(JSON.stringify([dispatch.session, label])) ?? []) if (beforeSettlement(request, settlement.tool, dispatchIndexes)) {
-      for (const coordinate of request.coordinates) selected.add(JSON.stringify([request.capture, coordinate]))
-    }
-    const corroborated = dispatch && dispatch.tool.index < settlement.tool.index
+    if (problems.some(Boolean)) continue
+    const selected = new Set(delivered
+      .filter(request => request.child.id === session && request.unit === label && beforeSettlement(request, settlement.tool, dispatchIndexes))
+      .flatMap(request => request.coordinates.map(coordinate => JSON.stringify([request.capture, coordinate]))))
+    const corroborated = dispatch!.tool.index < settlement.tool.index
       && assignment.assigned.every(group => group.coordinates.every(coordinate => selected.has(JSON.stringify([group.capture, coordinate]))))
-    if (binding && !corroborated) errors.push(`${label}: covered result lacks one child's own complete labelled evidence pages before coverage settlement; incomplete, invisible or late pages`)
-    else if (binding) { coveredUnits++; coveredPlan.add(plannedUnit(label)) }
+    if (corroborated) { coveredUnits++; coveredPlan.add(plannedUnit(label)) }
+    else errors.push(`${label}: covered result lacks one child's own complete labelled evidence pages before coverage settlement; incomplete, invisible or late pages`)
   }
   const plan = savedCoveragePlan(input, controls.reviewRoot), plannedGaps = plan ? [...plan].filter(unit => !coveredPlan.has(unit)) : []
   for (const unit of plannedGaps) gaps.push(`${unit}: planned unit has no covered settlement`)
   let silentChildren = 0
   for (const dispatch of roster.entries) {
     if (named.has(dispatch.session)) continue
-    const child = childrenById.get(dispatch.session), labels = new Set(child ? labelledEvidence(child).map(tool => text(tool.input.unit)) : [])
-    if (!child || child.parentID !== dispatch.tool.parentID) { errors.push(`${publicIdentifier(dispatch.session)}: session is not a child of the orchestrator`); continue }
-    if (child.agent !== dispatch.agent) { errors.push(`${publicIdentifier(dispatch.session)}: detector dispatch agent differs from child's stored agent`); continue }
-    if (!labels.size) {
-      silentChildren++
-      if (plannedGaps.length) gaps.push(`${publicIdentifier(child.id)}: silent child; unsettled planned units=${plannedGaps.join(", ")}`)
-    } else for (const label of labels) {
+    const child = childrenById.get(dispatch.session), id = publicIdentifier(dispatch.session)
+    if (child?.parentID !== dispatch.tool.parentID || child.agent !== dispatch.agent) { errors.push(`${id}: dispatched session is not the orchestrator's child of that agent`); continue }
+    const labels = new Set(labelledEvidence(child).map(tool => text(tool.input.unit)))
+    if (!labels.size) silentChildren++
+    for (const label of labels) {
       const current = logical.get(logicalUnit(label))
-      if (!current || dispatchNumber(current) <= dispatchNumber(label)) errors.push(`${publicIdentifier(child.id)}: labelled reads under ${label} have no current settlement and are not superseded`)
+      if (!current || dispatchNumber(current) <= dispatchNumber(label)) errors.push(`${id}: labelled reads under ${label} have no current settlement and are not superseded`)
     }
   }
   for (const settlement of active) errors.push(...settlement.errors)
   const run = record(last?.output.run), runCaptures = Array.isArray(run.captures) ? run.captures.map(record) : [], totals = record(run.totals)
-  if (!last || !/^[a-f0-9]{24}$/.test(text(run.coverage_id)) || !Array.isArray(run.captures) || !runCaptures.length
+  if (!last || !/^[a-f0-9]{24}$/.test(text(run.coverage_id)) || !runCaptures.length
     || ![totals.units, totals.covered_units, totals.units_with_gaps, totals.units_without_delivery].every(nonnegative)
     || Number(totals.units) < latest.size || totals.units !== Number(totals.covered_units) + Number(totals.units_with_gaps) + Number(totals.units_without_delivery)) errors.push("whole-run coverage summary missing or invalid")
   const captures = new Set<string>()
@@ -3165,100 +2955,58 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
       || Number(capture.covered_hunks) + Number(capture.uncovered_hunks) !== capture.hunks || capture.limitation !== (capture.source === "api-bracketed" ? "api-bracketed" : null)
       || !["not-covered", "base-side-uncovered", "head-side-uncovered", "unavailable", "limitation"].every(reason => nonnegative(reasons[reason]))) errors.push("invalid whole-run capture counts")
     captures.add(id)
-    if (capture.uncovered_hunks || capture.uncovered_records || capture.source === "api-bracketed" || capture.limitation
-      || Object.values(reasons).some(value => Number(value) > 0)) gaps.push(`${view} view: uncovered hunks=${capture.uncovered_hunks}; records=${capture.uncovered_records}; `
-        + Object.entries(reasons).filter(([, count]) => Number(count) > 0).map(([reason]) => reason).join(", "))
+    const uncovered = Object.keys(reasons).filter(reason => Number(reasons[reason]) > 0)
+    if (capture.uncovered_hunks || capture.uncovered_records || capture.source === "api-bracketed" || uncovered.length) gaps.push(
+      `${view} view: uncovered hunks=${capture.uncovered_hunks}; records=${capture.uncovered_records}; ${uncovered.join(", ")}`)
   }
-  for (const id of controls.captures) if (!captures.has(id)) errors.push("captured view missing from whole-run summary")
-  for (const label of logical.values()) for (const group of latest.get(label)?.args.units.find(unit => unit.unit === label)?.assigned ?? []) {
-    if (!captures.has(group.capture)) errors.push("assigned capture missing from whole-run summary")
-  }
+  const assigned = [...logical.values()].flatMap(label => latest.get(label)!.args.units.find(unit => unit.unit === label)!.assigned.map(group => group.capture))
+  if ([...controls.captures, ...assigned].some(id => !captures.has(id))) errors.push("captured or assigned view missing from whole-run summary")
   if (controls.degraded) gaps.push("limitation: degraded capture")
-  const partialDisclosed = !controls.full
-  const superseded = latest.size - logical.size
   const unplanned = plan ? [...logical.values()].filter(label => !plan.has(plannedUnit(label))) : []
-  const accounting = [plan ? "" : "saved unit plan unavailable", ...unplanned.map(label => `${label}: settled unit not in the saved plan`), silentChildren ? `silent unnamed children=${silentChildren}` : ""].filter(Boolean).join("; ")
-  const detail = `coverage_id=${text(run.coverage_id) || "unavailable"}; units=${logical.size}; covered units=${coveredUnits}; planned units=${plan?.size ?? "unavailable"}; superseded labels=${superseded}; silent children=${silentChildren}; settlements=${active.size}; rejected calls=${rejected.length}`
-  const evidenceOK = errors.length === 0
-  const publicDetail = `${detail}; errors=${errors.length}; gaps=${gaps.length}`
-    + (!last ? "; no coverage settlement: detector dispatches have no successful coverage call" : "")
-    + (gaps.length && partialDisclosed ? "; coverage incomplete (disclosed by tool record)" : "")
-  const rejectedDetail = `${rejected.length} calls settled nothing; ${[...new Set(rejected)].join(", ")}`
-  return [{ check: "child tool evidence", ok: evidenceOK, code: 5, publicDetail,
-    detail: [detail, ...new Set(errors)].join("; ") },
-    { check: "evidence coverage", ok: evidenceOK && (!gaps.length || partialDisclosed), code: 5, detail: [detail,
-      gaps.length && partialDisclosed ? "coverage incomplete (disclosed by tool record)" : "", ...new Set(errors), ...gaps].filter(Boolean).join("; "), publicDetail },
+  const accounting = [plan ? "" : "saved unit plan unavailable", ...unplanned.map(label => `${label}: settled unit not in the saved plan`),
+    silentChildren ? `silent unnamed children=${silentChildren}` : "", rejected.length ? `${rejected.length} rejected calls settled nothing: ${[...new Set(rejected)].join(", ")}` : ""].filter(Boolean).join("; ")
+  const evidenceOK = errors.length === 0, problems = [...new Set(errors)]
+  const detail = `coverage_id=${text(run.coverage_id) || "unavailable"}; units=${logical.size}; covered units=${coveredUnits}; planned units=${plan?.size ?? "unavailable"}; superseded labels=${latest.size - logical.size}; settlements=${active.size}`
+  const disclosed = gaps.length && !controls.full ? ["coverage incomplete (disclosed by tool record)"] : []
+  const publicDetail = [`${detail}; errors=${errors.length}; gaps=${gaps.length}`, ...(last ? [] : ["no coverage settlement"]), ...disclosed].join("; ")
+  return [{ check: "child tool evidence", ok: evidenceOK, code: 5, publicDetail: `${publicCause("child tool evidence", evidenceOK ? "established" : "requirements not satisfied")}; ${publicDetail}`,
+    detail: [detail, ...problems].join("; ") },
+    { check: "evidence coverage", ok: evidenceOK && (!gaps.length || !controls.full), code: 5, detail: [detail, ...disclosed, ...problems, ...gaps].join("; "), publicDetail },
     { check: "dispatched units covered", ok: evidenceOK && !gaps.length && coveredUnits === logical.size && logical.size > 0, code: 5,
-      detail: [detail, ...new Set(errors), ...gaps].join("; "), publicDetail: [publicDetail, ...new Set(errors), ...gaps].join("; ") },
-    ...(rejected.length ? [{ ...information("coverage rejected calls", rejectedDetail), publicDetail: rejectedDetail }] : []),
+      detail: [detail, ...problems, ...gaps].join("; "), publicDetail: [publicDetail, ...problems, ...gaps].join("; ") },
     ...(accounting ? [{ ...information("coverage accounting", accounting), publicDetail: accounting }] : [])]
 }
 
-/** Frozen identity, persisted bytes and each settled child's own pages are read after shutdown; missing or contradictory proof fails closed, with gaps never promoting coverage.
- * Byte/node and work budgets precede parsing or Cartesian reads; exhaustion fails evidence rows without a mode bypass. */
-export function checkCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildSession[], root: string, evidenceError = "", stored = tools): Row[] {
+/** One value budget and canonical roots precede each full-review audit; exhaustion or missing proof fails every named row. */
+function boundedAudit(checks: string[], input: Inputs, root: string, tools: Tool[], audit: (input: Inputs, root: string) => Row[]): Row[] {
   try {
-    input = { ...input, fixture: canonicalLocator(input.fixture) }; root = canonicalReviewRoot(root, input.fixture)
-    const budget = { nodes: EVIDENCE_VALUE_MAX_NODES, characters: EVIDENCE_FILE_MAX_BYTES * 4 }
-    for (const tool of [...tools, ...descendants.flatMap(child => child.tools)]) {
-      evidenceValueLimit(tool.input, budget); evidenceValueLimit(tool.output, budget)
-    }
-    const result = auditCapturedEvidence(input, tools, descendants, root, evidenceError, stored)
-    const outputs = childEvidenceOutputs(input, descendants), sessions: string[] = []
-    const producedUnion = new Set<string>(), inlineUnion = new Set<string>(), recoveredUnion = new Set<string>()
-    for (const child of descendants) {
-      const produced = new Set<string>(), inline = new Set<string>(), recovered = new Set<string>()
-      for (const tool of child.tools) {
-        if (tool.name !== "corvus_review_pr" || tool.input.op !== "evidence" || tool.input.resolve_only === true) continue
-        const spill = relocationPath(input, tool), output = spill ? evidenceJson(evidenceRead(spill)) : tool.output
-        if (tool.state.status !== "completed" || output.ok !== true) continue
-        const visible = outputs.get(tool)
-        for (const item of Array.isArray(output.items) ? output.items : []) {
-          const path = text(record(item).path)
-          if (!path) continue
-          produced.add(path)
-          if (visible) (visible.visible === tool ? inline : recovered).add(path)
-        }
-      }
-      for (const path of inline) recovered.delete(path)
-      for (const path of produced) producedUnion.add(path)
-      for (const path of inline) inlineUnion.add(path)
-      for (const path of recovered) recoveredUnion.add(path)
-      sessions.push(`session=${publicIdentifier(child.id)}: produced=${produced.size}; inline=${inline.size}; recovered=${recovered.size}; covered=${new Set([...inline, ...recovered]).size}`)
-    }
-    for (const path of inlineUnion) recoveredUnion.delete(path)
-    const covered = new Set([...inlineUnion, ...recoveredUnion]).size, total = Number(record(record(stored.find(tool => tool.input.op === "capture")?.output.evidence).patch).reviewable_files) || 0
-    const detail = `produced by tools=${producedUnion.size}; model-visible inline=${inlineUnion.size}; recovered by a later read=${recoveredUnion.size}; covered=${covered}/${total}; descendant union=${covered}/${total}; gap=${result[0].ok ? "none" : "coverage evidence invalid"}; ${sessions.join("; ")}`
-    result[0].detail += `; ${detail}`
-    result[0].publicDetail = `${publicCause("child tool evidence", result[0].ok ? "established" : "requirements not satisfied")}; ${result[0].publicDetail}; ${detail}`
-    return result
+    const fixture = canonicalLocator(input.fixture), budget = evidenceBudget(4)
+    for (const tool of tools) { evidenceValueLimit(tool.input, budget); evidenceValueLimit(tool.output, budget) }
+    return audit({ ...input, fixture }, canonicalReviewRoot(root, fixture))
   } catch (error) {
     const detail = error instanceof Error ? error.message : "evidence audit unavailable"
-    return ["child tool evidence", "review inventories", "evidence identity", "evidence coverage", "dispatched units covered"].map(check => ({ check, ok: false, code: 5, detail }))
+    return checks.map(check => ({ check, ok: false, code: 5, detail }))
   }
 }
 
+/** Frozen identity, persisted bytes and each settled child's own pages are read after shutdown; missing or contradictory proof fails closed, with gaps never promoting coverage. */
+export function checkCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildSession[], root: string, evidenceError = "", stored = tools): Row[] {
+  return boundedAudit(["child tool evidence", "review inventories", "evidence identity", "evidence coverage", "dispatched units covered"], input, root,
+    [...tools, ...descendants.flatMap(child => child.tools)], (input, root) => auditCapturedEvidence(input, tools, descendants, root, evidenceError, stored))
+}
+
 function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildSession[], root: string, evidenceError: string, stored: Tool[]): Row[] {
-  let remaining = EVIDENCE_WORK_MAX
-  const spend = (amount: number) => {
-    if (!Number.isSafeInteger(amount) || amount < 0 || amount > remaining) throw new Error(`evidence audit exceeds ${EVIDENCE_WORK_MAX} work units`)
-    remaining -= amount
-  }
   const errors: string[] = evidenceError ? [evidenceError] : [], inventoryErrors: string[] = [], identityErrors: string[] = []
   const document = capturedDocument(root, input.head), context = record(document.review_context)
-  const declaredGaps = Array.isArray(context.coverage_gaps) ? context.coverage_gaps : []
+  const declaredGaps = Array.isArray(context.coverage_gaps) && context.coverage_gaps.length > 0
   const full = record(document.synthesis_controls).coverage_complete === true || record(context.coverage).full === true || document.reviewability === "complete"
 
-  let persisted: RecordValue = {}
-  const captures = tools.filter(tool => tool.name === "corvus_review_pr" && tool.input.op === "capture")
-  const inputPresent = existsSync(join(root, "review-input.json"))
-  try { persisted = evidenceJson(evidenceRead(join(root, "review-input.json"), REVIEW_INPUT_MAX_BYTES)) } catch (error) {
-    if (inputPresent) identityErrors.push(error instanceof Error ? `persisted identity unreadable: ${error.message}` : "persisted identity unreadable")
-    else persisted = { evidence: captures[0]?.output.evidence }
-  }
+  let persisted: RecordValue = {}, work = 0
+  const captures = tools.filter(tool => prCall(tool, "capture")), captured = captures[0], inputPath = join(root, "review-input.json")
+  try { persisted = existsSync(inputPath) ? evidenceJson(evidenceRead(inputPath, REVIEW_INPUT_MAX_BYTES)) : { evidence: captured?.output.evidence } }
+  catch (error) { identityErrors.push(`persisted identity unreadable: ${error instanceof Error ? error.message : "invalid"}`) }
   if (captures.length !== 1) identityErrors.push(`expected one capture, observed ${captures.length}`)
-  const captured = captures[0], identity = record(persisted.evidence), valid = validateEvidenceIdentity(identity)
-  const unavailable = typeof identity.unavailable === "string"
+  const identity = record(persisted.evidence), valid = validateEvidenceIdentity(identity)
   if (valid.ok) {
     const { evidence_id, ...fields } = valid.identity
     if (evidenceIdOf(fields) !== evidence_id || identity.code_head !== input.head || identity.mode !== (input.intake === "local" ? "local" : "pr")
@@ -3267,206 +3015,151 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
     if (input.intake !== "local" && (captured?.input.head_sha !== identity.observed_head || captured?.input.base_sha !== identity.requested_base
       || recordedBase(input) !== identity.requested_base)) identityErrors.push("capture requested revisions disagree with the admitted base/head")
     const decisions = tools.filter(tool => tool.name === "corvus_review_verdict" && (tool.input.code_head ?? tool.input.headSha) !== undefined || tool.name === "corvus_review_post")
-    if (decisions.some(tool => (tool.input.code_head ?? tool.input.headSha ?? tool.input.headSha) !== identity.code_head)) identityErrors.push("post/verdict reviewed head differs from evidence")
-    if (identity.merge_base_source === "api-compare" && !/uniqueness[- ]unverified|uniqueness (?:is |was )?unverified/i.test(JSON.stringify(captured.output.gaps))) identityErrors.push("API-selected merge base uniqueness is not disclosed")
-  } else if (!unavailable || !auditPersistedReviewInput(JSON.stringify(persisted)).ok || !isDeepStrictEqual(captured?.output.evidence, identity)) identityErrors.push("invalid persisted evidence identity")
+    if (decisions.some(tool => (tool.input.code_head ?? tool.input.headSha) !== identity.code_head)) identityErrors.push("post/verdict reviewed head differs from evidence")
+    if (identity.merge_base_source === "api-compare" && !/uniqueness[- ]unverified|uniqueness (?:is |was )?unverified/i.test(JSON.stringify(captured?.output.gaps))) identityErrors.push("API-selected merge base uniqueness is not disclosed")
+  } else if (typeof identity.unavailable !== "string" || !auditPersistedReviewInput(JSON.stringify(persisted)).ok || !isDeepStrictEqual(captured?.output.evidence, identity)) identityErrors.push("invalid persisted evidence identity")
   const primary = valid.ok && "id" in valid.identity.patch ? valid.identity.patch.id : null
-  const staged = text(captured?.output.staged_capture) || null
   const degraded = !valid.ok || "unavailable" in valid.identity.patch || valid.identity.patch.source === "api-bracketed"
-  const detectors = descendants.filter(child => ["pr-code-reviewer", "security-reviewer"].includes(child.agent))
   for (const child of descendants.filter(child => shellProfileOf(child.agent) === "evidence-reader")) for (const tool of child.tools) {
-    if (tool.name !== "corvus_review_pr" || !["files", "diff"].includes(text(tool.input.op))) continue
+    if (!prCall(tool, "files", "diff")) continue
     const files = Array.isArray(tool.output.files) ? tool.output.files : []
     if (tool.input.include_corvus === true || files.some(file => text(typeof file === "string" ? file : record(file).filename).startsWith(".corvus/"))
       || /(?:^|\n)diff --git (?:"?a\/\.corvus\/|\S+ "?b\/\.corvus\/)/.test(text(tool.output.text))) inventoryErrors.push(`${child.id}: review-state paths in legacy evidence`)
   }
+  const detectors = descendants.filter(child => detectorAgent(child.agent)), inventories = new Map<string, RecordValue[]>()
   if (!detectors.length) errors.push("zero executed detector units")
-  const inventories = new Map<string, RecordValue[]>()
-  const outputs = childEvidenceOutputs(input, detectors), requests = deliveredEvidence(input, detectors, undefined, [], outputs)
-  const views = new Map<string, { assigned: Set<string>; outputs: RecordValue[] }>()
-  for (const request of requests) {
-    const key = JSON.stringify([request.child.id, request.capture]), view = views.get(key) ?? { assigned: new Set<string>(), outputs: [] }
-    for (const coordinate of request.coordinates) view.assigned.add(coordinate)
-    view.outputs.push(...request.outputs); views.set(key, view)
-  }
-  for (const child of detectors) {
-    const inventoryCalls = new Map<string, Tool[]>()
-    for (const tool of child.tools) if (tool.name === "corvus_review_pr" && tool.input.op === "inventory") {
-      const id = text(tool.input.capture), calls = inventoryCalls.get(id) ?? []
-      calls.push(tool); inventoryCalls.set(id, calls)
+  const outputs = childEvidenceOutputs(input, descendants), requests = deliveredEvidence(detectors, outputs)
+  const inventoryCalls = detectors.flatMap(child => [...Map.groupBy(child.tools.filter(tool => prCall(tool, "inventory")), tool => text(tool.input.capture))]
+    .map(([id, calls]) => ({ child, id, calls })))
+  for (const { child, id, calls } of inventoryCalls) {
+    const key = `${child.id}:${id}`, selected = requests.filter(request => request.child.id === child.id && request.capture === id)
+    const assigned = [...new Set(selected.flatMap(request => request.coordinates))]
+    const evidencePages = selected.flatMap(request => request.outputs)
+    const pages: RecordValue[] = [], byCursor = new Map<unknown, Tool>(calls.map(tool => [tool.input.cursor ?? null, tool]))
+    let cursor: unknown = null
+    while (pages.at(-1)?.complete !== true) {
+      const call = byCursor.get(cursor), entry = call && outputs.get(call), output = entry?.visible && entry.output
+      byCursor.delete(cursor)
+      if (output?.ok !== true || output.capture !== id) { inventoryErrors.push(`${key}: inventory chain incomplete`); break }
+      pages.push(output); cursor = output.next
     }
-    for (const [id, calls] of inventoryCalls) {
-      const selected = views.get(JSON.stringify([child.id, id]))
-      const key = `${child.id}:${id}`, view = { id, view: id === primary ? "primary" : "staged", assigned: [...(selected?.assigned ?? [])] }
-      const childInventories: RecordValue[] = [], byCursor = new Map<unknown, Tool>(calls.map(tool => [tool.input.cursor ?? null, tool]))
-      let cursor: unknown = null
-      const seen = new Set<unknown>()
-      while (!seen.has(cursor)) {
-        seen.add(cursor)
-        const call = byCursor.get(cursor), output = call && outputs.get(call)?.output
-        if (!output || output.ok !== true || output.capture !== id) { inventoryErrors.push(`${key}: inventory chain incomplete`); break }
-        childInventories.push(output)
-        if (output.complete === true) break
-        cursor = output.next
+    const files = pages.flatMap(output => Array.isArray(output.files) ? output.files.map(record) : []), prior = inventories.get(id)
+    if (prior && !isDeepStrictEqual(prior, files)) inventoryErrors.push(`${id}: inventories disagree`)
+    inventories.set(id, files)
+    const totals = record(pages[0]?.totals), reviewable = files.filter(file => file.excluded === undefined)
+    if (files.length !== totals.files || reviewable.length !== totals.reviewable_files || new Set(files.map(file => file.path)).size !== files.length
+      || reviewable.reduce((n, file) => n + Number(file.hunks), 0) !== totals.hunks
+      || files.some(file => typeof file.path !== "string" || file.excluded !== undefined && !text(file.excluded).trim()
+        || text(file.path).startsWith(".corvus/") && file.excluded === undefined)
+      || pages.some(output => !isDeepStrictEqual(output.totals, totals))) inventoryErrors.push(`${id}: inventory counts or exclusions disagree`)
+    if (id === primary && !["files", "reviewable_files", "hunks", "bytes"].every(field => totals[field] === record(identity.patch)[field])) inventoryErrors.push("primary inventory differs from identity")
+    if (input.intake !== "local" && id === primary) {
+      try {
+        const layout = new Set(fixtureInventory(input)), paths = new Set(files.map(file => file.path))
+        if (!degraded && (paths.size !== layout.size || [...paths].some(path => !layout.has(text(path))))) inventoryErrors.push("capture/layout inventory mismatch")
+      } catch { inventoryErrors.push("layout inventory unavailable") }
+    }
+    const items = evidencePages.flatMap(output => Array.isArray(output.items) ? output.items.map(record) : [])
+    const byPath = Map.groupBy(items, item => item.path), byCoordinate = Map.groupBy(items, item => item.coordinate)
+    const hunkCounts = new Map(files.map(file => [file.path, Number(file.hunks)]))
+    const hunkText = new Set(items.filter(item => typeof item.text === "string" || item.unavailable !== undefined).map(item => JSON.stringify([item.coordinate, item.path, item.hunk])))
+    const manifest = new Map(files.map(file => [text(file.path), { path: text(file.path), status: text(file.status), kind: file.kind as CaptureFileRecord["kind"],
+      ...(file.excluded === undefined ? {} : { excluded: text(file.excluded) }), ...(file.unavailable === undefined ? {} : { unavailable: text(file.unavailable) }),
+      hunks: [...new Map((byPath.get(file.path) ?? []).filter(item => nonnegative(item.hunk)).map(item => [Number(item.hunk), {
+        n: Number(item.hunk), old_start: Number(item.old_start), old_count: Number(item.old_count), new_start: Number(item.new_start), new_count: Number(item.new_count),
+      }])).values()] }]))
+    work += files.length + assigned.length * (files.length + items.length + 1)
+    if (work > EVIDENCE_WORK_MAX) throw new Error(`evidence audit exceeds ${EVIDENCE_WORK_MAX} work units`)
+    for (const [index, selection] of resolveCoordinates({ files: [...manifest.values()], get: path => manifest.get(path) }, assigned).entries()) {
+      const coordinate = assigned[index], parsed = parseCoordinate(coordinate), whole = coordinate.endsWith("#*")
+      if (!selection.ok) {
+        if (!evidencePages.some(output => Array.isArray(output.errors) && output.errors.some(error => record(error).coordinate === coordinate))) errors.push(`${key}: unresolved coordinate without matching outcome`)
+      } else for (const { file, hunks } of selection.files) {
+        if (file.kind !== "text" && parsed.ok && !whole) errors.push(`${key}: metadata requires whole-file coordinate`)
+        if (whole && hunks.length !== hunkCounts.get(file.path) && file.unavailable === undefined
+          || hunks.some(hunk => !hunkText.has(JSON.stringify([coordinate, file.path, hunk.n])))) errors.push(`${key}: missing hunk text`)
       }
-      if (childInventories.at(-1)?.complete !== true) inventoryErrors.push(`${key}: inventory chain incomplete`)
-      const pageOutputs = selected?.outputs ?? []
-      const files = childInventories.flatMap(output => Array.isArray(output.files) ? output.files.map(record) : [])
-      if (view.id !== null) {
-        spend(files.length)
-        const prior = inventories.get(view.id)
-        if (prior && !isDeepStrictEqual(prior, files)) inventoryErrors.push(`${view.id}: inventories disagree`)
-        inventories.set(view.id, files)
-        const totals = record(childInventories[0]?.totals), reviewable = files.filter(file => file.excluded === undefined)
-        if (files.length !== totals.files || reviewable.length !== totals.reviewable_files || new Set(files.map(file => file.path)).size !== files.length
-          || reviewable.reduce((n, file) => n + Number(file.hunks), 0) !== totals.hunks
-          || files.some(file => typeof file.path !== "string" || file.excluded !== undefined && !text(file.excluded).trim()
-            || text(file.path).startsWith(".corvus/") && file.excluded === undefined)
-          || childInventories.some(output => !isDeepStrictEqual(output.totals, totals))) inventoryErrors.push(`${view.id}: inventory counts or exclusions disagree`)
-        if (view.view === "primary" && valid.ok && "id" in valid.identity.patch && !["files", "reviewable_files", "hunks", "bytes"].every(field => totals[field] === record(identity.patch)[field])) inventoryErrors.push("primary inventory differs from identity")
-        if (input.intake !== "local" && view.view === "primary") {
-          try {
-            const layout = new Set(fixtureInventory(input)), paths = new Set(files.map(file => file.path))
-            if (!degraded && (paths.size !== layout.size || [...paths].some(path => !layout.has(text(path))))) inventoryErrors.push("capture/layout inventory mismatch")
-          } catch { inventoryErrors.push("layout inventory unavailable") }
-        }
-        const allItems = pageOutputs.flatMap(output => Array.isArray(output.items) ? output.items.map(record) : [])
-        const byPath = new Map<unknown, RecordValue[]>(), byCoordinate = new Map<unknown, RecordValue[]>(), hunkText = new Set<string>(), fileRecords = new Map(files.map(file => [file.path, file]))
-        for (const item of allItems) {
-          const path = byPath.get(item.path) ?? [], coordinate = byCoordinate.get(item.coordinate) ?? []
-          path.push(item); byPath.set(item.path, path); coordinate.push(item); byCoordinate.set(item.coordinate, coordinate)
-          if (typeof item.text === "string" || item.unavailable !== undefined) hunkText.add(JSON.stringify([item.coordinate, item.path, item.hunk]))
-        }
-        const manifest: CaptureFileRecord[] = files.map(file => ({ path: text(file.path), status: text(file.status), kind: file.kind as CaptureFileRecord["kind"],
-          ...(file.excluded === undefined ? {} : { excluded: text(file.excluded) }), ...(file.unavailable === undefined ? {} : { unavailable: text(file.unavailable) }),
-          hunks: [...new Map((byPath.get(file.path) ?? []).filter(item => nonnegative(item.hunk)).map(item => [Number(item.hunk), {
-            n: Number(item.hunk), old_start: Number(item.old_start), old_count: Number(item.old_count), new_start: Number(item.new_start), new_count: Number(item.new_count),
-          }])).values()] }))
-        const manifestPaths = new Map(manifest.map(file => [file.path, file]))
-        spend(view.assigned.length * (manifest.length + allItems.length + 1))
-        const resolved = resolveCoordinates({ files: manifest, get: path => manifestPaths.get(path) }, view.assigned)
-        for (const [index, selection] of resolved.entries()) {
-          const coordinate = view.assigned[index]
-          if (!selection.ok) {
-            if (!pageOutputs.some(output => Array.isArray(output.errors) && output.errors.some(error => record(error).coordinate === coordinate))) errors.push(`${key}: unresolved coordinate without matching outcome`)
-            continue
-          }
-          for (const { file, hunks } of selection.files) {
-            if (file.kind !== "text" && parseCoordinate(coordinate).ok && !coordinate.endsWith("#*")) errors.push(`${key}: metadata requires whole-file coordinate`)
-            const required = Number(fileRecords.get(file.path)?.hunks)
-            if (coordinate.endsWith("#*") && hunks.length !== required && file.unavailable === undefined) errors.push(`${key}: missing complete hunk bodies`)
-            for (const hunk of hunks) if (!hunkText.has(JSON.stringify([coordinate, file.path, hunk.n]))) errors.push(`${key}: missing hunk text`)
-          }
-        }
-        for (const coordinate of view.assigned) {
-          const parsed = parseCoordinate(coordinate)
-          if (!parsed.ok || parsed.coordinate.selector.kind === "slice") continue
-          const groups = new Map<string, RecordValue[]>()
-          for (const item of (byCoordinate.get(coordinate) ?? []).filter(item => item.hunk !== undefined)) {
-            const group = JSON.stringify([item.path, item.hunk]), parts = groups.get(group) ?? []
-            parts.push(item); groups.set(group, parts)
-          }
-          for (const parts of groups.values()) {
-            if (parts.some(item => item.unavailable !== undefined)) continue
-            const indexed = new Map(parts.map(item => [item.part ?? 0, item])), unique: RecordValue[] = []
-            for (let part = 0; part < indexed.size; part++) {
-              const item = indexed.get(part)
-              if (!item) { errors.push(`${key}: incomplete hunk body`); break }
-              unique.push(item)
-            }
-            if (!unique.length) continue
-            const body = unique.map(item => text(item.text)).join("").split("\n"), first = unique[0]
-            const old = body.filter(line => line.startsWith(" ") || line.startsWith("-")).length
-            const right = body.filter(line => line.startsWith(" ") || line.startsWith("+")).length
-            if (!completePatch(unique.map(item => text(item.text)).join("")) || old !== first.old_count || right !== first.new_count
-              || unique.some((item, index) => Number(item.part ?? 0) !== index)) errors.push(`${key}: incomplete hunk body`)
-          }
-        }
+      if (!parsed.ok || parsed.coordinate.selector.kind === "slice") continue
+      const own = (byCoordinate.get(coordinate) ?? []).filter(item => item.hunk !== undefined)
+      for (const group of Map.groupBy(own, item => JSON.stringify([item.path, item.hunk])).values()) {
+        if (group.some(item => item.unavailable !== undefined)) continue
+        const parts = [...new Map(group.map(item => [item.part ?? 0, item]))].sort(([a], [b]) => Number(a) - Number(b))
+        const body = parts.map(([, item]) => text(item.text)).join(""), first = parts[0][1]
+        const count = (sign: string) => body.split("\n").filter(line => line.startsWith(" ") || line.startsWith(sign)).length
+        if (parts.some(([part], index) => part !== index) || !completePatch(body)
+          || count("-") !== first.old_count || count("+") !== first.new_count) errors.push(`${key}: incomplete hunk body`)
       }
     }
   }
-  const coverage = checkCoverageEvidence(input, stored, descendants, { planned: [], full, declaredGaps, captures: [primary, staged].filter((id): id is string => id !== null), degraded, reviewRoot: root }, errors.join("; "))
+  const captureIds = [primary, text(captured?.output.staged_capture)].filter((id): id is string => Boolean(id))
+  const [evidence, ...coverage] = checkCoverageEvidence(input, stored, descendants, { full, captures: captureIds, degraded, reviewRoot: root }, errors.join("; "))
+  const read = [...outputs].filter(([tool, { output }]) => prCall(tool, "evidence") && tool.input.resolve_only !== true && output.ok === true)
+  const union = visibilityCounts(read), total = Number(record(record(captured?.output.evidence).patch).reviewable_files) || 0
+  const visibility = [`produced by tools=${union.produced}; model-visible inline=${union.inline}; recovered by a later read=${union.recovered}; covered=${union.covered}/${total}; `
+    + `descendant union=${union.covered}/${total}; gap=${evidence.ok ? "none" : "coverage evidence invalid"}`, ...descendants.map(child => {
+    const own = visibilityCounts(read.filter(([tool]) => child.tools.includes(tool)))
+    return `session=${publicIdentifier(child.id)}: produced=${own.produced}; inline=${own.inline}; recovered=${own.recovered}; covered=${own.covered}`
+  })].join("; ")
   return [
-    coverage[0],
-    { check: "review inventories", ok: !inventoryErrors.length && (inventories.size > 0 || primary === null && declaredGaps.length > 0 && !full), code: 5, detail: inventoryErrors.join("; ") || `${inventories.size} capture inventories reconcile layout, reviewable files, exclusions and pagination` },
+    { ...evidence, detail: `${evidence.detail}; ${visibility}`, publicDetail: `${evidence.publicDetail}; ${visibility}` },
+    { check: "review inventories", ok: !inventoryErrors.length && (inventories.size > 0 || primary === null && declaredGaps && !full), code: 5, detail: inventoryErrors.join("; ") || `${inventories.size} capture inventories reconcile layout, reviewable files, exclusions and pagination` },
     { check: "evidence identity", ok: !identityErrors.length, code: 5, detail: identityErrors.join("; ") || "persisted identity, canonical evidence id and reviewed revisions agree" },
-    ...coverage.slice(1),
+    ...coverage,
   ]
 }
 
-/** Correlated capture/acquire/release calls and retained fingerprints are read after shutdown; missing records, later writes or surviving run areas fail closed. Light uses its separate lifecycle.
- * Size/node budgets precede fingerprint parsing; oversized or cyclic values fail preservation without a mode bypass. */
+/** Correlated capture/acquire/release calls and retained fingerprints are read after shutdown; missing records, later writes or surviving run areas fail closed. Light uses its separate lifecycle. */
 export function checkReviewWorkspaces(input: Inputs, tools: Tool[], root: string): Row[] {
-  try {
-    input = { ...input, fixture: canonicalLocator(input.fixture) }; root = canonicalReviewRoot(root, input.fixture)
-    const budget = { nodes: EVIDENCE_VALUE_MAX_NODES, characters: EVIDENCE_FILE_MAX_BYTES * 4 }
-    for (const tool of tools) { evidenceValueLimit(tool.input, budget); evidenceValueLimit(tool.output, budget) }
-    return auditReviewWorkspaces(input, tools, root)
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : "workspace audit unavailable"
-    return ["workspace lifecycle", "invoking checkout preserved"].map(check => ({ check, ok: false, code: 5, detail }))
-  }
+  return boundedAudit(["workspace lifecycle", "invoking checkout preserved"], input, root, tools, (input, root) => auditReviewWorkspaces(input, tools, root))
 }
 
 function auditReviewWorkspaces(input: Inputs, tools: Tool[], root: string): Row[] {
-  const errors: string[] = [], captures = tools.filter(tool => tool.name === "corvus_review_pr" && tool.input.op === "capture")
+  const errors: string[] = [], captures = tools.filter(tool => prCall(tool, "capture"))
   const digest = (value: string) => createHash("sha256").update(value).digest("hex")
   const cache = join(realpathSync(dirname(input.fixture)), "xdg/cache/corvus/review"), repository = digest(realpathSync(input.fixture))
-  const acquisitions = new Map<string, Tool[]>(), releases = new Map<string, Tool>()
-  let finalWrite = -1
-  for (const tool of tools) {
-    if (tool.name === "corvus_review_persist" || tool.name === "corvus_review_verdict" || tool.name === "corvus_review_payload" && tool.input.op === "freeze") finalWrite = Math.max(finalWrite, tool.index)
-    if (tool.name !== "corvus_review_worktree") continue
-    const run = text(tool.input.runId)
-    if (tool.input.op === "release") releases.set(run, tool)
-    if (tool.input.op === "acquire") { const entries = acquisitions.get(run) ?? []; entries.push(tool); acquisitions.set(run, entries) }
-  }
+  const finalWrite = tools.findLast(tool => ["corvus_review_persist", "corvus_review_verdict"].includes(tool.name) || tool.name === "corvus_review_payload" && tool.input.op === "freeze")?.index ?? -1
   for (const capture of captures) {
     const runId = text(capture.input.runId), area = join(cache, repository, digest(runId)), patch = record(record(capture.output.evidence).patch)
-    const entries = acquisitions.get(runId) ?? []
-    if (entries.length * captures.length > EVIDENCE_WORK_MAX) throw new Error(`workspace audit exceeds ${EVIDENCE_WORK_MAX} work units`)
-    const acquired = entries.find(tool => tool.index > capture.index), released = releases.get(runId)
+    const own = tools.filter(tool => tool.name === "corvus_review_worktree" && text(tool.input.runId) === runId)
+    const acquired = own.find(tool => tool.input.op === "acquire" && tool.index > capture.index), released = own.findLast(tool => tool.input.op === "release")
     if (!released || !completedOK(released) || !["released", "absent"].includes(text(released.output.state)) || released.index <= capture.index
       || !absentLeaf(area) || finalWrite > released.index) errors.push(`${runId}: absent/early release or leftover run area`)
     if (patch.source === "git-objects" && acquired?.output.kind !== "none") {
       if (!acquired || !completedOK(acquired) || acquired.input.evidence_id !== capture.output.evidence_id || !released || acquired.index >= released.index
         || !["snapshot", "in-place"].includes(text(acquired.output.kind)) || !sameLocator(acquired.output.store, join(area, "store.git"), input.fixture)
-        || acquired.output.kind === "snapshot" && !sameLocator(acquired.output.path, join(area, "snapshots", text(acquired.output.workspace)), input.fixture)
-        || acquired.output.kind === "in-place" && !sameLocator(acquired.output.path, input.fixture, input.fixture)) errors.push(`${runId}: invalid object-backed workspace acquisition`)
+        || !sameLocator(acquired.output.path, acquired.output.kind === "snapshot" ? join(area, "snapshots", text(acquired.output.workspace)) : input.fixture, input.fixture)) errors.push(`${runId}: invalid object-backed workspace acquisition`)
     } else if (acquired && (!completedOK(acquired) || acquired.output.kind !== "none" || !text(acquired.output.reason))) errors.push(`${runId}: invalid unavailable workspace outcome`)
   }
   if (!captures.length) errors.push("capture lifecycle missing")
   let preservationError = "", timestampNotice = false
   try {
-    const before = evidenceJson(evidenceRead(join(dirname(input.fixture), "invoking-checkout-before.json"))), after = evidenceJson(evidenceRead(join(dirname(input.fixture), "invoking-checkout-after.json")))
-    const fields = ["head", "branch", "refs", "packedRefs", "index", "sharedIndexes", "config", "worktreeConfig", "shallow", "workingTree"]
-    if (!fields.every(key => Object.hasOwn(before, key) && Object.hasOwn(after, key))) throw new Error("incomplete checkout fingerprint")
-    const mapping = (value: unknown): value is RecordValue => value !== null && typeof value === "object" && !Array.isArray(value)
+    const [before, after] = ["before", "after"].map(phase => evidenceJson(evidenceRead(join(dirname(input.fixture), `invoking-checkout-${phase}.json`))))
+    const mapping = (value: unknown, valid: (item: unknown) => boolean) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.values(value).every(valid)
     const hex = (value: unknown): value is string => typeof value === "string" && /^(?:[a-f0-9]{2})*$/.test(value)
     const decimal = (value: unknown): value is string => typeof value === "string" && /^(?:0|[1-9]\d*)$/.test(value)
-    const validIndex = (value: unknown) => mapping(value) && hex(value.bytes) && decimal(value.size) && decimal(value.mtime_ns)
-      && BigInt(value.size) === BigInt(value.bytes.length / 2)
+    const validIndex = (value: unknown) => {
+      const { bytes, size, mtime_ns } = record(value)
+      return hex(bytes) && decimal(size) && decimal(mtime_ns) && Number(size) === bytes.length / 2
+    }
     const validEntry = (value: unknown) => {
-      if (!mapping(value)) return false
-      if (value.type === "other") return Object.keys(value).length === 1
-      return ["file", "dir", "symlink"].includes(text(value.type)) && Number.isSafeInteger(value.mode) && Number(value.mode) >= 0
-        && decimal(value.size) && decimal(value.mtime_ns) && (value.type === "dir" || /^[a-f0-9]{64}$/.test(text(value.sha256)))
+      const entry = record(value)
+      return entry.type === "other" ? Object.keys(entry).length === 1 : ["file", "dir", "symlink"].includes(text(entry.type)) && nonnegative(entry.mode)
+        && decimal(entry.size) && decimal(entry.mtime_ns) && (entry.type === "dir" || /^[a-f0-9]{64}$/.test(text(entry.sha256)))
     }
     for (const value of [before, after]) {
       if (!hex(value.head) || !value.head || value.branch !== null && typeof value.branch !== "string"
-        || !mapping(value.refs) || !Object.values(value.refs).every(hex) || !validIndex(value.index)
-        || !mapping(value.sharedIndexes) || !Object.values(value.sharedIndexes).every(validIndex)
+        || !mapping(value.refs, hex) || !validIndex(value.index) || !mapping(value.sharedIndexes, validIndex)
         || ["packedRefs", "config", "worktreeConfig", "shallow"].some(key => value[key] !== null && !hex(value[key]))
-        || !mapping(value.workingTree) || !Object.values(value.workingTree).every(validEntry)) throw new Error("invalid checkout fingerprint")
+        || !mapping(value.workingTree, validEntry)) throw new Error("invalid or incomplete checkout fingerprint")
     }
     const state = relative(resolve(input.fixture), root)
-    const project = (value: RecordValue) => ({ ...Object.fromEntries(fields.filter(key => key !== "workingTree" && key !== "index").map(key => [key, value[key]])),
-      index: Object.fromEntries(Object.entries(record(value.index)).filter(([key]) => key !== "mtime_ns")),
-      workingTree: Object.fromEntries(Object.entries(record(value.workingTree)).filter(([path, entry]) => !insidePath(state, path)
-        && !(record(entry).type === "dir" && state.startsWith(path + "/"))).map(([path, entry]) => {
-        const { mtime_ns, size, ...fingerprint } = record(entry)
-        return [path, record(entry).type === "dir" ? fingerprint : { ...fingerprint, size }]
-      })) })
+    const project = (value: RecordValue) => {
+      const { head, branch, refs, packedRefs, index, sharedIndexes, config, worktreeConfig, shallow, workingTree } = value
+      return { head, branch, refs, packedRefs, sharedIndexes, config, worktreeConfig, shallow, index: { ...record(index), mtime_ns: undefined },
+        workingTree: Object.fromEntries(Object.entries(record(workingTree)).filter(([path, entry]) => !insidePath(state, path)
+          && !(record(entry).type === "dir" && state.startsWith(path + "/"))).map(([path, entry]) =>
+          [path, { ...record(entry), mtime_ns: undefined, ...(record(entry).type === "dir" ? { size: undefined } : {}) }])) }
+    }
     if (!isDeepStrictEqual(project(before), project(after))) throw new Error("invoking checkout fingerprint changed")
     timestampNotice = record(before.index).mtime_ns !== record(after.index).mtime_ns
       || Object.entries(record(before.workingTree)).some(([path, entry]) => record(entry).type === "dir"
@@ -3821,7 +3514,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   let inputOK = false
   if (validIdentity && regularLeaf(reviewInput)) {
     try {
-      const audit = auditEvidenceInput(reviewInput)
+      const audit = auditPersistedReviewInput(readFileSync(reviewInput))
       inputOK = audit.ok
       inputDetail = audit.ok ? `closed reference schema; ${audit.bytes} ≤ ${REVIEW_INPUT_MAX_BYTES} bytes` : JSON.stringify(audit)
       if (!light && audit.ok && stored.some(tool => tool.input.op === "capture" && record(tool.output.context).id)) {
@@ -4038,20 +3731,13 @@ export async function checkReviewArtifacts(input: Inputs) {
       && expectedProfileDenial(tool, agentName, input.fixture, workspaces)),
     ...descendants.flatMap(child => child.tools.filter(tool => expectedProfileDenial(tool, child.agent, input.fixture, workspaces))),
   ]
-  const expectedIndex = new Map<string, Tool | null>(), denialKey = (tool: Tool) => JSON.stringify([tool.parentID, tool.callID])
-  for (const tool of profiledDenials) { const key = denialKey(tool); expectedIndex.set(key, expectedIndex.has(key) ? null : tool) }
   const isExpected = (tool: Tool) => {
-    const expected = expectedIndex.get(denialKey(tool))
-    return !!expected && isDeepStrictEqual(expected.input, tool.input) && diagnostic(expected) === diagnostic(tool)
+    const matches = profiledDenials.filter(item => item.parentID === tool.parentID && item.callID === tool.callID)
+    return matches.length === 1 && isDeepStrictEqual(matches[0].input, tool.input) && diagnostic(matches[0]) === diagnostic(tool)
   }
-  let profileWork = EVIDENCE_WORK_MAX, profileLimit = false
+  const profileLimit = log.length * profiledDenials.length > EVIDENCE_WORK_MAX
   const denialLines = lines(log).filter(line => {
-    const work = line.length * profiledDenials.length
-    if (work > profileWork) profileLimit = true
-    else {
-      profileWork -= work
-      if (profiledDenials.some(tool => tool.callID && line.includes(tool.callID) && normalizeNote(line).includes(normalizeNote(diagnostic(tool) ?? "")))) return false
-    }
+    if (!profileLimit && profiledDenials.some(tool => tool.callID && line.includes(tool.callID) && normalizeNote(line).includes(normalizeNote(diagnostic(tool) ?? "")))) return false
     if (denied(line)) return !/pr-comment-writer/.test(line)
     return /action\.action=["']?deny|effect["':= ]+deny/.test(line)
       && /\b(edit|write|patch|apply_patch|read|external_directory|bash|shell)\b/.test(line)

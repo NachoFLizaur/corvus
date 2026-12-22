@@ -248,11 +248,6 @@ export function commitFiles(repo: FixtureRepository, files: Record<string, strin
   return repo.git(["rev-parse", "HEAD"]).toString().trim()
 }
 
-export function createBranch(repo: FixtureRepository, name: string, ref = "HEAD"): string {
-  repo.git(["branch", name, ref])
-  return repo.git(["rev-parse", "--verify", `refs/heads/${name}`]).toString().trim()
-}
-
 export function createBareRemote(source: FixtureRepository): FixtureRepository {
   fixtureState(source)
   const repo = prepareFixture()

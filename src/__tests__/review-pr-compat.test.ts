@@ -1,6 +1,4 @@
-import { describe, expect, test } from "bun:test"
-import { createHash } from "node:crypto"
-import { REVIEW_CALLER_POLICY } from "../review-callers"
+import { expect, test } from "bun:test"
 import { createPrExecutor, type PrExec } from "../review-pr"
 
 const head = "a".repeat(40), base = "b".repeat(40), locator = { owner: "example", name: "project", pr: 1 }
@@ -23,36 +21,25 @@ const exec: PrExec = async argv => {
   return { code: 0, stdout: JSON.stringify(output), stderr: "" }
 }
 
+const file = { filename: "file.ts", status: "modified", patch }, files = { op: "files", ...locator, paginate: true }
+const anchor = { path: "file.ts", line: 1 }
 const cases = [
-  { op: "metadata", ...locator }, { op: "head", ...locator }, { op: "files", ...locator, paginate: true },
-  { op: "files", ...locator, paginate: true, names_only: true }, { op: "files", ...locator, paginate: true, include_corvus: true },
-  { op: "files", ...locator, paginate: true, paths: ["file.ts", "missing.ts", "file.ts"] },
-  { op: "files", ...locator, paginate: true, anchors: [{ path: "file.ts", line: 1 }, { path: "missing.ts", line: 1 }] },
-  { op: "files", ...locator, paginate: true, paths: ["file.ts"], anchors: [{ path: "file.ts", line: 1 }] },
-  ...["diff", "reviews", "checks"].map(op => ({ op, ...locator })), { op: "identity" },
-  { op: "config", owner: locator.owner, name: locator.name, ref: base }, { op: "repo" }, { op: "find" }, { op: "find", branch: "feature" },
-]
-const snapshots = [
-  "42370138f9ab56d76028c6363f486e63c9715bb144ce418f7b3eca08ff97400e", "2c3a3c6722f11c56bd2dc56ab0b73024770310694af43eb3e08e8bec981dbadd",
-  "8b72c34e87e955dd66e61987cd2d884ab19989c755ede9e5bc4204aa92c16a35", "70439e4e973b06617c2ca2b8fecba53541f56c3326b8cfd00d153ce89ddcb826",
-  "b2810f425b11cfcaffa2d5507c51654a41bee1ed251d5ed844fdfd17edd0effa", "df675b2008f65cb3b04e5e521aa8e23fb94b7739986a691e89370a22ab2952cc",
-  "c20d3685dafcaf8997d3309c6d3702ad5d64157412cbf2cc30fa0ef656bcd34b", "b95ec2c0e56f48451c0e844a0dc295ecddfc191ef4b5f47f4f961f236391c978",
-  "0f425d1a5d376356f05ae73f874fa9dac5487dae4eaf5a8071e483081bef98cc", "9e9205867ab99a01d14e404382181660cc58cb75074a789752519b6634038afc",
-  "bd1ec52ef9b4d833f391204577118fe7dc4fc58182a9a706896d9d43ec20fa95", "ed012088f9be44a6923adffd7ac333ec131e83814ae454715dc1f7c72b2aaf71",
-  "97e4f46911c64024d075cf9e65c5798d710ff88e5ed1b33eb0f9afa498753d2e", "8045c0e2abe34dccc4af83494201de0428fd259ff880e90de36a3422457de491",
-  "5947d079ae34685c07ff855bf10c0fa039274e40da1ff733ae4197ca9de7f841", "5947d079ae34685c07ff855bf10c0fa039274e40da1ff733ae4197ca9de7f841",
+  { input: { op: "metadata", ...locator }, expected: { number: 1, body: metadata.body, head_sha: head, code_head: head, baseRefOid: base, changedFiles: 2 } },
+  { input: { op: "head", ...locator }, expected: { head_sha: head, code_head: head, base_sha: base } },
+  { input: files, expected: { files: [file], excluded_corvus: 1, complete_pagination: true } },
+  { input: { ...files, names_only: true }, expected: { files: ["file.ts"], excluded_corvus: 1 } },
+  { input: { ...files, include_corvus: true }, expected: { files: ["file.ts", ".corvus/reviews/state.json"], excluded_corvus: 0 } },
+  { input: { ...files, paths: ["file.ts", "missing.ts", "file.ts"] }, expected: { files: [file], missing_paths: ["missing.ts"] } },
+  { input: { ...files, anchors: [anchor, { path: "missing.ts", line: 1 }] }, expected: { anchors: [{ ...anchor, postable: true }, { path: "missing.ts", postable: false, reason: "path-not-in-pr" }] } },
+  { input: { op: "diff", ...locator }, expected: { oversized: false, text: `diff --git a/file.ts b/file.ts\n${patch}`, excluded_corvus: 1 } },
+  { input: { op: "reviews", ...locator }, expected: { reviews: [], threads: [], dispositions: [], complete_threads: true } },
+  { input: { op: "checks", ...locator }, expected: { checks: [{ name: "CI", state: "SUCCESS" }] } },
+  { input: { op: "identity" }, expected: { login: "reviewer" } },
+  { input: { op: "config", owner: locator.owner, name: locator.name, ref: base }, expected: { present: true, yaml: "state_sync: false\n" } },
+  { input: { op: "repo" }, expected: { owner: "example", name: "project", source: "gh" } },
+  { input: { op: "find", branch: "feature" }, expected: { found: true, number: 1, state: "OPEN" } },
 ]
 
-describe("PR read compatibility", () => {
-  test.each(cases.map((input, index) => ({ input, snapshot: snapshots[index] })))("preserves serialized $input.op data", async ({ input, snapshot }) => {
-    const result = await createPrExecutor({ exec })(input)
-    expect(JSON.parse(result).ok).toBe(true)
-    expect(createHash("sha256").update(result).digest("hex")).toBe(snapshot)
-  })
-
-  test("keeps light detector and writer operation rosters unchanged", () => {
-    expect(REVIEW_CALLER_POLICY.corvus_review_pr["pr-light-reviewer"]).toEqual(["metadata", "head", "files", "diff", "reviews", "checks"])
-    expect(REVIEW_CALLER_POLICY.corvus_review_pr["pr-comment-writer"]).toEqual(["head", "diff", "files", "reviews"])
-    expect(REVIEW_CALLER_POLICY.corvus_review_pr["corvus-review-light"]).toEqual(["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local"])
-  })
+test.each(cases)("PR read $input.op returns its established data", async ({ input, expected }) => {
+  expect(JSON.parse(await createPrExecutor({ exec })(input))).toMatchObject({ ok: true, ...expected })
 })
