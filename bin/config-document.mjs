@@ -60,12 +60,13 @@ function parseSource(text) {
 function entry(node, index, legacy, shift) {
   const base = { index, form: 'other', span: span(node, shift) }
   if (node.type === 'string') return { ...base, form: 'string', spec: node.value }
-  if (node.type === 'array' && node.children[0]?.type === 'string') {
+  if (legacy && node.type === 'array' && node.children[0]?.type === 'string') {
     return { ...base, form: 'tuple', spec: node.children[0].value }
   }
   const packageNode = node.type === 'object' && valueNode(lastProperty(node, 'package'))
   if (!legacy && packageNode?.type === 'string') {
-    return { ...base, form: 'object', spec: packageNode.value, packageSpan: span(packageNode, shift) }
+    const options = valueNode(lastProperty(node, 'options'))
+    return { ...base, form: 'object', spec: packageNode.value, ignored: Boolean(options) && options.type !== 'object' }
   }
   return base
 }
@@ -83,63 +84,18 @@ function entries(state, key) {
   }
 }
 
-function substitutionTokens(state) {
-  const strings = (state.scanned ?? []).filter((item) => item.kind === jsonc.SyntaxKind.StringLiteral)
-  return [...state.body.matchAll(/\{(env|file):([^}]+)\}/g)].map((match) => {
-    const offset = match.index
-    const token = { kind: match[1], raw: match[0], offset: offset + state.shift, site: 'other',
-      quoted: strings.some((item) => offset > item.offset && offset < item.offset + item.length) }
-    const contains = (node) => node && offset >= node.offset && offset < end(node)
-    for (const property of state.root?.type === 'object' ? state.root.children : []) {
-      if (contains(property.children[0])) return { ...token, site: 'property-name' }
-      const key = property.children[0].value
-      if (key !== 'plugins' && key !== 'plugin') continue
-      const node = valueNode(property)
-      if (node?.type !== 'array' && contains(node)) return { ...token, site: key }
-      const index = node?.children?.findIndex(contains) ?? -1
-      if (index >= 0) return { ...token, site: key, index }
-    }
-    return token
-  })
-}
-
-const names = (state) => propertyNodes(state.root).map((property) => property.children[0].value)
-const operations = (state) => propertyNodes(state.root)
-  .filter((property) => ['plugins', 'plugin'].includes(property.children[0].value))
-  .map((property) => [property.children[0].value, jsonc.getNodeValue(valueNode(property))])
-
-const structural = (token) => token.kind === 'file' && (token.site !== 'other' || !token.quoted)
-
-function certainty(state, tokens, env) {
-  if (state.refused || tokens.some(structural)) return 'unresolved'
-  const variables = tokens.filter((token) => token.kind === 'env')
-  if (!variables.length) return 'resolved'
-  if (variables.some((token) => !Object.hasOwn(env, token.raw.slice(5, -1))
-    || typeof env[token.raw.slice(5, -1)] !== 'string')) return 'unresolved'
-  const expanded = parseSource(state.body.replace(/\{env:([^}]+)\}/g, (_, name) => env[name]))
-  if (expanded.refused || !same(names(state), names(expanded)) || !same(operations(state), operations(expanded))
-    || substitutionTokens(expanded).some(structural)) return 'unresolved'
-  return 'environment-dependent'
-}
-
-/** Classify raw JSONC for editability and host-effect certainty. */
-export function readDocument(text, { env = {} } = {}) {
+/** Read raw JSONC as written: its edit status, a position-only refusal, and the entries of "plugins" and the legacy "plugin" key. */
+export function readDocument(text) {
   const absent = text === null
   const source = absent ? '' : text
   const bom = source.startsWith('\uFEFF')
   const empty = /^[ \t\r\n]*$/.test(source.slice(Number(bom)))
   const state = empty ? { text: source, body: source.slice(Number(bom)), shift: Number(bom) } : parseSource(source)
-  const tokens = substitutionTokens(state)
-  const status = absent ? 'absent' : empty ? 'empty' : state.refused ? 'refused'
-    : tokens.some((token) => token.site !== 'other') ? 'unresolved' : 'editable'
-  if (state.refused) return {
-    status, refusal: state.refused, tokens, certainty: 'unresolved', bom, eol: newline(source),
-    topLevelKeys: [], plugins: { present: false, entries: [] }, legacy: { present: false, entries: [] },
-  }
+  const none = { present: false, entries: [] }
+  if (state.refused) return { status: 'refused', refusal: state.refused, bom, eol: newline(source), plugins: none, legacy: none }
   return {
-    text, status, ...(state.refused ? { refusal: state.refused } : {}), tokens,
-    certainty: empty ? 'resolved' : certainty(state, tokens, env), bom, eol: newline(source),
-    topLevelKeys: names(state), plugins: entries(state, 'plugins'), legacy: entries(state, 'plugin'),
+    text, status: absent ? 'absent' : empty ? 'empty' : 'editable', bom, eol: newline(source),
+    plugins: entries(state, 'plugins'), legacy: entries(state, 'plugin'),
   }
 }
 
@@ -217,17 +173,12 @@ function verified(state, baseline, expected, original) {
     && (state.text.match(/\r\n|\n|\r/g) ?? []).every((eol) => lineEndings.has(eol))
 }
 
-/** Apply native plugin edits and verify the result reparses with unrelated bytes, BOM and line-ending style
- * preserved; expanded-view checks need the env that readDocument was given. */
-export function planEdit(document, ops, { env = {} } = {}) {
+/** Apply native plugin edits and verify the result reparses with unrelated bytes, BOM and line-ending style preserved. */
+export function planEdit(document, ops) {
   if (document?.status === 'refused') return { refused: document.refusal }
   if (!document || (document.text !== null && typeof document.text !== 'string')) return { refused: refusal('invalid-document') }
-  const original = readDocument(document.text, { env })
+  const original = readDocument(document.text)
   if (original.status === 'refused') return { refused: original.refusal }
-  if (original.status === 'unresolved') {
-    const token = original.tokens.find((item) => item.site !== 'other')
-    return { refused: refusal('substitution', token.offset, token.raw.length) }
-  }
   if (!Array.isArray(ops)) return { refused: refusal('invalid-operation') }
   let text = document.text === null ? '{\n}\n'
     : original.status === 'empty' ? (original.bom ? '\uFEFF' : '') + '{}' + document.text.slice(Number(original.bom))
@@ -264,11 +215,8 @@ export function planEdit(document, ops, { env = {} } = {}) {
     }
     const checked = parseSource(text)
     if (!verified(checked, baseline, expected, original)) return { refused: refusal('verification-failed') }
-    const view = readDocument(text, { env })
-    if (view.status !== 'editable') return { refused: refusal('verification-failed') }
   }
   const checked = parseSource(text)
   if (!verified(checked, baseline, expected, original)) return { refused: refusal('verification-failed') }
-  const result = readDocument(text, { env })
-  return { text, certainty: result.certainty }
+  return { text }
 }

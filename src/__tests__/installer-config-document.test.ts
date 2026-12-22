@@ -4,26 +4,21 @@ import { pathToFileURL } from "node:url"
 import jsonc from "jsonc-parser"
 
 type Span = { offset: number; length: number }
-type Entry = { index: number; form: "string" | "object" | "tuple" | "other"; spec?: string; span: Span; packageSpan?: Span }
-type Token = { kind: "env" | "file"; raw: string; offset: number; site: "plugins" | "plugin" | "property-name" | "other"; quoted: boolean; index?: number }
+type Entry = { index: number; form: "string" | "object" | "tuple" | "other"; spec?: string; span: Span; ignored?: boolean }
 type Refusal = Span & { code: string }
-type Certainty = "resolved" | "environment-dependent" | "unresolved"
 interface Document {
   text?: string | null
-  status: "absent" | "empty" | "refused" | "unresolved" | "editable"
+  status: "absent" | "empty" | "refused" | "editable"
   refusal?: Refusal
-  tokens: Token[]
-  certainty: Certainty
   bom: boolean
   eol: string
-  topLevelKeys: string[]
   plugins: { present: boolean; entries: Entry[]; hasComments?: boolean }
   legacy: { present: boolean; entries: Entry[] }
 }
 type Operation = { type: "append" | "replace" | "remove" | "drop"; index?: number; spec?: string }
 interface ConfigModule {
-  readDocument(text: string | null, options?: { env?: Record<string, string | undefined> }): Document
-  planEdit(doc: Document, ops: Operation[], options?: { env?: Record<string, string | undefined> }): { text?: string; certainty?: Certainty; refused?: Refusal }
+  readDocument(text: string | null): Document
+  planEdit(doc: Document, ops: Operation[]): { text?: string; refused?: Refusal }
 }
 
 const BIN = resolve(import.meta.dir, "../../bin")
@@ -36,8 +31,8 @@ const parse = (text: string) => {
   expect(errors).toEqual([])
   return result
 }
-const edit = (text: string | null, ops: Operation[], env: Record<string, string | undefined> = {}) => {
-  const result = planEdit(readDocument(text, { env }), ops, { env })
+const edit = (text: string | null, ops: Operation[]) => {
+  const result = planEdit(readDocument(text), ops)
   expect(result.refused).toBeUndefined()
   expect(typeof result.text).toBe("string")
   parse(result.text!)
@@ -63,7 +58,6 @@ describe("configuration documents", () => {
     const text = '{ /* "plugins": [] */ "note":"\\\"plugins\\\": []", "plugins":["old"] }'
     const doc = readDocument(text)
     expect(doc.status).toBe("editable")
-    expect(doc.topLevelKeys).toEqual(["note", "plugins"])
     expect(doc.plugins.entries.map(({ spec }) => spec)).toEqual(["old"])
     expect(edit(text, [{ type: "replace", index: 0, spec: "new" }]).text).toBe(text.replace('["old"]', '["new"]'))
   })
@@ -144,17 +138,15 @@ describe("configuration documents", () => {
     expect(readDocument(duplicate).refusal).toEqual({ code: "duplicate-plugins", offset: duplicate.lastIndexOf('"plugins"'), length: 9 })
   })
 
-  test("recognizes both entry forms and preserves nested options during replacement", () => {
+  test("recognizes each key's entry forms and preserves nested options during replacement", () => {
     const text = '{"plugins":["other]plugin",{"package":"old","options":{"nested":[[1,2],"]"],"enabled":true}},["tuple",{}],17],"plugin":["legacy",["tuple-legacy",{"nested":[1]}],{"package":"ignored"}]}'
     const doc = readDocument(text)
     expect(doc.plugins.entries.map(({ form, spec }) => [form, spec])).toEqual([
-      ["string", "other]plugin"], ["object", "old"], ["tuple", "tuple"], ["other", undefined],
+      ["string", "other]plugin"], ["object", "old"], ["other", undefined], ["other", undefined],
     ])
     expect(doc.legacy.entries.map(({ form, spec }) => [form, spec])).toEqual([
       ["string", "legacy"], ["tuple", "tuple-legacy"], ["other", undefined],
     ])
-    const packageSpan = doc.plugins.entries[1]!.packageSpan!
-    expect(text.slice(packageSpan.offset, packageSpan.offset + packageSpan.length)).toBe('"old"')
     expect(edit(text, [{ type: "replace", index: 1, spec: "new" }]).text).toBe(text.replace('"old"', '"new"'))
   })
 
@@ -217,7 +209,7 @@ describe("configuration documents", () => {
     const text = '{"note":1,"plugin" : [ [ "legacy", {"x": [1,2]} ] ],"plugins":["old"],"note":2}'
     const result = edit(text, [{ type: "replace", index: 0, spec: "new" }, append, { type: "remove", index: 0 }])
     expect(result.text).toBe(text.replace('["old"]', '[ "corvus-ai@0.12.0"]'))
-    expect(readDocument(result.text!).topLevelKeys).toEqual(["note", "plugin", "plugins", "note"])
+    expect(Object.keys(readDocument(result.text!)).sort()).toEqual(["bom", "eol", "legacy", "plugins", "status", "text"])
     expect(readDocument('{"plugin":["old"],"plugin":[["effective",{}]]}').legacy.entries[0]!.spec).toBe("effective")
   })
 
@@ -248,130 +240,26 @@ describe("configuration documents", () => {
   })
 })
 
+describe("object entries the host would skip", () => {
+  test.each([
+    ['{"package":"old"}', false], ['{"package":"old","options":{}}', false], ['{"package":"old","options":{"a":[1]}}', false],
+    ['{"package":"old","options":null}', true], ['{"package":"old","options":[]}', true], ['{"package":"old","options":"text"}', true],
+    ['{"package":"old","options":7}', true], ['{"package":"old","options":{},"options":false}', true], ['{"package":"old","options":false,"options":{}}', false],
+  ] as const)("marks %s by whether its options value is present and not an object", (entry, ignored) => {
+    expect(readDocument(`{"plugins":[${entry}]}`).plugins.entries[0]).toMatchObject({ form: "object", spec: "old", ignored })
+  })
+})
+
 describe("configuration substitutions", () => {
-  for (const kind of ["env", "file"] as const) {
-    const token = `{${kind}:SPEC}`
-    for (const [text, site, index] of [
-      [`{"plugins":["${token}"]}`, "plugins", 0],
-      [`{"plugins":[{"package":"${token}","options":{}}]}`, "plugins", 0],
-      [`{"plugin":["${token}"]}`, "plugin", 0],
-      [`{"plugin":[["${token}",{}]]}`, "plugin", 0],
-      [`{"${token}":[],"plugins":[]}`, "property-name", undefined],
-      [`{"plugins":[{"package":"other","options":{"key":"${token}"}}]}`, "plugins", 0],
-    ] as const) {
-      test(`refuses editing ${kind} substitutions in ${site} fields ${text}`, () => {
-        const env = { SPEC: "sensitive-package-value" }
-        const doc = readDocument(text, { env })
-        expect(doc.status).toBe("unresolved")
-        expect(doc.certainty).toBe("unresolved")
-        expect(doc.tokens).toEqual([{ kind, raw: token, offset: text.indexOf(token), site, quoted: true, ...(index === undefined ? {} : { index }) }])
-        expect(planEdit(doc, [append], { env })).toEqual({ refused: { code: "substitution", offset: text.indexOf(token), length: token.length } })
-        expect(JSON.stringify(doc)).not.toContain(env.SPEC)
-      })
-    }
-  }
-
   test.each([
-    '{"plugins":["other"],"note":"{env:KEY}"}',
-    '{/* {env:KEY} */"plugins":["other"]}',
-    '{"plugins":[// {env:KEY}\n"other"]}',
-  ])("evaluates unrelated environment tokens without embedding their values %s", (text) => {
-    const env = { KEY: "sensitive-provider-value" }
-    const doc = readDocument(text, { env })
-    expect(doc.status).toBe("editable")
-    expect(doc.certainty).toBe("environment-dependent")
-    expect(doc.tokens[0]!.site).toBe("other")
-    const result = edit(text, [append], env)
-    expect(result.certainty).toBe("environment-dependent")
-    expect(result.text).toContain("{env:KEY}")
-    expect(JSON.stringify({ doc, result })).not.toContain(env.KEY)
-    expect(planEdit(doc, [append]).certainty).toBe("unresolved")
-  })
-
-  test("keeps raw edits possible when environment expansion injects later plugin operations", () => {
-    const text = '{"plugins":["corvus-ai@0.12.0"],"note":"{env:REST}"}'
-    const env = { REST: '", "plugins":["-corvus"], "note":"' }
-    const doc = readDocument(text, { env })
-    expect(doc.status).toBe("editable")
-    expect(doc.certainty).toBe("unresolved")
-    const result = edit(text, [{ type: "replace", index: 0, spec: "corvus-ai@0.13.0" }], env)
-    expect(result.text).toBe(text.replace("0.12.0", "0.13.0"))
-    expect(result.certainty).toBe("unresolved")
-    expect(edit(text, [{ type: "remove", index: 0 }], env).certainty).toBe("unresolved")
-    expect(JSON.stringify({ doc, result })).not.toContain(env.REST)
-  })
-
-  test.each([{}, { KEY: undefined }, { KEY: '"breaks-json' }, { KEY: '{file:secret}' }])("classifies supplied environment effects without resolving files %j", (env) => {
-    const text = '{"plugins":[],"note":"{env:KEY}"}'
-    const doc = readDocument(text, { env })
-    expect(doc.status).toBe("editable")
-    expect(doc.certainty).toBe(env.KEY === "{file:secret}" ? "environment-dependent" : "unresolved")
-    expect(edit(text, [append], env).certainty).toBe(doc.certainty)
-  })
-
-  test("treats a supplied empty environment value as set", () => {
-    expect(readDocument('{"note":"{env:KEY}"}', { env: { KEY: "" } }).certainty).toBe("environment-dependent")
-    expect(readDocument('{"note":"{env:toString}"}').certainty).toBe("unresolved")
-    const text = '{/* {env:COMMENT} */"plugins":[]}'
-    expect(readDocument(text).status).toBe("editable")
-    expect(readDocument(text).certainty).toBe("unresolved")
-    expect(edit(text, [append], { COMMENT: "*/ invalid /*" }).certainty).toBe("unresolved")
-  })
-
-  test.each(['{"plugins":[],"note":"{file:secret}"}', '{"plugins":["other"],"provider":{"key":"{file:secret}","list":["{file:other}"]}}'])("leaves file tokens inside unrelated string values resolved without reading files %s", (text) => {
+    '{"plugins":["{env:SPEC}"]}', '{"plugins":[{"package":"{file:spec.txt}","options":{}}]}', '{"plugin":[["{env:SPEC}",{}]]}',
+    '{"{file:key}":[],"plugins":[]}', '{"plugins":["other"],"note":"{env:KEY}"}', '{/* {file:secret} */"plugins":["other"]}',
+  ])("are text like any other: %s is editable and its tokens stay as written", text => {
     const doc = readDocument(text)
     expect(doc.status).toBe("editable")
-    expect(doc.certainty).toBe("resolved")
-    expect(doc.tokens.every(token => token.site === "other" && token.quoted)).toBe(true)
+    expect(JSON.stringify(doc)).not.toMatch(/certainty|tokens|unresolved/)
     const result = edit(text, [append])
-    expect(result.text).toContain("{file:secret}")
-    expect(result.certainty).toBe("resolved")
-  })
-
-  test.each([
-    '{\n  "plugins": [\n    "corvus-ai@0.12.0" /* {file:close.txt} , "-corvus" /* */\n  ]\n}\n',
-    '{\n  "plugins": [\n    "corvus-ai@0.12.0" // {file:break.txt}\n  ]\n}\n',
-    '{/* {file:secret} */"plugins":["corvus-ai@0.12.0"]}',
-    '{"plugins":["corvus-ai@0.12.0"]}\n// {file:secret}\n',
-  ])("leaves plugin effects unresolved for a file token outside a string, as for an unset variable %s", (text) => {
-    const doc = readDocument(text)
-    const twin = readDocument(text.replace(/\{file:[^}]+\}/, "{env:UNSET}"))
-    expect(doc.status).toBe("editable")
-    expect(doc.certainty).toBe("unresolved")
-    expect([twin.status, twin.certainty]).toEqual([doc.status, doc.certainty])
-    expect(doc.tokens).toEqual([expect.objectContaining({ kind: "file", site: "other", quoted: false })])
-    const result = edit(text, [{ type: "replace", index: 0, spec: "corvus-ai@0.13.0" }])
-    expect(result.text).toBe(text.replace("0.12.0", "0.13.0"))
-    expect(result.certainty).toBe("unresolved")
-  })
-
-  test("leaves plugin effects unresolved when an expanded variable places a file token outside a string", () => {
-    const text = '{"plugins":["corvus-ai@0.12.0"],"note":"x" /* {env:KEY} */}'
-    expect(readDocument(text, { env: { KEY: "plain" } }).certainty).toBe("environment-dependent")
-    expect(readDocument(text, { env: { KEY: "{file:secret}" } }).certainty).toBe("unresolved")
-  })
-
-  test("reports all token positions and matches the host nonempty token grammar", () => {
-    const text = '\uFEFF{"note":"{env:A}{file:secret}{env:B}","plugins":["{env:C}"],"{file:key}":[]}'
-    const doc = readDocument(text)
-    expect(doc.tokens.map(({ offset, raw }) => [offset, raw])).toEqual([
-      [text.indexOf("{env:A}"), "{env:A}"], [text.indexOf("{file:secret}"), "{file:secret}"],
-      [text.indexOf("{env:B}"), "{env:B}"], [text.indexOf("{env:C}"), "{env:C}"], [text.indexOf("{file:key}"), "{file:key}"],
-    ])
-    expect(readDocument('{"note":"{env:}{file:}{unknown:X}"}').tokens).toEqual([])
-    expect(readDocument('{"note":"{env:A B}"}', { env: { "A B": "value" } }).certainty).toBe("environment-dependent")
-    expect(readDocument('{"plugins":["\\u007benv:KEY}"]}').tokens).toEqual([])
-  })
-
-  test("checks the expanded view again after edits and does not trust mutable metadata", () => {
-    const text = '{"plugins":["old"],"note":"{env:KEY}"}'
-    const doc = readDocument(text, { env: { KEY: "safe" } })
-    doc.plugins.entries.length = 0
-    doc.certainty = "resolved"
-    const result = planEdit(doc, [{ type: "replace", index: 0, spec: "new" }], { env: { KEY: '","plugins":["-corvus"],"note":"' } })
-    expect(result.text).toBe(text.replace('"old"', '"new"'))
-    expect(result.certainty).toBe("unresolved")
-    expect(planEdit(doc, [{ type: "replace", index: 0, spec: "{env:KEY}" }], { env: { KEY: "private-value" } })).toEqual({ refused: { code: "verification-failed", offset: 0, length: 0 } })
-    expect(edit(text, [{ type: "replace", index: 0, spec: "new" }], { KEY: "safe" }).certainty).toBe("environment-dependent")
+    expect(result).toEqual({ text: result.text })
+    for (const token of text.match(/\{(?:env|file):[^}]+\}/g)!) expect(result.text).toContain(token)
   })
 })

@@ -124,21 +124,19 @@ Host facts that bound the options:
   still serve OpenCode 1. It warns when the config file it writes holds a legacy Corvus entry,
   because in the same file that entry loads first and a different pinned entry then fails as a
   duplicate plugin ID.
-- Install and migration, including dry-runs, explain before writing that they write the
+- Install, including its dry-run, explains before writing that it writes the
   OpenCode 2 `plugins` key and that OpenCode 1.18.15 and older reject a config containing
   it while later 1.x ignore it (`bin/cli.mjs`), because the shared config can otherwise
   stop an older host from starting. The notice tells OpenCode 1 users to keep
   `corvus-ai@0.11.2` in `plugin` and remove the `plugins` key if the run added it,
   because that restores a config their host can read.
-- Uninstall and migrate edit only the `plugins` config key and use
+- Uninstall edits only the `plugins` config key and uses
   the global config directory OpenCode reads (`OPENCODE_CONFIG_DIR`, else
-  `$XDG_CONFIG_HOME/opencode`) as their global config home, because the legacy key may
-  still serve OpenCode 1. Migration validates parsing and the `plugins` array shape
-  before removing manual-install files, because a refusal should precede that destructive
-  step. Migration also validates the rendered edit and writes the config before deleting
-  any manual-install file, restoring set-aside files if the config commit fails,
-  because the original config alone cannot establish a safe replacement
-  ([ADR-0015](0015-installer-ownership-and-config-editing.md)).
+  `$XDG_CONFIG_HOME/opencode`) as its global config home, because the legacy key may
+  still serve OpenCode 1. The installer changes no manual-install file, because it
+  cannot establish that it may delete one; `--migrate` is removed, install prints a
+  notice when it sees packaged names, and the README gives the steps for removing them
+  by hand ([ADR-0015](0015-installer-ownership-and-config-editing.md)).
 - Keep the authored-frontmatter translation and the `corvus-review v1` review marker,
   because the first is how the corpus is authored and the second is a marker-format
   version, not an OpenCode host version.

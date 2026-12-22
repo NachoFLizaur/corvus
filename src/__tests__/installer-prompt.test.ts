@@ -7,10 +7,9 @@ type Consent = { confirmed: boolean; reason: "forced" | "answered" | "unanswered
 type Terminal = PassThrough & { isTTY?: boolean }
 interface PromptModule {
   confirm(question: string, options: { input: Terminal; output: Terminal; force?: boolean }): Promise<Consent>
-  secondConsent(options: { inputTTY?: boolean; outputTTY?: boolean; answer?: string; force?: boolean }): boolean
 }
 const moduleUrl = pathToFileURL(resolve(import.meta.dir, "../../bin/prompt.mjs")).href
-const { confirm, secondConsent } = await import(moduleUrl) as PromptModule
+const { confirm } = await import(moduleUrl) as PromptModule
 const streams = (inputTTY = false, outputTTY = false): { input: Terminal; output: Terminal } => {
   const input: Terminal = new PassThrough()
   const output: Terminal = new PassThrough()
@@ -47,7 +46,7 @@ describe("installer confirmations", () => {
     expect(io.output.read()).toBe(null)
   })
 
-  test("force answers the first confirmation without consuming input", async () => {
+  test("force answers the confirmation without consuming input", async () => {
     const io = streams()
     io.input.write("no\n")
     expect(await confirm("Continue?", { ...io, force: true })).toEqual({ confirmed: true, reason: "forced" })
@@ -56,14 +55,11 @@ describe("installer confirmations", () => {
     io.input.end()
   })
 
-  test("differing items require an explicit yes with both streams interactive", () => {
-    for (const inputTTY of [false, true]) for (const outputTTY of [false, true]) {
-      const io = streams(inputTTY, outputTTY)
-      for (const answer of [undefined, "y", "YES", "no", "", " yes"]) for (const force of [false, true]) {
-        expect(secondConsent({ inputTTY: io.input.isTTY, outputTTY: io.output.isTTY, answer, force }))
-          .toBe(inputTTY && outputTTY && (answer === "y" || answer === "YES"))
-      }
-      io.input.end()
-    }
+  test("an interrupt key on a terminal ends the question unanswered", async () => {
+    const io = streams(true, true)
+    const result = confirm("Continue?", io)
+    io.input.write("\x03")
+    expect(await result).toEqual({ confirmed: false, reason: "unanswered" })
+    io.input.end()
   })
 })

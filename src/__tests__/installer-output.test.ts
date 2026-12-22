@@ -21,19 +21,17 @@ describe("installer output", () => {
 
   test("shell-quotes printable paths as one word and declines non-printable paths", () => {
     expect(shellWord("a b'c\";$HOME")).toBe("'a b'\"'\"'c\";$HOME'")
-    expect(removalHint("a b'c")).toBe("rm -rf -- 'a b'\"'\"'c'")
+    expect(removalHint("a b'c")).toBe("rm -- 'a b'\"'\"'c'")
     for (const char of ["\n", "\x1b", "\x85", "\x7f", "\u202e", "\u2028", "é"]) {
       expect(shellWord(`path${char}`)).toBeNull()
       expect(removalHint(`path${char}`)).toBe(`Remove ${quote(`path${char}`)} manually.`)
     }
   })
 
-  test("uses nonrecursive removal hints for files and links while retaining directory and manual hints", () => {
-    for (const kind of ["file", "link", "directory"]) {
-      expect(removalHint("a b'c", kind)).toBe(`rm ${kind === "directory" ? "-rf " : ""}-- 'a b'"'"'c'`)
-      expect(removalHint("path\x1b", kind)).toBe('Remove "path\\u001b" manually.')
-    }
-    expect(removalHint("directory")).toBe("rm -rf -- 'directory'")
+  test("a removal hint is never recursive, whatever else it is given", () => {
+    expect(removalHint("directory")).toBe("rm -- 'directory'")
+    expect(removalHint("directory", "directory")).toBe("rm -- 'directory'")
+    expect(removalHint("path\x1b")).toBe('Remove "path\\u001b" manually.')
   })
 
   test.each(["\n", "\r\n", "\r"])("locates parse failures across %j line endings without parser text", (eol) => {

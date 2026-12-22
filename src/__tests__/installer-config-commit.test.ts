@@ -4,12 +4,12 @@ import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { MUTATING_CALLS } from "./fixtures/installer-sandbox"
 
 const BIN = resolve(import.meta.dir, "../../bin")
 const load = async <T>(name: string): Promise<T> => (await import(pathToFileURL(join(BIN, name)).href)) as T
 type Facade = Pick<typeof nodeFs, "lstatSync" | "statSync" | "fstatSync" | "readlinkSync" | "realpathSync" |
-  "readFileSync" | "readdirSync" | "openSync" | "writeSync" | "fsyncSync" | "ftruncateSync" | "closeSync" | "renameSync" |
-  "unlinkSync" | "mkdirSync" | "rmdirSync">
+  "readFileSync" | "openSync" | "writeSync" | "fsyncSync" | "ftruncateSync" | "closeSync" | "unlinkSync" | "mkdirSync" | "rmdirSync">
 interface Failure { step: string; path: string; code: string; refused?: string }
 interface Result {
   committed: boolean
@@ -22,27 +22,24 @@ interface Result {
   restoreFailures: Failure[]
   cleanupFailures: Failure[]
 }
-interface Request { path: string; expected: Buffer | null; next: Buffer }
-interface Referent { path: string; referent?: string; kind?: "regular" | "absent"; mode?: number; refused?: string; code?: string }
+interface Referent { path: string; referent?: string; kind?: "regular" | "absent"; dev?: number; ino?: number; mode?: number; refused?: string; code?: string }
+interface Request { path: string; inspected?: Referent; expected: Buffer | null; next: Buffer | null }
 interface Observed { path: string; kind: string; nlink?: number; size?: number; mtimeMs?: number; code?: string }
-interface Found { path: string; referent: string; backup: Observed; config: Observed; identical: boolean | null }
-interface Gate { overwrite(...args: unknown[]): unknown; remove(...args: unknown[]): unknown }
+interface Found { path: string; referent: string; backup: Observed; config: Observed; identical: boolean | null; usedBy?: string }
 interface CommitModule {
   findConfigBackups(paths: string[], fs?: Facade): Found[]
   resolveReferent(path: string, fs?: Facade): Referent
-  commitReplacements(requests: Request[], options?: { fs?: Facade; gate?: Gate }): Result
+  commitReplacements(requests: Request[], options?: { fs?: Facade }): Result
 }
 const { fsFacade } = await load<{ fsFacade: Facade }>("fs-facade.mjs")
 const commitModule = await load<CommitModule>("config-commit.mjs")
 const { resolveReferent, commitReplacements, findConfigBackups } = commitModule
-const { createOwnershipGate } = await load<{ createOwnershipGate(inputs: { documents: { path: string; global: boolean }[]; fs?: Facade }): Gate }>("ownership-gate.mjs")
 const roots: string[] = []
 const original = Buffer.from("private-original\0\xff", "binary")
 const next = Buffer.from("replacement\0\xfe", "binary")
 const sizes: [string, Buffer][] = [["shorter than", next], ["as long as", Buffer.from("replacement-long\0\xfe", "binary")], ["longer than", Buffer.from("replacement-much-longer\0\xfe", "binary")]]
-const mutators = new Set<keyof Facade>(["openSync", "writeSync", "ftruncateSync", "fsyncSync", "closeSync", "renameSync", "unlinkSync", "mkdirSync", "rmdirSync"])
+const mutators = new Set<keyof Facade>(MUTATING_CALLS)
 const backupOf = (path: string) => `${path}.corvus-backup`
-let building = false
 
 afterEach(() => {
   for (const root of roots.splice(0)) nodeFs.rmSync(root, { recursive: true, force: true })
@@ -91,7 +88,6 @@ function wrapped(before: (call: Call) => void = () => {}) {
   const fs = new Proxy(fsFacade, {
     get(target, method: keyof Facade) {
       return (...args: unknown[]) => {
-        if (building) return Reflect.apply(target[method], target, args)
         const at = (calls.get(method) ?? 0) + 1
         calls.set(method, at)
         const call = { method, args, path: typeof args[0] === "number" ? descriptors.get(args[0]) ?? "" : String(args[0]), at, index: trace.length + 1 }
@@ -114,13 +110,13 @@ function faults(points: { method: keyof Facade; at: number; code?: string }[]) {
   })
 }
 
+function inspect(path: string): Referent {
+  const seen = resolveReferent(path)
+  return seen.refused ? { path: seen.path, referent: seen.path, kind: "absent" } : seen
+}
+
 function commit(requests: Request[], { fs = fsFacade }: { fs?: Facade } = {}): Result {
-  building = true
-  let gate: Gate
-  try {
-    gate = createOwnershipGate({ documents: requests.filter(request => typeof request?.path === "string").map(request => ({ path: request.path, global: true })), fs })
-  } finally { building = false }
-  return commitReplacements(requests, { fs, gate })
+  return commitReplacements(requests.map(request => typeof request?.path === "string" ? { inspected: inspect(request.path), ...request } : request), { fs })
 }
 
 function mutations(calls: Map<keyof Facade, number>) {
@@ -247,20 +243,6 @@ describe("config writes", () => {
     expect(snapshot(root)).toEqual(replaced(before, ["config.json"]))
   })
 
-  test("a write needs the gate, and nothing is touched without one", () => {
-    const root = fixture()
-    const path = seed(root, "config.json")
-    const before = snapshot(root)
-    const { fs, calls } = wrapped()
-    for (const gate of [undefined, {} as Gate, { overwrite: () => ({ ok: true }) } as unknown as Gate]) {
-      const result = commitReplacements([{ path, expected: original, next }], { fs, gate })
-      expect(result.failure).toEqual({ step: "validate", path: "", code: "EINVAL" })
-      expect(result.committed).toBe(false)
-    }
-    expect(calls.size).toBe(0)
-    expect(snapshot(root)).toEqual(before)
-  })
-
   test("empty batches and unchanged bytes do not mutate the filesystem", () => {
     const root = fixture()
     const path = seed(root, "config.json")
@@ -320,7 +302,7 @@ describe("config writes", () => {
         const io = watched([{ path, from: original, to: bytes }])
         const failing = new Proxy(io.fs, { get(target, method: keyof Facade) {
           return (...args: unknown[]) => {
-            if (!building && mutators.has(method) && io.trace.length + 1 === point) { io.trace.push({ method, args, path: "", at: 0, index: point }); throw injected() }
+            if (mutators.has(method) && io.trace.length + 1 === point) { io.trace.push({ method, args, path: "", at: 0, index: point }); throw injected() }
             return Reflect.apply(target[method] as (...args: unknown[]) => unknown, target, args)
           }
         } })
@@ -682,7 +664,7 @@ describe("config writes", () => {
       const { fs, calls } = wrapped()
       const expected = shape === "expected-absent" ? null : next
       const result = commit([{ path: first, expected: original, next }, { path, expected, next }], { fs })
-      expectRestored(root, before, result, "read")
+      expectRestored(root, before, result, "check")
       expect(result.failure?.code).toBe("ESTALE")
       expect(mutations(calls)).toBe(0)
     }
@@ -900,7 +882,6 @@ function stoppedAt(cut: number, after: boolean) {
   const descriptors = new Set<number>()
   const fs = new Proxy(fsFacade, { get(target, method: keyof Facade) {
     return (...args: unknown[]) => {
-      if (building) return Reflect.apply(target[method], target, args)
       const stop = () => { stopped = true; throw Object.assign(new Error("interrupted"), { code: "EINTERRUPTED" }) }
       if (stopped) stop()
       const hit = mutators.has(method) && ++index === cut
@@ -954,7 +935,7 @@ describe("two-document commits", () => {
         const before = snapshot(fx.root)
         const io = watched([{ path: fx.first, from: original, to: next }, { path: fx.second, from: missing ? null : original, to: next }])
         const fs = new Proxy(io.fs, { get: (target, method: keyof Facade) => (...args: unknown[]) => {
-          if (!building && mutators.has(method) && io.trace.length + 1 === point) { io.trace.push({ method, args, path: "", at: 0, index: point }); throw injected() }
+          if (mutators.has(method) && io.trace.length + 1 === point) { io.trace.push({ method, args, path: "", at: 0, index: point }); throw injected() }
           return Reflect.apply(target[method] as (...args: unknown[]) => unknown, target, args)
         } })
         const result = commit(fx.requests, { fs })
@@ -1004,6 +985,218 @@ describe("two-document commits", () => {
   })
 })
 
+describe("a config that is no longer what was inspected", () => {
+  const inspectedRequest = (path: string, to: Buffer | null = next): Request => {
+    const inspected = resolveReferent(path)
+    return { path, inspected, expected: inspected.kind === "absent" ? null : nodeFs.readFileSync(path), next: to }
+  }
+  const refusedUntouched = (root: string, requests: Request[], failure: Failure) => {
+    const before = snapshot(root)
+    const { fs, calls } = wrapped()
+    const result = commitReplacements(requests, { fs })
+    expectRestored(root, before, result, failure.step)
+    expect(result.failure).toEqual(failure)
+    expect(result.written).toEqual([])
+    expect(mutations(calls)).toBe(0)
+  }
+
+  test.each<[string, (path: string, root: string) => void]>([
+    ["whose bytes changed", path => nodeFs.appendFileSync(path, "\n")],
+    ["replaced by another file holding the same bytes", (path, root) => nodeFs.renameSync(seed(root, "fresh.json"), path)],
+    ["given another mode", path => nodeFs.chmodSync(path, 0o640)],
+    ["deleted", path => nodeFs.rmSync(path)],
+    ["replaced by a link to another file holding the same bytes", (path, root) => { nodeFs.rmSync(path); nodeFs.symlinkSync(seed(root, "elsewhere.json"), path) }],
+  ])("a config %s after it was inspected is refused before any backup is made, and neither it nor the other document is written", (_name, change) => {
+    const root = fixture()
+    const first = seed(root, "first.json")
+    const path = seed(root, "config.json")
+    const requests = [inspectedRequest(first), inspectedRequest(path)]
+    change(path, root)
+    refusedUntouched(root, requests, { step: "check", path, code: "ESTALE" })
+  })
+
+  test.each(["another file holding the same bytes", "the same file under a new name"])("a config link retargeted to %s is refused, and no file is written", kind => {
+    const root = fixture()
+    const one = seed(root, "one.json")
+    const alias = join(root, "alias.json")
+    nodeFs.symlinkSync("one.json", alias)
+    const requests = [inspectedRequest(alias)]
+    if (kind.startsWith("another")) seed(root, "two.json")
+    else nodeFs.renameSync(one, join(root, "two.json"))
+    nodeFs.rmSync(alias)
+    nodeFs.symlinkSync("two.json", alias)
+    refusedUntouched(root, requests, { step: "check", path: alias, code: "ESTALE" })
+  })
+
+  test("a file that appeared where inspection saw none is not overwritten, whether or not the batch meant to create it", () => {
+    for (const to of [next, null]) {
+      const root = fixture()
+      const first = seed(root, "first.json")
+      const path = join(root, "config.json")
+      const requests = [inspectedRequest(first), inspectedRequest(path, to)]
+      seed(root, "config.json", next)
+      refusedUntouched(root, requests, { step: "check", path, code: "ESTALE" })
+    }
+  })
+
+  test("a document the batch leaves as it is must still be what was inspected, and one that is stays untouched", () => {
+    const root = fixture()
+    const first = seed(root, "first.json")
+    const kept = seed(root, "kept.json")
+    const absent = join(root, "missing", "absent.json")
+    const requests = [inspectedRequest(first), inspectedRequest(kept, original), inspectedRequest(absent, null)]
+    const before = snapshot(root)
+    expect(commitReplacements(requests)).toEqual(done([first]))
+    expect(snapshot(root)).toEqual(replaced(before, ["first.json"]))
+    nodeFs.writeFileSync(first, original)
+    nodeFs.appendFileSync(kept, "\n")
+    refusedUntouched(root, requests, { step: "check", path: kept, code: "ESTALE" })
+  })
+
+  test("a config that gained a second hard link after it was inspected is refused as hard-linked", () => {
+    const root = fixture()
+    const path = seed(root, "config.json")
+    const requests = [inspectedRequest(path)]
+    nodeFs.linkSync(path, join(root, "other-name.json"))
+    refusedUntouched(root, requests, { step: "resolve", path, code: "EMLINK", refused: "hardlink" })
+  })
+
+  test("a request without what inspection saw is refused before anything is read", () => {
+    const root = fixture()
+    const path = seed(root, "config.json")
+    const { fs, calls } = wrapped()
+    expect(commitReplacements([{ path, expected: original, next }], { fs }).failure).toEqual({ step: "validate", path, code: "EINVAL" })
+    expect(calls.size).toBe(0)
+  })
+
+  test.each(["swapped for another file holding the same bytes", "given another mode"])("a config %s between the last check and the write is left alone, and the backup is removed", change => {
+    const root = fixture()
+    const path = seed(root, "config.json")
+    const { fs } = wrapped(call => {
+      if (call.method !== "openSync" || call.args[1] !== "r+") return
+      if (change.startsWith("swapped")) nodeFs.renameSync(seed(root, "fresh.json"), path)
+      else nodeFs.chmodSync(path, 0o640)
+    })
+    const result = commit([{ path, expected: original, next }], { fs })
+    expect(result).toMatchObject({ committed: false, changed: false, written: [], restored: [], remaining: [], backups: [], failure: { step: "write", path, code: "ESTALE" } })
+    expect(nodeFs.readFileSync(path).equals(original)).toBe(true)
+    expect(nodeFs.readdirSync(root)).toEqual(["config.json"])
+  })
+
+  test("a half-written config that another writer then cut short is not written over; its backup stays and is named", () => {
+    const root = fixture()
+    const path = seed(root, "config.json")
+    const { fs } = wrapped(call => {
+      if (call.method !== "ftruncateSync") return
+      nodeFs.truncateSync(path, 3)
+      throw injected()
+    })
+    const result = commit([{ path, expected: original, next }], { fs })
+    expect(result).toEqual({ committed: false, changed: true, written: [path], restored: [], remaining: [path], backups: [backupOf(path)],
+      failure: { step: "write", path, code: "EIO" }, restoreFailures: [{ step: "restore", path, code: "ESTALE" }], cleanupFailures: [] })
+    expect(nodeFs.readFileSync(path).equals(next.subarray(0, 3))).toBe(true)
+    expect(nodeFs.readFileSync(backupOf(path)).equals(original)).toBe(true)
+  })
+})
+
+describe("directories made for a new config", () => {
+  test("a directory whose identity cannot be read right after it is made is named as left behind, with the directory above it", () => {
+    const root = fixture()
+    const path = join(root, "nested", "deeper", "config.json")
+    const [nested, deeper] = [join(root, "nested"), join(root, "nested", "deeper")]
+    let made = false
+    const { fs, calls } = wrapped(call => {
+      if (call.method === "mkdirSync" && call.path === deeper) made = true
+      else if (call.method === "lstatSync" && call.path === deeper && made) { made = false; throw injected() }
+    })
+    const result = commit([{ path, expected: null, next }], { fs })
+    expect(result).toEqual({ committed: false, changed: true, written: [], restored: [], remaining: [deeper, nested], backups: [],
+      failure: { step: "mkdir", path: deeper, code: "EIO" }, restoreFailures: [],
+      cleanupFailures: [{ step: "rmdir", path: deeper, code: "EIO" }, { step: "rmdir", path: nested, code: "ENOTEMPTY" }] })
+    expect(snapshot(root).map(entry => [entry.path, entry.kind])).toEqual([["nested", "directory"], [join("nested", "deeper"), "directory"]])
+    expect(calls.get("openSync") ?? 0).toBe(0)
+  })
+
+  test.each(["swapped for another directory", "given a file by another writer"])("a directory this call made that was %s is kept and named when the commit is undone", change => {
+    const root = fixture()
+    const nested = join(root, "nested")
+    const path = join(nested, "config.json")
+    const { fs } = wrapped(call => {
+      if (call.method !== "fsyncSync" || call.path !== path) return
+      if (change.startsWith("swapped")) { nodeFs.renameSync(nested, join(root, "moved")); nodeFs.mkdirSync(nested) }
+      else nodeFs.writeFileSync(join(nested, "notes.txt"), "user notes")
+      throw injected()
+    })
+    const result = commit([{ path, expected: null, next }], { fs })
+    expect(result).toMatchObject({ committed: false, changed: true, remaining: [nested], restoreFailures: [],
+      cleanupFailures: [{ step: "rmdir", path: nested, code: change.startsWith("swapped") ? "ESTALE" : "ENOTEMPTY" }] })
+    expect(nodeFs.readdirSync(nested)).toEqual(change.startsWith("swapped") ? [] : ["notes.txt"])
+  })
+})
+
+describe("a backup name that a config itself uses", () => {
+  test("names the config whose own file, or a link it resolves through, sits at the backup name, and not one a link merely points at", () => {
+    for (const kind of ["file", "link on the way", "link to the config"]) {
+      const root = fixture()
+      const path = seed(root, "opencode.json")
+      const other = join(root, "opencode.jsonc")
+      const backup = backupOf(path)
+      if (kind === "file") { seed(root, "opencode.json.corvus-backup", next); nodeFs.symlinkSync("opencode.json.corvus-backup", other) }
+      if (kind === "link on the way") { seed(root, "shared.jsonc", next); nodeFs.symlinkSync("shared.jsonc", backup); nodeFs.symlinkSync("opencode.json.corvus-backup", other) }
+      if (kind === "link to the config") { seed(root, "opencode.jsonc", next); nodeFs.symlinkSync("opencode.jsonc", backup) }
+      const before = snapshot(root)
+      const [found] = findConfigBackups([path, other])
+      expect(found).toMatchObject({ path, referent: path, backup: { path: backup, kind: kind === "file" ? "file" : "link" } })
+      expect(found!.usedBy).toBe(kind === "link to the config" ? undefined : other)
+      expect(snapshot(root)).toEqual(before)
+    }
+  })
+})
+
+const MUTATING = "unlink|rm|rmdir|rename|write\\w*|append\\w*|truncate|ftruncate|copyFile|cp|link|symlink|l?chmod|fchmod|[fl]?chown|[fl]?utimes|mkdir|mkdtemp|open|createWriteStream"
+const FS_MODULE = `['"](?:node:)?fs(?:/promises)?['"]`
+const FACADE_ONLY = /^import \* as fs from 'node:fs';\n\nexport const fsFacade = \{\n(?:  (\w+): fs\.\1,\n)+\};\n$/
+
+function mutatingUses(text: string): string[] {
+  const found: string[] = []
+  const mutating = new RegExp(`^(?:${MUTATING})(?:Sync)?$`)
+  for (const banned of ["fs/promises", ".promises", "child_process"]) if (text.includes(banned)) found.push(banned)
+  const objects = new Set(["fs", "fsFacade"])
+  for (const match of text.matchAll(new RegExp(`import\\s+(?:\\*\\s*as\\s+)?(\\w+)\\s*(?:,\\s*\\{[^}]*\\}\\s*)?from\\s*${FS_MODULE}|(\\w+)\\s*=\\s*(?:await\\s+)?(?:require|import)\\s*\\(\\s*${FS_MODULE}`, "g"))) objects.add(match[1] ?? match[2]!)
+  const object = `(?:${[...objects].join("|")})`
+  const origin = `(?:from\\s*${FS_MODULE}|=\\s*(?:await\\s+)?(?:require|import)\\s*\\(\\s*${FS_MODULE}\\s*\\)|=\\s*(?:[\\w$]+\\.)*${object}\\b)`
+  for (const match of text.matchAll(new RegExp(`\\{([^{}]*)\\}\\s*${origin}`, "g"))) {
+    for (const name of match[1]!.split(",").map(part => part.trim().split(/\s|:/)[0]!)) if (mutating.test(name)) found.push(`{ ${name} }`)
+  }
+  if (new RegExp(`(?:const|let|var)\\s+\\w+\\s*=\\s*${object}\\s*(?:[;,\\n]|$)`).test(text)) found.push("another name for the filesystem object")
+  for (const match of text.matchAll(new RegExp(`\\b(${object})\\s*\\??\\.\\s*(\\w+)|\\b(${object})\\s*\\[|(?<![\\w$.])(\\w+Sync)\\b|\\.\\s*(\\w+Sync)\\b`, "g"))) {
+    const [whole, owner, member, computed, bare, other] = match
+    if (computed) { found.push(`${computed}[...]`); continue }
+    const name = member ?? bare ?? other!
+    if (!mutating.test(name)) continue
+    if (/^open(?:Sync)?$/.test(name) && /^\s*\(\s*[^,()]+(?:,\s*(['"])r\1\s*)?\)/.test(text.slice(match.index! + whole.length))) continue
+    found.push(owner ? `${owner}.${name}` : bare ? name : `.${name}`)
+  }
+  return found
+}
+
+function scan(root: string): string[] {
+  const found: string[] = []
+  const visit = (directory: string) => {
+    for (const entry of nodeFs.readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name)
+      if (entry.isDirectory()) visit(path)
+      if (!entry.isFile() || !/\.(?:mjs|js|cjs)$/.test(entry.name)) continue
+      const text = nodeFs.readFileSync(path, "utf8")
+      const name = relative(root, path)
+      const uses = name === "fs-facade.mjs" ? (FACADE_ONLY.test(text) ? [] : ["more than the definition of the filesystem object"]) : mutatingUses(text)
+      found.push(...uses.map(use => `${name}: ${use}`))
+    }
+  }
+  visit(root)
+  return found.sort()
+}
+
 describe("the one writer of config files", () => {
   const sources = Object.fromEntries(nodeFs.readdirSync(BIN).filter(name => name.endsWith(".mjs")).map(name => [name, nodeFs.readFileSync(join(BIN, name), "utf8")]))
   const users = (pattern: RegExp) => Object.keys(sources).filter(name => pattern.test(sources[name]!)).sort()
@@ -1012,18 +1205,53 @@ describe("the one writer of config files", () => {
     expect(Object.keys(commitModule).sort()).toEqual(["commitReplacements", "findConfigBackups", "resolveReferent"])
   })
 
-  test("no other installer module opens a file, writes bytes or asks the gate to rewrite a document", () => {
-    expect(users(/\bopenSync\b|\bwriteSync\b/)).toEqual(["config-commit.mjs", "fs-facade.mjs", "ownership-gate.mjs"])
-    expect(users(/\.overwrite\s*\(/)).toEqual(["config-commit.mjs"])
-    expect(users(/\bcommitReplacements\b/)).toEqual(["cli.mjs", "config-commit.mjs", "migration-transaction.mjs"])
-    expect(sources["cli.mjs"]!.match(/commitReplacements\(/g)).toHaveLength(2)
-    expect(sources["migration-transaction.mjs"]!.match(/\bcommit(?:Replacements)?\(/g)).toEqual(["commit("])
+  test("no file under the installer's folder but the config writer calls, imports or renames anything that changes the filesystem or starts a process", () => {
+    expect(scan(BIN)).toEqual(["ftruncateSync", "mkdirSync", "openSync", "rmdirSync", "unlinkSync", "writeSync"].map(name => `config-commit.mjs: fs.${name}`))
+    expect(users(/\bcommitReplacements\b/)).toEqual(["cli.mjs", "config-commit.mjs"])
+    expect(sources["cli.mjs"]!.match(/commitReplacements\(/g)).toHaveLength(1)
   })
 
-  test("the writer makes no temporary file and never links, renames, copies, truncates to nothing or sets a mode", () => {
-    expect(sources["config-commit.mjs"]).not.toMatch(/\.tmp\b|randomUUID|temporar|linkSync|renameSync|copyFile|chmod|ftruncateSync|unlinkSync|rmdirSync|writeFileSync/)
-    expect(sources["ownership-gate.mjs"]).not.toMatch(/ftruncateSync\(fd, 0\)/)
-    expect(Object.keys(fsFacade).sort()).toEqual(["closeSync", "fstatSync", "fsyncSync", "ftruncateSync", "lstatSync", "mkdirSync", "openSync", "readFileSync", "readdirSync",
-      "readlinkSync", "realpathSync", "renameSync", "rmdirSync", "statSync", "unlinkSync", "writeSync"])
+  test.each<[string, string, string, string[]]>([
+    ["a named import called directly", "named.mjs", "import { unlink } from 'node:fs';\nunlink(path, () => {});\n", ["{ unlink }"]],
+    ["an awaited function of the promise module", "promise.mjs", "import { rm } from 'node:fs/promises';\nawait rm(path);\n", ["fs/promises", "{ rm }"]],
+    ["a call in a nested folder through a namespace import", "sub/deeper/x.mjs", "import * as disk from 'node:fs';\ndisk.renameSync(from, to);\n", ["disk.renameSync"]],
+    ["a destructured require in a .js file", "legacy.js", "const { rmSync: remove, readFileSync } = require('fs');\nremove(path);\n", ["rmSync", "{ rmSync }"]],
+    ["a .cjs file that starts a process", "run.cjs", "const { spawnSync } = require('node:child_process');\nspawnSync('rm', [path]);\n", ["child_process"]],
+    ["a call through the filesystem object", "facade.mjs", "import { fsFacade } from './fs-facade.mjs';\nfsFacade.unlinkSync(path);\n", ["fsFacade.unlinkSync"]],
+    ["a callback call through a default import", "callback.mjs", "import nodeFs, { readFileSync } from 'node:fs';\nnodeFs.writeFile(path, text, done);\n", ["nodeFs.writeFile"]],
+    ["the promise object of the module", "object.mjs", "import fs from 'node:fs';\nawait fs.promises.rm(path);\n", [".promises"]],
+    ["an open that can write", "open.mjs", "fs.openSync(path, 'r');\nfs.open(path);\nfs.openSync(path, 'r+');\nfs.openSync(path, flags);\n", ["fs.openSync", "fs.openSync"]],
+    ["a mutator on another object, a computed member and a second name", "indirect.mjs", "context.fs.rename(a, b);\nio.unlinkSync(path);\nfs['unlink'](path);\nconst disk = fs;\nmkdirSync(path);\n",
+      [".unlinkSync", "another name for the filesystem object", "fs.rename", "fs[...]", "mkdirSync"]],
+    ["anything added to the file that defines the filesystem object", "fs-facade.mjs", `${sources["fs-facade.mjs"]}fsFacade.unlinkSync(path);\n`, ["more than the definition of the filesystem object"]],
+  ])("the scan reports %s", (_name, file, text, expected) => {
+    const root = fixture()
+    nodeFs.mkdirSync(dirname(join(root, file)), { recursive: true })
+    nodeFs.writeFileSync(join(root, file), text)
+    expect(scan(root)).toEqual(expected.map(use => `${file}: ${use}`))
+  })
+
+  test("the scan passes reads, writes to a stream and words that only look like calls", () => {
+    const root = fixture()
+    nodeFs.writeFileSync(join(root, "reads.mjs"), "import fs from 'node:fs';\nimport { readFileSync, lstatSync } from 'node:fs';\nfs.readdirSync(path);\nprocess.stdout.write(text);\n" +
+      "const steps = { unlink: 'removing it', mkdir: 'creating its directory', link: 'a symbolic link' };\nconst { fs: files = fsFacade } = options;\nfiles.readFileSync(path);\n")
+    nodeFs.writeFileSync(join(root, "fs-facade.mjs"), sources["fs-facade.mjs"]!)
+    nodeFs.writeFileSync(join(root, "notes.txt"), "fs.unlinkSync(path)")
+    expect(scan(root)).toEqual([])
+  })
+
+  test("the filesystem object holds exactly the calls the installer makes, and those that change files are the ones the failure and kill sweeps count", () => {
+    const called = [...sources["config-commit.mjs"]!.matchAll(/\bfs\.(\w+)\(/g), ...sources["cli.mjs"]!.matchAll(/\bfsFacade\.(\w+)\(/g)].map(match => match[1]!)
+    const reads = ["fstatSync", "lstatSync", "readFileSync", "readlinkSync", "realpathSync", "statSync"]
+    expect(Object.keys(fsFacade).sort()).toEqual([...new Set(called)].sort())
+    expect(Object.keys(fsFacade).sort()).toEqual([...reads, ...MUTATING_CALLS].sort())
+    expect([...mutators].sort()).toEqual(["closeSync", "fsyncSync", "ftruncateSync", "mkdirSync", "openSync", "rmdirSync", "unlinkSync", "writeSync"])
+  })
+
+  test("the writer makes no temporary file, never links, renames, copies or sets a mode, and cuts a file only to the length of its new bytes", () => {
+    expect(sources["config-commit.mjs"]).not.toMatch(/\.tmp\b|randomUUID|temporar|\blinkSync|symlink|rename|copyFile|chmod|writeFileSync/)
+    expect(sources["config-commit.mjs"]!.match(/ftruncateSync\([^)]*\)/g)).toEqual(["ftruncateSync(fd, to.length)"])
+    expect(sources["config-commit.mjs"]!.match(/openSync\([^)]*\)/g)).toEqual(["openSync(path, flags, mode)"])
+    expect(sources["config-commit.mjs"]!.match(/withFile\([^)]*, '[^']*'/g)).toEqual(["withFile(made.path, 'wx'", "withFile(target, 'r+'"])
   })
 })

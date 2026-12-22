@@ -1,12 +1,10 @@
-import { spawn, spawnSync } from "node:child_process"
-import { createHash } from "node:crypto"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import {
   chownSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
   readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, relative, resolve, sep } from "node:path"
-import { pathToFileURL } from "node:url"
+import { dirname, join, resolve, sep } from "node:path"
 
 export const ROOT = resolve(import.meta.dir, "../../..")
 export const CLI = resolve(ROOT, "bin", "cli.mjs")
@@ -15,14 +13,7 @@ export const ENTRY = `corvus-ai@${packageJson.version}`
 export const COMMAND = `npx ${ENTRY}`
 export const NODE = Bun.which("node") ?? process.execPath
 export const RUN_MODES: readonly { readonly args: readonly string[] }[] = [{ args: [] }, { args: ["--dry-run"] }]
-export const LOAD_CLAUSE = "; it is expected to load."
-export const DUPLICATE = "expected to fail as a duplicate (Duplicate plugin ID: corvus)"
-export const FINISH = "To finish, if the predictions above hold:"
-export const SCOPE_LINE = "[info]  Predictions go by package name in the config files inspected; OpenCode decides by the plugin id a package exports, so a plugin under another name can change the result."
-
-/** The result headline for a pin that was saved, would be saved or is already saved in a global file and is predicted to load. */
-export const resultLine = (write: "saved" | "planned" | "kept" = "saved", file = "opencode.json"): string =>
-  `${write === "saved" ? `Saved "${ENTRY}"` : write === "planned" ? `Would save "${ENTRY}"` : `"${ENTRY}" is already saved`} in "${file}"${LOAD_CLAUSE}`
+export const EVERY_FLOW: readonly { readonly args: readonly string[] }[] = [[], ["--dry-run"], ["--uninstall", "--force"], ["--uninstall", "--force", "--dry-run"]].map(args => ({ args }))
 
 export interface Sandbox {
   readonly root: string
@@ -118,30 +109,24 @@ export function run(sandbox: Sandbox, args: readonly string[], cli = CLI, input?
   }
 }
 
-export function runAfterPrompt(sandbox: Sandbox, args: readonly string[], action: (output: string) => void, input = "y\n", { cli = CLI, beforeSecond }: {
-  cli?: string; beforeSecond?: (output: string) => void
-} = {}): Promise<Result> {
+/** Run the installer with piped input, call action once the confirmation prompt is on screen, then send the answer; a null answer leaves the input open for action to end the run. */
+export function runAfterPrompt(sandbox: Sandbox, args: readonly string[], action: (output: string, child: ChildProcess) => void, input: string | null = "y\n", cli = CLI): Promise<Result & { signal: string | null }> {
   assertIsolatedAncestors(sandbox)
   return new Promise((resolve, reject) => {
     const child = spawn(NODE, [cli, ...args], { cwd: sandbox.cwd, env: sandbox.env, stdio: ["pipe", "pipe", "pipe"] })
     let output = ""
     let answered = false
-    let secondAnswered = false
     const timeout = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("confirmation prompt did not arrive")) }, 15000)
     child.on("error", error => { clearTimeout(timeout); reject(error) })
     child.stdout.on("data", data => {
       output += data.toString()
       if (!answered && output.includes("[y/N]")) {
         answered = true
-        try { action(output); if (beforeSecond) child.stdin.write(input); else child.stdin.end(input) } catch (error) { child.kill("SIGKILL"); clearTimeout(timeout); reject(error) }
-      }
-      if (beforeSecond && !secondAnswered && output.split("[y/N]").length > 2) {
-        secondAnswered = true
-        try { beforeSecond(output); child.stdin.end(input) } catch (error) { child.kill("SIGKILL"); clearTimeout(timeout); reject(error) }
+        try { action(output, child); if (input !== null) child.stdin.end(input) } catch (error) { child.kill("SIGKILL"); clearTimeout(timeout); reject(error) }
       }
     })
     child.stderr.on("data", data => { output += data.toString() })
-    child.on("close", status => { clearTimeout(timeout); resolve({ status, output }) })
+    child.on("close", (status, signal) => { clearTimeout(timeout); resolve({ status, signal, output }) })
   })
 }
 
@@ -174,93 +159,26 @@ export function snapshot(sandbox: Sandbox, { modes = false }: { modes?: boolean 
   return contents
 }
 
-/** Record inode, owner, group, mode, link count, size and modification and change times of each path and everything under it,
- * plus the access-control and extended-attribute listing where the platform's `ls` prints one. */
-export function metadataOf(paths: readonly string[]): Record<string, string> {
-  const found: Record<string, string> = {}
-  const visit = (path: string): void => {
-    const stat = lstatSync(path, { bigint: true })
-    const listing = process.platform === "darwin" ? spawnSync("/bin/ls", ["-lde@", path], { encoding: "utf-8" }).stdout.split("\n").slice(1).join("\n") : ""
-    found[path] = [stat.ino, stat.uid, stat.gid, stat.mode.toString(8), stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs, listing].join(" ")
-    if (stat.isDirectory()) for (const name of readdirSync(path).sort()) visit(join(path, name))
-  }
-  for (const path of paths) visit(path)
-  return found
-}
-
 export function writeFixture(file: string, contents: string): void {
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, contents)
 }
 
-export function localPluginFixture(sandbox: Sandbox, file: string, form: "url" | "relative" | "absolute", name = "corvus-ai") {
-  const directory = join(sandbox.root, "local-plugin")
-  writeFixture(join(directory, "package.json"), JSON.stringify({ name }))
-  writeFixture(join(directory, "server.js"), 'throw new Error("local plugin code must not execute during inspection")\n')
-  const fromConfig = relative(dirname(file), directory)
-  const spec = form === "url" ? pathToFileURL(directory).href : form === "absolute" ? directory
-    : fromConfig.startsWith(".") ? fromConfig : `./${fromConfig}`
-  return { directory, spec }
-}
-
-export function fakeCheckout(sandbox: Sandbox): string {
-  const root = join(sandbox.root, "checkout")
-  mkdirSync(root)
-  writeFixture(join(root, "package.json"), '{"name":"corvus-ai"}')
-  for (const name of ["agent", "command", "skill"]) cpSync(join(ROOT, name), join(root, name), { recursive: true })
-  writeFixture(join(root, "agent/corvus.md"), "locally edited agent\n")
-  writeFixture(join(root, "skill/user-extra/SKILL.md"), "user-added skill\n")
-  return root
-}
-
-export function stageInstaller(sandbox: Sandbox, { corpus = false }: { corpus?: boolean } = {}): string {
+/** Copy the installer into the sandbox with its own package.json and links to the packaged agent, command and skill directories. */
+export function stageInstaller(sandbox: Sandbox): string {
   const root = join(sandbox.root, "installer")
   const cli = join(root, "bin/cli.mjs")
   cpSync(dirname(CLI), dirname(cli), { recursive: true })
-  if (corpus) for (const name of ["agent", "command", "skill"]) cpSync(join(ROOT, name), join(root, name), { recursive: true })
+  for (const name of ["agent", "command", "skill"]) symlinkSync(join(ROOT, name), join(root, name))
   mkdirSync(join(root, "node_modules"))
   symlinkSync(join(ROOT, "node_modules/jsonc-parser"), join(root, "node_modules/jsonc-parser"))
   writeFixture(join(root, "package.json"), JSON.stringify({ name: "corvus-ai", version: packageJson.version }))
   return cli
 }
 
-export const MIGRATION_FOLDER = ".corvus-ai-migration"
-export const EVERY_FLOW: readonly { readonly args: readonly string[] }[] = [
-  [], ["--dry-run"], ["--uninstall", "--force"], ["--uninstall", "--force", "--dry-run"], ["--migrate", "--force"], ["--migrate", "--force", "--dry-run"],
-].map(args => ({ args }))
-
-/** Copy packaged items into the config directory at the given relative paths, or under `to` when it is given. */
-export function copyPackaged(sandbox: Sandbox, names: readonly string[], to = sandbox.configDir): string[] {
-  return names.map(name => {
-    const path = join(to, name)
-    mkdirSync(dirname(path), { recursive: true })
-    cpSync(join(ROOT, name.replace(/^(agent|command|skill)s\//, "$1/")), path, { recursive: true })
-    return path
-  })
-}
-
-/** Kill a real `--migrate --force` before its config write ("set-aside") or after the config is saved and before the first set-aside item is deleted ("saved"); returns the folder it left. */
-export function interruptMigration(sandbox: Sandbox, state: "set-aside" | "saved" = "set-aside"): string {
-  const killed = state === "set-aside" ? runKilledAtCall(sandbox, ["--migrate", "--force"], "openSync") : runKilledAtCall(sandbox, ["--migrate", "--force"], "unlinkSync", "after")
-  if (!killed.killed) throw new Error(`migration was not interrupted: ${killed.output}`)
-  return join(sandbox.configDir, MIGRATION_FOLDER)
-}
-
-export const FORMER_RECORD = ".corvus-ai-commit.json"
-export const FORMER_RECORD_TEMPORARY = `${FORMER_RECORD}.01234567-89ab-4cde-8fab-0123456789ab.tmp`
 export const COMMIT_ORIGINAL = ['{"plugins":["corvus-ai@0.11.2"],"note":"one"}', '{"plugins":["corvus-ai@0.11.2"],"note":"two"}'] as const
-export const COMMIT_INSTALLED = [`{"plugins":["${ENTRY}"],"note":"one"}`, '{"plugins":[],"note":"two"}'] as const
+export const COMMIT_INSTALLED = [`{"plugins":["${ENTRY}"],"note":"one"}`, `{"plugins":["${ENTRY}"],"note":"two"}`] as const
 export const COMMIT_UNINSTALLED = ['{"note":"one"}', '{"note":"two"}'] as const
-
-/** Plant a well-formed file in the format an earlier installer version wrote under the former record name. */
-export function plantFormerRecord(sandbox: Sandbox, original: readonly string[] = COMMIT_ORIGINAL, planned: readonly string[] = COMMIT_INSTALLED): string {
-  const digest = (text: string): string => createHash("sha256").update(text).digest("hex")
-  const record = join(sandbox.configDir, FORMER_RECORD)
-  writeFixture(record, JSON.stringify({ version: 1, documents: ["opencode.json", "opencode.jsonc"].map((referent, index) => ({
-    referent, existed: true, originalSha256: digest(original[index]!), plannedSha256: digest(planned[index]!),
-  })) }))
-  return record
-}
 
 export const backupOf = (file: string): string => `${file}.corvus-backup`
 export const backupLines = (output: string): string[] => output.split("\n").filter(line => line.includes("is taken:"))
@@ -319,12 +237,13 @@ export function attributesOf(file: string): string {
   return [stat.ino, stat.uid, stat.gid, stat.mode.toString(8), stat.nlink, listing, value].join(" ")
 }
 
-export const MUTATING_CALLS = ["openSync", "writeSync", "fsyncSync", "ftruncateSync", "closeSync", "renameSync", "unlinkSync", "mkdirSync", "rmdirSync"] as const
+export const MUTATING_CALLS = ["openSync", "writeSync", "fsyncSync", "ftruncateSync", "closeSync", "unlinkSync", "mkdirSync", "rmdirSync"] as const
 
 export interface MutatingCall { at: number; method: string; path: string }
-export interface KilledRun extends Result { readonly signal: string | null; readonly killed: boolean; readonly calls: MutatingCall[] }
+export interface KilledRun extends Result { readonly signal: string | null; readonly killed: boolean; readonly calls: MutatingCall[]; readonly accessed: { method: string; path: string }[] }
 
-/** Run a staged installer that sends itself SIGKILL at its Nth mutating filesystem call, or at the first call of a named method; point 0 only records the calls. */
+/** Run a staged installer that sends itself SIGKILL at its Nth mutating filesystem call, or at the first call of a named method; point 0 only records
+ * the mutating calls and, in accessed, every call made through the installer's filesystem object. */
 export function runKilledAtCall(sandbox: Sandbox, args: readonly string[], point: number | typeof MUTATING_CALLS[number] = 0, timing: "before" | "after" = "before"): KilledRun {
   return runInstrumented(sandbox, args, point, timing, "process.kill(process.pid, 'SIGKILL')")
 }
@@ -337,16 +256,21 @@ export function runFailingAtCall(sandbox: Sandbox, args: readonly string[], poin
 function runInstrumented(sandbox: Sandbox, args: readonly string[], point: number | string, timing: "before" | "after", effect: string): KilledRun {
   assertIsolatedAncestors(sandbox)
   const staged = join(sandbox.root, "installer")
-  const cli = existsSync(staged) ? join(staged, "bin/cli.mjs") : stageInstaller(sandbox, { corpus: args.includes("--migrate") })
+  const cli = existsSync(staged) ? join(staged, "bin/cli.mjs") : stageInstaller(sandbox)
   const trace = join(staged, "mutations.json")
+  const access = join(staged, "accessed.json")
   const output = join(staged, "output")
-  rmSync(trace, { force: true })
+  for (const file of [trace, access]) rmSync(file, { force: true })
   writeFixture(join(staged, "bin/fs-facade.mjs"), `${readRaw(join(dirname(CLI), "fs-facade.mjs"))}
 const calls = [];
+const accessed = [];
 const point = ${JSON.stringify(point)};
-for (const method of ${JSON.stringify(MUTATING_CALLS)}) {
+process.on('exit', () => fs.writeFileSync(${JSON.stringify(access)}, JSON.stringify(accessed)));
+for (const method of Object.keys(fsFacade)) {
   const real = fsFacade[method];
   fsFacade[method] = (...args) => {
+    accessed.push({ method, path: String(args[0]) });
+    if (!${JSON.stringify(MUTATING_CALLS)}.includes(method)) return real(...args);
     const at = calls.push({ at: calls.length + 1, method, path: String(args[0]) });
     fs.writeFileSync(${JSON.stringify(trace)}, JSON.stringify(calls));
     const hit = at === point || (method === point && calls.filter(call => call.method === method).length === 1);
@@ -360,7 +284,8 @@ for (const method of ${JSON.stringify(MUTATING_CALLS)}) {
     const result = spawnSync(NODE, [cli, ...args], { cwd: sandbox.cwd, env: sandbox.env, stdio: ["ignore", fd, fd] })
     if (result.error !== undefined) throw result.error
     return { status: result.status, signal: result.signal, killed: result.signal === "SIGKILL", output: readRaw(output),
-      calls: existsSync(trace) ? JSON.parse(readRaw(trace)) as MutatingCall[] : [] }
+      calls: existsSync(trace) ? JSON.parse(readRaw(trace)) as MutatingCall[] : [],
+      accessed: existsSync(access) ? JSON.parse(readRaw(access)) as { method: string; path: string }[] : [] }
   } finally { closeSync(fd) }
 }
 

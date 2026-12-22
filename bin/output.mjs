@@ -16,9 +16,9 @@ export function shellWord(value) {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
-export function removalHint(filePath, kind = 'directory') {
+export function removalHint(filePath) {
   const word = shellWord(filePath);
-  return word === null ? message`Remove ${filePath} manually.` : `rm ${kind === 'directory' ? '-rf ' : ''}-- ${word}`;
+  return word === null ? message`Remove ${filePath} manually.` : `rm -- ${word}`;
 }
 
 /** Line and column for a parser offset, or null when the offset is out of range. */
