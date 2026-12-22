@@ -96,21 +96,40 @@ The package declares `"engines": { "opencode": ">=2.0.20" }`. OpenCode 2 ignores
 
 ### Plugin Install (Recommended)
 
-**OpenCode 1 users: do not run this installer.** Keep the exact [0.11.2 pin](#upgrading-from-opencode-1). It writes the OpenCode 2 `plugins` key into the global config directory OpenCode 1 also reads; OpenCode 1.18.15 and older reject a config containing `plugins`, and later 1.x ignore it.
+**OpenCode 1 users: do not run this installer.** Keep the exact [0.11.2 pin](#upgrading-from-opencode-1). OpenCode 1.18.15 and older reject a config containing `plugins`, and later 1.x ignore it. Unless you set a separate config directory for OpenCode 2 (for example with `OPENCODE_CONFIG_DIR`), the installer writes `plugins` into the directory OpenCode 1 also reads; it never edits the `plugin` key OpenCode 1 uses.
 
 ```bash
-npx corvus-ai
+npx corvus-ai@0.12.0
 ```
 
-The installer pins `corvus-ai@<installer version>` in the global `plugins` array under `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`). It edits an existing `opencode.jsonc` or `opencode.json`, or creates `opencode.json` if neither exists; it never writes a project-local config. All agents, commands, skills, review tools and the default `web-research` MCP server load automatically. Your settings remain authoritative within the [protected boundaries](#protected-agents); see [Configuration Precedence](#configuration-precedence).
+The installer saves the pin `corvus-ai@<installer version>` in the `plugins` array of your global OpenCode config. The explicit version runs this release's installer rather than an older copy that an unqualified `npx corvus-ai` can select from the current project.
 
-Edits are textual, preserve comments and unrelated settings, and are refused if the result would not parse. The installer never edits the legacy singular `plugin` key; remove any Corvus entry there yourself when [upgrading](#upgrading-from-opencode-1). Quit and restart OpenCode after changing the config.
+Once the pin loads, agents, commands, skills, review tools and the default `web-research` MCP server load automatically. Your settings remain authoritative within the [protected boundaries](#protected-agents); see [Configuration Precedence](#configuration-precedence). Quit and restart OpenCode after changing the config.
 
-Use `XDG_CONFIG_HOME=… npx corvus-ai` to target a custom config directory. `--global` is a no-op: installation is always global. `--dry-run` previews without writes; `--migrate` removes manual Corvus files and installs the plugin, validating that the config parses and its `plugins` key is an array before removing anything; `--uninstall` removes Corvus from `plugins` arrays (never the legacy `plugin` key) and cleans cached packages; `--force` skips confirmation prompts. See `npx corvus-ai --help` for details.
+#### What The Installer Writes
+
+- Each valid Corvus package entry (`corvus-ai`, or `corvus-ai@…` unless it aliases another npm package, as a string or an object's `package`) in the `plugins` arrays of the two global files, `opencode.json` and `opencode.jsonc`, is set to the pin in place; an object entry keeps its options. With none to set, one is added: to `opencode.jsonc` if both files exist, otherwise to the existing file, otherwise to a new `opencode.json`. Install removes no entry, and the legacy `plugin` key and project files are never edited.
+- The directory is `OPENCODE_CONFIG_DIR` when set, otherwise `$XDG_CONFIG_HOME/opencode`, otherwise `~/.config/opencode`: use the values OpenCode runs with, for example `XDG_CONFIG_HOME=… npx corvus-ai@0.12.0`.
+- Only the top-level `plugins` property changes; every other property, and every comment outside an entry uninstall removes, is kept byte for byte, though an added entry or key goes before a comment that trailed the last one.
+- An existing file is rewritten in place behind a backup, `<file name>.corvus-backup` beside it (for a symlinked config, beside the link's target, under the target's file name), deleted once the new content is read back. This keeps ownership, permissions, ACLs, extended attributes and links, and it is not atomic: a reader, or a run killed mid-write, can find a partly written config with the backup beside it.
+- While a leftover backup exists, install and uninstall (dry-runs included) report it and refuse: delete it to keep the current config, or copy it back over the config and then delete it. The report prints the commands it safely can (for an empty backup, only the first).
+- The result states the saved pin and its file, not what OpenCode loads. Other Corvus entries, such as legacy `plugin` entries, are listed with file, key and line; they may load instead of, or duplicate, the pin ([load order](#moving-to-opencode-2)), so remove the ones you do not want.
+
+#### Options, Uninstall And Limits
+
+`--dry-run` shows what would change and writes nothing; `--force` answers the uninstall confirmation; `npx corvus-ai@0.12.0 --help` lists all options.
+
+`--uninstall` removes Corvus package entries from `plugins` in the two global files only; an emptied `plugins` key is removed unless a comment is left inside the property. Corvus entries in the legacy `plugin` key and in project config files are listed, not edited, and it inspects and deletes no package.
+
+Limits that still apply (the [decision record](https://github.com/NachoFLizaur/corvus/blob/main/docs/decisions/0015-installer-ownership-and-config-editing.md) gives the reasons):
+
+- There is no lock: do not run two installer processes at once, or another program that writes the same files.
+- `{env:…}` and `{file:…}` substitutions are not evaluated: a config is read and edited as written. A `corvus-ai@…` entry is Corvus whatever follows the `@` (the npm alias above aside), a substitution included: install replaces it and uninstall removes it, each naming the old text on screen. Other entries with a substitution in the package name are listed as undetermined and left as written.
+- Only macOS was exercised: Linux, Windows, power loss and the `bunx`, `pnpm dlx` and `yarn dlx` runners are untested, and Node 18 support rests on the APIs used, not on a Node 18 run.
 
 ### Manual Install
 
-Clone the repo and symlink the three product directories into your OpenCode config (the commands use the default `~/.config/opencode`; adjust for your `XDG_CONFIG_HOME`). Use this form only when the destination directories do not already exist; otherwise inspect and merge individual entries so existing configuration is not replaced.
+Clone the repo and symlink the three product directories into your OpenCode config (the commands use the default `~/.config/opencode`; adjust for your `OPENCODE_CONFIG_DIR` or `XDG_CONFIG_HOME`). Use this form only when the destination directories do not already exist; otherwise inspect and merge individual entries so existing configuration is not replaced.
 
 ```bash
 git clone https://github.com/NachoFLizaur/corvus.git
@@ -132,6 +151,42 @@ cp -r skill/ ~/.config/opencode/skill/
 Manual installs expose agent frontmatter directly to OpenCode, so the native singular `permission` field is required. Corvus's plugin loader still accepts legacy `permissions` metadata when `permission` is absent, but that read-compatibility path is not the canonical format and should not be used for new or manually installed agents.
 
 OpenCode 2 discovers these directories (singular or plural names) and automatically translates this corpus's agent frontmatter; the [upstream migration guide](https://opencode.ai/v2/docs/migrate-v1) calls that format deprecated but still translated. A manual install supplies prompts only: no review tools, protected-agent enforcement, light fixed-deny boundary or default MCP server.
+
+#### Coming From A Manual Install
+
+The installer does not remove manual-install files (`--migrate` was removed in 0.12.0). These are entries named like the packaged agents, commands and skills ([What's Included](#whats-included)) in the config directory's `agent` or `agents`, `command` or `commands`, and `skill` or `skills` folders: the three symlinks above, or copies. Install prints a notice when it sees such names. Remove them yourself, because OpenCode may load them instead of, or alongside, the plugin's. In both snippets set `SRC` to the checkout you installed from (quote a path with spaces) and `CFG` to your config directory.
+
+Links: every link at those six names, or directly inside one that is a real folder, is printed with its target. One that leads to a directory that is `SRC` or inside it, compared by physical path, is removed; any other, a link to a single file included, is `kept` for you to remove by hand. No real file or directory is removed:
+
+```bash
+SRC=/path/to/corvus
+CFG="$HOME/.config/opencode"
+src=$(CDPATH= cd -P -- "${SRC:?}" && pwd -P)
+for d in agent agents command commands skill skills; do find "$CFG/$d" -maxdepth 1 -type l 2>/dev/null; done |
+while IFS= read -r l; do
+  t=$(CDPATH= cd -P -- "$l" 2>/dev/null && pwd -P)
+  case "${src:+$t/}" in
+    "$src"/*) rm -- "$l" && echo "removed $l -> $t" ;;
+    *) echo "kept $l -> $(readlink "$l")" ;;
+  esac
+done
+```
+
+Copies: each file git tracks in the checkout's `agent`, `command` and `skill` folders that also exists as a separate regular file under the singular or plural folder is offered for removal, one question per file, answered at the terminal; answer `n` to keep a copy you edited. Other files are never offered, nothing is removed recursively, and links at or below those folders are not followed, so linked files and directories are skipped (the config directory itself may be reached through a link). Below those folders, an empty directory that holds tracked files in the checkout is removed without a question, even if it never held a copy; any other directory stays, empty or not:
+
+```bash
+SRC=/path/to/corvus
+CFG="$HOME/.config/opencode"
+nolink() { [ "$(CDPATH= cd -- "$CFG/$1" 2>/dev/null && pwd -P)" = "$(CDPATH= cd -- "$CFG" && pwd -P)/$1" ]; }
+git -C "${SRC:?}" ls-files agent command skill | while IFS= read -r r; do
+  for t in "$r" "${r%%/*}s/${r#*/}"; do
+    nolink "${t%/*}" || continue
+    [ -f "$CFG/$t" ] && [ ! -L "$CFG/$t" ] && [ ! "$CFG/$t" -ef "$SRC/$r" ] && rm -i -- "$CFG/$t" </dev/tty
+    d=${t%/*}
+    while [ "$d" != "${d%/*}" ] && rmdir -- "$CFG/$d" 2>/dev/null; do d=${d%/*}; done
+  done
+done
+```
 
 <a id="agent-overrides-under-v2"></a>
 
@@ -356,7 +411,7 @@ Assign different models to `task-planner` and `plan-reviewer` through host confi
 
 What clears `unverified` depends on the reason. `agent-unavailable` and `one-model-unset` clear once both agents are enabled and each has a model; the mode is then `cross-model` if the two models differ and `same-model` if not. `tool-unavailable` needs the plugin install, with no permission rule denying the tool. `caller-not-allowed`, `invalid-input` and `host-read-failed` are returned without the tool comparing the two models, so they say nothing about whether the two models differ.
 
-Set `agents.<name>.model` for both agents in the global config file under `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`): `opencode.jsonc` if it exists, otherwise `opencode.json`; the installer picks the file for `plugins` by the same rule. When both files exist and set the same key, OpenCode's source gives `opencode.jsonc` the higher priority (read from source, not tested). A project config that sets the same key takes precedence over the global one. See [Agent Overrides](#agent-overrides):
+Set `agents.<name>.model` for both agents in the global config file under `$XDG_CONFIG_HOME/opencode` (default `~/.config/opencode`): `opencode.jsonc` if it exists, otherwise `opencode.json`; the installer adds a new pin by the same rule. When both files exist and set the same key, OpenCode's source gives `opencode.jsonc` the higher priority (read from source, not tested). A project config that sets the same key takes precedence over the global one. See [Agent Overrides](#agent-overrides):
 
 ```json
 {"agents":{"task-planner":{"model":"<provider/model-a>"},"plan-reviewer":{"model":"<provider/model-b>"}}}
@@ -658,7 +713,7 @@ Keep `"plugin": ["corvus-ai@0.11.2"]` if you remain on OpenCode 1: Corvus 0.12 a
 
 The 0.11.x installer wrote `corvus-ai@latest`, so an unpinned OpenCode 1 config resolves 0.12 or a later release on a fresh install or cache refresh. Replace that moving spec with the exact pin above.
 
-This installer writes `plugins` into the same global config directory OpenCode 1 reads. OpenCode 1.18.15 and older reject a config containing `plugins` with a configuration error that names `plugins` as an unrecognized key, until that key is removed; OpenCode 1.18.16 and later 1.x ignore it.
+Unless OpenCode 2 uses a separate `OPENCODE_CONFIG_DIR`, this installer writes `plugins` into the global config directory OpenCode 1 also reads. OpenCode 1.18.15 and older reject a config containing `plugins` with a configuration error that names `plugins` as an unrecognized key, until that key is removed; OpenCode 1.18.16 and later 1.x ignore it.
 
 If you already ran the installer on a config OpenCode 1 reads, remove the `plugins` key it added and keep the 0.11.2 pin. To remove Corvus from OpenCode 1, delete its entry from `plugin` yourself; this installer never edits that key.
 
