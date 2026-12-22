@@ -16,7 +16,6 @@ case "${1:-} ${2:-}" in
     reason_class=read
     rule=checkout
     for arg in "${@:3}"; do
-      [[ "$arg" != --detach ]] || allowed=1
       case "$arg" in --detach=*|--branch*|-b*|--force*|-f*) allowed=0; reason_class=write; break ;; esac
     done
     ;;

@@ -15,6 +15,14 @@ const r2 = "skill/corvus-review-r2/SKILL.md", r3 = "skill/corvus-review-r3/SKILL
  * Missing or contradictory claims fail this static documentation check; it does
  * not prove model execution. No mode disables these checks or mutates the corpus. */
 describe("full-review documentation matches prompt contracts", () => {
+  test("full-review prompts carry no checkout, object-shell or copied-hunk recipes", () => {
+    const extras = ["SKILL.md", "config.md", "state.md", "schemas.md", "dual-pass.md"].map(name => `skill/corvus-review-extras/${name}`)
+    const skills = [0, 1, 2, 3, 4, 5].map(phase => `skill/corvus-review-r${phase}/SKILL.md`)
+    const agents = ["corvus-review", "corvus-review-auto", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer"].map(name => `agent/${name}.md`)
+    const forbidden = /pr checkout|git (?:show|log|blame|diff|merge-base|ls-files|fetch)|gh api|evidence_mode|head[_-]accurate|worktree_head_accuracy|head_excerpts|description_chunks|hunk_lines|diff_hunks|\brg (?!-{2}no-config)/
+    for (const path of [...extras, ...skills, ...agents]) expect(read(path), path).not.toMatch(forbidden)
+  })
+
   test("0.11.2 records the numbered-unit, diagnostics, staging and durable-worktree patch", () => {
     expect(read("CHANGELOG.md").match(/^## (.+)$/m)?.[1]).toMatch(/^0\.12\.0 — /)
     expect(JSON.parse(read("package.json")).version).toBe("0.12.0")
@@ -33,7 +41,7 @@ describe("full-review documentation matches prompt contracts", () => {
       name: "one default batch and plain isolation",
       document: /plain Standards\/Spec-security pair and all v3 units in one initial concurrent batch.*isolated from v3 packet assignments, module\/probe planning, receipts and findings/,
       owner: r2,
-      contract: /plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch, PR and LOCAL alike.*Plain receives only that file \(or the same source-only fallback\) and common controls\. The head-scoped unit-plan\.yaml is separate parent-only state: detectors never receive or read it/,
+      contract: /plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch, PR and LOCAL alike.*Plain receives only that file \(or disclosed unavailable input\) and common controls\. The head-scoped unit-plan\.yaml is separate parent-only state: detectors never receive or read it/,
     },
     {
       name: "cross-dimension merge, origins and singleton preservation",
@@ -173,8 +181,8 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(owner).toContain("retain phase-labelled earlier fetch diagnostics even if a later compute succeeds")
   })
 
-  test("recorded pin changes link the new contract tests without changing publication rails", () => {
-    expect(detection).toContain("../src/__tests__/review-dual-pass-contract.test.ts")
+  test("recorded pin changes name the contract tests without changing publication rails", () => {
+    expect(detection).toContain("`src/__tests__/review-dual-pass-contract.test.ts`")
     const pins = read("src/__tests__/review-dual-pass-contract.test.ts")
     for (const name of ["single initial batch", "LOCAL isolation and retrieval", "body provenance", "merge identity", "unit failure settlement", "history source"]) {
       expect(pins).toContain(`name: "${name}"`)
@@ -227,13 +235,13 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(orientation).toContain("building or auditing decomposition, coverage and provenance records")
     expect(orientation).toContain("../../docs/decisions/0008-full-review-dual-pass-detection.md")
     const glossary = shared.split("## Glossary\n")[1]?.split("## Triage\n")[0] ?? ""
-    for (const term of ["q/b IDs", "Slice", "Receipt", "Semantic delta"]) expect(glossary).toContain(`**${term}:**`)
+    for (const term of ["q/b IDs", "Slice", "Delivery", "Semantic delta"]) expect(glossary).toContain(`**${term}:**`)
     const readmeDetection = read("README.md").split("### Full Review Detection\n")[1]?.split("### When to Use\n")[0] ?? ""
     expect(readmeDetection).toContain("docs/decisions/0008-full-review-dual-pass-detection.md")
     expect(detection).toContain("decisions/0008-full-review-dual-pass-detection.md")
     const views = read(r2).split("## Pass-Specific Evidence Views\n")[1]?.split("## V3 Unit Routing\n")[0] ?? ""
     const steps = views.split("\n").filter(line => /^\d+\. /.test(line))
-    expect(steps.map(line => Number(line.split(".")[0]))).toEqual([1, 2, 3, 4, 5, 6])
+    expect(steps.map(line => Number(line.split(".")[0]))).toEqual([1, 2, 3, 4, 5])
     for (const step of steps) expect(step).toContain("Done when")
   })
 
@@ -241,7 +249,7 @@ describe("full-review documentation matches prompt contracts", () => {
     const targets = ["agent/corvus-review.md", "agent/corvus-review-auto.md", r2,
       "skill/corvus-review-extras/schemas.md", "skill/corvus-review-extras/interactive.md"]
     for (const path of targets) expect(read(path), path).not.toMatch(/parallel two-child review|both children|Both detectors' briefs|before advertising the file to either child,/i)
-    expect(normalize(read(r2))).toMatch(/corvus_review_persist.*op: "write_input".*Require ok:true.*before advertising the file to either child identity/)
+    expect(normalize(read(r2))).toMatch(/corvus_review_persist.*op: "write_input".*Require ok:true.*before advertising it/)
     expect(read("skill/corvus-review-extras/interactive.md")).toContain("Both pass styles across all eligible units")
     const decision = read("docs/decisions/0008-full-review-dual-pass-detection.md").split("## Decision\n")[1]?.split("## Consequences\n")[0] ?? ""
     expect(decision).not.toMatch(/\. Because (?:merging across axes|these lower recall)/)

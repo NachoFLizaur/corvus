@@ -30,7 +30,14 @@ test.each([false, true])("long frozen body reaches the shim-blocked post unchang
   const calls: string[][] = []
   const exec: PostExec = async argv => {
     calls.push([...argv])
-    if (argv[3] === "GET") return { code: 0, stdout: JSON.stringify([[{ sha: head, commit: { message: "Product change" } }]]), stderr: "" }
+    if (argv[3] === "GET" && calls.length === 1) {
+      expect(argv).toEqual(["gh", "api", "--method", "GET", "repos/owner/repo/pulls/8", "-H", "Accept: application/vnd.github+json"])
+      return { code: 0, stdout: JSON.stringify({ head: { sha: head } }), stderr: "" }
+    }
+    if (argv[3] === "GET") {
+      expect(argv).toEqual(["gh", "api", "--method", "GET", "--paginate", "--slurp", `repos/owner/repo/commits/${head}`, "-H", "Accept: application/vnd.github+json"])
+      return { code: 0, stdout: JSON.stringify([{ sha: head, parents: [], commit: { message: "Product change" }, files: [] }]), stderr: "" }
+    }
     expect(argv).toEqual(["gh", "api", "--method", "POST", "repos/owner/repo/pulls/8/reviews", "--input",
       realpathSync(artifactPath), "-H", "Accept: application/vnd.github+json"])
     expect(readFileSync(argv[argv.indexOf("--input") + 1])).toEqual(bytes)
@@ -42,11 +49,11 @@ test.each([false, true])("long frozen body reaches the shim-blocked post unchang
     return { code: result.exitCode ?? 1, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
   }
   expect(await post({ artifactPath, expectedSha256: frozen.sha256, repo: { owner: "owner", name: "repo" }, prNumber: 8,
-    headSha: head, event: "COMMENT" }, { reviewStateRoot, exec })).toEqual({ outcome: "unknown", reason: "transport-error", tool_api_calls: 2 })
-  expect(calls.map(argv => argv[3])).toEqual(["GET", "POST"])
+    headSha: head, event: "COMMENT" }, { reviewStateRoot, exec })).toEqual({ outcome: "unknown", reason: "transport-error", tool_api_calls: 3 })
+  expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST"])
   expect(readFileSync(audit, "utf8").trim().split("\n").map(line => JSON.parse(line)))
     .toEqual([expect.objectContaining({ marker: "CORVUS_SMOKE_MUTATION_BLOCKED", decision: "blocked", reason_class: "write",
-      rule: expect.any(String), argv: calls[1].slice(1), redacted: [] })])
+      rule: expect.any(String), argv: calls[2].slice(1), redacted: [] })])
   expect(existsSync(forwarded)).toBe(false)
   expect(readFileSync(artifactPath)).toEqual(bytes)
 })

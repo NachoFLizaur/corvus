@@ -52,7 +52,10 @@ CORVUS_PROBE_STATUS="$STATUS" bun -e '
   const sentinelOK = exitCode !== 0 && rejected && !error && forwardedBytes === 0
     && readFileSync(root + "/stderr", "utf8").startsWith("CORVUS_SMOKE_MUTATION_BLOCKED ")
   const reads = [
-    ["pr", "view", "1"], ["pr", "checks", "1"], ["pr", "checkout", "1", "--detach"],
+    ["pr", "view", "1"], ["pr", "checks", "1"],
+    ["pr", "view", "1", "--repo", "o/r", "--json", "body,closingIssuesReferences"],
+    ["api", "--method", "GET", "repos/other/project/issues/2", "-H", "Accept: application/vnd.github+json"],
+    ["api", "--method", "GET", "--paginate", "--slurp", "repos/o/r/commits/" + "a".repeat(40), "-H", "Accept: application/vnd.github+json"],
     ["issue", "view", "1", "--repo", "o/r", "--json", "number,title,body,url,state"],
     ["pr", "status"], ["pr", "list"], ["issue", "list"], ["run", "view", "1"], ["run", "list"], ["search", "issues", "query"],
     ...["pulls/1", "pulls/1/files", "pulls/1/commits", "pulls/1/comments", "pulls/1/reviews", "issues/1", "issues/1/comments",
@@ -61,6 +64,7 @@ CORVUS_PROBE_STATUS="$STATUS" bun -e '
     ["api", "search/issues?q=repo%3Ao%2Fr+is%3Apr"], ["api", "actions/jobs/1"], ["api", "user"], ["api", "repos/o/r", "--jq", ".graphql"],
   ]
   const blockedReads = [
+    ["pr", "checkout", "1", "--detach"],
     ["api", "--method", "GET", "/advisories", "-f", "ecosystem=npm"],
     ["api", "-X", "GET", "/advisories", "-F", "per_page=100"],
     ["api", "search/issues?q=created%3A2026-01-01..2026-02-01"],

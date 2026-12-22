@@ -8,6 +8,7 @@ import { buildFixedDenyPolicies, FIXED_DENY_AGENTS, isFixedDenied } from "../fix
 import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
 import { PROTECTED_AGENTS } from "../protected-agents"
+import { isShellProfileDenied, shellProfileOf } from "../review-shell-profiles"
 import { renameAction, toV2Permissions } from "../to-v2-permissions"
 import { enforceProtected } from "../v2/enforce-protected"
 import { registerAgents } from "../v2/register-agents"
@@ -63,7 +64,7 @@ describe("light fixed policy", () => {
   })
 
   test("derives fixed denies and closed maps from the packaged block; malformed policy fails closed", () => {
-    expect(PROTECTED_AGENTS).toEqual(["pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "pr-comment-writer"])
+    expect(PROTECTED_AGENTS).toEqual(["pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "pr-comment-writer"])
     expect(PROTECTED_AGENTS).not.toContain(light)
     const policies = buildFixedDenyPolicies(corpus), policy = policies.get(light)!
     expect(policy.rules).toHaveLength(6 + LIGHT_TOOLS.length + Object.keys(LIGHT_BASH_MAP).length + Object.keys(LIGHT_TASK_MAP).length)
@@ -232,7 +233,9 @@ describe("light fixed policy", () => {
           for (const resource of ["*", LIGHT_MUTATIONS[2], LIGHT_READS[0], "src/file.ts", "pr-comment-writer"])
             for (const effect of ["allow", "ask"] as const) {
               const authored = PROTECTED_AGENTS.some(id => id === name) ? evaluateRules(toV2Permissions(corpus[name].permission), renameAction(action), resource) : undefined
-              const expected = authored === "deny" ? "deny" : effect === "allow" && authored === "ask" ? "ask" : effect
+              const profile = shellProfileOf(name)
+              const profileDenied = profile && renameAction(action) === "shell" && isShellProfileDenied(profile, [resource])
+              const expected = profileDenied || authored === "deny" ? "deny" : effect === "allow" && authored === "ask" ? "ask" : effect
               const input: EvaluationInput = { agent: name, action, resources: [resource], effect }
               expect((await fake.evaluate(input)).effect, JSON.stringify(input)).toBe(expected)
             }

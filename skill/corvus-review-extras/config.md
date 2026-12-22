@@ -8,7 +8,8 @@ R0 calls `corvus_review_pr` op `config` at the verified immutable base SHA; pres
 | severity_threshold | `nitpick` | blocker, critical, major, minor, nitpick |
 | post_converged_summary | `false` | Boolean; see [convergence](SKILL.md#convergence-and-continuation) |
 | force_delta | `false` | Boolean, trusted invocation only; ignore base-config values with a warning |
-| state_sync | `true` | Boolean; false skips pull/push with a note, not root resolution; see [state](state.md) |
+| state_sync | `false` | Boolean; only explicit schema-valid true from base config or trusted invocation opts in; missing, invalid or unavailable config never enables it. False skips pull/push, not root resolution or local persistence; see [state](state.md) |
+| workspace_mode | `auto` | auto, isolated; base config and trusted invocation may set it; invalid → auto with a warning |
 | passes | All four true | Boolean architecture, correctness, conventions, security keys |
 | path_rules | `[]` | Rules below |
 | custom_rules | `[]` | Rules below |
@@ -21,7 +22,7 @@ R0 calls `corvus_review_pr` op `config` at the verified immutable base SHA; pres
 | safety_rail_threshold | `30` | Non-negative integer; inline volume rail in either mode |
 | confidence_floor | `0.7` | Finite number in [0, 1] |
 
-Defaults are hard totals across both axes: `max_nits: 3` (non-negative integer) and `max_minors: 6` (positive integer), allocated by [R3's budgets](../corvus-review-r3/SKILL.md#budgets-and-ordering-within-each-axis).
+Defaults are hard totals across both axes: `max_nits: 3` (non-negative integer) and `max_minors: 6` (positive integer), allocated by [R3's budgets](../corvus-review-r3/SKILL.md#budgets-and-ordering-within-each-axis). Validate workspace_mode independently: auto admits exact-clean in-place reads, isolated always requests a snapshot; unavailable checks isolate or report no workspace under [Workspace Lifecycle](state.md#workspace-lifecycle).
 
 `passes` toggles dimensions, not axis names or agent identities. A disabled dimension disables both its axes. With a spec, the specialist still runs eligible Spec work when security is disabled; without a spec, enabled independent security still runs. [R2](../corvus-review-r2/SKILL.md) owns dispatch/exclusion mapping.
 

@@ -6,16 +6,6 @@ import { renameAction, toV2Permissions } from "../to-v2-permissions"
 import { evaluateRules } from "../evaluate-rules"
 import { LIGHT_BASH_MAP, LIGHT_BASH_DENIES, LIGHT_TASK_MAP, LIGHT_TOOLS } from "./fixtures/review-light"
 
-/**
- * Translator contract tests (task 06).
- *
- * The REAL packaged corpus is the primary fixture: these translators only have to
- * be right about the 18 files corvus actually ships, and a synthetic fixture would
- * not notice the day one of them grows a key nobody reviewed. Synthetic fixtures
- * are used only for the failure and edge shapes the corpus deliberately does not
- * contain.
- */
-
 const corpus = loadAgents(agentDir)
 const ids = Object.keys(corpus)
 type ShellPolicy = Record<string, "allow" | "deny" | "ask">
@@ -119,9 +109,16 @@ describe("toV2Permissions", () => {
     }
   })
 
-  test("real corvus-review uses a single wildcard for state and project access", () => {
+  test("real corvus-review permits state and project access while restricting shell commands", () => {
     const rules = toV2Permissions(corpus["corvus-review"].permission)
-    expect(rules).toEqual([{ action: "*", resource: "*", effect: "allow" }])
+    expect(rules).toEqual([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "shell", resource: "*", effect: "deny" },
+      { action: "shell", resource: "gh auth status", effect: "allow" },
+      { action: "shell", resource: "git rev-parse HEAD", effect: "allow" },
+      { action: "shell", resource: "date -u +%Y-%m-%dT%H:%M:%SZ", effect: "allow" },
+      { action: "shell", resource: "shasum -a 256 *", effect: "allow" },
+    ])
     for (const resource of [".corvus/reviews/x/lock.yaml", ".corvus/reviews/x/.lock",
       `.corvus/reviews/x/${"a".repeat(40)}/REVIEW_DOCUMENT.md`, ".corvus/reviews/x/candidate.json"]) {
       for (const target of [resource, `../${resource}`]) expect(evaluateRules(rules, "edit", target)).toBe("allow")
@@ -150,18 +147,20 @@ describe("toV2Permissions", () => {
       const shell = rules.filter(rule => rule.action === "shell")
       const orchestrator = ["corvus", "corvus-auto"].includes(name)
       const light = name === "corvus-review-light"
+      const profiled = ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "corvus-review", "corvus-review-auto"].includes(name)
+      const profileRules = profiled ? Object.keys(corpus[name].permission!.bash!).length : 0
       const leaf = ["pr-context-gatherer", "pr-comment-writer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer"].includes(name)
       const autonomous = ["corvus-auto", "corvus-review-auto", "corvus-review-light"].includes(name)
       expect(rules[0]).toEqual({ action: "*", resource: "*", effect: light ? "deny" : "allow" })
-      expect(rules).toHaveLength(1 + (orchestrator ? 11 : light ? LIGHT_TOOLS.length + Object.keys(LIGHT_BASH_MAP).length + 4 + Object.keys(LIGHT_TASK_MAP).length : 0) + (leaf ? 2 : 0) + (autonomous ? 1 : 0))
-      expect(rules.filter(rule => rule.effect === "deny")).toHaveLength((orchestrator ? 10 : light ? LIGHT_BASH_DENIES.length + 5 : 0) + (leaf ? 2 : 0) + (autonomous ? 1 : 0))
-      if (!orchestrator && !light) {
+      expect(rules).toHaveLength(1 + profileRules + (orchestrator ? 11 : light ? LIGHT_TOOLS.length + Object.keys(LIGHT_BASH_MAP).length + 4 + Object.keys(LIGHT_TASK_MAP).length : 0) + (leaf ? 2 : 0) + (autonomous ? 1 : 0))
+      expect(rules.filter(rule => rule.effect === "deny")).toHaveLength((profiled ? 1 : 0) + (orchestrator ? 10 : light ? LIGHT_BASH_DENIES.length + 5 : 0) + (leaf ? 2 : 0) + (autonomous ? 1 : 0))
+      if (!orchestrator && !light && !profiled) {
         expect(shell).toEqual([])
         continue
       }
-      expect(shell[0]).toEqual({ action: "shell", resource: "*", effect: light ? "deny" : "allow" })
+      expect(shell[0]).toEqual({ action: "shell", resource: "*", effect: light || profiled ? "deny" : "allow" })
       expect(shell).toEqual(Object.entries(corpus[name].permission!.bash as ShellPolicy).map(([resource, effect]) => ({ action: "shell", resource, effect })))
-      expect(shell).toHaveLength(light ? Object.keys(LIGHT_BASH_MAP).length : 11)
+      expect(shell).toHaveLength(profiled ? profileRules : light ? Object.keys(LIGHT_BASH_MAP).length : 11)
     }
   })
 

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { posix, resolve } from "node:path"
 import { evaluateRules } from "../evaluate-rules"
+import { loadAgents } from "../load-agents"
 import { parseFrontmatter } from "../parse-frontmatter"
 import { root } from "../paths"
 import { PLAN_REVIEW_MODELS_OP, PLAN_REVIEW_MODELS_REASONS, PLAN_REVIEW_MODELS_TOOL } from "../plan-review-models"
@@ -111,6 +112,7 @@ const gitDenies: Record<string, string[]> = {
   "rm -r *": ["rm -r build"],
   "sudo *": ["sudo command"],
 }
+const reviewShellCorpus = loadAgents(resolve(root, "src/__tests__/fixtures/shell-profile-corpus"))
 const permissionFor = (path: string): Record<string, unknown> => ({
   "*": path === lightOrchestrator ? "deny" : "allow",
   ...(path === lightOrchestrator ? Object.fromEntries(LIGHT_TOOLS.map(tool => [tool, "allow"])) : {}),
@@ -119,6 +121,7 @@ const permissionFor = (path: string): Record<string, unknown> => ({
   ...(autonomous.includes(path) ? { question: "deny" } : {}),
   ...(orchestrators.includes(path) ? { bash: { "*": "allow", ...Object.fromEntries(Object.keys(gitDenies).map(pattern => [pattern, "deny"])) } } : {}),
   ...(path === lightOrchestrator ? { bash: LIGHT_BASH_MAP, task: LIGHT_TASK_MAP } : {}),
+  ...(reviewShellCorpus[posix.basename(path, ".md")] ? { bash: reviewShellCorpus[posix.basename(path, ".md")].permission!.bash } : {}),
 })
 const permissionEntries = (permission: Record<string, unknown>): [string, unknown][] => Object.entries(permission)
   .flatMap(([action, effect]): [string, unknown][] => record(effect) ? Object.entries(effect).map(([pattern, value]) => [`${action}:${pattern}`, value]) : [[action, effect]])
@@ -126,8 +129,8 @@ type BodyPin = { name: string; required?: RegExp; forbidden?: RegExp; section?: 
 const bodyPins: Record<string, BodyPin[]> = {
   [r2]: [
     { name: "evidence-file", section: "Evidence Envelope", required: /<review_root>\/review-input\.json/ },
-    { name: "dispatch-cap", section: "Evidence Envelope", required: /each complete dispatch prompt is ≤ (?:12,000|12000) characters/i },
-    { name: "compaction", section: "Evidence Envelope", required: /compaction ladder.*drop pasted hunks → drop file summaries → pointer-only/i },
+    { name: "dispatch-cap", section: "Evidence Envelope", required: /<400 words.*≤12,000 characters/i },
+    { name: "compaction", section: "Evidence Envelope", required: /Compact redundant instructions\/selectors, split oversized coordinate assignments.*remeasure/i },
   ],
   [r4]: [
     { name: "authorized-artifact", section: "Exit", required: /For authorized post\/auto_post, hand R5 only the current frozen descriptor with authorization bound to its previewed digest/i },
@@ -172,7 +175,7 @@ const bodyPins: Record<string, BodyPin[]> = {
   ],
 }
 const safetyFixtureBodies: Corpus = {
-  [r2]: "## Evidence Envelope\n<review_root>/review-input.json\nEach complete dispatch prompt is ≤ 12,000 characters. The compaction ladder is: drop pasted hunks → drop file summaries → pointer-only evidence.",
+  [r2]: "## Evidence Envelope\n<review_root>/review-input.json\n<400 words AND ≤12,000 characters. Compact redundant instructions/selectors, split oversized coordinate assignments into coherent units, then remeasure.",
   [r4]: [
     '## Preflight',
     'stage candidate → measure (size violations are expected input to freeze, not a stop) → freeze → `preview` op → authorization → R5.',
@@ -445,9 +448,9 @@ describe("prompt structure", () => {
     expect(invalidTrigger(corpus[r4] + "\nIf coverage is incomplete, emit local_only.\n")).toBe(true)
     expect(corpus[r4]).toContain("writer_capability_not_exposed")
     for (let phase = 0; phase <= 5; phase++) expect(corpus[`skill/corvus-review-r${phase}/SKILL.md`]).toContain("Delivery Principle")
-    expect(corpus[r2]).toContain("complete PR description verbatim")
+    expect(corpus[r2]).toContain('description: {"source": "pr-body"}')
     for (const path of fullDetectors) {
-      const sentence = "If the brief lacks evidence you need, fetch it yourself with corvus_review_pr read ops `metadata|head|files|diff|reviews|checks`; note what you fetched."
+      const sentence = "Additional `corvus_review_pr` metadata/head/files/diff/reviews/checks reads are context/anchor checks, never replacement captured evidence."
       expect(corpus[path]).toContain(sentence)
       expect(corpus[path].replace(sentence, "")).not.toContain(sentence)
     }
@@ -693,7 +696,7 @@ describe("prompt structure", () => {
       }
     }
     const { corpus, contract } = fixture()
-    for (const [token, pin] of [["review-input.json", "evidence-file"], ["12,000", "dispatch-cap"], ["compaction ladder", "compaction"]]) {
+    for (const [token, pin] of [["review-input.json", "evidence-file"], ["12,000", "dispatch-cap"], ["Compact redundant instructions/selectors", "compaction"]]) {
       const changed = corpus[r2].replace(token, "removed")
       expect(changed).not.toBe(corpus[r2])
       expect(validate({ ...corpus, [r2]: changed }, contract)).toContain(`safety:${r2}:${pin}`)
@@ -743,7 +746,11 @@ describe("prompt structure", () => {
       const instructions = safetyText(lock.replace(/<!--[\s\S]*?-->/g, ""))
       expect(instructions).toMatch(/corvus_review_lock with \{op: "acquire", reviewRoot: review_root, runId\}/)
       expect(instructions).toMatch(/Only interactive question explicitly authorizes force:true/)
-      expect(instructions).toMatch(/Every terminal branch calls corvus_review_lock with \{op: "release"/)
+      expect(lock).toContain("[Workspace Lifecycle](#workspace-lifecycle)")
+      const lifecycle = safetyText(sections(readCorpus()["skill/corvus-review-extras/state.md"], "Workspace Lifecycle")[0])
+      expect(lifecycle).toMatch(/On every terminal route.*Complete all permitted final review-state writes.*before either release.*op: "release", runId.*For an acquired lock, follow with corvus_review_lock \{op: "release", reviewRoot: review_root, runId, mode: "complete"\}/)
+      const completion = safetyText(sections(readCorpus()[r5], "Complete Locally or Remotely")[0])
+      expect(completion).toMatch(/\[Workspace Lifecycle\].*every terminal route.*only after all final state writes/)
       expect(instructions).not.toMatch(/date -u|write the active YAML|Read BOTH/)
       const denial = safetyText(sections(lock, "Lock Permission Denial")[0])
       expect(denial).toMatch(/disclose and continue analysis in memory/)
@@ -796,7 +803,7 @@ describe("prompt structure", () => {
         expect(evaluateRules(rules, "edit", target)).toBe(path === lightOrchestrator ? "deny" : "allow")
       }
       expect(evaluateRules(rules, "shell", "git rev-parse HEAD")).toBe("allow")
-      expect(evaluateRules(rules, "shell", "git rev-parse --show-toplevel")).toBe("allow")
+      expect(evaluateRules(rules, "shell", "git rev-parse --show-toplevel")).toBe(path === lightOrchestrator ? "allow" : "deny")
       for (const target of ["/etc/passwd", "/home/user/.ssh/id_ed25519", "/home/user/.config/opencode/opencode.json",
         "/cache/opencode/packages-other/secret", "/cache/opencode2-other/secret", "/custom/config/opencode/agents/reviewer.md"]) {
         expect(evaluateRules(rules, "external_directory", target)).toBe(path === lightOrchestrator ? "deny" : "allow")
@@ -918,9 +925,9 @@ describe("prompt structure", () => {
           "Retry while progress is made", "Abandon delivery after a fixed count"],
         [r5, "Anchor Relocation", /Use R3 for the best-effort revised complete checkpoint and candidate staging\/measurement.*R4 Preflight/,
           "candidate staging/measurement", "reuse the old candidate"],
-        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /gatherer reports an oversized\/truncated diff.*additions\+deletions exceeds 20,000.*prefer body placement.*patches are unavailable in review-input\.json.*R4 needs no new payload-tool preflight/,
+        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /R1 reports oversized\/truncated\/unavailable patch evidence.*prefer body placement.*per-capture coverage_gaps.*R4 needs no new payload-tool preflight/,
           "prefer body placement", "guess inline positions"],
-        [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true.*before advertising the file to either child/,
+        [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true.*before advertising it/,
           'op: "write_input"', 'op: "write_document"'],
       ]
       for (const [path, section, guard, before, after] of cases) {
@@ -944,14 +951,18 @@ describe("prompt structure", () => {
         [r0, "Establish State and Gather Rail Inputs", "corvus_review_pr", ["identity", "checks"]],
         [r0, "Prior-Review Evidence", "corvus_review_pr", ["reviews"]],
         [r0, "Load Config", "corvus_review_pr", ["config"]],
+        [r0, "Capture and Workspace", "corvus_review_pr", ["capture"]],
+        [`${extras}state.md`, "Workspace Lifecycle", "corvus_review_worktree", ["acquire", "release"]],
         [r2, "Evidence Envelope", "corvus_review_persist", ["write_input", "begin", "append", "finalize"]],
+        [`${extras}schemas.md`, "Frozen Context", "corvus_review_pr", ["metadata"]],
         [r3, "Render and Persist", "corvus_review_persist", ["begin", "append", "finalize", "read_document", "write_meta"]],
         [r3, "Measure Candidate", "corvus_review_persist", ["write_candidate", "candidate"]],
         [r4, "Preflight", "corvus_review_payload", ["freeze", "preview"]],
         [r5, "Revalidate Immediately Before Dispatch", "corvus_review_pr", ["metadata"]],
         [r5, "Reconcile Writer Transport", "corvus_review_pr", ["reviews"]],
         [r5, "Complete Locally or Remotely", "corvus_review_sync", ["push"]],
-        [`${extras}state.md`, "Namespace and Lock", "corvus_review_lock", ["acquire", "release"]],
+        [`${extras}state.md`, "Namespace and Lock", "corvus_review_lock", ["acquire"]],
+        [`${extras}state.md`, "Workspace Lifecycle", "corvus_review_lock", ["release"]],
         [`${extras}state.md`, "Persist at R3", "corvus_review_persist", ["begin", "append", "finalize", "read_document", "write_meta", "candidate", "write_candidate"]],
         [writer, "2. Read Current Head", "corvus_review_pr", ["head"]],
         [writer, "3. Validate Inline Locations", "corvus_review_pr", ["files"]],
@@ -969,17 +980,17 @@ describe("prompt structure", () => {
       const syncCases: [string, string, RegExp, string, string][] = [
         [r0, "Fetch Immutable Metadata", /op: "metadata".*op files.*include_corvus: true, names_only: true.*unfiltered layout inventory.*before lock\/resume\/verdict/,
           "include_corvus: true", "include_corvus: false"],
-        [r0, "Resolve and Pull State", /corvus_review_sync with \{op: "resolve".*changed_files: <unfiltered inventory>.*Record returned root as review_root, state_directory, task, remote and optional legacy_root.*Then call corvus_review_sync with \{op: "pull".*remote\}/,
+        [r0, "Resolve and Pull State", /op: "resolve".*changed_files: <unfiltered inventory>.*Then, only when effective.*is true, call corvus_review_sync with \{op: "pull"/,
           'op: "resolve"', 'op: "pull"'],
-        [r0, "Resolve and Pull State", /state_sync: false skips pull with a note/,
-          "skips pull", "skips resolve"],
-        [r0, "Resolve and Pull State", /PR checkout failure\/unconfirmed tip or LOCAL detached scope also skips pull with a note/,
-          "also skips pull", "also runs pull"],
+        [r0, "Resolve and Pull State", /otherwise skip pull with a note, preserving root resolution and local persistence/,
+          "skip pull", "skip resolve"],
+        [r0, "Resolve and Pull State", /unavailable branch skips pull with its diagnostic/,
+          "skips pull", "runs pull"],
         [r0, "LOCAL Intake", /Resolve and Pull State with pr\.local\.changed_files/,
           "pr.local.changed_files", "filtered_files"],
-        [r5, "Complete Locally or Remotely", /write_meta records code_head\s*, observed head_sha\s*, verdict_file: verdict\.yaml.*Never store state_commit in meta.*After write_meta and owned-lock release, call corvus_review_sync with \{op: "push".*head_sha: code_head.*remote\}/,
-          "After `write_meta`", "Before `write_meta`"],
-        [r5, "Complete Locally or Remotely", /EVERY outcome: posted, local-only, not-posted, unknown and LOCAL.*state_sync: false skips push with a note.*Report synced plus returned state_commit or the reason/,
+        [r5, "Complete Locally or Remotely", /write_meta records code_head\s*, observed head_sha\s*, verdict_file: verdict\.yaml.*Never store state_commit in meta.*After lifecycle cleanup, only when effective.*is true, call corvus_review_sync with \{op: "push".*head_sha: code_head.*remote\}/,
+          "After lifecycle cleanup", "Before lifecycle cleanup"],
+        [r5, "Complete Locally or Remotely", /every outcome: posted, local-only, not-posted, unknown and LOCAL.*Otherwise skip push with a note, keeping local persistence and release.*Report synced plus returned state_commit or the reason/,
           "unknown and LOCAL", "unknown"],
         [r5, "Complete Locally or Remotely", /Never store state_commit in meta/,
           "Never store state_commit in meta", "Store state_commit in meta"],
@@ -987,10 +998,10 @@ describe("prompt structure", () => {
           "read-only for resume", "writable for resume"],
         [`${extras}state.md`, "Namespace and Lock", /head_review_dir = <review_root>\/<code_head>/,
           "<review_root>/<code_head>", "<review_root>/<head_sha>"],
-        [`${extras}state.md`, "Namespace and Lock", /\.corvus\/reviews\/ must not be gitignored in target repositories/,
-          "must not be gitignored", "must be gitignored"],
-        [`${extras}config.md`, "Defaults and Validation", /state_sync \| true \| Boolean; false skips pull\/push with a note, not root resolution/,
+        [`${extras}config.md`, "Defaults and Validation", /state_sync \| false \| Boolean; only explicit schema-valid true from base config or trusted invocation opts in/,
           "state_sync |", "removed_sync |"],
+        [`${extras}config.md`, "Defaults and Validation", /missing, invalid or unavailable config never enables it.*False skips pull\/push, not root resolution or local persistence/,
+          "never enables it", "enables it"],
         [writer, "1. Validate Descriptor and Controls", /R5 derives artifact_path from PR_CONTEXT\.review_root.*\.corvus\/reviews\/pr<pr_number>\/post-request\.json.*\.corvus\/tasks\/<task>\/reviews\/pr<pr_number>\/post-request\.json/,
           "PR_CONTEXT.review_root", "review_text.path"],
         [writer, "2. Read Current Head", /require ok:true and lowercase 40-hex code_head equal to commit_id/,
@@ -1050,7 +1061,7 @@ describe("prompt structure", () => {
         expect(evaluateRules(rules, "shell", "shasum -a 256 .corvus/reviews/o__r__pr1/post-request.json")).toBe(expected)
         for (const root of [".corvus/reviews/pr1", ".corvus/tasks/topic/reviews/pr1"]) {
           for (const diagnostic of ["shasum -a 256", "jq .", "python3 -m json.tool"]) {
-            expect(evaluateRules(rules, "shell", `${diagnostic} ${root}/post-request.json`)).toBe(expected)
+            expect(evaluateRules(rules, "shell", `${diagnostic} ${root}/post-request.json`)).toBe(fullReviewOrchestrators.includes(path) && diagnostic !== "shasum -a 256" ? "deny" : expected)
           }
         }
         for (const command of ["shasum -a 256 /tmp/post-request.json", "shasum -a 256 .corvus/tasks/1/post-request.json",
@@ -1064,29 +1075,29 @@ describe("prompt structure", () => {
       expect(validate(mutatePermission(corpus, writer, p => { p["unlisted-tool"] = "allow" }), contract)).toContain(`safety:${writer}`)
     })
 
-    test("full-review orchestrator shell permissions no longer distinguish checkout forms", () => {
+    test("full-review orchestrator shell permissions reject every checkout form", () => {
       const corpus = readCorpus()
       for (const path of fullReviewOrchestrators) {
         const { frontmatter } = parseFrontmatter(corpus[path]), rules = toV2Permissions(frontmatter.permission)
-        expect(evaluateRules(rules, "shell", "gh pr checkout 12 --repo o/r --detach")).toBe("allow")
+        expect(evaluateRules(rules, "shell", "gh pr checkout 12 --repo o/r --detach")).toBe("deny")
         for (const command of ["gh pr checkout 12 --repo o/r", "gh pr checkout 12 --repo o/r -b x"]) {
-          expect(evaluateRules(rules, "shell", command)).toBe("allow")
+          expect(evaluateRules(rules, "shell", command)).toBe("deny")
         }
-        expect(frontmatter.permission).not.toHaveProperty("bash")
+        expect(frontmatter.permission).toHaveProperty("bash")
       }
     })
 
-    test("identity fallback inherits unrestricted shell permissions in both full-review orchestrators", () => {
+    test("identity diagnostics permit only the closed authentication form", () => {
       const corpus = readCorpus(), command = "gh auth status"
       for (const path of fullReviewOrchestrators) {
         const { permission } = parseFrontmatter(corpus[path]).frontmatter
         const rules = toV2Permissions(permission)
-        expect(permission).not.toHaveProperty("bash")
+        expect(permission).toHaveProperty("bash")
         expect(evaluateRules(rules, "shell", command)).toBe("allow")
-        expect(evaluateRules(rules, "shell", "gh api user --jq .login")).toBe("allow")
+        expect(evaluateRules(rules, "shell", "gh api user --jq .login")).toBe("deny")
         for (const command of ["gh auth login", "gh auth logout", "gh auth status --show-token",
           "gh auth status --hostname github.com", "gh auth status --json hosts"]) {
-          expect(evaluateRules(rules, "shell", command), `${path}: ${command}`).toBe("allow")
+          expect(evaluateRules(rules, "shell", command), `${path}: ${command}`).toBe("deny")
         }
       }
     })
@@ -1110,7 +1121,7 @@ describe("prompt structure", () => {
       expect(safetyText(unnoted)).not.toMatch(unavailable)
     })
 
-    test("review shell permissions default to allow rather than maintaining command allowlists", () => {
+    test("profiled review shells deny API recipes while writer and light policy stay unchanged", () => {
       const corpus = readCorpus()
       const reads = [
         ["gh pr list --repo * --state * --json *", "gh pr list --repo o/r --state open --json number,title,files"],
@@ -1122,25 +1133,25 @@ describe("prompt structure", () => {
       ]
       for (const path of [...fullReviewOrchestrators, writer, "agent/pr-context-gatherer.md"]) {
         const { permission } = parseFrontmatter(corpus[path]).frontmatter
-        expect(permission).not.toHaveProperty("bash")
+        expect(Object.hasOwn(permission as object, "bash")).toBe(path !== writer)
         const rules = toV2Permissions(permission)
         for (const [key, command] of reads) {
-          expect(evaluateRules(rules, "shell", command), `${path}: ${command}`).toBe("allow")
+          expect(evaluateRules(rules, "shell", command), `${path}: ${command}`).toBe(path === writer ? "allow" : "deny")
           const extra = mutatePermission(corpus, path, p => { p.bash = { [key]: "allow" } })
           expect(validate(extra, contract)).toContain(`safety:${path}`)
           if (command.startsWith("gh api")) for (const method of ["-X POST", "--method POST"]) {
-            expect(evaluateRules(rules, "shell", command.replace("--method GET", method))).toBe("allow")
+            expect(evaluateRules(rules, "shell", command.replace("--method GET", method))).toBe(path === writer ? "allow" : "deny")
           }
         }
         for (const command of ["gh pr list --repo o/r --state open", "gh issue view 8 --repo o/r"]) {
-          expect(evaluateRules(rules, "shell", command)).toBe("allow")
+          expect(evaluateRules(rules, "shell", command)).toBe(path === writer ? "allow" : "deny")
         }
       }
       for (const path of detectors) {
         const { permission } = parseFrontmatter(corpus[path]).frontmatter
         const rules = toV2Permissions(permission)
         for (const command of ["git log", "ls src", "gh pr view 1", "git commit -m x", "rm file"]) {
-          expect(evaluateRules(rules, "shell", command)).toBe("allow")
+          expect(evaluateRules(rules, "shell", command)).toBe(path === "agent/pr-light-reviewer.md" || command === "ls src" ? "allow" : "deny")
         }
       }
     })
@@ -1156,18 +1167,18 @@ describe("prompt structure", () => {
         [`${extras}config.md`, "Defaults and Validation", /post_converged_summary \| false \| Boolean/, "post_converged_summary", "removed_summary"],
         [`${extras}config.md`, "Defaults and Validation", /force_delta \| false \| Boolean, trusted invocation only; ignore base-config values/, "force_delta", "removed_override"],
         [`${extras}schemas.md`, "Finding", /\borigin: "pr-code \| review-fix"/, "origin:", "removed_origin:"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /one pretty-printed \(2-space\) JSON object/, "pretty-printed (2-space)", "compact"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /strings ≤1,500 characters/, "1,500 characters", "any length"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /description_chunks.*hunk_lines.*children concatenate chunks in order/, "description_chunks", "description"],
+        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /one closed review-input\/1 reference object/, "closed", "open"],
+        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /≤65,536 UTF-8 bytes after tool serialization/, "65,536", "unbounded"],
+        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /Read the entire tool-produced file, concatenating tool-split long strings losslessly/, "losslessly", "approximately"],
         [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true/, 'op: "write_input"', 'op: "write_meta"'],
-        [r2, "Progress-Based Recovery", /Malformed\/partial child reports get re-dispatched with the same brief.*while progress is made.*two identical consecutive results, synthesize from what exists/, "same brief", "unrelated brief"],
-        ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /Concatenate _chunks arrays and hunk_lines in order/, "Concatenate", "Ignore"],
-        ["agent/security-reviewer.md", "Trust and Capability Boundary", /Concatenate _chunks arrays and hunk_lines in order.*description_chunks/, "Concatenate", "Ignore"],
+        [r2, "Progress-Based Recovery", /Malformed\/partial reports get the same captured scope\/controls, incremented attempt and measured brief while progress is made.*two identical consecutive results, synthesize available evidence/, "same captured scope/controls", "unrelated scope/controls"],
+        ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /concatenate tool-split strings losslessly/, "losslessly", "approximately"],
+        ["agent/security-reviewer.md", "Trust and Capability Boundary", /concatenate tool-split strings losslessly/, "losslessly", "approximately"],
         [r2, "Detection and Report Contract", /\borigin: "<pr-code\|review-fix>"/, "origin:", "removed_origin:"],
         [r2, "Detection and Report Contract", /evidence_status: unreachable means physical unreachability only.*cannot be read.*Evidence outside the PR.*is not a coverage error.*evidence_status: complete\s*, records the gap under summary\.limitations.*calibrates dependent claims to minor with pending verification/, "physical unreachability only", "any missing evidence"],
         ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /evidence_status: unreachable marks physical unreachability only.*evidence outside the PR.*keeps evidence_status: complete\s*, is recorded under summary\.limitations.*pending verification/, "physical unreachability only", "any missing evidence"],
         ["agent/security-reviewer.md", "Trust and Capability Boundary", /evidence_status: unreachable marks physical unreachability only.*evidence outside the PR.*keeps evidence_status: complete\s*, is recorded under summary\.limitations.*pending verification/, "physical unreachability only", "any missing evidence"],
-        ["agent/pr-context-gatherer.md", "5. Resolve Prior-Review Delta When Present", /prior_corvus_review\.reviewed_head_sha.*git blame --line-porcelain.*git log --format=%H.*Confirmed no prior review → all pr-code/, "git blame --line-porcelain", "infer from reply text"],
+        ["agent/pr-context-gatherer.md", "5. Resolve Prior-Review Delta When Present", /prior_corvus_review\.reviewed_head_sha.*op: "blame".*lineage\.commits_after.*Confirmed no prior review → all pr-code/, 'op: "blame"', "infer from reply text"],
         [r2, "Detection and Report Contract", /limit new findings to delta hunks.*unchanged_code_min_severity/, "limit new findings to delta hunks", "inspect the full PR diff"],
         [r2, "Standards Brief", /skip anything a human reviewer would not block a merge on/, "skip anything a human reviewer would not block a merge on", "report every smell"],
         ["skill/corvus-review-r3/SKILL.md", "Filter Each Axis", /On review-fix code report only blocker\/critical\/major; silently drop minor\/nitpick/, "silently drop minor/nitpick", "report minor/nitpick"],
@@ -1185,7 +1196,7 @@ describe("prompt structure", () => {
         [`${extras}state.md`, "Persist at R3", /op begin.*op append.*op finalize.*op read_document.*op write_meta/, "op `read_document`", "op `write_input`"],
         [`${extras}state.md`, "Namespace and Lock", /For PR, record mode: pr in meta/, "mode: pr", "mode: local"],
         [`${extras}state.md`, "Complete at R5", /including local-only, the verdict tool persists verdict\.yaml.*without clearing convergence/, "including local-only", "only when posted"],
-        ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /Then call corvus_review_verdict.*op: "compute".*without headSha or code_head \(history-only\).*Before R1\/R2, record refuse_delta \/refuse_reason unchanged.*review once with a note/, "Before R1/R2", "After R1/R2"],
+        ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /Without a resolved root, skip history-only verdict admission.*Otherwise call corvus_review_verdict.*op: "compute".*without headSha or code_head \(history-only\).*Before R1\/R2, record refuse_delta \/refuse_reason unchanged.*review once with a note/, "Before R1/R2", "After R1/R2"],
         ["skill/corvus-review-r0/SKILL.md", "Prior-Review Evidence", /record refuse_delta \/refuse_reason unchanged.*review once with a note/, "review once with a note", "stop without reviewing"],
         [r4, "Preflight", /Reuse R3's head-verdict result or diagnostic.*recompute only if the document changed.*never invent tool counts/, "never invent tool counts", "invent tool counts"],
         [`${extras}state.md`, "Complete at R5", /write_meta retains the Persist at R3 field set — never copy counts/, "never copy counts", "copy counts"],
@@ -1223,10 +1234,10 @@ describe("prompt structure", () => {
         [r3, "Render and Persist", /Never call write_document for the checkpoint/, "Never call `write_document`", "Call `write_document`"],
         [r3, "Render and Persist", /Never drop, summarize or abbreviate fields to fit.*both axis maps\/projection.*review_context.*review_body.*inline comments.*every log and edit_history/, "Never drop, summarize or abbreviate", "Drop, summarize or abbreviate"],
         [state, "Persist at R3", /R3 revisions use this same protocol/, "R3 revisions use this same protocol", "R3 revisions use single-call writes"],
-        [r2, "Evidence Envelope", /only when changed_files ≤ 5 AND every patch ≤ 2,000 characters.*otherwise.*begin.*target: "input".*append per top-level key.*finalize.*expected_keys/, "AND every patch", "OR every patch"],
-        [r2, "Evidence Envelope", /only when changed_files ≤ 5 AND every patch ≤ 2,000 characters/, "changed_files ≤ 5", "changed_files ≤ 50"],
-        [r2, "Evidence Envelope", /only when changed_files ≤ 5 AND every patch ≤ 2,000 characters/, "patch ≤ 2,000", "patch ≤ 20,000"],
-        [r2, "Evidence Envelope", /string parts.*patch strings.*checkpoint_failed.*stage: review-input.*then continue synthesis/, "stage: review-input", "stage: document"],
+        [r2, "Evidence Envelope", /op: "write_input".*within the \[6,000-character serialized-argument ceiling\].*otherwise.*op: "begin".*target: "input".*append per key.*finalize.*expected_keys/, "within the [6,000-character serialized-argument ceiling]", "without a serialized-argument ceiling"],
+        [r2, "Evidence Envelope", /65,536-byte serialized ceiling.*never dropping evidence references/, "65,536-byte", "unbounded"],
+        [r2, "Evidence Envelope", /Supply evidence: \{evidence_id\} or \{unavailable: <identity-level reason>\}.*sink resolves identity from the live run-area record/, "live run-area record", "model-copied identity"],
+        [r2, "Evidence Envelope", /Stage typed array\/object\/string parts losslessly.*stalled input persistence retains checkpoint_failed stage review-input/, "stage review-input", "stage document"],
         [state, "Persist at R3", /arguments stay ≤6,000 characters per call; oversized candidate strings use the staged candidate target/, "≤6,000", "≤60,000"],
         [state, "Persist at R3", /op begin.*expected_sections: N.*op append.*staging_id, index, heading, body, part, parts.*op finalize.*expected_sections: N.*returned sha256, and retain warnings/, "op `finalize`", "op `write_input`"],
         [state, "Persist at R3", /When a rejection repeats and progress stalls, call op abort.*checkpoint_failed.*continue from in-memory synthesis/, "continue from in-memory synthesis", "stop all work"],
@@ -1371,7 +1382,7 @@ describe("prompt structure", () => {
       expect(validate({ ...corpus, [auto]: corpus[auto] + "\n## Progress\nUse per-phase commits as a rejected example.\n" }, contract)).toEqual([])
     })
 
-    test.each(leafReviewers)("%s denies both edit aliases without restricting other actions", path => {
+    test.each(leafReviewers)("%s denies edit aliases and retains its shell capability policy", path => {
       const corpus = readCorpus(), code = `safety:${path}`
       const { frontmatter } = parseFrontmatter(corpus[path]), rules = toV2Permissions(frontmatter.permission)
       for (const action of ["subagent", "webfetch", "question", "unlisted-tool"]) {
@@ -1381,8 +1392,8 @@ describe("prompt structure", () => {
         { action: "edit", resource: "*", effect: "deny" }, { action: "edit", resource: "*", effect: "deny" },
       ])
       for (const action of ["read", "glob", "grep"]) expect(evaluateRules(rules, action, "file.ts")).toBe("allow")
-      expect(evaluateRules(rules, "shell", "gh api --method GET repos/o/r/pulls/1")).toBe("allow")
-      expect(evaluateRules(rules, "shell", "gh api --method POST repos/o/r/pulls/1/reviews")).toBe("allow")
+      expect(evaluateRules(rules, "shell", "gh api --method GET repos/o/r/pulls/1")).toBe(reviewShellCorpus[posix.basename(path, ".md")] ? "deny" : "allow")
+      expect(evaluateRules(rules, "shell", "gh api --method POST repos/o/r/pulls/1/reviews")).toBe(reviewShellCorpus[posix.basename(path, ".md")] ? "deny" : "allow")
       expect(validate(mutatePermission(corpus, path, p => { delete p["*"] }), contract)).toContain(code)
       expect(validate(mutatePermission(corpus, path, p => { delete p["*"]; p["*"] = "deny" }), contract)).toContain(code)
     })

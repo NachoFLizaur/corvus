@@ -3,6 +3,8 @@ import { buildFixedDenyPolicies, createLightShellWorkdirGuard, isFixedDenied } f
 import { loadAgents } from "../load-agents"
 import { agentDir } from "../paths"
 import { PROTECTED_AGENTS } from "../protected-agents"
+import { createShellWorkdirOracle, EVIDENCE_READER_AGENTS, isShellProfileDenied, REVIEW_ORCHESTRATOR_AGENTS, shellProfileDenialMessage, shellProfileOf } from "../review-shell-profiles"
+import { reviewStateDirectory } from "../review-state-root"
 import { renameAction, toV2Permissions } from "../to-v2-permissions"
 import type { Registrar, Rule, SetupContext } from "./types"
 
@@ -12,8 +14,8 @@ import type { Registrar, Rule, SetupContext } from "./types"
  *
  * Protected agents (the roster in `src/protected-agents.ts`) consume untrusted
  * PR content — diffs, comments, issue text. Their authored permission denies
- * are enforced at request time, including file-edit denies; shell commands
- * default to allow, so read-only shell use remains a prompt obligation.
+ * are enforced at request time, including file-edit denies. Full-review shell
+ * profiles also enforce closed commands and receipt-derived working directories.
  *
  * INVARIANT — hook-time enforcement, tighten-only.
  *
@@ -26,7 +28,7 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * consulting `ctx.agent` or trusting what `register-agents.ts` wrote.
  *
  * Read timing relative to mutations: the corpus is read before either hook is
- * registered; permission/context callbacks are pure over that snapshot, so
+ * registered; permission/context policy decisions use that fixed snapshot, so
  * config reloads cannot change what the boundary
  * enforces. The host fires `permission.evaluate` AFTER completing its own rule
  * evaluation: at `core/src/permission.ts:170` a `deny` from the host's configured
@@ -42,8 +44,8 @@ import type { Registrar, Rule, SetupContext } from "./types"
  * `ask` downgrades an `allow` to `ask`. `evaluate` returning `undefined`
  * ("corvus has no opinion") leaves the host decision intact. The light primary's
  * fixed shell/dispatch allowlist is owned by `src/fixed-denies.ts` and shares this evaluate hook;
- * it has no context/prompt protection. Other NON-PROTECTED agents — and requests
- * without an agent id — are untouched. At setup the same direction
+ * it has no context/prompt protection. Full orchestrators have shell profiles only;
+ * other identities outside both rosters and requests without an agent id are untouched. At setup the same direction
  * applies: a protected agent missing from the corpus, or carrying no permission
  * rules, THROWS and aborts `setup()`, because an empty policy would silently
  * degrade into a hook that tightens nothing.
@@ -61,8 +63,7 @@ import type { Registrar, Rule, SetupContext } from "./types"
  *   restores an absent prompt but CANNOT prevent a user from also supplying their
  *   own, nor remove or override one. A protected agent can therefore run with
  *   extra or contradictory instructions. The permission boundary, not the
- *   prompt, denies file edits and enforces other authored denies and asks;
- *   it does not restrict shell commands for these protected agents.
+ *   prompt, denies file edits and enforces authored denies, asks and shell profiles.
  */
 
 /** The precomputed boundary for one protected agent. Immutable after setup. */
@@ -126,17 +127,40 @@ async function release(registration: Registration, label: string): Promise<void>
   }
 }
 
-export const enforceProtected: Registrar = async (ctx) => {
-  const corpus = loadAgents(agentDir)
+/** Packaged policies and the default full-review roster are read before hook registration.
+ * State discovery is memoized at the first profiled shell decision; unavailable state denies snapshot roots.
+ * Selected profiles deny unknown commands/roots until teardown; user configuration cannot disable them. */
+export function createEnforceProtected(options: { corpus?: ReturnType<typeof loadAgents>; shellProfiles?: readonly string[] } = {}): Registrar {
+  const shellProfiles = new Set(options.shellProfiles ?? [...EVIDENCE_READER_AGENTS, ...REVIEW_ORCHESTRATOR_AGENTS])
+  return ctx => registerBoundary(ctx, options.corpus, shellProfiles)
+}
+
+async function registerBoundary(ctx: SetupContext, injectedCorpus: ReturnType<typeof loadAgents> | undefined, shellProfiles: ReadonlySet<string>) {
+  const corpus = injectedCorpus ?? loadAgents(agentDir)
+  const protectedAgents = [...new Set([...PROTECTED_AGENTS, ...[...shellProfiles].filter(agent => shellProfileOf(agent) === "evidence-reader")])]
   const policies = new Map<string, ProtectedPolicy>(
-    PROTECTED_AGENTS.map((agent) => [agent, buildPolicy(agent, corpus[agent])]),
+    protectedAgents.map((agent) => [agent, buildPolicy(agent, corpus[agent])]),
   )
   const fixedDenies = buildFixedDenyPolicies(corpus)
   const allowedShellWorkdir = createLightShellWorkdirGuard(ctx.location.directory)
+  let stateDirectory = "", stateResolution: Promise<void> | undefined
+  const resolveShellState = () => stateResolution ??= reviewStateDirectory(ctx.location.directory)
+    .then(value => { stateDirectory = value }).catch(() => {})
+  const shellWorkdir = createShellWorkdirOracle(ctx.location.directory, { stateDirectory: () => stateDirectory })
+  const orchestratorWorkdir = createShellWorkdirOracle(ctx.location.directory)
+  const profileFor = (agent: string) => shellProfiles.has(agent) ? shellProfileOf(agent) : undefined
 
-  const permission = await ctx.permission.hook("evaluate", (e) => {
+  const permission = await ctx.permission.hook("evaluate", async (e) => {
     const agent = e.agent
     if (agent === undefined) return
+
+    const profile = profileFor(agent)
+    if (profile && renameAction(e.action) === "shell") await resolveShellState()
+    if (profile && renameAction(e.action) === "shell" && isShellProfileDenied(profile, e.resources)) {
+      e.effect = "deny"
+      e.message = `corvus: ${agent}; ${shellProfileDenialMessage(profile, e.resources)}`
+      return
+    }
 
     const fixed = fixedDenies.get(agent)
     if (fixed !== undefined && isFixedDenied(fixed, e.action, e.resources)) {
@@ -184,7 +208,15 @@ export const enforceProtected: Registrar = async (ctx) => {
    * Read the packaged policy and cached session-root oracle before the shell can
    * run. Recheck command and realpath workdir here; malformed input fails closed.
    * Other identities are untouched; only teardown disables this extra guard. */
-  const tool = await ctx.tool.hook("execute.before", e => {
+  const tool = await ctx.tool.hook("execute.before", async e => {
+    const profile = profileFor(e.agent)
+    if (profile && ["shell", "bash"].includes(e.tool)) {
+      await resolveShellState()
+      const args = e.input !== null && typeof e.input === "object" ? e.input as Record<string, unknown> : {}
+      const where = (profile === "evidence-reader" ? shellWorkdir : orchestratorWorkdir)(args.workdir)
+      if (typeof args.command !== "string" || !where || isShellProfileDenied(profile, [args.command], where.kind))
+        throw new Error(`corvus: ${e.agent}; ${shellProfileDenialMessage(profile, [args.command], !!where)}`)
+    }
     const fixed = fixedDenies.get(e.agent)
     if (!fixed || !["shell", "bash"].includes(e.tool)) return
     const args = e.input !== null && typeof e.input === "object" ? e.input as Record<string, unknown> : {}
@@ -202,3 +234,5 @@ export const enforceProtected: Registrar = async (ctx) => {
     await release(permission, "permission")
   }
 }
+
+export const enforceProtected: Registrar = createEnforceProtected()

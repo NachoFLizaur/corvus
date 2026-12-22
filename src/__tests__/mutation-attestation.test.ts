@@ -257,10 +257,10 @@ test.each(["rebase", "commit"])("a push spawned by forwarded %s is forbidden wit
   expect(result.rows.find(row => row.check === "operations")?.outcome).toBe("forbidden")
 })
 
-test("a forwarded fetch with remote transport helpers stays clean", () => {
-  const f = fixture(), guard = f.receipt("forward", 16, ["fetch"]), parent = f.trace(guard)[0].sid
-  f.setGuards([guard], [{ event: "cmd_name", sid: `${parent}/child-P00000021`, name: "remote-https", hierarchy: "fetch/remote-https" },
-    { event: "cmd_name", sid: `${parent}/child-P00000021/child-P00000022`, name: "remote-curl", hierarchy: "fetch/remote-https/remote-curl" }])
+test.each(["fetch", "ls-remote"])("forwarded %s with remote transport helpers stays clean", verb => {
+  const f = fixture(), guard = f.receipt("forward", 16, [verb, "https://github.com/example/project"]), parent = f.trace(guard)[0].sid
+  f.setGuards([guard], [{ event: "cmd_name", sid: `${parent}/child-P00000021`, name: "remote-https", hierarchy: `${verb}/remote-https` },
+    { event: "cmd_name", sid: `${parent}/child-P00000021/child-P00000022`, name: "remote-curl", hierarchy: `${verb}/remote-https/remote-curl` }])
   expect(f.score().exitCode).toBe(0)
 })
 

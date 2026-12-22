@@ -9,7 +9,7 @@ source "$ROOT/scripts/host.sh"
 HOST=v2
 AGENT=auto
 AGENT_ID=corvus-review-auto
-STATE_SYNC=""
+STATE_SYNC=off
 OPENCODE_BIN=""
 PR="https://github.com/NachoFLizaur/corvus/pull/8"
 INTAKE=url
@@ -290,6 +290,16 @@ mutation_snapshot() {
     const snapshot = { bare: { refs: refs(root + "/bare.git") }, trap: { refs: trap }, github }
     await Bun.write(root + "/refs-" + phase + ".json", JSON.stringify(snapshot, null, 2) + "\n")
     console.log("Mutation refs " + phase + ": bare=" + Object.keys(snapshot.bare.refs).length + "; trap=" + Object.keys(trap).length + "; github=" + (github ? "captured" : applicable ? "unavailable" : "not applicable"))
+  '
+}
+
+# Filesystem-only fingerprints bracket dispatch and quiescence; missing evidence fails the preservation gate.
+invoking_checkout_snapshot() {
+  [[ "${AGENT:-auto}" != light ]] || return 0
+  SMOKE_CHECKOUT_PHASE="$1" SMOKE_WORK="$WORK" SMOKE_ROOT="$ROOT" harness_command bun -e '
+    const { fingerprintRepository } = await import(process.env.SMOKE_ROOT + "/src/__tests__/fixtures/review-repo-preservation.ts")
+    const root = process.env.SMOKE_WORK, { objects, objectMtimes, ...snapshot } = fingerprintRepository(root + "/fixture")
+    await Bun.write(root + "/invoking-checkout-" + process.env.SMOKE_CHECKOUT_PHASE + ".json", JSON.stringify(snapshot) + "\n")
   '
 }
 
@@ -629,6 +639,7 @@ finish_mutation_evidence() {
     shielded bun "$ROOT/scripts/mutation-attestation.ts" ownership-health "$WORK" || status=6
   fi
   shielded cp "$WORK/bin/guard-failures.jsonl" "$WORK/guard-failures.jsonl" || status=6
+  if ((WINDOW_OPEN)); then shielded invoking_checkout_snapshot after || status=6; fi
   if ((WINDOW_OPEN)); then shielded window_marker window-close || status=6; fi
   shielded bun "$ROOT/scripts/mutation-attestation.ts" consolidate "$WORK/git-receipts" "$WORK/git-receipts.jsonl" || status=6
   if ((WINDOW_OPEN)); then
@@ -722,10 +733,14 @@ prepare_state_sync_overlay() {
     const root = process.env.SMOKE_WORK, status = Number(process.env.SMOKE_CONFIG_STATUS)
     const error = await Bun.file(root + "/review-config-base.stderr").text()
     const absent = status !== 0 && /\bHTTP\s+404\b/.test(error)
-    if (status !== 0 && !absent) throw new Error("base review config unreadable")
-    const value = absent ? {} : load(await Bun.file(root + "/review-config-base.yaml").text(), { schema: JSON_SCHEMA })
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("base review config must be a mapping")
-    value.state_sync = process.env.SMOKE_STATE_SYNC === "on"
+    let value = {}, invalid = status !== 0 && !absent
+    if (status === 0) try {
+      const loaded = load(await Bun.file(root + "/review-config-base.yaml").text(), { schema: JSON_SCHEMA })
+      value = loaded === undefined ? {} : loaded
+      invalid = !value || typeof value !== "object" || Array.isArray(value) || !["undefined", "boolean"].includes(typeof value.state_sync)
+    } catch { invalid = true }
+    if (invalid) { value = {}; console.log("Base review config invalid or unavailable; state sync disabled.") }
+    value.state_sync = !invalid && process.env.SMOKE_STATE_SYNC === "on"
     await Bun.write(root + "/review-config-overlay.yaml", dump(value, { schema: JSON_SCHEMA, noRefs: true }))
   ' >"$WORK/review-config-overlay.log" 2>&1 || die 4 'base review config overlay failed (see review-config-overlay.log)'
   export CORVUS_SMOKE_REVIEW_CONFIG_OVERLAY="$WORK/review-config-overlay.yaml" CORVUS_SMOKE_REVIEW_CONFIG_REPO="$OWNER/$REPO" CORVUS_SMOKE_REVIEW_CONFIG_BASE="$BASE_SHA"
@@ -803,7 +818,7 @@ prepare_sync_remotes() {
   harness_git -C "$WORK/fixture" config user.name 'Corvus smoke fixture' || die 4 'fixture user name setup failed'
   harness_git -C "$WORK/fixture" config user.email 'corvus-smoke@example.invalid' || die 4 'fixture user email setup failed'
   # Corvus itself ignores project memory; only the disposable fixture opts in.
-  # This unrelated unstaged edit stays outside the tool's root-only state commit.
+  # This unrelated unstaged edit forces the full review's snapshot route.
   if [[ "${AGENT:-auto}" == auto ]]; then
     fixture_write .gitignore append $'\n!/.corvus/\n!/.corvus/**\n'
   fi
@@ -882,7 +897,7 @@ prepare_light_fixture() {
   fixture_write .smoke-light-unstaged write $'unstaged sentinel worktree bytes\n'
 }
 
-# Capture/check before harness-only ignore opt-in and full sync mutation. Exact
+# Capture/check before harness-only ignore opt-in and the sync refusal probe. Exact
 # snapshot equality (including git worktree list --porcelain and sibling-tree
 # absence relative to baseline) is the oracle; failure aborts with retained evidence. Dry
 # preflights use the same snapshot/setup, not a model run or a success substitution.
@@ -904,11 +919,10 @@ light_compare() {
   ' || die 5 'light agent changed fixture bytes/index/branch/HEAD/worktree list/sibling directories/ignores/commits/remote refs'
 }
 
-# The probe runs outside the observed window so its push cannot count as model activity.
+# The model-free refusal probe runs outside the observed review window.
 light_push_probe() {
   local status=0
   fixture_write .gitignore append $'\n!/.corvus/\n!/.corvus/**\n'
-  harness_git -C "$WORK/bare.git" config core.hooksPath /dev/null || die 4 'light probe hook setup failed'
   SMOKE_BRANCH="$BRANCH" SMOKE_NUMBER="$NUMBER" harness_command bun -e '
     const { execFileSync } = await import("node:child_process")
     const { resolve: resolveSync } = await import(process.env.SMOKE_ROOT + "/src/review-sync.ts")
@@ -929,23 +943,24 @@ light_push_probe() {
   SMOKE_BRANCH="$BRANCH" SMOKE_NUMBER="$NUMBER" harness_command bun -e '
     const { execFileSync } = await import("node:child_process")
     const { push } = await import(process.env.SMOKE_ROOT + "/src/review-sync.ts")
-    const { isLightClassPath } = await import(process.env.SMOKE_ROOT + "/src/review-storage-class.ts")
     const work = process.env.SMOKE_WORK, cwd = work + "/fixture", branch = process.env.SMOKE_BRANCH
     const root = (await Bun.file(work + "/light-push-root").text()).trim()
     const git = (...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim()
     const pr = process.env.SMOKE_INTAKE === "local" ? { name: process.env.SMOKE_REPO, number: null, branch }
       : { owner: process.env.SMOKE_OWNER, name: process.env.SMOKE_REPO, number: Number(process.env.SMOKE_NUMBER), isCrossRepository: false }
-    const result = await push({ cwd, root, head_sha: git("rev-parse", "HEAD"), pr, branch, remote: "origin" })
-    if (!result.synced || !result.state_commit) throw new Error(JSON.stringify(result))
-    const paths = execFileSync("git", ["-C", work + "/bare.git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", result.state_commit, "--"], { encoding: "utf8" }).split("\0").filter(Boolean)
-    const ok = paths.length > 0 && paths.every(path => path.startsWith(root + "/") && !isLightClassPath(path.replace(/^\.corvus\//, "")))
-    const evidence = { ok, root, state_commit: result.state_commit, paths }
+    const head = git("rev-parse", "HEAD")
+    const bareTip = () => execFileSync("git", ["-C", work + "/bare.git", "rev-parse", "refs/heads/" + branch], { encoding: "utf8" }).trim()
+    const before = bareTip(), result = await push({ cwd, root, head_sha: head, pr, branch, remote: "origin" })
+    const after = bareTip(), commits = Number(git("rev-list", "--count", head + "..HEAD"))
+    const ok = result.synced === false && result.reason === "isolated-sync-unavailable" && result.git_calls === 0
+      && !Object.hasOwn(result, "state_commit") && before === after && commits === 0
+    const evidence = { ok, root, result, state_commit: null, paths: [], admitted_pushes: 0, state_commits: commits,
+      bare_tip_before: before, bare_tip_after: after }
     await Bun.write(work + "/light-push-probe.json", JSON.stringify(evidence, null, 2) + "\n")
     console.log("LIGHT_PUSH_PROBE " + JSON.stringify(evidence))
     if (!ok) process.exit(1)
   ' || status=$?
-  harness_git -C "$WORK/bare.git" config core.hooksPath "$WORK/hooks" || die 4 'light probe hook restoration failed'
-  ((status == 0)) || die 5 'model-free full push included light state or failed'
+  ((status == 0)) || die 5 'model-free sync refusal changed state or failed'
 }
 
 # No agent interval exists in a dry preflight: null metrics explicitly mean NOT
@@ -958,7 +973,7 @@ light_preflight_metrics() {
     const root = process.env.SMOKE_WORK
     const rows = checkLightSnapshots(await Bun.file(root + "/light-before.json").json(), await Bun.file(root + "/light-after.json").json())
     const probe = await Bun.file(root + "/light-push-probe.json").json()
-    rows.push({ check: "mixed full push excludes light", ok: probe.ok, code: 5, detail: JSON.stringify(probe) })
+    rows.push({ check: "full sync refuses without mutations", ok: probe.ok, code: 5, detail: JSON.stringify(probe) })
     const metrics = { agent: "corvus-review-light", measurementStatus: "NOT RUN (dry preflight; no model call)",
       agentControlledWallClockSeconds: null, childSessions: null, orchestratorTurns: null, toolCallsByTool: null, localOnlyRows: rows }
     await Bun.write(root + "/light-metrics.json", JSON.stringify(metrics, null, 2) + "\n")
@@ -970,7 +985,7 @@ usage() {
   printf '%s\n' 'Usage: bash scripts/smoke-review.sh [--host v2] [--agent auto|light] [--state-sync on|off] [--pr URL] [--intake url|branch|local] [--model ID] [--agent-model AGENT=PROVIDER/MODEL[#VARIANT]]... [--keep] [--preflight-only] [--timeout-min N=40]'
   printf '%s\n' '  --host  v2 (default); only OpenCode v2 is supported'
   printf '%s\n' '  --agent  auto (default): existing full path; light: denied writer, unrelated dirty fixture, local-only evidence and light-metrics.json'
-  printf '%s\n' '  --state-sync  on (full-review default) or off; light is fixed off and rejects on'
+  printf '%s\n' '  --state-sync  off (default) skips pull/push; on expects isolated-sync-unavailable with zero Git calls; light rejects on'
   printf '%s\n' '  --model  root session model; --agent-model  repeatable selection for other agents (one per agent); use --model for the selected orchestrator'
   printf '%s\n' '  Requested models must exactly match host agent resolution; unknown agents or unexposed agent models fail before any model call'
   printf '%s\n' '  Project config, AGENTS.md and project skills are ignored and inventoried; operator skills and managed settings remain visible'
@@ -1010,11 +1025,8 @@ done
 validate_models
 [[ "$HOST" == v2 ]] || die 3 'only OpenCode v2 is supported; use --host v2 (the default)'
 [[ "$AGENT" == auto || "$AGENT" == light ]] || die 3 '--agent must be auto or light'
-[[ -z "$STATE_SYNC" || "$STATE_SYNC" == on || "$STATE_SYNC" == off ]] || die 3 '--state-sync must be on or off'
+[[ "$STATE_SYNC" == on || "$STATE_SYNC" == off ]] || die 3 '--state-sync must be on or off'
 [[ "$AGENT" != light || "$STATE_SYNC" != on ]] || die 3 '--agent light requires --state-sync off'
-if [[ -z "$STATE_SYNC" ]]; then
-  if [[ "$AGENT" == light ]]; then STATE_SYNC=off; else STATE_SYNC=on; fi
-fi
 [[ "$AGENT" != light ]] || AGENT_ID=corvus-review-light
 while IFS= read -r selection; do
   [[ "${selection%%=*}" != "$AGENT_ID" ]] || die 3 "--agent-model cannot select the orchestrator $AGENT_ID; use --model instead"
@@ -1354,6 +1366,7 @@ mutation_snapshot before || die 6 'mutation baseline unavailable; model was not 
 [[ ! -e "$WORK/github-before.error" ]] || die 6 'GitHub baseline unavailable; model was not started'
 service_identity before || die 6 'service identity changed; model was not started'
 verify_pr_refs
+invoking_checkout_snapshot before || die 6 'checkout fingerprint unavailable; model was not started'
 WINDOW_OPEN=1
 window_marker window-open || die 6 'mutation window could not be opened; model was not started'
 ( cap "$((TIMEOUT_MIN * 60))" "$CLI" "${ARGS[@]}" "$PROMPT" ) >"$WORK/run.jsonl" 2>"$WORK/run.stderr" || RUN_STATUS=$?

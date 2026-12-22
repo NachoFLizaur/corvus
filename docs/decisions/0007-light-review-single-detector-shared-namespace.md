@@ -37,6 +37,10 @@ scope:
 
 Host scope: since [ADR-0011](0011-opencode-v2-only.md), Corvus supports OpenCode 2 only; host references below mean OpenCode 2.
 
+Amended by [ADR-0012](0012-revision-bound-evidence-and-snapshot-workspaces.md) for common
+read-only workspaces, full-review shell profiles and default-off sync refusal. The context's
+checkout/default-sync observations describe the earlier full-review implementation.
+
 ## Context and Problem
 
 `@corvus-review` rounds measured 27–74 min (avg ~43, ~69 orchestrator turns, ~$54) on a
@@ -219,8 +223,8 @@ context/treeEntries/populate/worktree).
   because remote matching and mutation belong to the tool's ownership boundary.
   No matching repo/remote skips creation with a disclosed GitHub API /
   available-object fallback (`agent/corvus-review-light.md`; light skill, step 4).
-  Only `corvus_review_worktree`, callable by the light identity
-  on OpenCode 2, owns locate/fetch/create/remove. It derives the canonical sibling path from the
+  Only `corvus_review_worktree` owns locate/fetch/create/remove, and those operations remain
+  callable only by light. ADR-0012 adds separate common acquire/release operations. The light route derives the canonical sibling path from the
   tool-located repo_root, validated PR/code_head/runId (`runid6` = SHA-256(runId) prefix); the skill uses the returned
   path verbatim, never a PR-selected cwd. Raw-blob population avoids hooks/filter execution,
   disables fsmonitor, selects only the new worktree index, validates tree paths, stores symlinks
@@ -278,20 +282,15 @@ context/treeEntries/populate/worktree).
   a containing workspace's own Git repository is not the reviewed repository. Without a
   located repo, session-storage fallback is an explicit limitation. Artifacts use a
   tool-owned storage class inside the shared root, chosen by the tools from caller identity,
-  which `corvus_review_sync` excludes from status, snapshot, add/commit and post-commit checks
-  exactly as it excludes `.staging`; it also excludes namespace `lock.yaml`/`.lock` when
-  `.light` exists, even when empty (`src/review-sync.ts:102-103,142-145,243-244`), because an
-  overlapping full review must not capture a light run's active lock bytes or tracked lock
-  deletion. The writer's artifact-path contract widens only for that
-  class's PR post request. These exclusions keep "do not push review files" true even when
-  a full review later synchronizes the same root; full-review synchronization is otherwise
-  unchanged.
-- On non-fast-forward push retries, excluded HEAD-tracked locks are temporarily
-  restored from hash-verified HEAD blobs and their saved working bytes/modes or
-  deletion restored after replay, including abort, because rebase requires a clean
-  tracked worktree without stashing or committing light lock state; staged locks
-  refuse replay and roots without `.light` keep their original argv
-  (`src/review-sync.ts`, prepareReplayLocks).
+  which remains sync-ineligible along with `.staging` and namespace `lock.yaml`/`.lock`
+  when `.light` exists, even when empty, because an overlapping full review must not
+  transport light artifacts or active/deleted locks. The writer's artifact-path contract
+  widens only for that class's PR post request. Under ADR-0012, pull/push now refuse with
+  zero Git calls because isolated sync is not available yet; the exclusion policy remains
+  a requirement for any synchronization implementation, not a claim of a current push.
+- In-place non-fast-forward replay and temporary tracked-lock restoration are removed
+  under ADR-0012, because state synchronization must not commit or merge through the
+  invoking checkout. Keep local state and disclose the safe refusal instead.
 - The light identity may call `corvus_review_sync` only for `resolve` (pull/push rejected by
   the tool), its persist calls are limited to candidate operations, and its fixed
   `question`, edit/write/patch and Git-mutation denies are re-applied tighten-only at
@@ -358,8 +357,10 @@ appear untracked. Once `.light/` exists, shared lock bytes/deletions remain sync
 for full review. Judgment-based scope and soft read guidance are less deterministic; consistent
 coverage accounts do not prove that every consequential defect was found or establish parity.
 
-**Neutral**: full-review R0–R5 and the shared config schema stay unchanged. Existing sync skips
-the light class and its namespace locks; compact tool-verified anchors and the shared writer's
+**Neutral**: light's procedure and shell forms stay unchanged; ADR-0012 changes full-review
+R0–R5, adds workspace_mode and makes state_sync default-off with safe refusal. Common
+read-only workspaces and full-review shell profiles are no longer light-only concerns.
+The light class and its namespace locks remain sync-ineligible; compact tool-verified anchors and the shared writer's
 primary verification path preserve unfiltered/paths-only output. Both axis instances
 use the same identity/model override. Advisory light size settings do not change full-pipeline
 large-PR semantics. The 21-turn read-through target includes the mandatory skill load and is structural, not a live measurement.
@@ -374,14 +375,15 @@ large-PR semantics. The 21-turn read-through target includes the mandatory skill
   index links, relocation replacement, unwidened placements and no duplicated inline detail.
 - Worktree tests cover canonical/relative/symlinked root spelling, raw-blob population,
   hooks/filter/symlink neutralization, owned-only removal, non-owned tree preservation and main
-  HEAD/index/file bytes. Caller tests allow the tool only to light on the OpenCode 2 adapter.
+  HEAD/index/file bytes. Caller tests keep locate/create/remove light-only while ADR-0012
+  grants common acquire/release to its explicit caller roster.
 - Checker/harness fixtures cover create→dispatch→remove→release ordering on posted, failed,
   terminal, drift, ownership-loss and refusal routes, plus no creation for LOCAL/intake terminal/
   held lock, cleanup-failure disclosure and registration/sibling-directory leak snapshots.
 - Files/writer tests cover selected intact patches, missing/invalid paths, unchanged unfiltered
   output and the oversized-diff fallback, without guessed anchors or writer artifact edits.
-- Sync tests show a full-review push over a root holding light artifacts commits no
-  light-class path; permission probes show user config cannot re-allow the primary's fixed
+- Sync tests require safe pull/push refusal with zero Git calls; light-class transport
+  remains prohibited. Permission probes show user config cannot re-allow the primary's fixed
   denies while a user writer-dispatch deny survives.
 - Caller-policy tests show `pr-light-reviewer` limited to detector read operations,
   `corvus_review_sync` pull/push rejecting `corvus-review-light` with zero git calls, and

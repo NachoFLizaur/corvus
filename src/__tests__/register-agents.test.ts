@@ -4,27 +4,19 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { loadAgents } from "../load-agents"
 import { agentDir, commandDir, root, skillDir } from "../paths"
-import { toV2Permissions } from "../to-v2-permissions"
+import { renameAction, toV2Permissions } from "../to-v2-permissions"
 import { evaluateRules } from "../evaluate-rules"
+import { PROTECTED_AGENTS } from "../protected-agents"
 import type { Cleanup } from "../v2/types"
 import { registerAgents } from "../v2/register-agents"
 import { BASELINE_RULES, createFakeContext, defaultInfo } from "./fake-context"
-
-/**
- * Agent registration against a host double (task 07).
- *
- * The fake draft seeds the host's nine baseline permission rules and its
- * `request.{settings,headers,body}` triple, which is what makes the two guardrail
- * violations observable: assigning `permissions` would drop the baseline, and
- * replacing `request.body` would drop the host structure. Reload replay is driven
- * explicitly because the host re-runs plugin transforms on every config reload.
- */
 
 // Captured BEFORE any module mock so the real values can always be restored.
 const REAL_PATHS = { root, agentDir, commandDir, skillDir }
 
 const corpus = loadAgents(agentDir)
 const ids = Object.keys(corpus).sort()
+const protectedAgents = ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "pr-comment-writer"] as const
 
 const snapshot = (agents: Map<string, unknown>) => structuredClone(Object.fromEntries(agents))
 
@@ -51,6 +43,35 @@ const withCorpus = async (files: Record<string, string>, body: () => Promise<voi
 }
 
 describe("registerAgents", () => {
+  test("registers every protected identity with file mutation denied", async () => {
+    expect(PROTECTED_AGENTS).toEqual(protectedAgents)
+    const fake = createFakeContext(), cleanup = asCleanup(await registerAgents(fake.ctx))
+    try {
+      for (const name of protectedAgents) {
+        const permissions = fake.agents.get(name)!.permissions
+        for (const action of ["edit", "write", "patch"])
+          expect(evaluateRules(permissions, renameAction(action), "src/example.ts")).toBe("deny")
+      }
+    } finally { await cleanup() }
+  })
+
+  test("preserves the five full-review shell maps through registration and replay", async () => {
+    const names = ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "corvus-review", "corvus-review-auto"]
+    const fake = createFakeContext(), cleanup = asCleanup(await registerAgents(fake.ctx))
+    try {
+      for (let replay = 0; replay < 2; replay++) {
+        for (const name of names) {
+          const shell = fake.agents.get(name)!.permissions.filter(rule => rule.action === "shell")
+          expect(shell).toEqual(toV2Permissions(corpus[name].permission).filter(rule => rule.action === "shell"))
+          expect(shell[0]).toEqual({ action: "shell", resource: "*", effect: "deny" })
+          expect(evaluateRules(shell, "shell", "git rev-parse HEAD")).toBe("allow")
+          expect(evaluateRules(shell, "shell", "git show HEAD")).toBe("deny")
+        }
+        fake.replay()
+      }
+    } finally { await cleanup() }
+  })
+
   test("full-review identities have no package model default", async () => {
     const fake = createFakeContext()
     const cleanup = asCleanup(await registerAgents(fake.ctx))
@@ -243,14 +264,15 @@ describe("registerAgents error isolation", () => {
     }
   })
 
-  test("refuses to load at all when a protected agent is malformed", async () => {
-    await withCorpus({ "pr-code-reviewer.md": "---\nmode: supervisor\n---\nBody" }, async () => {
+  test.each(protectedAgents)("refuses to load at all when protected identity %s is malformed", async name => {
+    await withCorpus({ [`${name}.md`]: "---\nmode: supervisor\n---\nBody" }, async () => {
       const fake = createFakeContext()
 
       await expect(registerAgents(fake.ctx)).rejects.toThrow(
-        'corvus: refusing to load without protected agent "pr-code-reviewer"',
+        `corvus: refusing to load without protected agent "${name}"`,
       )
       expect(fake.agents.size).toBe(0)
+      expect(fake.registrations).toEqual([])
     })
   })
 })

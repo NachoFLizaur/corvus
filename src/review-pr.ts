@@ -3,10 +3,16 @@ import { createHash } from "node:crypto"
 import { resolve } from "node:path"
 import { isReviewCallerAllowed } from "./review-callers"
 import { findingIdsInText, parseFindingId } from "./review-finding-id"
+import { gitCommitReader, githubCommitReader, resolveCodeHead } from "./review-code-head"
+import { captureEvidence, EVIDENCE_COORDINATE_MAX_LENGTH, inventoryEvidence, readEvidence, type CaptureApi, type CaptureInput, type CaptureSuccess, type EvidenceInput, type EvidenceOptions, type EvidenceSuccess, type InventoryInput, type InventorySuccess } from "./review-evidence-ops"
+import type { RawPrFileRecord } from "./review-evidence-capture"
+import { readContextJson, type ContextJson } from "./review-evidence-context"
+import { coverageEvidence, coverageInputReason, validUnit, type CoverageInput, type CoverageSuccess } from "./review-evidence-coverage"
+import { BLAME_MAX_LINES, HISTORY_MAX_COMMITS, readBlame, readContent, readHistory, readLineage, validReadPath, type BlameInput, type BlameSuccess, type ContentInput, type ContentSuccess, type HistoryInput, type HistorySuccess, type LineageInput, type LineageSuccess } from "./review-evidence-reads"
 
 export type PrExecResult = { code: number; stdout: string; stderr: string; stdout_truncated?: true }
 export type PrExec = (argv: string[], options?: { cwd?: string; env?: NodeJS.ProcessEnv }) => Promise<PrExecResult>
-export type PrOptions = { exec?: PrExec; timeoutMs?: number; cwd?: string }
+export type PrOptions = { exec?: PrExec; timeoutMs?: number; cwd?: string } & EvidenceOptions
 export type PrRepoInput = { cwd?: string }
 export type PrFindInput = PrRepoInput & { branch?: string }
 export type PrLocalInput = PrRepoInput & { base?: string }
@@ -73,11 +79,20 @@ export type PrDisposition = FindingIdentity & {
 }
 export type PrCheck = { name: string; state: string; link: string }
 export type PrData = {
+  capture: Omit<CaptureSuccess, "ok">
+  inventory: Omit<InventorySuccess, "ok">
+  evidence: Omit<EvidenceSuccess, "ok">
+  coverage: Omit<CoverageSuccess, "ok">
+  content: Omit<ContentSuccess, "ok">
+  history: Omit<HistorySuccess, "ok">
+  blame: Omit<BlameSuccess, "ok">
+  lineage: Omit<LineageSuccess, "ok">
   repo: { owner: string; name: string; source: "gh" | "git-remote" }
   find: { found: true; number: number; url: string; state: string } | { found: false; candidates: PrCandidate[] }
   local: {
     branch: string | null; head_sha: string; code_head: string; default_branch: string; merge_base: string; excluded_corvus: number
     ahead: number; changed_files: string[]; stat: string; diff: string; oversized: boolean; dirty: boolean
+    disclosures: import("./review-local-snapshot").LocalDisclosure[]
   }
   metadata: PrMetadata
   head: { head_sha: string; code_head: string; base_sha: string }
@@ -94,20 +109,28 @@ export type PrData = {
 export type PrOperation = keyof PrData
 /**
  * Host agent identity and the requested operation are read before PR I/O by both
- * hosts. Unknown callers/ops reject; detectors get only the six evidence reads,
- * writer only anchor/history reads, and orchestrators/gatherer all listed operations.
+ * hosts. Unknown callers/ops reject; light retains six detector reads and writer
+ * anchor/history reads. Full readers gain frozen reads; only full orchestrators capture.
  * No tool argument or option disables this caller fence.
  */
 export function isPrCallerAllowed(caller: unknown, op: unknown): boolean {
   return isReviewCallerAllowed("corvus_review_pr", caller, { op })
 }
 export type PrFailure = {
-  reason: string; http_status?: number; unavailable?: true; login?: null
+  reason: string; http_status?: number; unavailable?: true; login?: null; pages?: number
   files?: PrFile[] | string[]; excluded_corvus?: number; missing_paths?: string[]; anchors?: PrAnchorResult[]; reviews?: PrReview[]; threads?: PrThread[]; dispositions?: PrDisposition[]; prior_threads?: PrFeedbackThread[]
   complete_pagination?: false; complete_threads?: boolean
 }
 export type PrResult<T> = ({ ok: true } & T | { ok: false } & PrFailure) & { api_calls: number }
 export type PrInput =
+  | ({ op: "capture" } & CaptureInput)
+  | ({ op: "inventory" } & InventoryInput)
+  | ({ op: "evidence" } & EvidenceInput)
+  | ({ op: "coverage" } & CoverageInput)
+  | ({ op: "content" } & ContentInput)
+  | ({ op: "history" } & HistoryInput)
+  | ({ op: "blame" } & BlameInput)
+  | ({ op: "lineage" } & LineageInput)
   | ({ op: "metadata" | "head" | "diff" | "reviews" | "checks" } & PrLocator)
   | ({ op: "files" } & PrFilesInput)
   | ({ op: "config" } & PrConfigInput)
@@ -130,6 +153,10 @@ const APP_LOGIN = /^app\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
 const ACCEPT_JSON = ["-H", "Accept: application/vnd.github+json"]
 const METADATA_FIELDS = "number,url,title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,labels,reviewRequests,isDraft,mergeable,state,mergedAt,additions,deletions,changedFiles,files,closingIssuesReferences,latestReviews,reviewDecision,isCrossRepository"
 const KEYS: Record<PrOperation, readonly string[]> = {
+  capture: ["owner", "name", "pr", "runId", "head_sha", "base_sha", "mode", "cwd", "base", "committed_range"],
+  inventory: ["capture", "cursor"], evidence: ["capture", "coordinates", "cursor", "resolve_only", "page", "unit"], coverage: ["units", "page"],
+  content: ["capture", "path", "side", "start_line", "end_line", "cursor"], history: ["capture", "path", "limit"],
+  blame: ["capture", "path", "side", "start_line", "end_line"], lineage: ["capture", "reviewed_head", "path", "cursor"],
   metadata: ["owner", "name", "pr"], head: ["owner", "name", "pr"],
   files: ["owner", "name", "pr", "paginate", "include_corvus", "names_only", "paths", "anchors"], diff: ["owner", "name", "pr"],
   reviews: ["owner", "name", "pr"], checks: ["owner", "name", "pr"],
@@ -207,10 +234,71 @@ function fileAnchors(value: unknown): PrAnchor[] {
   return anchors
 }
 
-type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[] }
+type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[]; captureInput?: CaptureInput; inventoryInput?: InventoryInput; evidenceInput?: EvidenceInput; coverageInput?: CoverageInput; contentInput?: ContentInput; historyInput?: HistoryInput; blameInput?: BlameInput; lineageInput?: LineageInput }
 function target(op: PrOperation, input: unknown): Target {
   const args = argumentsObject(input)
   if (Object.keys(args).some(key => !KEYS[op].includes(key))) return fail("invalid-arguments")
+  if (op === "coverage") {
+    const reason = coverageInputReason(args)
+    if (reason) return fail(reason)
+    return { repo: "", endpoint: "", pr: "", coverageInput: args as CoverageInput }
+  }
+  if (["content", "history", "blame", "lineage"].includes(op)) {
+    if (typeof args.capture !== "string" || !args.capture.length || args.capture.length > 256) return fail("capture-unknown")
+    if ((op !== "lineage" || args.path !== undefined) && !validReadPath(args.path)) return fail("invalid-input:path")
+    if (args.cursor !== undefined && (typeof args.cursor !== "string" || !args.cursor.length || args.cursor.length > 2048)) return fail("invalid-cursor")
+    if (args.side !== undefined && args.side !== "head" && args.side !== "base") return fail("invalid-input:side")
+    for (const field of ["start_line", "end_line", "limit"] as const) {
+      if (args[field] !== undefined && (typeof args[field] !== "number" || !Number.isSafeInteger(args[field]) || args[field] < 1)) return fail(`invalid-input:${field}`)
+    }
+    if (args.start_line !== undefined && args.end_line !== undefined && (args.start_line as number) > (args.end_line as number)) return fail("invalid-input:end_line")
+    if (op === "content") return { repo: "", endpoint: "", pr: "", contentInput: args as ContentInput }
+    if (op === "history") {
+      if (args.limit !== undefined && (args.limit as number) > HISTORY_MAX_COMMITS) return fail("invalid-input:limit")
+      return { repo: "", endpoint: "", pr: "", historyInput: args as HistoryInput }
+    }
+    if (op === "blame") {
+      if (args.start_line === undefined) return fail("invalid-input:start_line")
+      if (args.end_line === undefined || (args.end_line as number) - (args.start_line as number) >= BLAME_MAX_LINES) return fail("invalid-input:end_line")
+      return { repo: "", endpoint: "", pr: "", blameInput: args as BlameInput }
+    }
+    if (!matches(args.reviewed_head, /^[a-f0-9]{40}$/)) return fail("invalid-input:reviewed_head")
+    return { repo: "", endpoint: "", pr: "", lineageInput: args as LineageInput }
+  }
+  if (op === "inventory" || op === "evidence") {
+    if (typeof args.capture !== "string" || !args.capture.length || args.capture.length > 256) return fail("capture-unknown")
+    if (args.cursor !== undefined && (typeof args.cursor !== "string" || !args.cursor.length || args.cursor.length > 2048)) return fail("invalid-cursor")
+    if (args.page !== undefined && args.cursor !== undefined) return fail("invalid-arguments")
+    if (args.page !== undefined && (typeof args.page !== "number" || !Number.isSafeInteger(args.page) || args.page < 1)) return fail("invalid-input:page")
+    if (args.unit !== undefined && !validUnit(args.unit)) return fail("invalid-input:unit")
+    const selected: InventoryInput = { capture: args.capture, ...(args.cursor === undefined ? {} : { cursor: args.cursor as string }) }
+    if (op === "inventory") return { repo: "", endpoint: "", pr: "", inventoryInput: selected }
+    if (!Array.isArray(args.coordinates) || args.coordinates.length < 1 || args.coordinates.length > MAX_FILE_PATHS) return fail("invalid-input:coordinates")
+    const coordinates: string[] = []
+    for (let index = 0; index < args.coordinates.length; index++) {
+      const descriptor = Object.getOwnPropertyDescriptor(args.coordinates, String(index))
+      const value = descriptor && "value" in descriptor ? descriptor.value : undefined
+      if (typeof value !== "string" || !value.length || value.length > EVIDENCE_COORDINATE_MAX_LENGTH) return fail("invalid-input:coordinates")
+      coordinates.push(value)
+    }
+    if (args.resolve_only !== undefined && typeof args.resolve_only !== "boolean") return fail("invalid-input:resolve_only")
+    return { repo: "", endpoint: "", pr: "", evidenceInput: { ...selected, coordinates, ...(args.resolve_only === undefined ? {} : { resolve_only: args.resolve_only as boolean }),
+      ...(args.page === undefined ? {} : { page: args.page as number }), ...(args.unit === undefined ? {} : { unit: args.unit as string }) } }
+  }
+  if (op === "capture") {
+    if (typeof args.runId !== "string" || !args.runId.trim()) return fail("invalid-input:runId")
+    if (!matches(args.name, NAME) || args.name === "." || args.name === "..") return fail("invalid-input:name")
+    if (args.mode !== undefined && args.mode !== "local" && args.mode !== "pr") return fail("invalid-input:mode")
+    if (args.mode === "local") {
+      if (["owner", "pr", "head_sha", "base_sha"].some(key => Object.hasOwn(args, key))) return fail("invalid-arguments")
+      if (args.committed_range !== undefined && args.committed_range !== true) return fail("invalid-input:committed_range")
+      if (args.cwd !== undefined && (typeof args.cwd !== "string" || !args.cwd.length || /[\0\r\n]/.test(args.cwd))) return fail("invalid-input:cwd")
+      if (args.base !== undefined && (typeof args.base !== "string" || !args.base.length || args.base.startsWith("-") || /[\u0000-\u0020\u007f]/.test(args.base))) return fail("invalid-input:base")
+      return { repo: "", endpoint: "", pr: "", captureInput: args as CaptureInput }
+    }
+    if (["cwd", "base", "committed_range"].some(key => Object.hasOwn(args, key))) return fail("invalid-arguments")
+    for (const field of ["head_sha", "base_sha"] as const) if (!matches(args[field], /^[a-f0-9]{40}$/)) return fail(`invalid-input:${field}`)
+  }
   if (op === "identity") return { repo: "", endpoint: "", pr: "" }
   if (op === "repo" || op === "find" || op === "local") {
     if (args.cwd !== undefined && (typeof args.cwd !== "string" || args.cwd.length === 0 || /[\0\r\n]/.test(args.cwd))) return fail("invalid-input:cwd")
@@ -230,6 +318,7 @@ function target(op: PrOperation, input: unknown): Target {
   }
   const pr = typeof args.pr === "number" ? String(args.pr) : args.pr
   if (!matches(pr, /^[1-9][0-9]*$/) || !Number.isSafeInteger(Number(pr))) return fail("invalid-input:pr")
+  if (op === "capture") return { repo, endpoint: `repos/${repo}/pulls/${pr}`, pr, captureInput: { ...args, pr: Number(pr) } as CaptureInput }
   if (op === "files" && args.paginate !== true) return fail("invalid-input:paginate")
   for (const key of ["include_corvus", "names_only"] as const) {
     if (args[key] !== undefined && typeof args[key] !== "boolean") return fail(`invalid-input:${key}`)
@@ -382,7 +471,7 @@ function pages(text: string): Pages {
   return { pages: result, complete: result.length > 0 }
 }
 
-type Context = { calls: number; run: (argv: string[], stdoutLimit?: number, controls?: { cwd?: string; env: NodeJS.ProcessEnv }) => Promise<PrExecResult> }
+type Context = { calls: number; evidenceOptions?: EvidenceOptions; contextRead?: (argv: string[], timeoutMs: number) => Promise<ContextJson>; run: (argv: string[], stdoutLimit?: number, controls?: { cwd?: string; env: NodeJS.ProcessEnv }) => Promise<PrExecResult> }
 type Listing<T> = { items: T[]; complete: boolean; error?: PrFailure }
 async function listing<T>(endpoint: string, context: Context, project: (value: unknown) => T): Promise<Listing<T>> {
   const items: T[] = []
@@ -419,6 +508,67 @@ function file(value: unknown): PrFile {
   }
   if (Object.hasOwn(item, "previous_filename")) renamedFiles.add(projected)
   return projected
+}
+
+function rawFile(value: unknown): RawPrFileRecord {
+  const item = record(value), projected = file(value)
+  return { filename: projected.filename, status: projected.status, additions: projected.additions, deletions: projected.deletions,
+    ...(projected.patch === undefined ? {} : { patch: projected.patch }), ...(item.previous_filename === undefined ? {} : { previous_filename: string(item.previous_filename) }) }
+}
+
+async function prHeads(target: Target, context: Context): Promise<{ head: string; base: string }> {
+  const result = await context.run(["gh", "api", "--method", "GET", target.endpoint, ...ACCEPT_JSON])
+  requireSuccess(result)
+  const item = record(json(result.stdout))
+  if (count(item.number, 1) !== Number(target.pr)
+    || string(item.html_url).toLowerCase() !== `https://github.com/${target.repo}/pull/${target.pr}`.toLowerCase()) return fail("metadata-identity-mismatch")
+  return { head: sha(record(item.head).sha), base: sha(record(item.base).sha) }
+}
+
+function captureApi(target: Target, context: Context): CaptureApi {
+  const [owner, name] = target.repo.split("/")
+  let cached: { body: unknown } | undefined
+  return {
+    context: {
+      description: () => cached,
+      async pull(timeoutMs) {
+        const response = await context.contextRead!(["gh", "pr", "view", target.pr, "--repo", target.repo, "--json", cached ? "closingIssuesReferences" : "body,closingIssuesReferences"], timeoutMs)
+        return response.ok && cached ? { ok: true, value: { ...response.value, body: cached.body } } : response
+      },
+      issue: (issue, timeoutMs) => {
+        const [issueOwner, issueName] = new URL(issue.url).pathname.split("/").slice(1)
+        return context.contextRead!(["gh", "api", "--method", "GET", `repos/${issueOwner}/${issueName}/issues/${issue.number}`, ...ACCEPT_JSON], timeoutMs)
+      },
+    },
+    async heads() {
+      try {
+        const response = await context.contextRead!(["gh", "api", "--method", "GET", target.endpoint, ...ACCEPT_JSON], context.evidenceOptions?.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+        if (!response.ok) return response
+        const item = response.value
+        if (count(item.number, 1) !== Number(target.pr) || string(item.html_url).toLowerCase() !== `https://github.com/${target.repo}/pull/${target.pr}`.toLowerCase()) return { ok: false, reason: "metadata-identity-mismatch" }
+        if (Object.hasOwn(item, "body")) cached ??= { body: item.body }
+        return { ok: true, head: sha(record(item.head).sha), base: sha(record(item.base).sha) }
+      }
+      catch (error) { return { ok: false, ...(error instanceof ReadFailure ? error.result : { reason: "invalid-response" }) } }
+    },
+    async compare(base, head) {
+      try {
+        const response = await context.run(["gh", "api", "--method", "GET", `repos/${target.repo}/compare/${base}...${head}`, ...ACCEPT_JSON])
+        requireSuccess(response)
+        return { ok: true, merge_base: sha(record(record(json(response.stdout)).merge_base_commit).sha) }
+      } catch (error) { return { ok: false, ...(error instanceof ReadFailure ? error.result : { reason: "invalid-response" }) } }
+    },
+    files: () => listing(`${target.endpoint}/files`, context, rawFile),
+    commitReader: githubCommitReader(async argv => {
+      const response = await context.run(argv)
+      try {
+        const value: unknown = JSON.parse(response.stdout)
+        if (Array.isArray(value)) context.calls += Math.max(0, value.length - 1)
+          + ((response.code !== 0 || httpStatus(response) !== undefined) && value.length > 0 ? 1 : 0)
+      } catch {}
+      return response
+    }, { owner, name }),
+  }
 }
 
 const diffAnchor = (path: string): string => `diff-${createHash("sha256").update(path).digest("hex")}`
@@ -506,14 +656,7 @@ async function localAnchorPatches(target: Target, context: Context, items: PrFil
     && item.status !== "renamed" && !renamedFiles.has(item))
   if (!complete || !missing.length) return patches
   try {
-    const identity = async () => {
-      const result = await context.run(["gh", "api", "--method", "GET", target.endpoint, ...ACCEPT_JSON])
-      requireSuccess(result)
-      const item = record(json(result.stdout))
-      if (count(item.number, 1) !== Number(target.pr)
-        || string(item.html_url).toLowerCase() !== `https://github.com/${target.repo}/pull/${target.pr}`.toLowerCase()) return fail("metadata-identity-mismatch")
-      return { head: sha(record(item.head).sha), base: sha(record(item.base).sha) }
-    }
+    const identity = () => prHeads(target, context)
     const before = await identity()
     const fresh = await listing(`${target.endpoint}/files`, context, file)
     if (!fresh.complete || missing.some(item => !fresh.items.some(current => current.filename === item.filename
@@ -737,61 +880,164 @@ async function defaultBranch(context: Context): Promise<{ name: string; ref: str
   return fail("no-default-branch")
 }
 
-const CODE_HEAD_WINDOW = 50
-
-function firstCodeCommit(stdout: string): { sha?: string; seen: number } {
-  const log = stdout.split("\0")
-  let seen = 0
-  for (let index = 0; index + 1 < log.length; index += 2) {
-    seen++
-    if (!log[index + 1].startsWith("corvus(review-state):")) return { sha: sha(log[index]), seen }
-  }
-  return { seen }
-}
-
 async function localChanges(target: Target, context: Context): Promise<OperationResult<"local">> {
-  const branch = (await gitRead(context, ["branch", "--show-current"])).stdout.replace(/\r?\n$/, "") || null
-  const head_sha = sha((await gitRead(context, ["rev-parse", "HEAD"])).stdout.trim())
-  const logArgs = ["--format=%H%x00%s", "-z", head_sha, "--"]
-  const recent = firstCodeCommit((await gitRead(context, ["log", `-${CODE_HEAD_WINDOW}`, ...logArgs])).stdout)
-  const code_head = recent.sha ?? (recent.seen === CODE_HEAD_WINDOW
-    ? firstCodeCommit((await gitRead(context, ["log", `--skip=${CODE_HEAD_WINDOW}`, ...logArgs])).stdout).sha
-    : undefined)
-  if (!code_head) return fail("no-code-head")
-  const base = await defaultBranch(context)
-  const merge = await gitRead(context, ["merge-base", target.base ?? base.ref, "HEAD"])
-  const merge_base = sha(merge.stdout.trim())
-  const aheadText = (await gitRead(context, ["rev-list", "--count", `${merge_base}..HEAD`])).stdout.trim()
-  if (!matches(aheadText, /^[0-9]+$/)) return fail("invalid-response")
-  const ahead = count(Number(aheadText))
-  const stat = (await gitRead(context, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", merge_base, "--", ".", ":(top,exclude).corvus/**"])).stdout
-  const names = (await gitRead(context, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--name-only", "-z", merge_base, "--"])).stdout
-  const patch = await gitRead(context, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-p", merge_base, "--", ".", ":(top,exclude).corvus/**"], MAX_DIFF_BYTES)
-  const status = await gitRead(context, ["--no-optional-locks", "status", "--porcelain"])
-  return { ok: true, branch, head_sha, code_head, default_branch: base.name, merge_base, ahead,
-    excluded_corvus: names.split("\0").filter(isCorvusFile).length,
-    changed_files: names.split("\0").filter(Boolean), stat, ...boundedDiff(patch), dirty: status.stdout.length > 0 }
+  const { checkGitFloor, createGitRunner, GitFailure, CANONICAL_DIFF_CONFIG, CANONICAL_DIFF_FLAGS } = await import("./review-git")
+  const { crossesReviewStateBoundary, parseRawRecords } = await import("./review-evidence-manifest")
+  const fs = await import("node:fs")
+  const { join } = await import("node:path")
+  const { withEphemeralRunArea } = await import("./review-run-area")
+  const { reviewStateDirectory } = await import("./review-state-root")
+  const { captureLocalSnapshot, localLiveProfile } = await import("./review-local-snapshot")
+  const { isReviewStatePath } = await import("./review-code-head")
+  const locator = createGitRunner({ exec: async (argv, options) => {
+    const result = await context.run(["git", ...argv], options.maxBytes, { env: options.env })
+    return { code: result.code, stdout: Buffer.from(result.stdout), stderr: result.stderr }
+  } })
+  const location = await locator.run({ cwd: process.cwd(), indexFile: "/dev/null" }, ["rev-parse", "--show-toplevel"])
+  if (location.code !== 0) return fail("repository-unavailable")
+  const repoRoot = location.stdout.toString("utf8").trimEnd(), runner = createGitRunner({ timeoutMs: context.evidenceOptions?.timeoutMs })
+  const stateDirectory = await reviewStateDirectory(repoRoot, async args => {
+    const result = await runner.run({ cwd: repoRoot, indexFile: "/dev/null" }, args)
+    return { code: result.code, stdout: result.stdout.toString("utf8"), stderr: result.stderr }
+  })
+  if (!stateDirectory) return fail("repository-unavailable")
+  const operation = async (area: import("./review-run-area").RunArea): Promise<OperationResult<"local">> => {
+    const captured = await captureLocalSnapshot({ repoRoot, base: target.base, area, runner })
+    if (!captured.ok && captured.reason === "git-unsupported") {
+      const floor = await checkGitFloor(runner, repoRoot)
+      if (!floor.ok || (floor.version.split(".").map((part, i) => Number(part) - [2, 36, 0][i]).find(value => value !== 0) ?? 0) >= 0) return fail("git-unsupported")
+      let profile: import("./review-git").GitProfile = { cwd: repoRoot, indexFile: join(area.root, "unused-index"), config: [["core.fsmonitor", ""]] }
+      const run = async (args: string[]) => {
+        const value = await runner.run(profile, args)
+        return { code: value.code, stdout: value.stdout.toString("utf8"), stderr: value.stderr }
+      }
+      const read = async (args: string[]) => {
+        const value = await run(args)
+        if (value.code !== 0) return fail("git-read-failed")
+        return value.stdout
+      }
+      const branch = (await read(["branch", "--show-current"])).trimEnd() || null
+      const head_sha = sha((await read(["rev-parse", "HEAD"])).trim())
+      const { gitCommitReader } = await import("./review-code-head")
+      const code = await resolveCodeHead(head_sha, gitCommitReader(run))
+      if (!code.ok) return fail(code.reason)
+      const base = await defaultBranch({ ...context, run: argv => run(argv.slice(1)) })
+      const merge_base = sha((await read(["merge-base", target.base ?? base.ref, head_sha])).trim())
+      const aheadText = (await read(["rev-list", "--count", `${merge_base}..${head_sha}`])).trim()
+      if (!matches(aheadText, /^[0-9]+$/)) return fail("invalid-response")
+      const live = await localLiveProfile({ repoRoot, head: head_sha, area, runner }).catch(() => fail(runner.remainingMs() ? "git-read-failed" : "timeout"))
+      profile = live.profile
+      const ahead = count(Number(aheadText)), flags = ["--no-ext-diff", "--no-textconv", "--no-color"]
+      const stat = await read(["diff", ...flags, "--stat", merge_base, "--", ".", ":(top,exclude).corvus/**"])
+      const names = await read(["diff", ...flags, "--name-only", "-z", merge_base, "--"])
+      const status = await run(["status", "--porcelain"]), indexFlags = await run(["ls-files", "-v", "-z"])
+      const dirty = status.code !== 0 || status.stdout.length > 0 || indexFlags.code !== 0
+        || indexFlags.stdout.split("\0").some(record => /^[a-zS] /.test(record)) || live.configuredFilters
+      const path = join(area.root, "local-live.patch")
+      const patch = await runner.stream(profile, ["diff", ...flags, "-p", merge_base, "--", ".", ":(top,exclude).corvus/**"], { path, ceilingBytes: MAX_DIFF_BYTES })
+      if (!patch.exceeded && patch.code !== 0) return fail("git-read-failed")
+      if (!runner.remainingMs()) return fail("timeout")
+      const bounded = patch.exceeded ? { diff: "", oversized: true } : boundedDiff({ code: 0, stdout: fs.readFileSync(path, "utf8"), stderr: "" })
+      return { ok: true, branch, head_sha, code_head: code.code_head, default_branch: base.name, merge_base, ahead,
+        excluded_corvus: names.split("\0").filter(isCorvusFile).length, changed_files: names.split("\0").filter(Boolean), stat, ...bounded, dirty,
+        disclosures: [{ kind: "local-snapshot-unavailable", detail: `Git ${floor.version}: live tracked-file diff only; frozen staged/disk views and untracked-file patches are unavailable. Content filters are disabled; configured filters, index flags or unavailable status count as dirty.` }] }
+    }
+    if (!captured.ok) return fail(captured.detail === "listing-deadline" ? "timeout" : captured.detail === "no-default-branch" ? captured.detail : captured.reason)
+    if (captured.merge_base === null || captured.base_tree === null) return fail(captured.patch_unavailable ?? "objects-unavailable")
+    const { branch, code_head, default_branch, merge_base, dirty, disclosures } = captured
+    const profile = { ...captured.store.read, config: [...captured.store.read.config ?? [], ...CANONICAL_DIFF_CONFIG] }
+    const pair = [captured.base_tree, captured.worktree_tree, "--"]
+    let inventory = parseRawRecords(await runner.read(profile, ["diff", ...CANONICAL_DIFF_FLAGS, "--raw", "-z", ...pair]))
+    const flags = inventory.some(record => (record.status === "R" || record.status === "C") && record.old_path !== undefined
+      && (crossesReviewStateBoundary(record.path, record.old_path) || isCorvusFile(record.path) !== isCorvusFile(record.old_path)))
+      ? [...CANONICAL_DIFF_FLAGS.filter(flag => !/^-[MCl]/.test(flag)), "--no-renames"] : CANONICAL_DIFF_FLAGS
+    if (flags !== CANONICAL_DIFF_FLAGS) inventory = parseRawRecords(await runner.read(profile, ["diff", ...flags, "--raw", "-z", ...pair]))
+    const names = (await runner.read(profile, ["diff", ...flags, "--name-only", "-z", ...pair])).toString("utf8")
+    const committed = (await runner.read(profile, ["diff", ...CANONICAL_DIFF_FLAGS, "--no-renames", "--name-only", "-z", merge_base, captured.observed_head, "--"])).toString("utf8")
+    const changed_files = [...new Set([...names.split("\0").filter(Boolean), ...committed.split("\0").filter(isReviewStatePath)])]
+      .sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)))
+    let stat = (await runner.read(profile, ["diff", ...flags, "--stat", ...pair])).toString("utf8")
+    const numeric = (await runner.read(profile, ["diff", ...flags, "--numstat", "-z", ...pair])).toString("utf8").split("\0")
+    const rows: { excluded: boolean; added: number; deleted: number }[] = []
+    for (let at = 0; at < numeric.length && numeric[at]; at++) {
+      const record = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(numeric[at])
+      if (!record) return fail("invalid-response")
+      const paths = record[3] ? [record[3]] : [numeric[++at], numeric[++at]]
+      rows.push({ excluded: paths.every(isCorvusFile), added: Number(record[1]) || 0, deleted: Number(record[2]) || 0 })
+    }
+    if (rows.some(row => row.excluded)) {
+      const lines = stat.split("\n"), included = rows.filter(row => !row.excluded)
+      const added = included.reduce((sum, row) => sum + row.added, 0), deleted = included.reduce((sum, row) => sum + row.deleted, 0)
+      const summary = [` ${included.length} file${included.length === 1 ? "" : "s"} changed`,
+        ...(added || !deleted ? [`${added} insertion${added === 1 ? "" : "s"}(+)`] : []),
+        ...(deleted || !added ? [`${deleted} deletion${deleted === 1 ? "" : "s"}(-)`] : [])].join(", ")
+      stat = included.length ? [...rows.flatMap((row, index) => row.excluded ? [] : [lines[index]]), summary, ""].join("\n") : ""
+    }
+    const patchPath = join(area.root, "local.patch")
+    const patchPair = [...pair, ".", ":(top,exclude).corvus/**"]
+    const streamed = await runner.stream(profile, ["diff", ...flags, "-p", "-U3", ...patchPair], { path: patchPath, ceilingBytes: MAX_DIFF_BYTES })
+    const result = (bounded: { diff: string; oversized: boolean }): OperationResult<"local"> => ({ ok: true, branch, head_sha: captured.observed_head, code_head, default_branch, merge_base,
+      ahead: captured.ahead!, changed_files, stat, ...bounded, dirty, disclosures, excluded_corvus: changed_files.filter(isCorvusFile).length })
+    if (streamed.exceeded) return result({ diff: "", oversized: true })
+    if (streamed.code !== 0) return fail("git-read-failed")
+    return result(boundedDiff({ code: 0, stdout: fs.readFileSync(patchPath, "utf8"), stderr: "" }))
+  }
+  let operationFailure: { error: unknown } | undefined
+  try {
+    return await withEphemeralRunArea(stateDirectory, area => operation(area).catch(error => {
+      operationFailure = { error }
+      throw error
+    }))
+  } catch (error) {
+    if (operationFailure && error === operationFailure.error) {
+      if (error instanceof GitFailure) return fail(error.reason === "timeout" ? "timeout" : "git-read-failed")
+      throw error
+    }
+    return fail("run-area-unavailable")
+  }
 }
 
 const isCorvusFile = (name: string): boolean => name.startsWith(".corvus/")
 
-/** Complete paginated commits ending at the observed tip are read before returning identity; incomplete/moving history fails closed, without a fallback to a state SHA. */
 async function codeHead(target: Target, context: Context, tip: string): Promise<string> {
-  const commits = await listing(`${target.endpoint}/commits`, context, value => {
-    const item = record(value)
-    return { sha: sha(item.sha), message: string(record(item.commit).message) }
-  })
-  if (commits.error) throw new ReadFailure(commits.error)
-  if (commits.items.at(-1)?.sha !== tip) return fail("head-moved")
-  return commits.items.findLast(item => !item.message.startsWith("corvus(review-state):"))?.sha ?? fail("no-code-head")
+  const [owner, name] = target.repo.split("/")
+  const result = await resolveCodeHead(tip, githubCommitReader(async argv => {
+    const response = await context.run(argv)
+    try {
+      const pages: unknown = JSON.parse(response.stdout)
+      if (Array.isArray(pages)) context.calls += Math.max(0, pages.length - 1)
+        + ((response.code !== 0 || httpStatus(response) !== undefined) && pages.length > 0 ? 1 : 0)
+    } catch {}
+    return response
+  }, { owner, name }))
+  if (!result.ok) throw new ReadFailure({ reason: result.reason, ...(result.http_status === undefined ? {} : { http_status: result.http_status }) })
+  return result.code_head
 }
 
-/** Diff section headers, including quoted Git paths, are inspected before returning review text. Either side under .corvus excludes that section; no review-diff option bypasses this rule. */
+function reviewStateHeader(header: string): boolean {
+  const quoted = /^diff --git "a\/\.corvus\/(?:[^"\\]|\\.)*" (.*)$/.exec(header)
+  if (quoted) return /^(?:"b\/\.corvus\/(?:[^"\\]|\\.)*"|b\/\.corvus\/[^"\\]*)$/.test(quoted[1])
+  if (!header.startsWith("diff --git a/.corvus/")) return false
+  const quote = header.indexOf(' "')
+  if (quote >= 0) return /^"b\/\.corvus\/(?:[^"\\]|\\.)*"$/.test(header.slice(quote + 1))
+  if (/["\\]/.test(header)) return false
+  const body = header.slice("diff --git ".length), middle = (body.length - 1) / 2
+  if (Number.isInteger(middle) && body.startsWith(" b/", middle) && body.slice(2, middle) === body.slice(middle + 3)) return true
+  let candidates = 0
+  for (const match of header.matchAll(/ b\//g)) {
+    candidates++
+    if (!header.startsWith(".corvus/", match.index! + 3)) return false
+  }
+  return candidates > 0
+}
+
 function filterDiff(text: string): { text: string; excluded_corvus: number } {
   let excluded_corvus = 0
   const sections = text.split(/(?=^diff --git )/m).filter(section => {
     const header = section.split("\n", 1)[0]
-    const excluded = /^diff --git (?:"?a\/\.corvus\/|.* "?b\/\.corvus\/)/.test(header)
+    const renamed = /^(rename|copy) from ([^\n]*)\n\1 to ([^\n]*)(?:\n|$)/m.exec(section)
+    const statePath = (path: string) => isCorvusFile(path.startsWith('"') ? path.slice(1, -1) : path)
+    const excluded = renamed ? statePath(renamed[2]) && statePath(renamed[3]) : reviewStateHeader(header)
     if (excluded) excluded_corvus++
     return !excluded
   })
@@ -799,6 +1045,14 @@ function filterDiff(text: string): { text: string; excluded_corvus: number } {
 }
 
 const handlers: Handlers = {
+  async capture(target, context) { return captureEvidence(target.captureInput!, context.evidenceOptions ?? {}, target.captureInput!.mode === "local" ? undefined : captureApi(target, context)) },
+  async inventory(target, context) { return inventoryEvidence(target.inventoryInput!, context.evidenceOptions ?? {}) },
+  async evidence(target, context) { return readEvidence(target.evidenceInput!, context.evidenceOptions ?? {}) },
+  async coverage(target, context) { return coverageEvidence(target.coverageInput!, context.evidenceOptions ?? {}) },
+  async content(target, context) { return readContent(target.contentInput!, context.evidenceOptions ?? {}) },
+  async history(target, context) { return readHistory(target.historyInput!, context.evidenceOptions ?? {}) },
+  async blame(target, context) { return readBlame(target.blameInput!, context.evidenceOptions ?? {}) },
+  async lineage(target, context) { return readLineage(target.lineageInput!, context.evidenceOptions ?? {}) },
   async repo(_target, context) { return repositoryFromContext(context) },
   async find(target, context) {
     const result = await context.run(target.branch === undefined
@@ -936,9 +1190,18 @@ async function perform<O extends PrOperation>(op: O, input: unknown, options: Pr
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) return fail("invalid-timeout")
     if (opts.exec !== undefined && typeof opts.exec !== "function") return fail("invalid-exec")
+    const capturedOp = op === "capture" || op === "inventory" || op === "evidence"
+    const deadline = Date.now() + timeoutMs
+    context.evidenceOptions = { stateDirectory: options.stateDirectory, cwd: opts.cwd, timeoutMs, gitExec: options.gitExec, sessionId: options.sessionId, agent: options.agent }
+    if (op === "capture") context.contextRead = (argv, remaining) => {
+      context.calls++
+      return readContextJson(argv, { exec: opts.exec, cwd: opts.cwd, timeoutMs: Math.max(1, Math.min(remaining, deadline - Date.now())) })
+    }
     context.run = async (argv, stdoutLimit, controls) => {
+      const remaining = capturedOp ? Math.min(timeoutMs, deadline - Date.now()) : timeoutMs
+      if (remaining <= 0) return fail("timeout")
       if (argv[0] === "gh") context.calls++
-      const result = await execute(argv, controls ? { ...opts, ...controls, cwd: controls.cwd ?? opts.cwd } : opts, timeoutMs, stdoutLimit)
+      const result = await execute(argv, controls ? { ...opts, ...controls, cwd: controls.cwd ?? opts.cwd } : opts, remaining, stdoutLimit)
       if (!isRecord(result) || !Number.isInteger(result.code) || typeof result.stdout !== "string" || typeof result.stderr !== "string") return fail("invalid-exec-result")
       return result
     }
@@ -967,7 +1230,7 @@ export const config = (input: PrConfigInput, opts: PrOptions = {}) => perform("c
 
 /** Capture host-only exec/deadline options; tool callers receive JSON strings. */
 export function createPrExecutor(options: PrOptions = {}): (input: unknown) => Promise<string> {
-  const opts = { exec: options.exec, timeoutMs: options.timeoutMs, cwd: options.cwd }
+  const opts = { exec: options.exec, timeoutMs: options.timeoutMs, cwd: options.cwd, stateDirectory: options.stateDirectory, gitExec: options.gitExec, sessionId: options.sessionId, agent: options.agent }
   return async input => {
     try {
       const { op, ...args } = argumentsObject(input)

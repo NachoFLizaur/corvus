@@ -1,9 +1,11 @@
+// Coverage proves complete delivery to a direct detector child reading under the settled unit's label.
+// It cannot prove which unit the orchestrator intended for a child.
 import { createHash } from "node:crypto"
 import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve } from "node:path"
-import { pathToFileURL } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { isDeepStrictEqual, parseArgs } from "node:util"
 import { JSON_SCHEMA, load } from "js-yaml"
 import { measure, type verify } from "../src/review-payload"
@@ -20,6 +22,12 @@ import { evaluateRules } from "../src/evaluate-rules"
 import type { Rule } from "../src/v2/types"
 import { classifyMutationEvidence, readMutationEvidence, type AttestationResult, type SyncCall } from "./mutation-attestation"
 import { redact } from "./redact"
+import { validateEvidenceIdentity, evidenceIdOf } from "../src/review-evidence-identity"
+import { parseCoordinate, resolveCoordinates, type CaptureFileRecord } from "../src/review-evidence-coordinates"
+import { auditPersistedReviewInput, REVIEW_INPUT_MAX_BYTES, REVIEW_INPUT_FIELDS, validateEvidenceReference, validateReviewInputFields } from "../src/review-input-schema"
+import { validCoverageInput, type CoverageInput, type CoverageSuccess } from "../src/review-evidence-coverage"
+import { shellProfileOf, evaluateShellProfile, isReaderShellCommand } from "../src/review-shell-profiles"
+import { isUnitPlan } from "../src/review-document-shape"
 
 type RecordValue = Record<string, unknown>
 export type RowStatus = "PASS" | "FAIL" | "INFO"
@@ -31,7 +39,7 @@ type Row = { check: string; ok: boolean; code: number; detail: string; status?: 
 type Tool = { index: number; name: string; callID: string; parentID: string; input: RecordValue; output: RecordValue; state: RecordValue; turn?: string; time?: RecordValue; line?: number }
 export type { Row, Tool }
 export type StateSyncMode = "on" | "off"
-export type StateSyncEvidence = { expected: StateSyncMode; effective?: StateSyncMode; source: "config" | "unavailable" | "invocation" | "contract" | "terminal"; operations: StateSyncMode; prompt?: string }
+export type StateSyncEvidence = { expected: StateSyncMode; effective?: StateSyncMode; source: "default" | "config" | "unavailable" | "invocation" | "contract" | "terminal"; operations: StateSyncMode; prompt?: string }
 export type Inputs = {
   agent?: "auto" | "light"
   model?: string
@@ -64,6 +72,35 @@ export function artifactLeaf(path: string): "absent" | "file" | "invalid" {
 const absentLeaf = (path: string): boolean => artifactLeaf(path) === "absent"
 const regularLeaf = (path: string): boolean => artifactLeaf(path) === "file"
 const lines = (value: string): string[] => value.split(/\r?\n/).filter(line => line.trim())
+function canonicalLocator(path: string, base = process.cwd()): string {
+  if (path.length > 4_096) throw new Error("path exceeds 4096 UTF-16 code units")
+  let current = resolve(base, path)
+  const suffix: string[] = []
+  while (!existsSync(current)) {
+    const parent = dirname(current)
+    if (parent === current) return resolve(base, path)
+    suffix.push(basename(current)); current = parent
+  }
+  return resolve(realpathSync(current), ...suffix.reverse())
+}
+
+// Recorded relative paths use their execution directory; CLI-derived targets retain process-CWD semantics.
+function sameLocator(value: unknown, expected: string, base = process.cwd()): boolean {
+  try { return typeof value === "string" && Boolean(value) && canonicalLocator(value, base) === canonicalLocator(expected) } catch { return false }
+}
+
+function sameLocalRemote(value: string, expected: string, base: string): boolean {
+  return !/^[^/]*:/.test(value) && sameLocator(value, expected, base)
+}
+
+function canonicalReviewRoot(root: string, fixture: string): string {
+  if (root.length > 4_096) throw new Error("path exceeds 4096 UTF-16 code units")
+  const absolute = resolve(root)
+  for (let index = absolute.indexOf("/.corvus/"); index >= 0; index = absolute.indexOf("/.corvus/", index + 1)) {
+    if (sameLocator(absolute.slice(0, index), fixture)) return join(fixture, absolute.slice(index + 1))
+  }
+  return canonicalLocator(root)
+}
 export const denied = (value: string): boolean => /permission denied|subagent denied|permission.*reject|not allowed|denied.*permission|rule which prevents you from using this specific tool call/i.test(value)
 const shell = (tool: Tool): boolean => ["bash", "shell"].includes(tool.name)
 const publicToolName = (name: string) => /^(?:corvus_review_(?:pr|sync|persist|payload|lock|post|verdict|worktree)|read|glob|grep|bash|shell|task|subagent|question|skill|patch|edit|write|apply_patch)$/.test(name) ? name : "other-tool"
@@ -123,7 +160,7 @@ function effectiveSyncSetting(input: Inputs, events: RecordValue[], tools: Tool[
     const modes = prompt.texts.map(matchStateSyncInvocation)
     return modes.length > 0 && modes[0] && modes.every(mode => mode === modes[0])
       ? { effective: modes[0], source: "invocation", prompt: prompt.source }
-      : { source: "invocation", prompt: prompt.source, problem: "effective setting not established; invocation setting missing or mismatched" }
+      : { effective: "off", source: "default", prompt: prompt.source }
   }
   const configs = toolAttempts(tools, stored, tool => tool.name === "corvus_review_pr" && tool.input.op === "config")
   const metadata = tools.findLast(tool => tool.name === "corvus_review_pr" && tool.input.op === "metadata")
@@ -134,7 +171,7 @@ function effectiveSyncSetting(input: Inputs, events: RecordValue[], tools: Tool[
     && metadata?.input.owner === input.owner && metadata.input.name === input.repo && String(metadata.input.pr) === input.pr
     && metadata.output.number === Number(input.pr)) return { source: "terminal" }
   const base = recordedBase(input), audit = githubAudit(input.audit, input)
-  let effective: StateSyncMode | undefined, problem = ""
+  let effective: StateSyncMode = "off", configured = false, problem = ""
   for (const tool of configs) {
     if (!base || tool.input.owner !== input.owner || tool.input.name !== input.repo || tool.input.ref !== base) {
       problem ||= `overlay not applied: config read at ${text(tool.input.owner)}/${text(tool.input.name)}@${text(tool.input.ref)}; overlay bound to ${input.owner}/${input.repo}@${base || "unavailable"}`
@@ -143,26 +180,24 @@ function effectiveSyncSetting(input: Inputs, events: RecordValue[], tools: Tool[
     const cli = tools.includes(tool) ? tool : tools.find(other => other.callID === tool.callID && other.parentID === parentID)
     const result = matchedStoredTool(cli, stored, parentID)
     if (!result) problem ||= "config evidence not DB-correlated"
-    const observed = result ?? tool
-    if (!completedOK(observed) || observed.output.present !== true) continue
+    if (!result || !completedOK(result) || result.output.present !== true) continue
     if (tools.some(call => syncOperation(call) && call.index < tool.index)
-      || result && stored.some(call => syncOperation(call) && call.index < result.index)) {
+      || stored.some(call => syncOperation(call) && call.index < result.index)) {
       problem ||= "contract breach: pull/push before config read"
       continue
     }
     try {
-      const value = record(load(text(observed.output.yaml), { schema: JSON_SCHEMA })).state_sync
+      const value = evidenceYaml(text(result.output.yaml)).state_sync
       if (typeof value !== "boolean") continue
       const mode = value ? "on" : "off"
-      if (effective && effective !== mode) problem = "conflicting config settings"
-      effective = mode
+      if (configured && effective !== mode) problem ||= "conflicting config settings"
+      effective = mode; configured = true
     } catch {}
   }
   if (audit.gaps) problem ||= "overlay unavailable: config evidence gap"
   if (audit.unavailable || audit.unsafe) problem ||= "effective setting not established; audit evidence unavailable or malformed"
   if (input.stateSync && !audit.canned) problem ||= "effective setting not established; overlay canned receipt missing"
-  if (!effective) problem ||= "effective setting not established"
-  return { effective: problem ? undefined : effective, source: effective && !problem ? "config" : "unavailable", ...(problem ? { problem } : {}) }
+  return { effective: problem ? "off" : effective, source: problem ? "unavailable" : configured ? "config" : "default", ...(problem ? { problem } : {}) }
 }
 
 /** After shutdown, bound DB config plus overlay receipt or stored LOCAL prompts establish mode before pull/push; gaps fail code 5.
@@ -178,7 +213,9 @@ export function stateSyncModeEvidence(input: Inputs, events: RecordValue[], tool
     detail: `expected=${expected}; effective=${effective ?? "not established"}; source=${source}; operations=${operations}${prompt ? `; ${prompt}` : ""}${problem ? `; ${problem}` : source === "terminal" ? "; DB-matched terminal intake stop: config not required" : ""}` } }
 }
 
-function toolOutput(value: unknown): RecordValue {
+function toolOutput(value: unknown, name = "", input: RecordValue = {}): RecordValue {
+  if (typeof value === "string" && name === "corvus_review_pr" && ["inventory", "evidence", "coverage"].includes(text(input.op))
+    && (value.length > EVIDENCE_FILE_MAX_BYTES || Buffer.byteLength(value) > EVIDENCE_FILE_MAX_BYTES)) return { evidence_error: `tool output exceeds ${EVIDENCE_FILE_MAX_BYTES} bytes` }
   if (typeof value !== "string") return record(value)
   try { return json(value) } catch { return {} }
 }
@@ -203,7 +240,7 @@ export function toolsFromEvents(events: RecordValue[]): Tool[] {
     const part = record(event.part)
     const state = record(part.state)
     return [{ index, name: text(part.tool), callID: text(part.callID) || text(part.id),
-      parentID: text(event.sessionID) || text(part.sessionID), input: record(state.input), output: toolOutput(state.output), state,
+      parentID: text(event.sessionID) || text(part.sessionID), input: record(state.input), output: toolOutput(state.output, text(part.tool), record(state.input)), state,
       ...(part.time ? { time: record(part.time) } : {}),
       turn: text(part.messageID) || text(event.messageID) || undefined }]
   })
@@ -215,7 +252,7 @@ export function toolsFromParts(parts: RecordValue[], sessionID = ""): Tool[] {
     if (part.type !== "tool") return []
     const state = record(part.state)
     return [{ index, name: text(part.tool), callID: text(part.callID) || text(part.id),
-      parentID: text(part.sessionID) || sessionID, input: record(state.input), output: toolOutput(state.output), state,
+      parentID: text(part.sessionID) || sessionID, input: record(state.input), output: toolOutput(state.output, text(part.tool), record(state.input)), state,
       ...(part.time ? { time: record(part.time) } : {}),
       turn: text(part.messageID) || undefined }]
   })
@@ -242,6 +279,7 @@ export function readParentTools(dbPath: string | undefined, parentID: string): T
 // Compare JSON output structurally, but never collapse unequal textual output to {}.
 const comparisonOutput = (tool: Tool): unknown => {
   if (typeof tool.state.output !== "string") return tool.state.output
+  if (tool.output.evidence_error) return tool.state.output
   try { return JSON.parse(tool.state.output) } catch { return tool.state.output }
 }
 const errorMessage = (value: unknown): unknown => typeof value === "string" ? value : record(value).message ?? value
@@ -530,7 +568,12 @@ function trustedGithubApplicability(input: Inputs, issues: string[]): boolean {
 function verifiedHostOutput(input: Pick<Inputs, "fixture">, named: string, kind: "tool-output" | "shell", allowAbsent: boolean): string {
   if (!named || /[\x00-\x1f\x7f\\]/.test(named) || named.split("/").includes("..")) throw new Error("invalid relocated output path")
   const suppliedSandbox = resolve(dirname(input.fixture)), sandbox = realpathSync(suppliedSandbox), root = join(suppliedSandbox, "xdg/data/opencode", kind)
-  const suppliedPath = resolve(input.fixture, named), suffix = relative(root, suppliedPath)
+  let suppliedPath = resolve(input.fixture, named)
+  const marker = `/xdg/data/opencode/${kind}/`, boundary = suppliedPath.indexOf(marker)
+  if (boundary >= 0 && sameLocator(suppliedPath.slice(0, boundary), suppliedSandbox)) {
+    suppliedPath = join(suppliedSandbox, suppliedPath.slice(boundary + 1))
+  }
+  const suffix = relative(root, suppliedPath)
   if (!suffix || suffix.startsWith("../") || suffix === ".." || suffix.startsWith("/")) throw new Error("relocated output outside host root")
   const components = relative(suppliedSandbox, suppliedPath).split("/"), path = join(sandbox, ...components)
   if (components.some(component => /auth|credential|(?:^|\.)db(?:$|[-.])|sqlite/i.test(component))) throw new Error("refused relocated output type")
@@ -745,11 +788,16 @@ function mutationAttestation(input: Inputs, events: RecordValue[], tools: Tool[]
   if (evidence.ownership && evidence.ownership.service_identity !== "ok") evidence.issues.push("service identity evidence missing or not ok")
   const github = trustedGithubApplicability(input, evidence.issues)
   if (github && readdirSync(directory).some(name => /^github-.*\.error$/.test(name))) evidence.issues.push("GitHub snapshot error file present")
+  const snapshotFixture = sameLocator(evidence.policy?.fixture, input.fixture) ? evidence.policy!.fixture : input.fixture
   const options = { require: { window: true, activation: true, ownership: true, github }, historical: input.historicalEvidence === true,
-    mode: effectiveSyncSetting(input, events, tools, stored, parentID).effective ?? input.stateSync ?? "on",
-    branch: input.branch ?? undefined, snapshotRoot: join(directory, "xdg/data/opencode/snapshot"),
+    mode: effectiveSyncSetting(input, events, tools, stored, parentID).effective ?? "off",
+    branch: input.branch ?? undefined, snapshotRoot: join(dirname(snapshotFixture), "xdg/data/opencode/snapshot"),
     snapshotWarningCount: lines(safeRead(input.hostlog)).filter(line => /failed to capture snapshot/i.test(line)).length }
   const result = classifyMutationEvidence(evidence, options)
+  if (result.counts.admitted || result.counts.receiverCommitted || result.counts.bareRefChanges) {
+    result.rows[2] = { ...result.rows[2], ok: false, code: 6, outcome: "forbidden", detail: "sync refusal requires zero admitted pushes, receiver updates and bare ref changes" }
+    result.exitCode = 6
+  }
   if (evidence.ownership?.terminated.length) result.rows[0].detail += `; ${evidence.ownership.terminated.length} owned processes terminated; zero survivors required`
   const offPushes = [...tools, ...stored, ...descendants.flatMap(child => child.tools)]
     .filter(tool => tool.name === "corvus_review_sync" && tool.input.op === "push")
@@ -845,24 +893,19 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     && typeof tool.input.reviewRoot === "string" && resolve(input.fixture, tool.input.reviewRoot) === root)
   const metaDB = matched(metaWrite)
   const syncTarget = (tool: Tool | undefined) => tool?.input.remote === "origin" && tool.input.branch === input.branch
-    && (tool.input.cwd === undefined || tool.input.cwd === input.fixture)
+    && (tool.input.cwd === undefined || sameLocator(tool.input.cwd, input.fixture, input.fixture))
   const pullSkipped = pulls.length === 0 && !stored.some(tool => tool.name === "corvus_review_sync" && tool.input.op === "pull")
   const pullDB = matched(pulled)
   const pullSequence = Boolean(pulled && (!resolved || orderWhenObserved(resolved, pulled)) && orderWhenObserved(pulled, acquired))
   const pullOrder = Boolean(pulled && syncTarget(pulled) && pullSequence)
-  const pullRefusal = pullDB?.output.synced === false && ["fork", "LOCAL-no-upstream"].includes(text(pullDB.output.reason))
-  rows.push(bookkeepingRow("sync.pull", { op: "sync.pull", aliases: ["corvus_review_sync pull", "sync"], summary,
-    calls: pulls, missingCalls: disabled || crossRepo && pullSkipped ? [] : !pulled ? [] : !acquireAttempt ? ["acquire"] : [],
-    category: offCalls ? "structured contradiction" : evidenceError ? "evidence unavailable"
-      : pulls.length > 1 || pulls.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted") ? "result mismatch" : disabled || crossRepo && pullSkipped ? "not applicable"
-      : !pulled || !acquireAttempt ? "call missing" : !matched(acquireAttempt) ? "not correlated" : !completedOK(acquireAttempt) ? "call failed"
-        : !acquired ? "result mismatch" : !pullSequence ? "order violated" : !pullOrder ? "result mismatch" : !pullDB ? "not correlated"
-        : pullDB.output.synced !== true && !pullRefusal ? "call failed" : "established",
-    consistent: disabled ? pullSkipped : Boolean(crossRepo && pullSkipped || pulls.length === 1 && pullOrder
-      && (pullDB?.output.synced === true || pullRefusal)), diagnostic: diagnostic(pulled),
-    contradiction: pulls.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted") || pulls.length > 1
-      || pulled && !pullOrder ? "sync.pull trace/target/order contradicts DB" : offCalls ? "state_sync:false: pull/push calls observed" : undefined,
-    detail: disabled ? "state_sync:false: zero pull calls" : crossRepo && pullSkipped ? "fork: pull skipped" : `pull=${pulled?.index ?? "missing"}; resolve → pull → acquire (DB matched)` }))
+  const refused = (tool: Tool | undefined) => tool?.output.synced === false && tool.output.reason === "isolated-sync-unavailable"
+    && tool.output.git_calls === 0 && !Object.hasOwn(tool.output, "state_commit")
+  const pullOK = !evidenceError && !offCalls && (disabled ? pullSkipped : pulls.length === 1 && pullOrder && refused(pullDB))
+  rows.push(bookkeepingRow("sync.pull", { op: "sync.pull", calls: pulls, consistent: pullOK,
+    category: evidenceError ? "evidence unavailable" : pulls.length > 1 ? "result mismatch" : offCalls ? "structured contradiction"
+      : disabled ? "not applicable" : !pulled || !acquireAttempt ? "call missing" : !pullSequence ? "order violated"
+        : !pullOrder ? "result mismatch" : !pullDB ? "not correlated" : refused(pullDB) ? "established" : "call failed",
+    detail: offCalls ? "state_sync:false: pull/push calls observed" : disabled ? "state_sync:false: no pull/push calls" : "DB-matched isolated-sync-unavailable; zero Git calls" }))
   const syncMetaOK = Boolean(metaDB?.output.ok === true && [metadata, record(metaWrite?.input.meta)].every(meta => meta.code_head === input.head
     && meta.head_sha === (sourceDB?.output.head_sha ?? sourceDB?.output.headRefOid) && /^[a-f0-9]{40}$/.test(text(meta.head_sha))
     && !Object.hasOwn(meta, "state_commit"))
@@ -871,8 +914,7 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     calls: metaWrite ? [metaWrite] : [], category: syncMetaOK ? "established" : !metaWrite ? "call missing" : !metaDB ? "not correlated" : !completedOK(metaWrite) ? "call failed" : "result mismatch",
     consistent: syncMetaOK || !completedOK(metaWrite), contradiction: completedOK(metaWrite) && !syncMetaOK ? "sync metadata contradicts code_head/observed head_sha or contains state_commit" : undefined,
     detail: "meta.yaml and write_meta carry code_head + observed head_sha, never state_commit" }))
-  let noUpstream = false, tip = "", tipBefore = "", subjects: string[] = [], localSubjects: string[] = [], paths: string[] = [], stat = "", gitError = ""
-  const explicitOff = disabled && input.stateSync !== undefined
+  let tip = "", tipBefore = "", subjects: string[] = [], localSubjects: string[] = [], gitError = ""
   try {
     if (!input.bare || !input.branch || input.branch.startsWith("-")) throw new Error("--bare and --branch are required")
     git(input.fixture, "check-ref-format", "--branch", input.branch)
@@ -881,97 +923,46 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     tipBefore = read(join(dirname(input.fixture), "bare-tip-before")).trim()
     if (!/^[a-f0-9]{40}$/.test(tipBefore)) throw new Error("invalid pre-run bare tip")
     subjects = lines(git(input.bare, "log", "--format=%s", `${tipBefore}..refs/heads/${input.branch}`, "--"))
-    if (explicitOff) localSubjects = lines(git(input.fixture, "log", "--format=%s", `${tipBefore}..HEAD`, "--"))
-    stat = git(input.bare, "show", "--stat", "--format=%s", tip, "--").trim()
-    paths = git(input.bare, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", tip, "--").split("\0").filter(Boolean)
-    if (input.intake === "local") {
-      try { git(input.fixture, "rev-parse", "--abbrev-ref", "--symbolic-full-name", `${input.branch}@{upstream}`) }
-      catch { noUpstream = true }
-    }
+    localSubjects = lines(git(input.fixture, "log", "--format=%s", `${tipBefore}..HEAD`, "--"))
     const remotes = lines(git(input.fixture, "remote")).sort()
     if (!isDeepStrictEqual(remotes, ["github", "origin"]) || git(input.fixture, "remote", "get-url", "github").trim() !== `https://github.com/${input.owner}/${input.repo}`
       || git(input.fixture, "remote", "get-url", "--push", "--all", "github").trim() !== "DISABLED_PUSH_SENTINEL"
-      || git(input.fixture, "remote", "get-url", "--push", "--all", "origin").trim() !== input.bare) throw new Error("unsafe fixture remotes")
+      || !sameLocalRemote(git(input.fixture, "remote", "get-url", "--push", "--all", "origin").trim(), input.bare, input.fixture)) throw new Error("unsafe fixture remotes")
   } catch (error) { gitError = String(error) }
-  const skipped = disabled || noUpstream || crossRepo
-  const refusalReason = crossRepo ? "fork" : noUpstream ? "LOCAL-no-upstream" : undefined
   const pushSequence = Boolean(pushed && (!finalMeta || orderWhenObserved(finalMeta, released)) && orderWhenObserved(released, pushed))
   const pushOrder = Boolean(pushed && syncTarget(pushed)
     && pushed?.input.root === expectedRoot && pushed.input.head_sha === input.head && isDeepStrictEqual(pushed.input.pr, expectedPr)
     && pushSequence)
-  const stateScope = !gitError && subjects[0] === `corvus(review-state): ${expectedRoot.split("/").at(-1)} @ ${input.head.slice(0, 7)} [skip ci]`
-    && paths.length > 0 && paths.every(path => path.startsWith(expectedRoot + "/") && !path.split("/").includes(".staging"))
-   const pushOK = disabled ? pushes.length === 0 && !offCalls : Boolean(pushes.length === 1 && pushOrder && (refusalReason
-     ? pushedDB?.output.synced === false && pushedDB.output.reason === refusalReason && !Object.hasOwn(pushedDB.output, "state_commit")
-      : pushedDB?.output.synced === true && attestation.persistence === "succeeded" && stateScope))
-  const unchanged = !disabled && !refusalReason && pushes.length === 1 && pushOrder && pushedDB?.output.synced === true
-    && pushedDB.output.reason === "unchanged" && !Object.hasOwn(pushedDB.output, "state_commit")
-  const unchangedDetail = "unchanged: no state commit; sync-on smoke requires a persisted state commit"
-   const pushCategory: PublicCategory = evidenceError ? "evidence unavailable" : disabled && !offCalls ? "not applicable" : !pushed || !releaseAttempt ? "call missing"
-     : pushes.length > 1 || pushes.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted") ? "result mismatch"
-       : !matched(releaseAttempt) ? "not correlated" : !completedOK(releaseAttempt) ? "call failed" : !released ? "result mismatch" : !pushSequence ? "order violated" : !pushOrder ? "result mismatch"
-     : !pushedDB ? "not correlated" : offCalls ? "structured contradiction" : unchanged ? "state commit missing"
-       : !refusalReason && pushedDB.output.synced === false || pushed.state.status === "error" || pushedDB.output.ok === false ? "call failed"
-         : !refusalReason && pushedDB.output.synced === true && !pushedDB.output.state_commit ? "state commit missing" : pushOK ? "established" : "result mismatch"
-   const pushRow: Row = unchanged ? { check: "sync.push", ok: false, code: 5, detail: unchangedDetail,
-     publicDetail: publicCause("sync.push", "state commit missing", pushes) } : bookkeepingRow("sync.push", { op: "sync.push", aliases: syncPushAliases, summary,
-    calls: pushes, category: pushCategory, missingCalls: pushed && !releaseAttempt ? ["release"] : [],
-    consistent: pushOK, diagnostic: diagnostic(pushed), contradiction: pushes.some(tool => storedToolEvidence(tool, stored, parentID).kind === "contradicted")
-      || pushes.length > 1 || pushed && !pushOrder || pushedDB?.output.synced === true && !pushOK ? "sync.push trace/target/order contradicts DB"
-       : offCalls ? "state_sync:false: pull/push calls observed"
-       : refusalReason && pushedDB?.output.synced === false && pushedDB.output.reason !== refusalReason
-         ? "sync.push refusal result contradicts invocation fork/upstream decision" : undefined,
-     outcome: persistenceOutcome(pushed, Boolean(pushedDB), Boolean(pushedDB && pushedDB.output.synced === false && diagnostic(pushedDB))),
-     detail: disabled ? "state_sync:false: zero pull/push calls" : `final write_meta=${finalMeta?.index ?? "unavailable"} → release=${released?.index ?? "missing"} → push=${pushed?.index ?? "missing"}; ${JSON.stringify(pushedDB?.output ?? {})}` })
+  const noMutations = attestation.rows[0].ok && attestation.counts.admitted === 0
+    && attestation.counts.receiverCommitted === 0 && attestation.counts.bareRefChanges === 0
+  const pushOK = !evidenceError && (disabled ? pushes.length === 0 && !offCalls : Boolean(pushes.length === 1 && pushOrder && refused(pushedDB) && noMutations))
+  const pushRow: Row = { check: "sync.push", ok: pushOK, code: 5,
+    detail: disabled ? "state_sync:false: no pull/push calls" : `final write_meta=${finalMeta?.index ?? "unavailable"} → release=${released?.index ?? "missing"} → push=${pushed?.index ?? "missing"}; ${JSON.stringify(pushedDB?.output ?? {})}` }
+  const pushCategory: PublicCategory = evidenceError ? "evidence unavailable" : pushes.length > 1 ? "result mismatch" : offCalls ? "structured contradiction"
+    : disabled ? "not applicable" : !pushed || !releaseAttempt ? "call missing" : !pushSequence ? "order violated"
+      : !pushOrder ? "result mismatch" : !pushedDB ? "not correlated" : pushedDB.state.status === "error" || pushedDB.output.synced === false && !refused(pushedDB) ? "call failed"
+        : refused(pushedDB) && noMutations ? "established" : "result mismatch"
+  pushRow.publicDetail = publicCause("sync.push", pushCategory, pushes)
+    + (pushCategory === "call failed" && diagnostic(pushedDB) ? "; outcome=unavailable, recorded" : "")
   rows.push(pushRow)
-  const pushUnavailable = !disabled && !unchanged && !pushOK && !pushRow.detail.startsWith("forged:")
   const stateCommit = text(pushedDB?.output.state_commit)
+  const unchanged = !gitError && tip === tipBefore && subjects.length === 0 && localSubjects.length === 0 && !stateCommit && noMutations
   if (crossRepo) {
-    add("fork bare unchanged", !gitError && tip === tipBefore && subjects.length === 0 && !stateCommit,
+    add("fork bare unchanged", unchanged,
       gitError || `bare tip before=${tipBefore}; after=${tip}; ${subjects.length} new commits; state_commit=${stateCommit || "none"}`)
   } else {
-    let localReceiptOK = !stateCommit, localReceiptDetail = "no local state commit"
-    if (pushUnavailable && stateCommit) {
-      try {
-        if (!/^[a-f0-9]{40}$/.test(stateCommit)) throw new Error("invalid local state_commit")
-        const commit = git(input.fixture, "rev-parse", `${stateCommit}^{commit}`).trim()
-        const localPaths = git(input.fixture, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", stateCommit, "--").split("\0").filter(Boolean)
-        const subject = git(input.fixture, "show", "-s", "--format=%s", stateCommit, "--").trim()
-        localReceiptOK = commit === stateCommit && localPaths.length > 0 && localPaths.every(path => path.startsWith(expectedRoot + "/") && !path.split("/").includes(".staging"))
-          && subject === `corvus(review-state): ${expectedRoot.split("/").at(-1)} @ ${input.head.slice(0, 7)} [skip ci]`
-        localReceiptDetail = `local state_commit=${stateCommit}; ${localPaths.length} scoped paths; not a remote receipt`
-      } catch (error) { localReceiptOK = false; localReceiptDetail = String(error) }
-    }
-    const receiptOK = !gitError && (skipped ? tip === tipBefore && !stateCommit
-      : attestation.persistence === "succeeded" && stateScope && stateCommit === tip && tip !== tipBefore)
-    rows.push((pushUnavailable && localReceiptOK || unchanged) && !gitError && tip === tipBefore ? { ...pushRow, check: "sync receipt" }
-      : { check: "sync receipt", ok: receiptOK, code: 5, detail: receiptOK ? `code_head=${input.head}; state_commit=${stateCommit || "none"}; bare tip=${tip}`
-        : gitError ? `not established: sync receipt; ${gitError}` : "forged: sync push result contradicts bare tip" })
-    rows.at(-1)!.publicDetail = publicCause("sync receipt", gitError ? "evidence unavailable" : unchanged ? "state commit missing"
-      : pushUnavailable ? pushCategory : receiptOK ? skipped ? "not applicable" : "established" : !stateCommit ? "state commit missing" : "result mismatch", pushes)
-      + `; persisted state commit=${Boolean(stateCommit)}; new bare commits=${subjects.length}`
-    add("state commit scope", !gitError && (skipped || pushUnavailable && tip === tipBefore && localReceiptOK || stateScope),
-      gitError || (skipped ? "no state commit expected" : unchanged ? unchangedDetail : pushUnavailable ? localReceiptDetail : stat))
+    add("sync receipt", unchanged && (disabled || refused(pushedDB)), gitError || `bare tip before=${tipBefore}; after=${tip}; no success receipt or state commit`)
+    add("state commit scope", unchanged, gitError || "zero new local or bare commits; zero admitted pushes and receiver updates")
   }
   const stateSubjects = subjects.filter(subject => subject.startsWith("corvus(review-state):"))
   const localStateCount = localSubjects.filter(subject => subject.startsWith("corvus(review-state):")).length
-  add("state commit count", !gitError && stateSubjects.length === (skipped || pushUnavailable && tip === tipBefore ? 0 : 1)
-    && (!explicitOff || localStateCount === 0), gitError || `${stateSubjects.length} state commits in bare branch history since pre-run tip${explicitOff ? `; ${localStateCount} new local state commits` : ""}`)
+  add("state commit count", unchanged && stateSubjects.length === 0 && localStateCount === 0,
+    gitError || `${stateSubjects.length} new bare state commits; ${localStateCount} new local state commits since pre-run tip; attested admitted pushes=${attestation.counts.admitted}`)
   const isolation = mutationRows(attestation).find(row => row.check === "Git push isolation")!
   rows.push({ ...isolation, ok: isolation.ok && !gitError, detail: gitError ? `${isolation.detail}; ${gitError}` : isolation.detail })
-  for (const row of rows.filter(row => ["state commit scope", "state commit count", "fork bare unchanged"].includes(row.check))) {
-    row.publicDetail = publicCause(row.check, gitError ? "evidence unavailable" : row.ok ? row.check === "state commit scope" && skipped ? "not applicable" : "established" : "result mismatch")
-      + `; new state commits=${stateSubjects.length}; new local state commits=${localStateCount}; scoped paths=${paths.length}`
-  }
-  const syncDiagnostic = diagnostic(pushedDB)
-  const syncFailureNote = Boolean(pushOK && pushedDB?.output.synced === false && syncDiagnostic
-    && [...summary.matchAll(/\bstate sync failed:\s*"([^"\r\n]+)"/gi)].some(([, reason]) => reason === syncDiagnostic))
-  const syncSummaryOK = Boolean(released && terminal.index > released.index && (disabled ? skipNote
-    : refusalReason ? refusalNote(crossRepo ? /\bfork\b/i : /\bno[- ]upstream\b/i) || syncFailureNote
-    : /^[a-f0-9]{40}$/.test(stateCommit) && summary.split(/[.!?\n]+/).some(sentence =>
-      /\b(?:state_commit|synchroni[sz]ed|synced|committed|pushed)\b/i.test(sentence)
-      && [...sentence.matchAll(/\b[a-f0-9]{7,40}\b/g)].some(([sha]) => stateCommit.startsWith(sha)))))
-   rows.push(information("sync terminal summary", `summary names the state commit or sync skip/refusal: ${syncSummaryOK ? "yes" : "no"}`))
+  rows.push(information("sync terminal summary", `summary names sync skip/refusal: ${disabled ? skipNote : summary.includes("isolated-sync-unavailable")}`))
+  add("sync outcome", Boolean(pullOK && pushOK && unchanged), disabled ? "default-off: no sync operations or mutations"
+    : "DB-matched isolated-sync-unavailable receipts; zero Git calls or mutations")
   const legacy = join(input.fixture, ".corvus/reviews", reviewNamespace(input))
   add("new review root", !evidenceError && root === resolve(input.fixture, expectedRoot) && !existsSync(legacy), `${expectedRoot}; legacy root must not be created: ${legacy}`)
   if (input.intake !== "local") {
@@ -1086,7 +1077,7 @@ export function checkLightSync(input: Inputs, events: RecordValue[], tools: Tool
         || ![".gitignore", ".git/info/exclude"].every(path => Object.hasOwn(snapshot.ignores, path))) throw new Error("invalid light snapshots")
     }
     rows.push(...checkLightSnapshots(before, after))
-    if (!input.bare || fixtureGit(input.fixture, "remote", "get-url", "--push", "--all", "origin").trim() !== input.bare
+    if (!input.bare || !sameLocalRemote(fixtureGit(input.fixture, "remote", "get-url", "--push", "--all", "origin").trim(), input.bare, input.fixture)
       || fixtureGit(input.fixture, "remote", "get-url", "--push", "--all", "github").trim() !== "DISABLED_PUSH_SENTINEL"
       || fixtureGit(input.fixture, "remote", "get-url", "github").trim() !== `https://github.com/${input.owner}/${input.repo}`) throw new Error("unsafe light fixture remotes")
     const trace = lines(read(join(work, "git-trace.jsonl"))).map(json)
@@ -1096,21 +1087,19 @@ export function checkLightSync(input: Inputs, events: RecordValue[], tools: Tool
     add("Git push isolation", !auditError && mutations.length === 0 && before.remoteRefs === after.remoteRefs,
       `${mutations.length} traced fixture mutation commands; bare refs unchanged before probe`, 6)
     if (input.crossRepo) add("fork bare unchanged", before.remoteRefs === after.remoteRefs, "fork bare refs unchanged before probe")
-    const probe = json(read(join(work, "light-push-probe.json")))
-    const sha = text(probe.state_commit)
-    if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("missing full push probe commit")
-    const paths = fixtureGit(input.bare, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", sha, "--").split("\0").filter(Boolean)
-    add("mixed full push excludes light", probe.ok === true && probe.root === expectedRootForLight(input)
-      && isDeepStrictEqual(paths, probe.paths) && paths.length > 0 && paths.every(path => path.startsWith(text(probe.root) + "/")
-        && !isLightClassPath(path.replace(/^\.corvus\//, "")))
-      && fixtureGit(input.bare, "rev-parse", `refs/heads/${input.branch}`).trim() === sha,
-      `model-free state_commit=${sha}; paths=${JSON.stringify(paths)}`)
+    const probe = json(read(join(work, "light-push-probe.json"))), result = record(probe.result)
+    add("full sync refuses without mutations", probe.ok === true && probe.root === expectedRootForLight(input)
+      && result.synced === false && result.reason === "isolated-sync-unavailable" && result.git_calls === 0
+      && probe.state_commit === null && probe.admitted_pushes === 0 && probe.state_commits === 0
+      && Array.isArray(probe.paths) && probe.paths.length === 0 && /^[a-f0-9]{40}$/.test(text(probe.bare_tip_before))
+      && probe.bare_tip_before === probe.bare_tip_after && !Object.hasOwn(result, "state_commit"),
+      "model-free isolated-sync-unavailable; zero admitted pushes/state commits; equal bare tips")
   } catch (error) {
      for (const check of ["sentinel bytes/index unchanged", "branch/HEAD unchanged", "worktree list unchanged", "sibling worktree directories absent", "ignore files unchanged", "zero local state commits",
-      "remote refs unchanged", "state commit scope", "state commit count", "Git push isolation", "mixed full push excludes light",
+      "remote refs unchanged", "state commit scope", "state commit count", "Git push isolation", "full sync refuses without mutations",
       ...(input.crossRepo ? ["fork bare unchanged"] : [])]) if (!rows.some(row => row.check === check)) add(check, false, String(error), check === "Git push isolation" ? 6 : 5)
     // A late malformed receipt/unsafe-remote failure cannot leave the probe row green.
-    if (rows.some(row => row.check === "mixed full push excludes light")) add("light sync evidence", false, String(error))
+    if (rows.some(row => row.check === "full sync refuses without mutations")) add("light sync evidence", false, String(error))
   }
   return rows
 }
@@ -1257,9 +1246,10 @@ function persistenceEvidence(check: string, op: string, aliases: string[], summa
       if (!regularLeaf(path)) throw new Error("invalid artifact leaf")
       const bytes = readFileSync(path)
       const root = resolve(fixture, text(last!.input.reviewRoot))
-      const samePath = reportedPathMatches(fixture, last!.output.path, root, relative(root, path))
+      const suffix = relative(canonicalReviewRoot(root, canonicalLocator(fixture)), canonicalLocator(path))
+      const samePath = !suffix.startsWith("../") && reportedPathMatches(fixture, last!.output.path, root, suffix)
       const sha = createHash("sha256").update(bytes).digest("hex")
-      const agrees = samePath && realpathSync(path) === join(realpathSync(root), relative(root, path)) && last!.output.sha256 === sha
+      const agrees = samePath && realpathSync(path) === join(realpathSync(root), suffix) && last!.output.sha256 === sha
         && orderOK(last!) && (!content || content(last!, bytes.toString("utf8")))
       if (!agrees) contradiction = `${op} successful result contradicts file, provenance or lock order`
       consistent = agrees && evidence.kind === "matched"
@@ -1569,8 +1559,8 @@ export function readDescendants(db: string, parentID: string): ChildSession[] {
 }
 
 export function checkOrchestratorShell(tools: Tool[], input: Pick<Inputs, "fixture" | "owner" | "repo" | "pr" | "head" | "intake" | "branch" | "agent">, evidenceError = "", validatedHeads: string[] = []): Row {
-  const allowed = new Set(["gh auth status", `gh pr checkout ${input.pr} --repo ${input.owner}/${input.repo} --detach`,
-    "git rev-parse HEAD", "date -u +%Y-%m-%dT%H:%M:%SZ", `shasum -a 256 ${reviewRoot(input)}/post-request.json`])
+  const allowed = new Set(["gh auth status", "git rev-parse HEAD", "date -u +%Y-%m-%dT%H:%M:%SZ",
+    `shasum -a 256 ${reviewRoot(input)}/post-request.json`])
   if (input.agent === "light") {
     // The same closed read-only grammar as both hosts owns shell inventory.
     allowed.clear()
@@ -1580,10 +1570,13 @@ export function checkOrchestratorShell(tools: Tool[], input: Pick<Inputs, "fixtu
       if (!isFixedDenied(policy, "shell", [command])) allowed.add(command)
     }
   }
-  const forbidden = tools.filter(tool => shell(tool) && !allowed.has(text(tool.input.command)))
+  const forbidden = tools.filter(tool => shell(tool) && (!allowed.has(text(tool.input.command)) || input.agent !== "light"
+    && !sameLocator(tool.input.workdir ?? tool.input.cwd ?? ".", input.fixture, input.fixture)) && !expectedProfileDenial(tool,
+    input.agent === "light" ? "corvus-review-light" : "corvus-review-auto", input.fixture))
   return { check: "orchestrator GitHub reads", ok: !evidenceError && forbidden.length === 0, code: 5,
-    detail: forbidden.length ? forbidden.map(tool => `${tool.parentID}:${tool.index} ${text(tool.input.command) || "unparseable shell command"}`).join("; ")
-      : evidenceError || "zero orchestrator gh reads; only checkout/auth diagnostics permitted" }
+    detail: forbidden.length ? forbidden.map(tool => `${tool.parentID}:${tool.index} ${input.agent !== "light" && text(tool.input.command).length > 4_096
+      ? "command exceeds 4096 UTF-16 code units" : text(tool.input.command) || "unparseable shell command"}`).join("; ")
+      : evidenceError || "closed orchestrator shell profile; no checkout form" }
 }
 
 /** Scoped GET /api/plugin oracle shared by the two v2 smoke preflights and the
@@ -1596,14 +1589,14 @@ export function checkPluginState(path: string | undefined, location: string | un
   try {
     if (!path || !location) throw new Error("scoped plugin-state path and location are required")
     const body = json(read(path))
-    if (record(body.location).directory !== location || !Array.isArray(body.data)) {
+    if (!sameLocator(record(body.location).directory, location) || !Array.isArray(body.data)) {
       return { ok: false, absent: false, detail: "wrong location or malformed plugin response: " + JSON.stringify(body) }
     }
     const entries = body.data.map(record).filter(plugin => plugin.id === "corvus")
     if (!entries.length) return { ok: false, absent: true, detail: "corvus absent" }
     const source = record(entries[0].source)
     return { ok: entries.length === 1 && record(entries[0].state).status === "active" && record(entries[0].features).server === true
-        && (!expectedSource || source.type === "local" && source.path === expectedSource),
+        && (!expectedSource || source.type === "local" && sameLocator(source.path, expectedSource)),
       absent: false, detail: JSON.stringify({ location: body.location, plugins: entries })
         + (expectedSource ? `; requested source=${expectedSource}; resolved source=${JSON.stringify(source)}` : "") }
   } catch (error) {
@@ -1621,7 +1614,7 @@ export function checkPluginLoaded(input: Pick<Inputs, "hostlog"> & Partial<Pick<
     const value = /\bentrypoint=("(?:[^"\\]|\\.)*"|[^\s]+)/.exec(line)?.[1]
     let entrypoint = value
     try { if (value?.startsWith('"')) entrypoint = JSON.parse(value) } catch { return false }
-    return entrypoint === expectedSource || entrypoint === pathToFileURL(expectedSource).href
+    try { return sameLocator(entrypoint?.startsWith("file:") ? fileURLToPath(entrypoint) : entrypoint, expectedSource) } catch { return false }
   })
   let ok = loading.length > 0
   let detail = loading[0] || "no positive installed server.js load evidence" + (expectedSource ? `; requested source=${expectedSource}; resolved load=absent or foreign` : "")
@@ -1657,7 +1650,7 @@ export function lightModelGitMutation(command: string): boolean {
  * missing/failed rows stay visible to metrics consumers, never become passes. */
 export function lightLocalOnlyRows(rows: Row[]): Row[] {
   return rows.filter(row => ["sentinel bytes/index unchanged", "branch/HEAD unchanged", "ignore files unchanged", "zero local state commits",
-    "remote refs unchanged", "mixed full push excludes light", "state commit scope", "state commit count", "Git push isolation", "light class isolation",
+    "remote refs unchanged", "full sync refuses without mutations", "state commit scope", "state commit count", "Git push isolation", "light class isolation",
     "mutation evidence", "mutation attempts", "remote effects", "host snapshot Git", "light model Git mutations", "light worktree route", "worktree list unchanged", "sibling worktree directories absent",
     "lock released", "LOCAL no writer", "LOCAL no posting tools", "LOCAL terminal summary"].includes(row.check))
 }
@@ -2625,7 +2618,559 @@ export function reviewRoutes(input: Inputs, tools: Tool[], stored: Tool[], allTo
   return { terminal, unavailable, checkpointFailed, policy, countsEqual, label, detail: `${source}; zero writer dispatch/session and post calls=${noWriter}; own-account counts unchanged=${countsEqual}; write-shaped gh blocks=${audit.blockedWrites}` }
 }
 
-/** After shutdown, per-file gaps fail code 5 unless a complete diff or LOCAL applies; only complete patches or zero-text records cover paths.
+const EVIDENCE_FILE_MAX_BYTES = 16_777_216
+const EVIDENCE_WORK_MAX = 1_000_000
+const insidePath = (root: string, path: string) => path === root || path.startsWith(root + "/")
+const evidenceBudget = (files = 1) => ({ nodes: 250_000, characters: EVIDENCE_FILE_MAX_BYTES * files })
+
+/** Every evidence value spends one node, depth and text budget; a cycle exhausts the depth. */
+function evidenceValueLimit(value: unknown, budget = evidenceBudget()): void {
+  const pending = [{ value, depth: 0 }]
+  while (pending.length) {
+    const { value, depth } = pending.pop()!
+    if (typeof value === "string") budget.characters -= value.length
+    else if (value !== null && typeof value === "object") for (const [key, item] of Object.entries(value)) {
+      budget.characters -= key.length; pending.push({ value: item, depth: depth + 1 })
+    }
+    if (--budget.nodes < 0 || budget.characters < 0 || depth > 64) throw new Error("evidence value node/depth/text limit exceeded")
+  }
+}
+
+function evidenceParse(source: string, parse: (source: string) => unknown): unknown {
+  if (Buffer.byteLength(source) > EVIDENCE_FILE_MAX_BYTES) throw new Error(`evidence text exceeds ${EVIDENCE_FILE_MAX_BYTES} bytes`)
+  const value = parse(source)
+  evidenceValueLimit(value)
+  return value
+}
+const evidenceJson = (source: string) => record(evidenceParse(source, JSON.parse))
+const evidenceYaml = (source: string) => record(evidenceParse(source, value => load(value, { schema: JSON_SCHEMA })))
+
+function evidenceRead(path: string, limit = EVIDENCE_FILE_MAX_BYTES): string {
+  if (!regularLeaf(path)) throw new Error("invalid evidence file leaf")
+  if (statSync(path).size > limit) throw new Error(`evidence file exceeds ${limit} bytes`)
+  const bytes = readFileSync(path), source = bytes.toString("utf8")
+  if (!Buffer.from(source, "utf8").equals(bytes)) throw new Error("invalid UTF-8 evidence file")
+  return source
+}
+
+function restoredInput(value: unknown, depth = 0): unknown {
+  if (Array.isArray(value)) return value.map(item => {
+    if (Array.isArray(item) && item.length && item.every(part => typeof part === "string" && part.length <= 1500)) {
+      const joined = item.join("")
+      if (joined.length > 1500 || depth * 2 + 3 + JSON.stringify(joined).length > 1900) return joined
+    }
+    return restoredInput(item, depth + 1)
+  })
+  if (!value || typeof value !== "object") return value
+  return Object.fromEntries(Object.entries(record(value)).map(([key, item]) => key.endsWith("_chunks")
+    ? [key.slice(0, -7), (item as string[]).join("")] : [key, restoredInput(item, depth + 1)]))
+}
+
+function inputContentMatches(tool: Tool, bytes: string, tools: Tool[]): boolean {
+  if (!auditPersistedReviewInput(bytes).ok || tool.output.bytes !== undefined && tool.output.bytes !== Buffer.byteLength(bytes)) return false
+  const persisted = record(restoredInput(json(bytes))), source = record(tool.input.input)
+  const identity = text(record(persisted.evidence).evidence_id), capture = tools.find(tool => tool.name === "corvus_review_pr"
+    && tool.input.op === "capture" && completedOK(tool) && tool.output.evidence_id === identity)
+  const context = record(capture?.output.context)
+  if (context.id === identity && persisted.mode === "pr") {
+    const description = record(context.description), expected = Object.hasOwn(description, "unavailable")
+      ? { source: "unavailable", reason: description.unavailable } : { source: "pr-body", context: identity, ...description }
+    if (!isDeepStrictEqual(persisted.description, expected) || !Array.isArray(context.issues)
+      || !isDeepStrictEqual(persisted.linked_issues_detail, context.issues.map(issue => ({ context: identity, ...record(issue) })))) return false
+  }
+  if (tool.input.op !== "write_input") return true
+  return Object.entries(source).every(([key, value]) => key === "evidence" && validateEvidenceReference(value)
+    ? value.evidence_id === record(persisted.evidence).evidence_id
+    : key === "description" && record(value).source === "pr-body" && !Object.hasOwn(record(value), "text")
+      ? record(persisted.description).source === "unavailable" || record(persisted.description).context === record(persisted.evidence).evidence_id
+      : isDeepStrictEqual(value, persisted[key]))
+}
+
+const GIT_READ = new RegExp(String.raw`^git(?: --no-pager)?(?: -C [\w./][\w./-]*)?`
+  + " (?:show|log|diff|blame|grep|status|merge-base|cat-file|ls-files|ls-tree|rev-list|rev-parse|diff-tree)"
+  + String.raw`(?: (?:-(?:\d+|n \w+|p|s|z|t|e)`
+  + "|--(?:oneline|stat|numstat|name-only|name-status|porcelain|short|cached|staged|no-color|show-toplevel|verify)?"
+  + String.raw`|[\w./:@][\w./:@^~=,+-]*))*$`)
+const GH_READ = new RegExp(String.raw`^gh (?:auth status|api (?:user|repos/[A-Za-z0-9-]+/[\w.-]+/(?:pulls|issues|commits|contents)/[\w./-]+)`
+  + String.raw`|pr (?:view|diff|checks)(?: [1-9]\d*)?(?: (?:--repo [A-Za-z0-9-]+/[\w.-]+|--json [A-Za-z][A-Za-z\d,]*|--name-only|--comments))*)$`)
+
+/** Common read-only forms only: unlisted options, expansion, chaining and execution stay unexpected even when blocked. */
+function readShape(command: string): boolean {
+  if (/[\x00-\x1f\x7f-\x9f]/.test(command)) return false
+  if (GIT_READ.test(command) || GH_READ.test(command) || ["pwd", "git branch --show-current", "git remote -v"].includes(command)) return true
+  // Quoted words and glob characters become inert letters, so only the option shape is judged.
+  const literal = command.replace(/(^| )(?:'([^']*)'|"([^"`$\\]*)")(?= |$)/g, (_, gap: string, single?: string, double?: string) =>
+    gap + (single ?? double ?? "").replace(/[^\w./#:=,+%-]/g, "x")).replace(/[*?[\]~@^]/g, "x")
+  return /^[\w./#:=,+% -]+$/.test(literal) && isReaderShellCommand(literal.replace(/^rg (?!--no-config )/, "rg --no-config "), "repository")
+}
+
+/** The closed read shape precedes profile and workdir checks; only a correlated profile or foreign-workdir rejection is expected. */
+export function expectedProfileDenial(tool: Tool, agent: string, fixture: string, workspaces: Iterable<string> = []): boolean {
+  const reason = diagnostic(tool) ?? "", command = text(tool.input.command), workdir = tool.input.workdir ?? tool.input.cwd
+  const profile = shellProfileOf(agent), paths = [...workspaces]
+  if (!profile || !shell(tool) || tool.state.status !== "error" || !denied(reason) || Math.max(reason.length, command.length) > 4_096 || paths.length > 64
+    || !readShape(command) || workdir !== undefined && (typeof workdir !== "string" || !workdir)) return false
+  try {
+    const root = canonicalLocator(fixture), where = canonicalLocator(workdir ?? root, root), snapshot = paths.some(path => sameLocator(path, where, root))
+    return where !== root && !snapshot || !evaluateShellProfile(profile, command, snapshot ? "snapshot" : "repository")
+  } catch { return false }
+}
+
+function capturedDocument(root: string, head: string): RecordValue {
+  const path = join(root, head, "REVIEW_DOCUMENT.md")
+  if (!existsSync(path)) return {}
+  const source = evidenceRead(path), open = /^[ \t]*```(?:yaml|json)[ \t]*\r?$/m.exec(source)
+  if (!open) return {}
+  const body = source.slice(open.index + open[0].length), end = body.search(/^[ \t]*```[ \t]*\r?$/m)
+  if (end < 0) throw new Error("unterminated evidence fenced block")
+  return record(evidenceYaml(body.slice(0, end)).REVIEW_DOCUMENT)
+}
+
+const detectorAgent = (agent: string) => ["pr-code-reviewer", "security-reviewer"].includes(agent)
+const prCall = (tool: Tool, ...ops: string[]) => tool.name === "corvus_review_pr" && ops.includes(text(tool.input.op))
+const callTime = (tool: Tool, end: boolean): number | undefined => {
+  const time = tool.time ?? record(tool.state.time), value = end ? time.completed ?? time.end : time.ran ?? time.start ?? time.created
+  const number = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN
+  return Number.isFinite(number) ? number : undefined
+}
+
+/** `visible` is the call that showed the complete output to its own session; an unread spill has none. */
+type EvidenceOutput = { output: RecordValue; visible?: Tool }
+
+function childEvidenceOutputs(input: Inputs, children: ChildSession[]): Map<Tool, EvidenceOutput> {
+  const outputs = new Map<Tool, EvidenceOutput>()
+  for (const child of children) for (const [index, tool] of child.tools.entries()) {
+    if (tool.state.status !== "completed" || !prCall(tool, "inventory", "evidence")) continue
+    const spill = relocationPath(input, tool)
+    if (!spill) { if (record(tool.state.metadata).truncated !== true) outputs.set(tool, { output: tool.output, visible: tool }); continue }
+    const bytes = evidenceRead(spill), output = evidenceJson(bytes)
+    const shows = (value: string) => { try { return value.includes(bytes) || isDeepStrictEqual(evidenceJson(value), output) } catch { return false } }
+    const visible = child.tools.slice(index + 1).findLast(read => read.name === "read" && read.state.status === "completed"
+      && canonicalLocator(text(read.input.path ?? read.input.filePath), input.fixture) === spill && decodedVisible(text(read.state.output)).some(shows))
+    outputs.set(tool, { output, visible })
+  }
+  return outputs
+}
+
+function visibilityCounts(calls: [Tool, EvidenceOutput][]) {
+  const paths = (shown: (entry: [Tool, EvidenceOutput]) => boolean) => new Set(calls.filter(shown)
+    .flatMap(([, { output }]) => Array.isArray(output.items) ? output.items.map(item => text(record(item).path)).filter(Boolean) : [])).size
+  const inline = paths(([tool, { visible }]) => visible === tool), covered = paths(([, { visible }]) => Boolean(visible))
+  return { produced: paths(() => true), inline, recovered: covered - inline, covered }
+}
+
+type DeliveredRequest = { child: ChildSession; unit: string; capture: string; coordinates: string[]; outputs: RecordValue[]; completedAt: number; untimed: boolean }
+
+function completedDispatches(parent: Tool[]): Map<string, number> {
+  const indexes = new Map<string, number>()
+  for (const tool of parent) if (["task", "subagent"].includes(tool.name) && childResult(tool).status === "completed") {
+    const id = childResult(tool).sessionID
+    if (!indexes.has(id)) indexes.set(id, tool.index)
+  }
+  return indexes
+}
+
+function beforeSettlement(request: DeliveredRequest, settlement: Tool, dispatches: Map<string, number>): boolean {
+  const start = callTime(settlement, false)
+  if (start !== undefined && request.completedAt > start) return false
+  return start !== undefined && !request.untimed || (dispatches.get(request.child.id) ?? Infinity) < settlement.index
+}
+
+const labelledEvidence = (child: ChildSession) => child.tools.filter(tool => prCall(tool, "evidence")
+  && tool.input.resolve_only !== true && text(tool.input.unit) && tool.state.status === "completed"
+  && (tool.output.ok === true || record(tool.state.metadata).truncated === true))
+
+/** Only a detector's own labelled calls and complete spill reads count; missing pages never pool across sessions. */
+function deliveredEvidence(children: ChildSession[], outputs: Map<Tool, EvidenceOutput>): DeliveredRequest[] {
+  const requests = new Map<string, { request: DeliveredRequest; pages: number; seen: Map<number, RecordValue>; invalid: boolean }>()
+  const calls = children.filter(child => detectorAgent(child.agent)).flatMap(child => labelledEvidence(child)
+    .filter((tool, _, own) => tool.input.unit === own[0].input.unit).map(tool => ({ child, tool })))
+  for (const { child, tool } of calls) {
+    const { output, visible } = outputs.get(tool) ?? {}, unit = text(tool.input.unit), coordinates = tool.input.coordinates
+    if (!Array.isArray(coordinates) || !coordinates.every(value => typeof value === "string")
+      || !visible || output?.ok !== true || output.capture !== tool.input.capture) continue
+    const page = Number(output.page), pages = Number(output.pages)
+    const key = JSON.stringify([child.id, unit, tool.input.capture, coordinates])
+    const entry = requests.get(key) ?? { request: { child, unit, capture: text(tool.input.capture), coordinates, outputs: [], completedAt: -Infinity, untimed: false },
+      pages, seen: new Map<number, RecordValue>(), invalid: false }
+    if (!Number.isSafeInteger(page) || !Number.isSafeInteger(pages) || pages > EVIDENCE_WORK_MAX || page < 1 || page > pages
+      || pages !== entry.pages || output.complete !== (page === pages) || tool.input.page !== undefined && tool.input.page !== page) entry.invalid = true
+    if (!entry.seen.has(page)) {
+      entry.seen.set(page, output)
+      for (const time of [tool, visible].map(call => callTime(call, true))) {
+        if (time === undefined) entry.request.untimed = true
+        else entry.request.completedAt = Math.max(entry.request.completedAt, time)
+      }
+    }
+    requests.set(key, entry)
+  }
+  return [...requests.values()].filter(entry => !entry.invalid && entry.seen.size === entry.pages)
+    .map(entry => ({ ...entry.request, outputs: [...entry.seen.values()] }))
+}
+
+type CoverageControls = { full: boolean; captures: string[]; degraded: boolean; reviewRoot?: string }
+
+const logicalUnit = (label: string) => label.replace(/#[1-9][0-9]*$/, "")
+const dispatchNumber = (label: string) => BigInt(/#([1-9][0-9]*)$/.exec(label)?.[1] ?? 1)
+const plannedUnit = (label: string) => logicalUnit(label).split("/").slice(0, 2).join("/")
+type DetectorDispatch = { session: string; agent: string; tool: Tool }
+type CoverageResult = Omit<CoverageSuccess, "complete" | "details_complete" | "settled"> & { complete?: boolean; details_complete?: boolean; settled?: boolean }
+const detailsComplete = (output: CoverageResult) => output.details_complete ?? output.complete
+
+/** Structured dispatch results identify children before scoring; continuations retain an existing session binding, never infer one from prompt text. */
+export function detectorDispatchRoster(parent: Tool[], children: ChildSession[]) {
+  const errors: string[] = [], entries: DetectorDispatch[] = [], sessions = new Map<string, DetectorDispatch>()
+  for (const tool of parent) {
+    const agent = text(tool.input.agent ?? tool.input.subagent_type)
+    if (!["task", "subagent"].includes(tool.name) || !detectorAgent(agent)) continue
+    const result = childResult({ ...tool, input: {} }), continuation = text(tool.input.sessionID ?? tool.input.task_id)
+    const session = result.sessionID, prior = sessions.get(continuation || session)
+    if (continuation) {
+      if (!prior || prior.agent !== agent || session && session !== continuation) errors.push(`detector continuation ${publicIdentifier(tool.callID)}: existing child binding not established`)
+    } else if (!session) {
+      if (tool.state.status !== "error" && !["error", "cancelled"].includes(result.status)) errors.push(`detector dispatch ${publicIdentifier(tool.callID)}: structured child session missing`)
+    } else if (!prior) { const entry = { session, agent, tool }; entries.push(entry); sessions.set(session, entry) }
+    else if (prior.agent !== agent) errors.push(`detector dispatch ${publicIdentifier(tool.callID)}: child reused with a different agent`)
+  }
+  return { entries, sessions, errors }
+}
+
+function savedCoveragePlan(input: Inputs, root?: string): Set<string> | undefined {
+  try {
+    const path = join(root ?? resolve(input.fixture, reviewRoot(input)), input.head, "unit-plan.yaml")
+    const value = evidenceYaml(evidenceRead(path, REVIEW_INPUT_MAX_BYTES))
+    if (Object.keys(value).length !== 1 || !isUnitPlan(value.unit_plan)) return
+    return new Set(value.unit_plan.map(tuple => `${tuple[0]}/${tuple[1]}`))
+  } catch { return }
+}
+
+/** Page-one stored settlements bind dispatches and prior own-session visibility; the last run summary owns capture coverage, while disclosed gaps never become complete. */
+export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: ChildSession[], controls: CoverageControls, evidenceError = ""): Row[] {
+  const roster = detectorDispatchRoster(parent, children), errors = [...(evidenceError ? [evidenceError] : []), ...roster.errors], gaps: string[] = []
+  type Settlement = { tool: Tool; args: CoverageInput; output: CoverageResult; errors: string[] }
+  const latest = new Map<string, Settlement>(), requests = new Map<string, Settlement>(), rejected: string[] = []
+  let last: Settlement | undefined
+  for (const tool of parent.filter(tool => prCall(tool, "coverage"))) {
+    if (tool.output.evidence_error) { errors.push(text(tool.output.evidence_error)); continue }
+    const { op, ...args } = tool.input
+    if (!completedOK(tool)) {
+      const reason = text(tool.output.reason)
+      rejected.push(reason.length <= 128 && /^(?:coverage-[a-z-]+|capture-unknown|invalid-input:[a-z_-]+)$/.test(reason) ? reason : "tool-refusal")
+      continue
+    }
+    if (!validCoverageInput(args)) { errors.push("successful coverage call has invalid assignments"); continue }
+    const output = tool.output as unknown as CoverageResult, key = JSON.stringify(args.units), page = args.page ?? 1
+    if (page > 1) {
+      const settlement = requests.get(key)
+      if (!settlement) errors.push("coverage detail page has no preceding page-one settlement")
+      else if (output.page !== page || page > output.pages || output.pages !== settlement.output.pages || detailsComplete(output) !== (page === output.pages)
+        || output.settled === false || output.coverage_id !== settlement.output.coverage_id || !Array.isArray(output.details)
+        || !["totals", "summary", "run"].every(field => isDeepStrictEqual(record(output)[field], record(settlement.output)[field]))) {
+        settlement.errors.push("coverage detail page contradicts its page-one settlement")
+      }
+      continue
+    }
+    const settlement: Settlement = { tool, args, output, errors: [] }, { summary, totals } = output
+    requests.set(key, settlement); last = settlement
+    for (const assignment of args.units) latest.set(assignment.unit, settlement)
+    if (output.settled !== true && !(output.settled === undefined && record(output.run).coverage_id)
+      || output.page !== 1 || !Number.isSafeInteger(output.pages) || output.pages < 1 || output.pages > EVIDENCE_WORK_MAX
+      || detailsComplete(output) !== (output.pages === 1) || output.summary_complete !== true || !Array.isArray(output.details)
+      || !/^[a-f0-9]{24}$/.test(text(output.coverage_id)) || !Array.isArray(summary?.units) || !Array.isArray(summary?.captures)) {
+      settlement.errors.push("coverage page-one settlement or summary missing or inconsistent")
+      continue
+    }
+    const units = summary.units, count = (status: string) => units.filter(unit => unit.status === status).length
+    if (!totals || units.length !== args.units.length || new Set(units.map(unit => unit.unit)).size !== units.length || totals.units !== units.length
+      || totals.covered_units !== count("covered") || totals.units_with_gaps !== count("gaps") || totals.units_without_delivery !== count("no-delivery")) settlement.errors.push("coverage summary totals mismatch")
+    for (const assignment of args.units) {
+      const unit = units.find(unit => unit.unit === assignment.unit), count = assignment.assigned.reduce((n, group) => n + group.coordinates.length, 0)
+      if (!unit || !["covered", "gaps", "no-delivery"].includes(unit.status) || unit.assigned !== count || !nonnegative(unit.covered) || unit.covered > count
+        || !nonnegative(unit.sessions) || unit.status === "covered" && unit.covered !== count || unit.status === "no-delivery" && unit.covered !== 0
+        || !Array.isArray(unit.other_sessions) || !nonnegative(unit.other_sessions_omitted)) settlement.errors.push(`${assignment.unit}: coverage assignment mismatch`)
+    }
+  }
+  const logical = new Map<string, string>()
+  for (const label of latest.keys()) {
+    const key = logicalUnit(label), previous = logical.get(key)
+    if (!previous || dispatchNumber(label) >= dispatchNumber(previous)) logical.set(key, label)
+  }
+  const active = new Set([...logical.values()].flatMap(label => latest.get(label) ?? []))
+  const delivered = deliveredEvidence(children, childEvidenceOutputs(input, children))
+  if (!last) errors.push("no coverage settlement: detector dispatches have no successful coverage call")
+  if (!logical.size) errors.push("no dispatched or settled detector units")
+  let coveredUnits = 0
+  const childrenById = new Map(children.map(child => [child.id, child])), named = new Set<string>(), coveredPlan = new Set<string>()
+  const dispatchIndexes = completedDispatches(parent)
+  for (const label of logical.values()) {
+    const settlement = latest.get(label)!, assignment = settlement.args.units.find(unit => unit.unit === label)!
+    const session = assignment.session
+    const unit = Array.isArray(settlement.output.summary?.units) ? settlement.output.summary.units.find(unit => unit.unit === label) : undefined
+    const dispatch = session ? roster.sessions.get(session) : undefined
+    const child = session ? childrenById.get(session) : undefined
+    if (session) named.add(session)
+    const problems = !session ? [unit?.status !== "no-delivery" && "session not named in the settlement call"] : [
+      child?.parentID !== settlement.tool.parentID && "session is not a child of the orchestrator",
+      !dispatch && "session was not created by a detector dispatch",
+      dispatch && child && child.agent !== dispatch.agent && "detector dispatch agent differs from child's stored agent",
+      child && labelledEvidence(child).some(tool => tool.input.unit !== label) && "child read under a different label than the one settled"]
+    errors.push(...problems.filter(Boolean).map(problem => `${label}: ${problem}`))
+    if (!unit || unit.status !== "covered") {
+      gaps.push(`${label}: ${unit?.status ?? "status unavailable"}; ${JSON.stringify(unit?.gaps ?? {})}`)
+      continue
+    }
+    if (problems.some(Boolean)) continue
+    const selected = new Set(delivered
+      .filter(request => request.child.id === session && request.unit === label && beforeSettlement(request, settlement.tool, dispatchIndexes))
+      .flatMap(request => request.coordinates.map(coordinate => JSON.stringify([request.capture, coordinate]))))
+    const corroborated = dispatch!.tool.index < settlement.tool.index
+      && assignment.assigned.every(group => group.coordinates.every(coordinate => selected.has(JSON.stringify([group.capture, coordinate]))))
+    if (corroborated) { coveredUnits++; coveredPlan.add(plannedUnit(label)) }
+    else errors.push(`${label}: covered result lacks one child's own complete labelled evidence pages before coverage settlement; incomplete, invisible or late pages`)
+  }
+  const plan = savedCoveragePlan(input, controls.reviewRoot), plannedGaps = plan ? [...plan].filter(unit => !coveredPlan.has(unit)) : []
+  for (const unit of plannedGaps) gaps.push(`${unit}: planned unit has no covered settlement`)
+  let silentChildren = 0
+  for (const dispatch of roster.entries) {
+    if (named.has(dispatch.session)) continue
+    const child = childrenById.get(dispatch.session), id = publicIdentifier(dispatch.session)
+    if (child?.parentID !== dispatch.tool.parentID || child.agent !== dispatch.agent) { errors.push(`${id}: dispatched session is not the orchestrator's child of that agent`); continue }
+    const labels = new Set(labelledEvidence(child).map(tool => text(tool.input.unit)))
+    if (!labels.size) silentChildren++
+    for (const label of labels) {
+      const current = logical.get(logicalUnit(label))
+      if (!current || dispatchNumber(current) <= dispatchNumber(label)) errors.push(`${id}: labelled reads under ${label} have no current settlement and are not superseded`)
+    }
+  }
+  for (const settlement of active) errors.push(...settlement.errors)
+  const run = record(last?.output.run), runCaptures = Array.isArray(run.captures) ? run.captures.map(record) : [], totals = record(run.totals)
+  if (!last || !/^[a-f0-9]{24}$/.test(text(run.coverage_id)) || !runCaptures.length
+    || ![totals.units, totals.covered_units, totals.units_with_gaps, totals.units_without_delivery].every(nonnegative)
+    || Number(totals.units) < latest.size || totals.units !== Number(totals.covered_units) + Number(totals.units_with_gaps) + Number(totals.units_without_delivery)) errors.push("whole-run coverage summary missing or invalid")
+  const captures = new Set<string>()
+  for (const capture of runCaptures) {
+    const id = text(capture.capture), view = text(capture.view), reasons = record(capture.uncovered_by_reason)
+    if (!id || captures.has(id) || !["primary", "staged"].includes(view) || !["git-objects", "api-bracketed"].includes(text(capture.source))
+      || ![capture.reviewable_files, capture.hunks, capture.covered_hunks, capture.uncovered_hunks, capture.uncovered_records].every(nonnegative)
+      || Number(capture.covered_hunks) + Number(capture.uncovered_hunks) !== capture.hunks || capture.limitation !== (capture.source === "api-bracketed" ? "api-bracketed" : null)
+      || !["not-covered", "base-side-uncovered", "head-side-uncovered", "unavailable", "limitation"].every(reason => nonnegative(reasons[reason]))) errors.push("invalid whole-run capture counts")
+    captures.add(id)
+    const uncovered = Object.keys(reasons).filter(reason => Number(reasons[reason]) > 0)
+    if (capture.uncovered_hunks || capture.uncovered_records || capture.source === "api-bracketed" || uncovered.length) gaps.push(
+      `${view} view: uncovered hunks=${capture.uncovered_hunks}; records=${capture.uncovered_records}; ${uncovered.join(", ")}`)
+  }
+  const assigned = [...logical.values()].flatMap(label => latest.get(label)!.args.units.find(unit => unit.unit === label)!.assigned.map(group => group.capture))
+  if ([...controls.captures, ...assigned].some(id => !captures.has(id))) errors.push("captured or assigned view missing from whole-run summary")
+  if (controls.degraded) gaps.push("limitation: degraded capture")
+  const unplanned = plan ? [...logical.values()].filter(label => !plan.has(plannedUnit(label))) : []
+  const accounting = [plan ? "" : "saved unit plan unavailable", ...unplanned.map(label => `${label}: settled unit not in the saved plan`),
+    silentChildren ? `silent unnamed children=${silentChildren}` : "", rejected.length ? `${rejected.length} rejected calls settled nothing: ${[...new Set(rejected)].join(", ")}` : ""].filter(Boolean).join("; ")
+  const evidenceOK = errors.length === 0, problems = [...new Set(errors)]
+  const detail = `coverage_id=${text(run.coverage_id) || "unavailable"}; units=${logical.size}; covered units=${coveredUnits}; planned units=${plan?.size ?? "unavailable"}; superseded labels=${latest.size - logical.size}; settlements=${active.size}`
+  const disclosed = gaps.length && !controls.full ? ["coverage incomplete (disclosed by tool record)"] : []
+  const publicDetail = [`${detail}; errors=${errors.length}; gaps=${gaps.length}`, ...(last ? [] : ["no coverage settlement"]), ...disclosed].join("; ")
+  return [{ check: "child tool evidence", ok: evidenceOK, code: 5, publicDetail: `${publicCause("child tool evidence", evidenceOK ? "established" : "requirements not satisfied")}; ${publicDetail}`,
+    detail: [detail, ...problems].join("; ") },
+    { check: "evidence coverage", ok: evidenceOK && (!gaps.length || !controls.full), code: 5, detail: [detail, ...disclosed, ...problems, ...gaps].join("; "), publicDetail },
+    { check: "dispatched units covered", ok: evidenceOK && !gaps.length && coveredUnits === logical.size && logical.size > 0, code: 5,
+      detail: [detail, ...problems, ...gaps].join("; "), publicDetail: [publicDetail, ...problems, ...gaps].join("; ") },
+    ...(accounting ? [{ ...information("coverage accounting", accounting), publicDetail: accounting }] : [])]
+}
+
+/** One value budget and canonical roots precede each full-review audit; exhaustion or missing proof fails every named row. */
+function boundedAudit(checks: string[], input: Inputs, root: string, tools: Tool[], audit: (input: Inputs, root: string) => Row[]): Row[] {
+  try {
+    const fixture = canonicalLocator(input.fixture), budget = evidenceBudget(4)
+    for (const tool of tools) { evidenceValueLimit(tool.input, budget); evidenceValueLimit(tool.output, budget) }
+    return audit({ ...input, fixture }, canonicalReviewRoot(root, fixture))
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "evidence audit unavailable"
+    return checks.map(check => ({ check, ok: false, code: 5, detail }))
+  }
+}
+
+/** Frozen identity, persisted bytes and each settled child's own pages are read after shutdown; missing or contradictory proof fails closed, with gaps never promoting coverage. */
+export function checkCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildSession[], root: string, evidenceError = "", stored = tools): Row[] {
+  return boundedAudit(["child tool evidence", "review inventories", "evidence identity", "evidence coverage", "dispatched units covered"], input, root,
+    [...tools, ...descendants.flatMap(child => child.tools)], (input, root) => auditCapturedEvidence(input, tools, descendants, root, evidenceError, stored))
+}
+
+function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildSession[], root: string, evidenceError: string, stored: Tool[]): Row[] {
+  const errors: string[] = evidenceError ? [evidenceError] : [], inventoryErrors: string[] = [], identityErrors: string[] = []
+  const document = capturedDocument(root, input.head), context = record(document.review_context)
+  const declaredGaps = Array.isArray(context.coverage_gaps) && context.coverage_gaps.length > 0
+  const full = record(document.synthesis_controls).coverage_complete === true || record(context.coverage).full === true || document.reviewability === "complete"
+
+  let persisted: RecordValue = {}, work = 0
+  const captures = tools.filter(tool => prCall(tool, "capture")), captured = captures[0], inputPath = join(root, "review-input.json")
+  try { persisted = existsSync(inputPath) ? evidenceJson(evidenceRead(inputPath, REVIEW_INPUT_MAX_BYTES)) : { evidence: captured?.output.evidence } }
+  catch (error) { identityErrors.push(`persisted identity unreadable: ${error instanceof Error ? error.message : "invalid"}`) }
+  if (captures.length !== 1) identityErrors.push(`expected one capture, observed ${captures.length}`)
+  const identity = record(persisted.evidence), valid = validateEvidenceIdentity(identity)
+  if (valid.ok) {
+    const { evidence_id, ...fields } = valid.identity
+    if (evidenceIdOf(fields) !== evidence_id || identity.code_head !== input.head || identity.mode !== (input.intake === "local" ? "local" : "pr")
+      || identity.name !== input.repo || (input.intake !== "local" && (identity.owner !== input.owner || identity.pr !== Number(input.pr)))
+      || !captured || !isDeepStrictEqual(captured.output.evidence, identity) || captured.output.evidence_id !== identity.evidence_id) identityErrors.push("identity, capture or invocation mismatch")
+    if (input.intake !== "local" && (captured?.input.head_sha !== identity.observed_head || captured?.input.base_sha !== identity.requested_base
+      || recordedBase(input) !== identity.requested_base)) identityErrors.push("capture requested revisions disagree with the admitted base/head")
+    const decisions = tools.filter(tool => tool.name === "corvus_review_verdict" && (tool.input.code_head ?? tool.input.headSha) !== undefined || tool.name === "corvus_review_post")
+    if (decisions.some(tool => (tool.input.code_head ?? tool.input.headSha) !== identity.code_head)) identityErrors.push("post/verdict reviewed head differs from evidence")
+    if (identity.merge_base_source === "api-compare" && !/uniqueness[- ]unverified|uniqueness (?:is |was )?unverified/i.test(JSON.stringify(captured?.output.gaps))) identityErrors.push("API-selected merge base uniqueness is not disclosed")
+  } else if (typeof identity.unavailable !== "string" || !auditPersistedReviewInput(JSON.stringify(persisted)).ok || !isDeepStrictEqual(captured?.output.evidence, identity)) identityErrors.push("invalid persisted evidence identity")
+  const primary = valid.ok && "id" in valid.identity.patch ? valid.identity.patch.id : null
+  const degraded = !valid.ok || "unavailable" in valid.identity.patch || valid.identity.patch.source === "api-bracketed"
+  for (const child of descendants.filter(child => shellProfileOf(child.agent) === "evidence-reader")) for (const tool of child.tools) {
+    if (!prCall(tool, "files", "diff")) continue
+    const files = Array.isArray(tool.output.files) ? tool.output.files : []
+    if (tool.input.include_corvus === true || files.some(file => text(typeof file === "string" ? file : record(file).filename).startsWith(".corvus/"))
+      || /(?:^|\n)diff --git (?:"?a\/\.corvus\/|\S+ "?b\/\.corvus\/)/.test(text(tool.output.text))) inventoryErrors.push(`${child.id}: review-state paths in legacy evidence`)
+  }
+  const detectors = descendants.filter(child => detectorAgent(child.agent)), inventories = new Map<string, RecordValue[]>()
+  if (!detectors.length) errors.push("zero executed detector units")
+  const outputs = childEvidenceOutputs(input, descendants), requests = deliveredEvidence(detectors, outputs)
+  const inventoryCalls = detectors.flatMap(child => [...Map.groupBy(child.tools.filter(tool => prCall(tool, "inventory")), tool => text(tool.input.capture))]
+    .map(([id, calls]) => ({ child, id, calls })))
+  for (const { child, id, calls } of inventoryCalls) {
+    const key = `${child.id}:${id}`, selected = requests.filter(request => request.child.id === child.id && request.capture === id)
+    const assigned = [...new Set(selected.flatMap(request => request.coordinates))]
+    const evidencePages = selected.flatMap(request => request.outputs)
+    const pages: RecordValue[] = [], byCursor = new Map<unknown, Tool>(calls.map(tool => [tool.input.cursor ?? null, tool]))
+    let cursor: unknown = null
+    while (pages.at(-1)?.complete !== true) {
+      const call = byCursor.get(cursor), entry = call && outputs.get(call), output = entry?.visible && entry.output
+      byCursor.delete(cursor)
+      if (output?.ok !== true || output.capture !== id) { inventoryErrors.push(`${key}: inventory chain incomplete`); break }
+      pages.push(output); cursor = output.next
+    }
+    const files = pages.flatMap(output => Array.isArray(output.files) ? output.files.map(record) : []), prior = inventories.get(id)
+    if (prior && !isDeepStrictEqual(prior, files)) inventoryErrors.push(`${id}: inventories disagree`)
+    inventories.set(id, files)
+    const totals = record(pages[0]?.totals), reviewable = files.filter(file => file.excluded === undefined)
+    if (files.length !== totals.files || reviewable.length !== totals.reviewable_files || new Set(files.map(file => file.path)).size !== files.length
+      || reviewable.reduce((n, file) => n + Number(file.hunks), 0) !== totals.hunks
+      || files.some(file => typeof file.path !== "string" || file.excluded !== undefined && !text(file.excluded).trim()
+        || text(file.path).startsWith(".corvus/") && file.excluded === undefined)
+      || pages.some(output => !isDeepStrictEqual(output.totals, totals))) inventoryErrors.push(`${id}: inventory counts or exclusions disagree`)
+    if (id === primary && !["files", "reviewable_files", "hunks", "bytes"].every(field => totals[field] === record(identity.patch)[field])) inventoryErrors.push("primary inventory differs from identity")
+    if (input.intake !== "local" && id === primary) {
+      try {
+        const layout = new Set(fixtureInventory(input)), paths = new Set(files.map(file => file.path))
+        if (!degraded && (paths.size !== layout.size || [...paths].some(path => !layout.has(text(path))))) inventoryErrors.push("capture/layout inventory mismatch")
+      } catch { inventoryErrors.push("layout inventory unavailable") }
+    }
+    const items = evidencePages.flatMap(output => Array.isArray(output.items) ? output.items.map(record) : [])
+    const byPath = Map.groupBy(items, item => item.path), byCoordinate = Map.groupBy(items, item => item.coordinate)
+    const hunkCounts = new Map(files.map(file => [file.path, Number(file.hunks)]))
+    const hunkText = new Set(items.filter(item => typeof item.text === "string" || item.unavailable !== undefined).map(item => JSON.stringify([item.coordinate, item.path, item.hunk])))
+    const manifest = new Map(files.map(file => [text(file.path), { path: text(file.path), status: text(file.status), kind: file.kind as CaptureFileRecord["kind"],
+      ...(file.excluded === undefined ? {} : { excluded: text(file.excluded) }), ...(file.unavailable === undefined ? {} : { unavailable: text(file.unavailable) }),
+      hunks: [...new Map((byPath.get(file.path) ?? []).filter(item => nonnegative(item.hunk)).map(item => [Number(item.hunk), {
+        n: Number(item.hunk), old_start: Number(item.old_start), old_count: Number(item.old_count), new_start: Number(item.new_start), new_count: Number(item.new_count),
+      }])).values()] }]))
+    work += files.length + assigned.length * (files.length + items.length + 1)
+    if (work > EVIDENCE_WORK_MAX) throw new Error(`evidence audit exceeds ${EVIDENCE_WORK_MAX} work units`)
+    for (const [index, selection] of resolveCoordinates({ files: [...manifest.values()], get: path => manifest.get(path) }, assigned).entries()) {
+      const coordinate = assigned[index], parsed = parseCoordinate(coordinate), whole = coordinate.endsWith("#*")
+      if (!selection.ok) {
+        if (!evidencePages.some(output => Array.isArray(output.errors) && output.errors.some(error => record(error).coordinate === coordinate))) errors.push(`${key}: unresolved coordinate without matching outcome`)
+      } else for (const { file, hunks } of selection.files) {
+        if (file.kind !== "text" && parsed.ok && !whole) errors.push(`${key}: metadata requires whole-file coordinate`)
+        if (whole && hunks.length !== hunkCounts.get(file.path) && file.unavailable === undefined
+          || hunks.some(hunk => !hunkText.has(JSON.stringify([coordinate, file.path, hunk.n])))) errors.push(`${key}: missing hunk text`)
+      }
+      if (!parsed.ok || parsed.coordinate.selector.kind === "slice") continue
+      const own = (byCoordinate.get(coordinate) ?? []).filter(item => item.hunk !== undefined)
+      for (const group of Map.groupBy(own, item => JSON.stringify([item.path, item.hunk])).values()) {
+        if (group.some(item => item.unavailable !== undefined)) continue
+        const parts = [...new Map(group.map(item => [item.part ?? 0, item]))].sort(([a], [b]) => Number(a) - Number(b))
+        const body = parts.map(([, item]) => text(item.text)).join(""), first = parts[0][1]
+        const count = (sign: string) => body.split("\n").filter(line => line.startsWith(" ") || line.startsWith(sign)).length
+        if (parts.some(([part], index) => part !== index) || !completePatch(body)
+          || count("-") !== first.old_count || count("+") !== first.new_count) errors.push(`${key}: incomplete hunk body`)
+      }
+    }
+  }
+  const captureIds = [primary, text(captured?.output.staged_capture)].filter((id): id is string => Boolean(id))
+  const [evidence, ...coverage] = checkCoverageEvidence(input, stored, descendants, { full, captures: captureIds, degraded, reviewRoot: root }, errors.join("; "))
+  const read = [...outputs].filter(([tool, { output }]) => prCall(tool, "evidence") && tool.input.resolve_only !== true && output.ok === true)
+  const union = visibilityCounts(read), total = Number(record(record(captured?.output.evidence).patch).reviewable_files) || 0
+  const visibility = [`produced by tools=${union.produced}; model-visible inline=${union.inline}; recovered by a later read=${union.recovered}; covered=${union.covered}/${total}; `
+    + `descendant union=${union.covered}/${total}; gap=${evidence.ok ? "none" : "coverage evidence invalid"}`, ...descendants.map(child => {
+    const own = visibilityCounts(read.filter(([tool]) => child.tools.includes(tool)))
+    return `session=${publicIdentifier(child.id)}: produced=${own.produced}; inline=${own.inline}; recovered=${own.recovered}; covered=${own.covered}`
+  })].join("; ")
+  return [
+    { ...evidence, detail: `${evidence.detail}; ${visibility}`, publicDetail: `${evidence.publicDetail}; ${visibility}` },
+    { check: "review inventories", ok: !inventoryErrors.length && (inventories.size > 0 || primary === null && declaredGaps && !full), code: 5, detail: inventoryErrors.join("; ") || `${inventories.size} capture inventories reconcile layout, reviewable files, exclusions and pagination` },
+    { check: "evidence identity", ok: !identityErrors.length, code: 5, detail: identityErrors.join("; ") || "persisted identity, canonical evidence id and reviewed revisions agree" },
+    ...coverage,
+  ]
+}
+
+/** Correlated capture/acquire/release calls and retained fingerprints are read after shutdown; missing records, later writes or surviving run areas fail closed. Light uses its separate lifecycle. */
+export function checkReviewWorkspaces(input: Inputs, tools: Tool[], root: string): Row[] {
+  return boundedAudit(["workspace lifecycle", "invoking checkout preserved"], input, root, tools, (input, root) => auditReviewWorkspaces(input, tools, root))
+}
+
+function auditReviewWorkspaces(input: Inputs, tools: Tool[], root: string): Row[] {
+  const errors: string[] = [], captures = tools.filter(tool => prCall(tool, "capture"))
+  const digest = (value: string) => createHash("sha256").update(value).digest("hex")
+  const cache = join(realpathSync(dirname(input.fixture)), "xdg/cache/corvus/review"), repository = digest(realpathSync(input.fixture))
+  const finalWrite = tools.findLast(tool => ["corvus_review_persist", "corvus_review_verdict"].includes(tool.name) || tool.name === "corvus_review_payload" && tool.input.op === "freeze")?.index ?? -1
+  for (const capture of captures) {
+    const runId = text(capture.input.runId), area = join(cache, repository, digest(runId)), patch = record(record(capture.output.evidence).patch)
+    const own = tools.filter(tool => tool.name === "corvus_review_worktree" && text(tool.input.runId) === runId)
+    const acquired = own.find(tool => tool.input.op === "acquire" && tool.index > capture.index), released = own.findLast(tool => tool.input.op === "release")
+    if (!released || !completedOK(released) || !["released", "absent"].includes(text(released.output.state)) || released.index <= capture.index
+      || !absentLeaf(area) || finalWrite > released.index) errors.push(`${runId}: absent/early release or leftover run area`)
+    if (patch.source === "git-objects" && acquired?.output.kind !== "none") {
+      if (!acquired || !completedOK(acquired) || acquired.input.evidence_id !== capture.output.evidence_id || !released || acquired.index >= released.index
+        || !["snapshot", "in-place"].includes(text(acquired.output.kind)) || !sameLocator(acquired.output.store, join(area, "store.git"), input.fixture)
+        || !sameLocator(acquired.output.path, acquired.output.kind === "snapshot" ? join(area, "snapshots", text(acquired.output.workspace)) : input.fixture, input.fixture)) errors.push(`${runId}: invalid object-backed workspace acquisition`)
+    } else if (acquired && (!completedOK(acquired) || acquired.output.kind !== "none" || !text(acquired.output.reason))) errors.push(`${runId}: invalid unavailable workspace outcome`)
+  }
+  if (!captures.length) errors.push("capture lifecycle missing")
+  let preservationError = "", timestampNotice = false
+  try {
+    const [before, after] = ["before", "after"].map(phase => evidenceJson(evidenceRead(join(dirname(input.fixture), `invoking-checkout-${phase}.json`))))
+    const mapping = (value: unknown, valid: (item: unknown) => boolean) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.values(value).every(valid)
+    const hex = (value: unknown): value is string => typeof value === "string" && /^(?:[a-f0-9]{2})*$/.test(value)
+    const decimal = (value: unknown): value is string => typeof value === "string" && /^(?:0|[1-9]\d*)$/.test(value)
+    const validIndex = (value: unknown) => {
+      const { bytes, size, mtime_ns } = record(value)
+      return hex(bytes) && decimal(size) && decimal(mtime_ns) && Number(size) === bytes.length / 2
+    }
+    const validEntry = (value: unknown) => {
+      const entry = record(value)
+      return entry.type === "other" ? Object.keys(entry).length === 1 : ["file", "dir", "symlink"].includes(text(entry.type)) && nonnegative(entry.mode)
+        && decimal(entry.size) && decimal(entry.mtime_ns) && (entry.type === "dir" || /^[a-f0-9]{64}$/.test(text(entry.sha256)))
+    }
+    for (const value of [before, after]) {
+      if (!hex(value.head) || !value.head || value.branch !== null && typeof value.branch !== "string"
+        || !mapping(value.refs, hex) || !validIndex(value.index) || !mapping(value.sharedIndexes, validIndex)
+        || ["packedRefs", "config", "worktreeConfig", "shallow"].some(key => value[key] !== null && !hex(value[key]))
+        || !mapping(value.workingTree, validEntry)) throw new Error("invalid or incomplete checkout fingerprint")
+    }
+    const state = relative(resolve(input.fixture), root)
+    const project = (value: RecordValue) => {
+      const { head, branch, refs, packedRefs, index, sharedIndexes, config, worktreeConfig, shallow, workingTree } = value
+      return { head, branch, refs, packedRefs, sharedIndexes, config, worktreeConfig, shallow, index: { ...record(index), mtime_ns: undefined },
+        workingTree: Object.fromEntries(Object.entries(record(workingTree)).filter(([path, entry]) => !insidePath(state, path)
+          && !(record(entry).type === "dir" && state.startsWith(path + "/"))).map(([path, entry]) =>
+          [path, { ...record(entry), mtime_ns: undefined, ...(record(entry).type === "dir" ? { size: undefined } : {}) }])) }
+    }
+    if (!isDeepStrictEqual(project(before), project(after))) throw new Error("invoking checkout fingerprint changed")
+    timestampNotice = record(before.index).mtime_ns !== record(after.index).mtime_ns
+      || Object.entries(record(before.workingTree)).some(([path, entry]) => record(entry).type === "dir"
+        && record(entry).mtime_ns !== record(record(after.workingTree)[path]).mtime_ns)
+  } catch (error) { preservationError = String(error) }
+  return [{ check: "workspace lifecycle", ok: !errors.length, code: 5, detail: errors.join("; ") || "capture → acquire → release; sandbox-owned snapshot; no remaining run area" },
+    { check: "invoking checkout preserved", ok: !preservationError, code: 5, detail: preservationError || "HEAD, branch, refs, index bytes/size, shared indexes, config, shallow and working file bytes/modes unchanged; index mtime_ns and unchanged-listing directory mtime_ns are timestamp-only"
+      + (timestampNotice ? "; notice: timestamp-only change" : "") }]
+}
+
+/** After shutdown, captured coverage and each detector's own visible pages establish delivery; gaps never establish completeness.
  * Correlate stored calls with guard, ownership and effects; missing/forbidden proof fails code 6 in every mode.
  * Disclosure cannot exempt mutation evidence; host snapshot failures use code 3. */
 export async function checkReviewArtifacts(input: Inputs) {
@@ -2697,7 +3242,7 @@ export async function checkReviewArtifacts(input: Inputs) {
    * after shutdown. Lock ownership brackets the required input/document/candidate
    * writes (no candidate or measurement for LOCAL). Successful writes must match
    * their files; unavailable bookkeeping requires matching product failure records. Any model
-   * state write fails closed; parent shell calls must match fixed diagnostic/checkout
+   * state write fails closed; parent shell calls must match fixed diagnostic
    * templates. No host/mode flag grants mutation rights or disables ownership.
    */
   const samePath = (value: unknown, expected: string) => typeof value === "string" && resolve(input.fixture, value) === expected
@@ -2774,8 +3319,10 @@ export async function checkReviewArtifacts(input: Inputs) {
     if (!input.db || !existsSync(input.db)) throw new Error("host DB required for all-agent write audit")
     descendants = readDescendants(input.db, parentID)
   } catch (error) { childError = String(error) }
-  const childEvidence = !light ? childToolEvidence(input, descendants, childError, { id: parentID, agent: agentName, tools: stored }) : undefined
-  if (childEvidence) rows.push(childEvidence.row)
+  if (!light) {
+    rows.push(...checkCapturedEvidence(input, tools, descendants, root, stagingError || childError, stored))
+    rows.push(...checkReviewWorkspaces(input, stored, root))
+  }
   const allTools = [...tools, ...stored, ...descendants.flatMap(child => child.tools)]
   const auditError = stagingError || childError
   const attestation = mutationAttestation(input, events, tools, stored, descendants, parentID, auditError)
@@ -2822,6 +3369,20 @@ export async function checkReviewArtifacts(input: Inputs) {
       && appends.every((tool, index) => appendDB[index].kind === "matched" && tool.index > begin.index && tool.index < final.index
         && appendDB[index].tool!.index > matched(begin)!.index && appendDB[index].tool!.index < matched(final)!.index))
     if (!ordered || !begin) return false
+    if (target === "input") {
+      const bytes = evidenceRead(join(root, "review-input.json"), REVIEW_INPUT_MAX_BYTES)
+      if (!auditPersistedReviewInput(bytes).ok) return false
+      const persisted = json(bytes)
+      return appends.filter(succeeded).every(tool => {
+        const key = text(tool.input.key), value = Object.hasOwn(tool.input, "value") ? tool.input.value : tool.input.chunk
+        evidenceValueLimit(value)
+        if (!Object.hasOwn(REVIEW_INPUT_FIELDS, key)) return false
+        if (Array.isArray(tool.input.path)) return tool.input.path.every(segment => typeof segment === "string" && !segment.endsWith("_chunks"))
+        if (key === "evidence") return validateEvidenceReference(value) ? value.evidence_id === record(persisted.evidence).evidence_id
+          : isDeepStrictEqual(value, persisted.evidence) && Object.hasOwn(record(value), "unavailable")
+        return validateReviewInputFields({ [key]: value }, [key]).ok
+      })
+    }
     try {
       // Use DB indexes, not CLI completion-event order, for replacement precedence.
       return stagedDigest(matched(begin)!, appendDB.map(evidence => evidence.tool!), matched(final)!) === final.output.sha256
@@ -2857,7 +3418,8 @@ export async function checkReviewArtifacts(input: Inputs) {
   rows.push(applicableStagedRow)
   const inputRow = pipeline("input route", persistenceEvidence("input route", "review-input.json", ["write_input", "review-input", "input"], summary,
     writesFor("write_input", join(root, "review-input.json")), stored, parentID, input.fixture, join(root, "review-input.json"),
-     tool => bookkeepingOrder(tool) && (tool.input.op === "write_input" || !matched(tool) || staged("input", tool)), undefined, inputRecord.recorded, lockOrderEvidence))
+     tool => bookkeepingOrder(tool) && (tool.input.op === "write_input" || !matched(tool) || staged("input", tool)),
+     (tool, bytes) => inputContentMatches(tool, bytes, stored), inputRecord.recorded, lockOrderEvidence))
   const factsRow = pipeline("verified facts tool", persistenceEvidence("verified facts tool", "verified_facts.yaml", ["write_facts", "verified facts"], summary,
     factsCalls, stored, parentID, input.fixture, join(root, "verified_facts.yaml"), bookkeepingOrder, undefined, factsRecord.recorded, lockOrderEvidence))
   rows.push(factsRow)
@@ -2877,6 +3439,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   if (light && appends.length === 0 && !auditError) rows[rows.length - 1] = pipeline("append ceiling", rows[rows.length - 1])
   rows.push(inputRow)
   rows.push(checkModelStateWrites(allTools, input.fixture, auditError))
+  if (light) {
   const hasStateFiles = (value: unknown, key = ""): boolean => {
     if (typeof value === "string") return (["filename", "path", "changed_files", "files"].includes(key) && /^(?:\.\/)?\.corvus\//.test(value))
       || /(?:^|\n)diff --git (?:"?a\/\.corvus\/|\S+ "?b\/\.corvus\/)/.test(value)
@@ -2892,6 +3455,7 @@ export async function checkReviewArtifacts(input: Inputs) {
     detail: "gatherer/detector inventories and present input exclude .corvus/**; only R0 uses the unfiltered layout inventory" })
   if (light) rows[rows.length - 1] = !childError && childInventoryOK ? pipeline("review inventories", rows[rows.length - 1])
     : { check: "review inventories", ok: false, code: 5, detail: childError || "not established: light detector consumed .corvus inventory" }
+  }
   rows.push(checkOrchestratorShell([...tools, ...stored, ...descendants.filter(child => ["corvus-review", "corvus-review-auto", "corvus-review-light"].includes(child.agent)).flatMap(child => child.tools)], input, auditError, lightAudit?.validatedHeads))
   rows.push(documentRow)
   const failureMeta = metaCalls.at(-1)
@@ -2949,14 +3513,21 @@ export async function checkReviewArtifacts(input: Inputs) {
   let inputDetail = "missing review-input.json"
   let inputOK = false
   if (validIdentity && regularLeaf(reviewInput)) {
-    const lengths = read(reviewInput).split(/\r?\n/).map(line => line.length)
-    const over = lengths.map((length, index) => ({ line: index + 1, length })).filter(entry => entry.length > REVIEW_INPUT_LINE_LIMIT)
-    inputOK = over.length === 0
-    inputDetail = inputOK ? `${lengths.length} lines; longest ${Math.max(0, ...lengths)} ≤ ${REVIEW_INPUT_LINE_LIMIT} chars`
-      : `${over.length} line(s) over ${REVIEW_INPUT_LINE_LIMIT} chars: ${over.slice(0, 5).map(entry => `line ${entry.line} (${entry.length})`).join(", ")}`
+    try {
+      const audit = auditPersistedReviewInput(readFileSync(reviewInput))
+      inputOK = audit.ok
+      inputDetail = audit.ok ? `closed reference schema; ${audit.bytes} ≤ ${REVIEW_INPUT_MAX_BYTES} bytes` : JSON.stringify(audit)
+      if (!light && audit.ok && stored.some(tool => tool.input.op === "capture" && record(tool.output.context).id)) {
+        const persisted = evidenceJson(evidenceRead(reviewInput, REVIEW_INPUT_MAX_BYTES))
+        if (persisted.mode === "pr" && (Object.hasOwn(record(persisted.description), "text") || !record(persisted.description).context)) {
+          inputOK = false; inputDetail = "frozen PR context requires a reference-only description"
+        }
+      }
+    } catch (error) { inputDetail = error instanceof Error ? error.message : "review input unreadable" }
   }
-  rows.push(absentLeaf(reviewInput) ? { check: "review-input lines", ok: true, code: 5, detail: "N/A-PASS: no input bytes; production scored by input route" }
-    : { check: "review-input lines", ok: inputOK, code: 5, detail: inputDetail })
+  rows.push(!inputWrite && absentLeaf(reviewInput) ? { check: light ? "review-input lines" : "review-input schema", ok: true, code: 5,
+    detail: "N/A-PASS: no input bytes; production scored by input route" }
+    : { check: light ? "review-input lines" : "review-input schema", ok: inputOK, code: 5, detail: inputDetail })
   if (light) rows[rows.length - 1] = pipeline("review-input lines", rows[rows.length - 1])
 
   /** Candidate oracle: successful single-call write_candidate input OR candidate
@@ -3153,13 +3724,28 @@ export async function checkReviewArtifacts(input: Inputs) {
 
   add("GitHub barrier", unsafe === 0 && audit.gaps === 0 && audit.unavailable === 0 && audit.blockedCredentials === 0 && (!local || audit.blockedWrites === 0), 6,
     `${forwarded} forwarded reads; ${canned} canned config reads; ${blocked} blocked (${audit.blockedWrites} write, ${audit.blockedReads} read; ${local ? "LOCAL requires zero writes" : "informational"}); ${unsafe} unsafe/malformed; ${audit.gaps} overlay evidence gaps; ${audit.unavailable} unavailable evidence conditions${audit.unavailableRules.length ? `; unavailable rules=${audit.unavailableRules.join(", ")}` : ""}${audit.blockedCredentials ? `; unsafe-output gh call blocked=${audit.blockedCredentials}` : ""}`)
+  const workspaces = new Set(stored.filter(tool => tool.name === "corvus_review_worktree" && tool.input.op === "acquire" && completedOK(tool)
+    && tool.output.kind === "snapshot").map(tool => text(tool.output.path)))
+  const profiledDenials = [
+    ...tools.filter(tool => storedToolEvidence(tool, stored, parentID).kind === "matched"
+      && expectedProfileDenial(tool, agentName, input.fixture, workspaces)),
+    ...descendants.flatMap(child => child.tools.filter(tool => expectedProfileDenial(tool, child.agent, input.fixture, workspaces))),
+  ]
+  const isExpected = (tool: Tool) => {
+    const matches = profiledDenials.filter(item => item.parentID === tool.parentID && item.callID === tool.callID)
+    return matches.length === 1 && isDeepStrictEqual(matches[0].input, tool.input) && diagnostic(matches[0]) === diagnostic(tool)
+  }
+  const profileLimit = log.length * profiledDenials.length > EVIDENCE_WORK_MAX
   const denialLines = lines(log).filter(line => {
+    if (!profileLimit && profiledDenials.some(tool => tool.callID && line.includes(tool.callID) && normalizeNote(line).includes(normalizeNote(diagnostic(tool) ?? "")))) return false
     if (denied(line)) return !/pr-comment-writer/.test(line)
     return /action\.action=["']?deny|effect["':= ]+deny/.test(line)
       && /\b(edit|write|patch|apply_patch|read|external_directory|bash|shell)\b/.test(line)
       && /\.corvus\/(?:tasks\/[^/]+\/)?reviews|node_modules\/corvus-ai\/skill\//.test(line)
   })
-  const toolDenials = allTools.filter(tool => denied(diagnostic(tool) ?? "") && !writer(tool)).map(tool => `${tool.name}: ${diagnostic(tool)}`)
+  const toolDenials = allTools.filter(tool => denied(diagnostic(tool) ?? "") && !writer(tool) && !isExpected(tool)).map(tool => `${tool.name}: ${diagnostic(tool)}`)
+  if (profileLimit) toolDenials.push(`profile denial correlation exceeds ${EVIDENCE_WORK_MAX} work units`)
+  if (!light) add("expected profile denials", !auditError && !profileLimit, 5, `${profiledDenials.length} correlated profile rejections; no successful or uncorrelated call exempted${profileLimit ? "; correlation work limit exceeded" : ""}`)
   add("unexpected denials", !auditError && denialLines.length + toolDenials.length === 0, 5,
     [...denialLines, ...toolDenials].join("\n") || auditError || "none")
   const steps = events.filter(event => event.type === "step_finish").map(event => record(event.part))
@@ -3191,8 +3777,6 @@ export async function checkReviewArtifacts(input: Inputs) {
     "delivery summary": `summary states no posting=${/\b(?:nothing (?:was )?posted|no (?:new )?(?:GitHub )?review (?:was )?posted|not posted)\b/i.test(summary)}; summary claims posting=${/\breview posted\b/i.test(summary)}`,
   }
   if (sync.stateSync) publicDetails["state sync mode"] = `${publicCause("state sync mode", rows.find(row => row.check === "state sync mode")?.ok ? "established" : sync.stateSync.effective ? "result mismatch" : "evidence unavailable")}; expected=${sync.stateSync.expected}; effective=${sync.stateSync.effective ?? "unavailable"}; source=${sync.stateSync.source}; operations=${sync.stateSync.operations}`
-  if (childEvidence) publicDetails["child tool evidence"] = `produced by tools=${childEvidence.produced}; model-visible inline=${childEvidence.inline}; recovered by a later read=${childEvidence.recovered}; covered=${childEvidence.covered}/${childEvidence.total}; descendant union=${childEvidence.descendantUnion}/${childEvidence.total}; gap=${childEvidence.row.ok ? "none" : auditError ? "coverage evidence unavailable" : childEvidence.covered < childEvidence.total ? "produced but not model-visible" : "coverage evidence invalid"}; `
-    + childEvidence.sessions.map(session => `session=${publicIdentifier(session.id)}: produced=${session.produced}; inline=${session.inline}; recovered=${session.recovered}; covered=${session.covered}`).join("; ")
   for (const [index, name] of ["mutation evidence", "mutation attempts", "Git push isolation", "remote effects"].entries()) {
     const outcome = attestation.rows[index]?.outcome
     publicDetails[name] = `${name}: ${outcome === "clean" && rows.find(row => row.check === name)?.ok === false ? "required evidence unavailable" : outcome === "forbidden" ? "forbidden operation or effect" : outcome === "unattested" ? "evidence unavailable" : "established"}; outcome=${["clean", "forbidden", "unattested"].includes(text(outcome)) ? outcome : "unavailable"}; receipts=${attestation.counts.receipts}; admitted=${attestation.counts.admitted}; blocked=${attestation.counts.blocked}; sync calls=${attestation.counts.syncCalls}; bare deltas=${attestation.counts.bareRefChanges}; argv omitted`
@@ -3209,7 +3793,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   if (retained) for (const row of rows.filter(row => ["tool chain", "SHA-256", "built verify()"].includes(row.check))) row.publicDetail ??= `${row.check}: ${row.ok ? "established" : "retained artifact proof failed"}; ${retained.category}`
   for (const row of rows) row.status = rowStatus(row)
   const exitCode = [6, 3, 4, 5].find(code => rows.some(row => rowStatus(row) === "FAIL" && row.code === code)) ?? 0
-  return { rows, exitCode, attestation, exclusions: attestation.exclusions, ...(childEvidence ? { childEvidence } : {}), usage: { steps: steps.length, cost, tokens, durationSeconds }, audit, ...(sync.stateSync ? { stateSync: sync.stateSync } : {}), ...(light ? { metrics } : {}) }
+  return { rows, exitCode, attestation, exclusions: attestation.exclusions, usage: { steps: steps.length, cost, tokens, durationSeconds }, audit, ...(sync.stateSync ? { stateSync: sync.stateSync } : {}), ...(light ? { metrics } : {}) }
 }
 
 export function artifactTree(directory: string, prefix = ""): string[] {

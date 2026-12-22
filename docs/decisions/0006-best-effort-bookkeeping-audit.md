@@ -31,9 +31,10 @@ gate therefore fails a run that did exactly what the prose says: disclose and po
 
 The user's decision: keep the bookkeeping where it happens today (so files exist whenever
 possible), make any failure or absence a disclosed note, and have the audit distinguish
-"unavailable and disclosed" from "claimed success but forged". `corvus_review_sync` stays
-best-effort with no new code; docs gain a note that `.corvus/reviews/` must not be gitignored in
-target repositories or state commits cannot land.
+"unavailable and disclosed" from "claimed success but forged". Under
+[ADR-0012](0012-revision-bound-evidence-and-snapshot-workspaces.md), `state_sync` defaults off;
+explicit opt-in safely refuses because isolated sync is not available yet. Resolution and
+local persistence remain best-effort; keep review roots trackable for the normal commit handoff.
 
 ## Considered Options
 
@@ -83,8 +84,9 @@ target repositories or state commits cannot land.
   calls and stops requiring `posted:false`; it requires disclosure only, with failure metadata
   checked for consistency when it exists. The success-only N/A conversion list shrinks to rows that
   genuinely cannot exist without a checkpoint.
-- A disclosed failed `corvus_review_sync` push after release is a validated attempt, not later
-  review work; sync metadata and receipt rows follow the same precedence.
+- A disclosed `corvus_review_sync` refusal after release follows the same bookkeeping precedence,
+  because `isolated-sync-unavailable` with zero Git calls is truthful unavailability, not a
+  successful push or a posting veto (ADR-0012).
 - The overflow path is a success path. Candidate production is established by either a successful
   single-call `write_candidate` or a successful staged-candidate `finalize`; the staged route is
   admitted only when its `begin` names the candidate target, every `append` between that begin and
@@ -127,7 +129,7 @@ posting barrier (blocked POST, no forwarded mutation) are unchanged and remain h
   about it fails `undisclosed:`; the sibling fixture with the same failed call named in the note
   (with its diagnostic) passes N/A-PASS.
 - End-to-end fixtures: failed checkpoint plus failed failure-metadata write (both named in the
-  terminal note) exits 0; disclosed sync push failure exits 0; staged candidate (begin → body and
+  terminal note) exits 0; disclosed safe sync refusal exits 0; staged candidate (begin → body and
   comment parts → finalize, no single-call `write_candidate`) → over-budget measure → fitted freeze
   → preview → writer/barrier exits 0 with the `size fit` row; incomplete staging (missing part) and
   mismatched finalization (reported path or digest differs from the file) fail; malformed

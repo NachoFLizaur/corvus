@@ -55,6 +55,13 @@ export type AgentDraft = Parameters<Parameters<SetupContext["agent"]["transform"
 /** One draft agent as `AgentEditor.update` exposes it — a deeply mutable `Agent.Info`. */
 export type DraftAgent = Parameters<Parameters<AgentDraft["update"]>[1]>[0]
 
+export function fakeModel(providerID: string, id: string): NonNullable<DraftAgent["model"]> {
+  return {
+    providerID: providerID as unknown as NonNullable<DraftAgent["model"]>["providerID"],
+    id: id as unknown as NonNullable<DraftAgent["model"]>["id"],
+  }
+}
+
 type CommandDraft = Parameters<Parameters<SetupContext["command"]["transform"]>[0]>[0]
 export type CommandDefinition = Parameters<CommandDraft["add"]>[0]
 
@@ -234,7 +241,7 @@ export interface FakeContext {
   evaluate(input: EvaluationInput): Promise<PermissionEvaluation>
   /** Drive one `session.context` through every live hook; returns the mutated context. */
   context(input: ContextInput): Promise<SessionContextInput>
-  beforeTool(input: Pick<ToolBeforeInput, "agent" | "tool" | "input">): Promise<void>
+  beforeTool(input: Pick<ToolBeforeInput, "tool" | "input"> & { agent: string }): Promise<void>
 }
 
 export function createFakeContext(directory = FAKE_DIRECTORY): FakeContext {
@@ -447,7 +454,7 @@ export function createFakeContext(directory = FAKE_DIRECTORY): FakeContext {
       return value
     },
     beforeTool: async input => {
-      const value: ToolBeforeInput = { ...input, sessionID: "ses_fake" as ToolBeforeInput["sessionID"],
+      const value: ToolBeforeInput = { ...input, agent: input.agent as ToolBeforeInput["agent"], sessionID: "ses_fake" as ToolBeforeInput["sessionID"],
         messageID: "msg_fake" as ToolBeforeInput["messageID"], id: "call_fake" as ToolBeforeInput["id"] }
       await drive("tool.hook", "execute.before", value)
     },

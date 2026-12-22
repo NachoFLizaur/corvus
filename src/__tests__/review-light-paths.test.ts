@@ -7,6 +7,7 @@ import { createPersistExecutor } from "../review-persist"
 import { createLockExecutor } from "../review-lock"
 import { hostRelativePath, isLightClassPath } from "../review-storage-class"
 import { post, type PostExec, type PostInput } from "../review-post"
+import { postReadBodies } from "./fixtures/review-post-reads"
 
 const head = "a".repeat(40), body = "> Reduced-coverage light review\nPath regression fixture"
 const candidate = { commit_id: head, event: "COMMENT", body, comments: [] }
@@ -38,10 +39,10 @@ const spellPath = (directory: string, spelling: string, path: string) => spellin
   : join(spelling === "real-absolute" ? fs.realpathSync(directory) : directory, path)
 
 function transport() {
-  const calls: string[][] = []
+  const calls: string[][] = [], responses = postReadBodies(head)
   const exec: PostExec = async argv => {
     calls.push([...argv])
-    if (argv.includes("GET")) return { code: 0, stdout: JSON.stringify([[{ sha: head, commit: { message: "Product change" } }]]), stderr: "" }
+    if (argv.includes("GET")) return { code: 0, stdout: argv.includes(`repos/example/project/commits/${head}`) ? responses.commit : responses.head, stderr: "" }
     if (argv.includes("POST")) return { code: 0, stdout: JSON.stringify({ html_url: url }), stderr: "" }
     throw new Error("Unexpected transport command")
   }
@@ -54,7 +55,7 @@ const descriptor = (artifactPath: string, expectedSha256: string): PostInput => 
  * before fixture writes. A wrong classification fails every consumer's case; no
  * flag disables these regressions. All writes are temporary test-owned fixtures;
  * post transport is injected and never contacts GitHub. */
-describe("light-class namespace anchoring (AC5, AC7, AC10)", () => {
+describe("light-class namespace anchoring", () => {
   test.each(cases(prRoots))("full $reviewRoot below $ancestor ($spelling, symlinked=$symlinked) stays full in every consumer", ({ reviewRoot, ancestor, spelling, symlinked }) => withAncestor(ancestor, symlinked, async directory => {
     const absoluteRoot = join(fs.realpathSync(directory), reviewRoot), root = join(directory, ".corvus")
     const persist = createPersistExecutor(root), { payload } = createReviewToolExecutors(directory)
@@ -69,8 +70,8 @@ describe("light-class namespace anchoring (AC5, AC7, AC10)", () => {
       .toMatchObject({ ok: true, body, commit_id: head, event: "COMMENT" })
     const { exec, calls } = transport()
     expect(await post(descriptor(artifactPath, frozen.sha256), { directory, reviewStateRoot: root, exec }))
-      .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 2 })
-    expect(calls.map(argv => argv[3])).toEqual(["GET", "POST"])
+      .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 3 })
+    expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST"])
     expect(fs.existsSync(join(absoluteRoot, ".light"))).toBe(false)
     const lock = createLockExecutor(root)
     expect(JSON.parse(lock({ op: "acquire", reviewRoot: arg(reviewRoot), runId: "full" }, "corvus-review"))).toMatchObject({ ok: true })
@@ -96,8 +97,8 @@ describe("light-class namespace anchoring (AC5, AC7, AC10)", () => {
       .toMatchObject({ ok: true, body, commit_id: head, event: "COMMENT" })
     const { exec, calls } = transport()
     expect(await post(descriptor(artifactPath, frozen.sha256), { directory, reviewStateRoot: root, exec }))
-      .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 2 })
-    expect(calls.map(argv => argv[3])).toEqual(["GET", "POST"])
+      .toEqual({ outcome: "posted", review_url: url, tool_api_calls: 3 })
+    expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST"])
     for (const args of [{ op: "measure", candidatePath }, { op: "freeze", candidatePath, artifactPath },
       { op: "preview", artifactPath, expectedSha256: frozen.sha256 }])
       expect(JSON.parse(payload(args, "corvus-review"))).toMatchObject({ ok: false, reason: "path-outside-root" })

@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, resolve } from "node:path"
 import { isLightClassPath } from "./review-storage-class"
 import { lightReviewDirectory } from "./review-worktree"
 
-export const REVIEW_LOCATION_ARGS = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-toplevel"]
+export const REVIEW_LOCATION_ARGS = ["rev-parse", "--git-common-dir", "--git-dir", "--show-toplevel"]
 type GitResult = { code: number; stdout: string; stderr: string }
 
 /** Git's common/admin/top-level directories are read before registering state
@@ -22,8 +22,8 @@ export async function reviewStateDirectory(cwd: string, read?: (args: string[]) 
     })()
     if (result.code !== 0) return /not a git repository/i.test(result.stderr) ? fs.realpathSync(cwd) : ""
     const paths = result.stdout.trimEnd().split("\n")
-    if (paths.length !== 3 || paths.some(path => !isAbsolute(path) || /[\0\r]/.test(path))) return ""
-    const [common, admin, top] = paths.map(path => fs.realpathSync(path))
+    if (paths.length !== 3 || paths.some(path => !path || /[\0\r]/.test(path))) return ""
+    const [common, admin, top] = paths.map(path => fs.realpathSync(resolve(cwd, path)))
     if (common === admin) return top
     // A separate external git-dir has no safe parent-as-main-tree inference.
     if (basename(common) !== ".git" || !fs.statSync(common).isDirectory()) return ""

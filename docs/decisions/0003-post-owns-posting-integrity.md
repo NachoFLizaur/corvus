@@ -83,7 +83,8 @@ payload adapter already prefixes relative paths with the host directory before c
 
 ## Consequences
 
-**Good**: one fewer tool in the eight-tool inventory (now seven); the writer's critical path is
+**Good**: retirement removes one tool; ADR-0007 adds the worktree tool, leaving eight.
+[ADR-0012](0012-revision-bound-evidence-and-snapshot-workspaces.md) extends existing PR/worktree operations without adding a tool. The writer's critical path is
 descriptor validation → reads → marker lookup → `post`; no model step can "fail verification" before
 the tool that enforces it; audits anchor ordering on freeze/dispatch/post instead of a model call.
 
@@ -97,7 +98,7 @@ rules are untouched.
 
 ## Verification
 
-- Tool inventory tests list exactly eight tools (seven after this retirement; ADR-0007 adds the light-only worktree tool).
+- Tool inventory tests list exactly eight tools (ADR-0007 adds worktree lifecycle; ADR-0012 extends it to common read-only workspaces).
 - Retirement scope is the **operative surface**: host registrations, the payload executor factory,
   workflow mandates and preflights (agents, skills, smoke shells, probe) and
   current user documentation (README, skill-set doc, CHANGELOG "Unreleased"). Within that scope

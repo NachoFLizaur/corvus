@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { canonicalize, freeze, measure, type CandidateRequest } from "../review-payload"
+import { REVIEW_CALLER_POLICY } from "../review-callers"
 import { compute, type VerdictInput } from "../review-verdict"
 import { registerAgents } from "../v2/register-agents"
 import { registerTools } from "../v2/register-tools"
@@ -196,7 +197,7 @@ describe("review tool hooks", () => {
         baseRefName: "main", baseRefOid: "b".repeat(40), headRefName: "feature", headRefOid: head,
         changedFiles: 2, additions: 137, deletions: 19, labels: [], closingIssuesReferences: [], latestReviews: [], reviewDecision: null }
       writeFileSync(join(bin, "gh.metadata"), JSON.stringify(data))
-      writeFileSync(join(bin, "gh.commits"), JSON.stringify([{ sha: head, commit: { message: "Product change" } }]))
+      writeFileSync(join(bin, "gh.commits"), JSON.stringify([{ sha: head, parents: [], commit: { message: "Product change" }, files: [] }]))
       writeFileSync(join(bin, "gh"), '#!/bin/sh\nif [ "$1" = "pr" ]; then exec /bin/cat "$0.metadata"; else exec /bin/cat "$0.commits"; fi\n', { mode: 0o755 })
       const beforePath = process.env.PATH
       process.env.PATH = `${bin}:${beforePath ?? ""}`
@@ -275,12 +276,15 @@ describe("review tool hooks", () => {
     })
   })
 
-  test("describes the compact anchor verifier within the description budget", async () => {
+  test("describes the anchor verifier and every read operation within the description budget", async () => {
     const fake = createFakeContext()
     const cleanup = await registerTools(fake.ctx)
     try {
       const description = fake.tools.get("corvus_review_pr")!.description
-      expect(description.length).toBeLessThanOrEqual(1_250)
+      expect(description.length).toBeLessThanOrEqual(3_600)
+      const operations = new Set(Object.values(REVIEW_CALLER_POLICY.corvus_review_pr).flat())
+      expect(operations.size).toBe(19)
+      for (const op of operations) expect(description).toMatch(new RegExp(`\\b${op}\\b`))
       expect(description).toContain("paths selects intact patches, missing_paths")
       expect(description).toContain("anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk")
       expect(description).toContain("no patches or files unless paths also supplied")
@@ -415,8 +419,9 @@ describe("review tool hooks", () => {
       const rejected = { ok: false, reason: "artifact-event-not-allowed" }
       const bin = join(directory, "bin")
       mkdirSync(bin)
-      writeFileSync(join(bin, "gh"), '#!/bin/sh\nprintf "call\\n" >> "$0.calls"\nif [ "$3" = "GET" ]; then /bin/cat "$0.head"; else /bin/cat "$0.post"; fi\n', { mode: 0o755 })
-      writeFileSync(join(bin, "gh.head"), JSON.stringify([[{ sha: head, commit: { message: "Product change" } }]]))
+      writeFileSync(join(bin, "gh"), '#!/bin/sh\nprintf "call\\n" >> "$0.calls"\nif [ "$3" = "GET" ]; then\n  if [ "$4" = "repos/o/r/pulls/1" ]; then exec /bin/cat "$0.head"; else exec /bin/cat "$0.commit"; fi\nelse exec /bin/cat "$0.post"; fi\n', { mode: 0o755 })
+      writeFileSync(join(bin, "gh.head"), JSON.stringify({ head: { sha: head } }))
+      writeFileSync(join(bin, "gh.commit"), JSON.stringify([{ sha: head, parents: [], commit: { message: "Product change" }, files: [] }]))
       writeFileSync(join(bin, "gh.post"), JSON.stringify({ html_url: "https://github.com/o/r/pull/1#pullrequestreview-1" }))
       const beforePath = process.env.PATH
       process.env.PATH = `${bin}:${beforePath ?? ""}`
@@ -453,9 +458,9 @@ describe("review tool hooks", () => {
           expect(frozen).toMatchObject({ ok: true })
           expect(await call("corvus_review_post", { artifactPath: fullArtifact, expectedSha256: frozen.sha256, repo: { owner: "o", name: "r" },
             prNumber: 1, headSha: head, event: "APPROVE" }, "pr-comment-writer"))
-            .toMatchObject({ outcome: "posted", tool_api_calls: 2 })
+            .toMatchObject({ outcome: "posted", tool_api_calls: 3 })
         }
-        expect(readFileSync(join(bin, "gh.calls"), "utf8").trim().split("\n")).toHaveLength(4)
+        expect(readFileSync(join(bin, "gh.calls"), "utf8").trim().split("\n")).toHaveLength(6)
       } finally {
         if (beforePath === undefined) delete process.env.PATH
         else process.env.PATH = beforePath
@@ -499,7 +504,8 @@ describe("review tool hooks", () => {
       const sections = [{ heading: "", body: "# Review\n" }, { heading: "Findings", body: "No findings.\n" }]
       expect(await call("corvus_review_persist", { op: "write_document", reviewRoot, headSha, sections }, "corvus-review")).toMatchObject({ ok: true })
       expect(await call("corvus_review_persist", { op: "read_document", reviewRoot, headSha }, "corvus-review")).toMatchObject({ ok: true, sections })
-      const input = { nested: { evidence: ["preserved"] } }
+      const input = { schema: "review-input/1", mode: "local", repo: "fixture", pr_number: null,
+        evidence: { unavailable: "repository-unavailable" }, description: { source: "local" }, verified_facts: { nested: { evidence: ["preserved"] } } }
       expect(await call("corvus_review_persist", { op: "write_input", reviewRoot, input }, "corvus-review")).toMatchObject({ ok: true })
       expect(JSON.parse(readFileSync(join(reviewRoot, "review-input.json"), "utf8"))).toEqual(input)
       expect(await call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha, meta: { posted: false } }, "corvus-review")).toMatchObject({ ok: true })
@@ -550,14 +556,14 @@ describe("review tool hooks", () => {
 
   test("gates every PR op on host caller identity before transport", async () => {
     await withReviewTools(async (_directory, call) => {
-      const ops = ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local"]
+      const ops = ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"]
       for (const agent of ["pr-comment-writer", "corvus-review", "corvus-review-auto", "corvus-review-light", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "researcher", "unknown", "", undefined, null]) {
         for (const op of ops) {
           const args = { op, owner: "!", name: "r", pr: 1, paginate: true }
           const allowed = agent === "pr-comment-writer" ? ["head", "diff", "files", "reviews"].includes(op)
             : agent === "pr-code-reviewer" || agent === "security-reviewer" || agent === "pr-light-reviewer"
-              ? ["metadata", "head", "files", "diff", "reviews", "checks"].includes(op)
-              : ["corvus-review", "corvus-review-auto", "corvus-review-light", "pr-context-gatherer"].includes(agent as string)
+              ? ["metadata", "head", "files", "diff", "reviews", "checks"].includes(op) || agent !== "pr-light-reviewer" && ["inventory", "evidence", "content", "history", "blame", "lineage"].includes(op)
+              : ["corvus-review", "corvus-review-auto"].includes(agent as string) || agent === "corvus-review-light" && !["capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"].includes(op) || agent === "pr-context-gatherer" && !["capture", "coverage"].includes(op)
           const result = await call("corvus_review_pr", args, agent)
           expect(result).toMatchObject({ ok: false, api_calls: 0 })
           expect(result.reason === "caller-not-allowed").toBe(!allowed)

@@ -59,12 +59,10 @@ describe("enforceProtected permission boundary", () => {
     const fake = createFakeContext()
     await enforceProtected(fake.ctx)
 
-    // Default allow leaves tool ownership to the tools; only edit/write are denied here.
     const expected: readonly (readonly [string, "allow" | "deny"])[] = [
       ["read", "allow"],
       ["glob", "allow"],
       ["grep", "allow"],
-      ["shell", "allow"],
       ["edit", "deny"],
       ["write", "deny"],
       ["subagent", "allow"],
@@ -78,7 +76,7 @@ describe("enforceProtected permission boundary", () => {
       ["corvus_review_sync", "allow"],
     ]
 
-    for (const agent of ["pr-code-reviewer", "security-reviewer"])
+    for (const agent of ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer"])
       for (const [action, effect] of expected) {
         const decision = await fake.evaluate({ agent, action, resources: ["src/index.ts"], effect: "allow" })
 
@@ -168,15 +166,15 @@ describe("enforceProtected permission boundary", () => {
     expect(mixed.effect).toBe("deny")
   })
 
-  test("both detectors default-allow shell commands, including formerly denied forms", async () => {
+  test("evidence readers allow utilities and reject shell object reads and mutations", async () => {
     const fake = createFakeContext()
     await enforceProtected(fake.ctx)
-    for (const agent of ["pr-code-reviewer", "security-reviewer"]) {
-      for (const command of ["git log --oneline -5", "git show HEAD", "git diff HEAD~1", "git blame src/index.ts", "ls src", "cat src/index.ts"]) {
+    for (const agent of ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer"]) {
+      for (const command of ["git rev-parse HEAD", "rg --no-config -n symbol src", "ls src", "cat src/index.ts"]) {
         expect((await fake.evaluate({ agent, action: "shell", resources: [command], effect: "allow" })).effect).toBe("allow")
       }
-      for (const command of ["gh pr view 1", "git branch -D main", "git remote remove origin", "git commit -m x", "rm file"]) {
-        expect((await fake.evaluate({ agent, action: "shell", resources: [command], effect: "allow" })).effect).toBe("allow")
+      for (const command of ["git log --oneline -5", "git show HEAD", "git diff HEAD~1", "git blame src/index.ts", "rg symbol src", "gh pr view 1", "git branch -D main", "git remote remove origin", "git commit -m x", "rm file"]) {
+        expect((await fake.evaluate({ agent, action: "shell", resources: [command], effect: "allow" })).effect).toBe("deny")
       }
     }
   })

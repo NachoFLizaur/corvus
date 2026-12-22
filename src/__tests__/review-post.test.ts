@@ -17,7 +17,8 @@ const request: CandidateRequest = {
   body: BODY,
   comments: [{ path: "src/example.ts", line: 10, side: "RIGHT", body: INLINE_BODY }],
 }
-const headResponse: PostExecResult = { code: 0, stdout: JSON.stringify([[{ sha: HEAD_SHA, commit: { message: "Product change" } }]]), stderr: "" }
+const headResponse: PostExecResult = { code: 0, stdout: JSON.stringify({ head: { sha: HEAD_SHA } }), stderr: "" }
+const commitResponse: PostExecResult = { code: 0, stdout: JSON.stringify([{ sha: HEAD_SHA, parents: [], commit: { message: "Product change" }, files: [] }]), stderr: "" }
 const postedResponse: PostExecResult = {
   code: 0,
   stdout: JSON.stringify({ html_url: REVIEW_URL, body: BODY, comments: request.comments }),
@@ -97,10 +98,10 @@ describe("review post transport", () => {
     expect(unused.calls).toEqual([])
     expect(fs.readFileSync(lightArtifact, "utf8")).toBe(bytes)
     fs.writeFileSync(fullArtifact, bytes)
-    const allowed = recordingExec(headResponse, postedResponse)
+    const allowed = recordingExec(headResponse, commitResponse, postedResponse)
     expect(await post({ ...input, artifactPath: fullArtifact, expectedSha256, event: "APPROVE" }, { ...opts, exec: allowed.exec }))
-      .toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 2 })
-    expect(allowed.calls).toHaveLength(2)
+      .toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 3 })
+    expect(allowed.calls).toHaveLength(3)
   }))
   test.each(["reviews/pr42", "tasks/example/reviews/pr42"].flatMap(namespace => [false, true].map(symlinked => ({ namespace, symlinked }))))("writer accepts only the light PR post-request leaf in $namespace (symlinked=$symlinked) for every path spelling", ({ namespace, symlinked }) => withFixture(async ({ directory, input }) => {
     const root = join(directory, ".corvus", namespace)
@@ -115,10 +116,10 @@ describe("review post transport", () => {
     const spellings = (target: string) => [relative(directory, target), target,
       join(fs.realpathSync(directory), relative(directory, target))]
     for (const target of spellings(artifactPath)) {
-      const { exec, calls } = recordingExec(headResponse, postedResponse)
+      const { exec, calls } = recordingExec(headResponse, commitResponse, postedResponse)
       expect(await post({ ...descriptor, artifactPath: target }, { ...opts, exec }))
-        .toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 2 })
-      expect(calls[1]).toContain(fs.realpathSync(artifactPath))
+        .toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 3 })
+      expect(calls[2]).toContain(fs.realpathSync(artifactPath))
     }
     const execute = createPostExecutor(opts.reviewStateRoot, directory)
     for (const caller of ["corvus-review-light", "pr-light-reviewer"]) expect(JSON.parse(await execute(descriptor, caller)))
@@ -141,10 +142,10 @@ describe("review post transport", () => {
     const full = join(root, "post-request.json")
     fs.writeFileSync(full, fs.readFileSync(artifactPath))
     for (const target of spellings(full)) {
-      const { exec, calls } = recordingExec(headResponse, postedResponse)
+      const { exec, calls } = recordingExec(headResponse, commitResponse, postedResponse)
       expect(await post({ ...descriptor, artifactPath: target }, { ...opts, exec }))
-        .toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 2 })
-      expect(calls[1]).toContain(fs.realpathSync(full))
+        .toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 3 })
+      expect(calls[2]).toContain(fs.realpathSync(full))
     }
     fs.unlinkSync(artifactPath)
     fs.symlinkSync(full, artifactPath)
@@ -157,13 +158,14 @@ describe("review post transport", () => {
     const alias = join(opts.reviewStateRoot, "artifact-link.json")
     fs.symlinkSync(input.artifactPath, alias)
     const artifactPath = kind === "absolute" ? alias : relative(directory, alias)
-    const { exec, calls } = recordingExec(headResponse, postedResponse)
+    const { exec, calls } = recordingExec(headResponse, commitResponse, postedResponse)
 
     const result = await post({ ...input, artifactPath }, { ...opts, directory, exec })
 
-    expect(result).toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 2 })
+    expect(result).toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 3 })
     expect(calls.map(argv => argv.slice(1))).toEqual([
-      ["api", "--method", "GET", "--paginate", "--slurp", "repos/example/project/pulls/42/commits", "-H", "Accept: application/vnd.github+json"],
+      ["api", "--method", "GET", "repos/example/project/pulls/42", "-H", "Accept: application/vnd.github+json"],
+      ["api", "--method", "GET", "--paginate", "--slurp", `repos/example/project/commits/${HEAD_SHA}`, "-H", "Accept: application/vnd.github+json"],
       ["api", "--method", "POST", "repos/example/project/pulls/42/reviews", "--input", fs.realpathSync(alias), "-H", "Accept: application/vnd.github+json"],
     ])
     expect(JSON.stringify(result)).not.toContain(BODY)
@@ -203,7 +205,7 @@ describe("review post transport", () => {
   }))
 
   test("rejects HTTP 422 with the diagnostic message but no body text", () => withFixture(async ({ opts, input }) => {
-    const { exec, calls } = recordingExec(headResponse, {
+    const { exec, calls } = recordingExec(headResponse, commitResponse, {
       code: 1,
       stdout: JSON.stringify({ body: BODY, errors: [{ message: INLINE_BODY }] }),
       stderr: `gh: Validation Failed (HTTP 422)\n${BODY}\n${INLINE_BODY}`,
@@ -212,50 +214,51 @@ describe("review post transport", () => {
     const result = await post(input, { ...opts, exec })
 
     expect(result).toEqual({
-      outcome: "rejected", http_status: 422, reason: expect.stringContaining("Validation Failed"), tool_api_calls: 2,
+      outcome: "rejected", http_status: 422, reason: expect.stringContaining("Validation Failed"), tool_api_calls: 3,
     })
-    expect(calls).toHaveLength(2)
+    expect(calls).toHaveLength(3)
     expect(JSON.stringify(result)).not.toContain(BODY)
     expect(JSON.stringify(result)).not.toContain(INLINE_BODY)
   }))
 
   test("rejects a moved head after GET without issuing POST", () => withFixture(async ({ opts, input }) => {
-    const { exec, calls } = recordingExec({ ...headResponse, stdout: JSON.stringify([[{ sha: OTHER_SHA, commit: { message: "New product change" } }]]) })
+    const { exec, calls } = recordingExec({ ...headResponse, stdout: JSON.stringify({ head: { sha: OTHER_SHA } }) },
+      { ...commitResponse, stdout: JSON.stringify([{ sha: OTHER_SHA, parents: [], commit: { message: "New product change" }, files: [] }]) })
 
-    expect(await post(input, { ...opts, exec })).toEqual({ outcome: "rejected", reason: "head-moved", tool_api_calls: 1 })
-    expect(calls).toHaveLength(1)
+    expect(await post(input, { ...opts, exec })).toEqual({ outcome: "rejected", reason: "head-moved", tool_api_calls: 2 })
+    expect(calls).toHaveLength(2)
     expect(calls[0][3]).toBe("GET")
     expect(calls.some(argv => argv.includes("POST"))).toBe(false)
   }))
 
-  test("retries HTTP 429 once and posts successfully with three API calls", () => withFixture(async ({ opts, input }) => {
-    const { exec, calls } = recordingExec(headResponse, {
+  test("retries HTTP 429 once without repeating identity reads", () => withFixture(async ({ opts, input }) => {
+    const { exec, calls } = recordingExec(headResponse, commitResponse, {
       code: 1, stdout: "", stderr: "gh: Too Many Requests (HTTP 429)",
     }, postedResponse)
 
-    expect(await post(input, { ...opts, exec })).toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 3 })
-    expect(calls.map(argv => argv[3])).toEqual(["GET", "POST", "POST"])
-    expect(calls[2]).toEqual(calls[1])
+    expect(await post(input, { ...opts, exec })).toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 4 })
+    expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST", "POST"])
+    expect(calls[3]).toEqual(calls[2])
   }))
 
   test("returns unknown when POST never resolves within a 50 ms timeout", () => withFixture(async ({ opts, input }) => {
-    const { exec, calls } = recordingExec(headResponse, new Promise<PostExecResult>(() => {}))
+    const { exec, calls } = recordingExec(headResponse, commitResponse, new Promise<PostExecResult>(() => {}))
 
     const result = await post(input, { ...opts, exec, timeoutMs: 50 })
 
-    expect(result).toEqual({ outcome: "unknown", reason: "timeout", tool_api_calls: 2 })
-    expect(calls.map(argv => argv[3])).toEqual(["GET", "POST"])
+    expect(result).toEqual({ outcome: "unknown", reason: "timeout", tool_api_calls: 3 })
+    expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST"])
   }))
 
   test("returns unknown for HTTP 503 without retrying", () => withFixture(async ({ opts, input }) => {
-    const { exec, calls } = recordingExec(headResponse, {
+    const { exec, calls } = recordingExec(headResponse, commitResponse, {
       code: 1, stdout: "", stderr: "gh: Service Unavailable (HTTP 503)",
     })
 
     expect(await post(input, { ...opts, exec })).toEqual({
-      outcome: "unknown", http_status: 503, reason: expect.stringContaining("Service Unavailable"), tool_api_calls: 2,
+      outcome: "unknown", http_status: 503, reason: expect.stringContaining("Service Unavailable"), tool_api_calls: 3,
     })
-    expect(calls.map(argv => argv[3])).toEqual(["GET", "POST"])
+    expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST"])
   }))
 
   test("rejects a digest mismatch before exec", () => withFixture(async ({ opts, input }) => {
@@ -300,7 +303,7 @@ describe("review post transport", () => {
 
   test("omits review and inline body text echoed in remote error messages", () => withFixture(async ({ opts, input }) => {
     for (const body of [BODY, INLINE_BODY]) {
-      const { exec, calls } = recordingExec(headResponse, {
+      const { exec, calls } = recordingExec(headResponse, commitResponse, {
         code: 1,
         stdout: JSON.stringify({ message: `Validation Failed: ${body}` }),
         stderr: "gh: Validation Failed (HTTP 422)",
@@ -308,8 +311,8 @@ describe("review post transport", () => {
 
       const result = await post(input, { ...opts, exec })
 
-      expect(result).toMatchObject({ outcome: "rejected", http_status: 422, tool_api_calls: 2 })
-      expect(calls).toHaveLength(2)
+      expect(result).toMatchObject({ outcome: "rejected", http_status: 422, tool_api_calls: 3 })
+      expect(calls).toHaveLength(3)
       expect(JSON.stringify(result)).not.toContain(BODY)
       expect(JSON.stringify(result)).not.toContain(INLINE_BODY)
     }
@@ -353,35 +356,28 @@ describe("review post executor", () => {
   }))
 })
 
-test("post selects the last code_head across slurped pages when the last page contains only state commits", () => withFixture(async ({ opts, input }) => {
-  const pages = [
-    [{ sha: OTHER_SHA, commit: { message: "Earlier product change" } }],
-    [{ sha: HEAD_SHA.toUpperCase(), commit: { message: "Product change" } }],
-    [{ sha: OTHER_SHA, commit: { message: `corvus(review-state): pr42 @ ${HEAD_SHA.slice(0, 7)} [skip ci]` } }],
-  ]
-  const calls: string[][] = []
-  const exec: PostExec = async argv => {
-    calls.push([...argv])
-    if (argv.includes("POST")) return postedResponse
-    expect(argv).toEqual(["gh", "api", "--method", "GET", "--paginate", "--slurp", "repos/example/project/pulls/42/commits",
-      "-H", "Accept: application/vnd.github+json"])
-    return { code: 0, stdout: JSON.stringify(pages), stderr: "" }
-  }
-  expect(await post(input, { ...opts, exec })).toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 2 })
-  expect(calls).toHaveLength(2)
-  expect(calls[1]).toContain("POST")
+test("post verifies complete namespace paths from the observed tip before accepting its code parent", () => withFixture(async ({ opts, input }) => {
+  const state = { sha: OTHER_SHA, parents: [{ sha: HEAD_SHA }], commit: { message: "corvus(review-state): saved review" } }
+  const { exec, calls } = recordingExec({ ...headResponse, stdout: JSON.stringify({ head: { sha: OTHER_SHA } }) },
+    { code: 0, stdout: JSON.stringify([{ ...state, files: [{ filename: ".corvus/reviews/pr42/.light/post-request.json" }] },
+      { ...state, files: [{ filename: ".corvus/reviews/pr42/lock.yaml" }] }]), stderr: "" }, commitResponse, postedResponse)
+  expect(await post(input, { ...opts, exec })).toEqual({ outcome: "posted", review_url: REVIEW_URL, tool_api_calls: 4 })
+  expect(calls[1]).toEqual(["gh", "api", "--method", "GET", "--paginate", "--slurp", `repos/example/project/commits/${OTHER_SHA}`, "-H", "Accept: application/vnd.github+json"])
+  expect(calls[2]).toContain(`repos/example/project/commits/${HEAD_SHA}`)
+  expect(calls[3]).toContain("POST")
 }))
 
-test("post fails closed on malformed or empty commit pages without issuing POST", () => withFixture(async ({ opts, input }) => {
-  const commit = { sha: HEAD_SHA, commit: { message: "Product change" } }
-  for (const stdout of ["", "[[", "null", "[]", "[[]]", JSON.stringify([commit]),
-    JSON.stringify([[commit], { error: "invalid page" }]),
-    JSON.stringify([[commit], [{ sha: OTHER_SHA, commit: {} }]]),
-    JSON.stringify([[commit], [{ sha: "invalid", commit: { message: "New product change" } }]]),
-    JSON.stringify([[{ sha: OTHER_SHA, commit: { message: "corvus(review-state): state only" } }]])]) {
-    const { exec, calls } = recordingExec({ code: 0, stdout, stderr: "" })
-    expect(await post(input, { ...opts, exec }), stdout).toEqual({ outcome: "unknown", reason: "transport-error", tool_api_calls: 1 })
-    expect(calls).toHaveLength(1)
+test("post rejects unverified commit identity without issuing POST", () => withFixture(async ({ opts, input }) => {
+  const commit = { sha: HEAD_SHA, parents: [{ sha: OTHER_SHA }], commit: { message: "corvus(review-state): saved review" }, files: [{ filename: ".corvus/reviews/pr42/review.json" }] }
+  for (const stdout of ["", "[[", "null", "[]", "[[]]", JSON.stringify([{ sha: HEAD_SHA, commit: {} }]),
+    JSON.stringify([commit, { error: "invalid page" }]), JSON.stringify([commit, { ...commit, files: [{}] }]),
+    JSON.stringify([{ ...commit, files: undefined }]), JSON.stringify([{ ...commit, sha: OTHER_SHA }])]) {
+    const headerOnly = ["", "[[", "null", "[]"].includes(stdout), expectedCalls = headerOnly ? 3 : 2
+    const { exec, calls } = recordingExec(headResponse, { code: 0, stdout, stderr: "" }, { code: 0, stdout, stderr: "" })
+    expect(await post(input, { ...opts, exec }), stdout).toEqual({ outcome: "rejected", reason: "code-head-unverified", tool_api_calls: expectedCalls })
+    expect(calls).toHaveLength(expectedCalls)
+    if (headerOnly) expect(calls[2]).toEqual(["gh", "api", "--method", "GET", `repos/example/project/commits/${HEAD_SHA}`, "-H", "Accept: application/vnd.github+json"])
     expect(calls[0][3]).toBe("GET")
+    expect(calls.some(argv => argv.includes("POST"))).toBe(false)
   }
 }))

@@ -29,6 +29,8 @@
     "command",
     "skill",
     "docs/CORVUS-STATE-MACHINE.md",
+    "docs/CORVUS-REVIEW-SKILL-SET.md",
+    "docs/decisions",
     "AGENTS.md",
     "LICENSE",
     "NOTICE",

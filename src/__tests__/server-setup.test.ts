@@ -90,6 +90,7 @@ describe("plugin.setup", () => {
     try {
       const fullOrchestrators = ["corvus-review", "corvus-review-auto"]
       const orchestrators = [...fullOrchestrators, "corvus-review-light"]
+      const workspaceCallers = [...orchestrators, "corvus", "corvus-auto", "code-explorer", "code-implementer", "code-quality", "task-planner", "plan-reviewer", "requirements-analyst", "researcher", "ux-dx-quality"]
       const policies = [
         { name: "corvus_review_payload", allowed: orchestrators, args: { op: "measure", candidatePath: "" } },
         { name: "corvus_review_payload", allowed: orchestrators, args: { op: "preview", artifactPath: "", expectedSha256: "0".repeat(64) } },
@@ -102,6 +103,7 @@ describe("plugin.setup", () => {
         { name: "corvus_review_sync", allowed: fullOrchestrators, args: { op: "pull", cwd: "relative" } },
         { name: "corvus_review_sync", allowed: fullOrchestrators, args: { op: "push", cwd: "relative" } },
         { name: "corvus_review_worktree", allowed: ["corvus-review-light"], args: { op: "create", pr: 0 } },
+        ...["acquire", "release"].map(op => ({ name: "corvus_review_worktree", allowed: workspaceCallers, args: { op, runId: "" } })),
       ]
       const agents = [...new Set([...fake.agents.keys(), "corvus-review-light", "pr-light-reviewer"]), "unknown", "", undefined, null, { agent: "corvus-review" }]
       for (const { name, allowed, args } of policies) {
@@ -171,16 +173,19 @@ describe("plugin.setup", () => {
     for (const [name, ops, required] of [
       ["corvus_review_persist", ["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"], ["op", "reviewRoot"]],
       ["corvus_review_lock", ["acquire", "release", "status"], ["op", "reviewRoot"]],
-      ["corvus_review_pr", ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local"], ["op"]],
+      ["corvus_review_pr", ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"], ["op"]],
       ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "config"]],
       ["corvus_review_sync", ["resolve", "pull", "push"], ["op"]],
-      ["corvus_review_worktree", ["locate", "create", "remove"], ["op", "owner", "name", "pr"]],
+      ["corvus_review_worktree", ["locate", "create", "remove", "acquire", "release"], ["op"]],
     ] as const) {
       expect(fake.tools.get(name)!.input).toMatchObject({ properties: { op: { type: "string", enum: ops } }, required })
     }
     const postInput = fake.tools.get("corvus_review_post")!.input
     expect(fake.tools.get("corvus_review_pr")!.input).toMatchObject({
       properties: { cwd: { type: "string" }, branch: { type: "string" }, base: { type: "string" },
+        runId: { type: "string", minLength: 1 }, head_sha: { type: "string", pattern: "^[a-f0-9]{40}$" }, base_sha: { type: "string", pattern: "^[a-f0-9]{40}$" },
+        capture: { type: "string", minLength: 1, maxLength: 256 }, cursor: { type: "string", minLength: 1, maxLength: 2048 },
+        coordinates: { type: "array", minItems: 1, maxItems: 50, items: { type: "string", minLength: 1, maxLength: 1_076 } }, resolve_only: { type: "boolean" }, committed_range: { type: "boolean", const: true },
         paths: { type: "array", maxItems: 50, items: { type: "string", minLength: 1, maxLength: 1_024 } },
         anchors: { type: "array", maxItems: 50, items: { type: "object", required: ["path", "line"], additionalProperties: false, properties: {
           path: { type: "string", minLength: 1, maxLength: 1_024 }, line: { type: "integer", minimum: 1 }, start_line: { type: "integer", minimum: 1 },
@@ -189,6 +194,9 @@ describe("plugin.setup", () => {
     })
     expect(fake.tools.get("corvus_review_pr")!.description).toContain("find: optional cwd/branch")
     expect(fake.tools.get("corvus_review_pr")!.description).toContain("local: optional cwd/base")
+    expect(fake.tools.get("corvus_review_pr")!.description).toContain("returns postable/reason/diff_anchor, source:api|local, complete_pagination")
+    expect(fake.tools.get("corvus_review_pr")!.description).toContain("head_sha and code_head skipping state commits")
+    expect(fake.tools.get("corvus_review_pr")!.description).toContain("local: optional cwd/base, bounded diff")
     expect(fake.tools.get("corvus_review_persist")!.input).toMatchObject({
       properties: {
         facts: { type: "object", additionalProperties: true }, name: { type: "string" },

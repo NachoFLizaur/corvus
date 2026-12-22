@@ -4,6 +4,7 @@ import * as fs from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { reviewStateDirectory, reviewStorageDirectory } from "../review-state-root"
+import { cacheRoot } from "../review-run-area"
 import { createSyncExecutor, pull, push, resolve } from "../review-sync"
 import { registerTools } from "../v2/register-tools"
 import { createFakeContext } from "./fake-context"
@@ -51,12 +52,12 @@ describe("durable main-worktree review state", () => {
     } finally { f.dispose() }
   })
 
-  test("linked-worktree sync is a no-mutation note, not a merge or commit in either tree", async () => {
+  test("linked-worktree sync returns the same unavailable note without changing either tree", async () => {
     const f = fixture()
     try {
       const before = [f.main, f.linked].map(cwd => f.git(cwd, "rev-parse", "HEAD"))
-      expect(await pull({ cwd: f.linked, branch: "review-temp" })).toEqual({ synced: false, reason: "linked-worktree-state-local", git_calls: 0 })
-      expect(await push({ cwd: f.linked, root, head_sha: f.head, pr, branch: "review-temp" })).toEqual({ synced: false, reason: "linked-worktree-state-local", git_calls: 0 })
+      expect(await pull({ cwd: f.linked, branch: "review-temp" })).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
+      expect(await push({ cwd: f.linked, root, head_sha: f.head, pr, branch: "review-temp" })).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
       expect([f.main, f.linked].map(cwd => f.git(cwd, "rev-parse", "HEAD"))).toEqual(before)
       expect(f.git(f.main, "status", "--porcelain")).toBe("")
       expect(f.git(f.linked, "status", "--porcelain")).toBe("")
@@ -83,8 +84,30 @@ describe("durable main-worktree review state", () => {
     } finally { f.dispose() }
   })
 
+  test("Git 2.29-compatible location forms preserve roots across supported path shapes", async () => {
+    const f = fixture()
+    try {
+      const nested = join(f.linked, "subdirectory"), spaces = join(f.parent, "path with spaces"), alias = join(f.parent, "alias"), bare = join(f.parent, "bare.git")
+      fs.mkdirSync(nested)
+      f.git(f.parent, "clone", "--local", f.main, spaces)
+      f.git(f.parent, "clone", "--bare", "--local", f.main, bare)
+      fs.symlinkSync(f.main, alias)
+      for (const cwd of [f.main, f.linked, nested, spaces, alias, bare]) {
+        const prior = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-toplevel"], { cwd, encoding: "utf8" })
+        const expected = prior.status === 0 ? cwd === f.linked || cwd === nested ? f.main : fs.realpathSync(cwd) : ""
+        expect(await reviewStateDirectory(cwd, async args => {
+          expect(args).toEqual(["rev-parse", "--git-common-dir", "--git-dir", "--show-toplevel"])
+          const result = spawnSync("git", args, { cwd, encoding: "utf8" })
+          return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
+        })).toBe(expected)
+      }
+    } finally { f.dispose() }
+  })
+
   test("keeps full state after disposable-tree removal, without redirecting LOCAL evidence or light state", async () => {
     const f = fixture()
+    const previousCache = process.env.XDG_CACHE_HOME
+    process.env.XDG_CACHE_HOME = join(f.parent, "cache")
     let cleanup: (() => void | Promise<void>) | void = undefined
     try {
       const fake = createFakeContext(f.linked)
@@ -112,6 +135,7 @@ describe("durable main-worktree review state", () => {
       expect(fs.existsSync(join(f.main, lightRoot, ".light"))).toBe(false)
       fs.writeFileSync(join(f.linked, "file"), "LOCAL changed bytes\n")
       expect(await call("corvus_review_pr", { op: "local", base: code })).toMatchObject({ ok: true, branch: "review-temp", dirty: true })
+      expect(fs.readdirSync(cacheRoot())).toEqual([])
       expect(fs.readFileSync(join(f.main, "file"), "utf8")).toBe("Main bytes\n")
       expect(f.git(f.main, "rev-parse", "HEAD")).toBe(beforeHead)
       expect(fs.readFileSync(join(f.main, ".git/index"))).toEqual(beforeIndex)
@@ -121,6 +145,12 @@ describe("durable main-worktree review state", () => {
       expect(await call("corvus_review_persist", { op: "read_document", reviewRoot: root, headSha: code }))
         .toMatchObject({ ok: true, sections: [{ heading: "Summary", body: "Durable checkpoint" }] })
       expect(fs.existsSync(join(f.main, root, "post-request.json"))).toBe(true)
-    } finally { await cleanup?.(); f.dispose() }
+    } finally {
+      try { await cleanup?.() } finally {
+        if (previousCache === undefined) delete process.env.XDG_CACHE_HOME
+        else process.env.XDG_CACHE_HOME = previousCache
+        f.dispose()
+      }
+    }
   })
 })

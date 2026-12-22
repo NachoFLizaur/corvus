@@ -13,6 +13,9 @@ import {
   type PersistOptions, type ReviewPersistFs, type WriteResult,
 } from "../review-persist"
 import { dualFinding, dualPassDocument, tupleKey } from "./fixtures/review-dual-pass"
+import { auditPersistedReviewInput, REVIEW_INPUT_MAX_BYTES, REVIEW_INPUT_SCHEMA } from "../review-input-schema"
+import { sealEvidenceIdentity } from "../review-evidence-identity"
+import { createRunArea, newCaptureId, releaseRunArea, writeIdentityRecord } from "../review-run-area"
 
 const HEAD_SHA = "a".repeat(40)
 const BODY = "PERSIST_BODY_MUST_NOT_APPEAR_IN_RESULTS"
@@ -421,7 +424,7 @@ describe("parent-only unit plan metadata", () => {
   }))
 
   test("writing the parent-only plan leaves the shared input and default metadata byte-identical", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
-    const input = written(write_input({ reviewRoot, input: { head_sha: HEAD_SHA, files: [] } }, opts))
+    const input = written(write_input({ reviewRoot, input: referenceInput() }, opts))
     const metadata = written(write_meta({ reviewRoot, headSha: HEAD_SHA, meta: { posted: false } }, opts))
     const plan = [["plain", "std", "standards", "correctness"]]
     const result = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "unit-plan.yaml", meta: { unit_plan: plan } }, opts))
@@ -432,17 +435,16 @@ describe("parent-only unit plan metadata", () => {
   }))
 
   for (const staged of [false, true]) test.each(["valid", "malformed"] as const)(
-    `${staged ? "finalize" : "write_input"} treats legacy unit_plan as an ordinary schema-open input key (%s)`, scenario => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    `${staged ? "append" : "write_input"} rejects parent-only plans from reference input (%s)`, scenario => withFixture(({ opts, reviewRoot, reviewPath }) => {
       const plan = scenario === "valid" ? [["plain", "std", "standards", "correctness"]] : { legacy: "not a tuple list" }
-      const input = { head_sha: HEAD_SHA, unit_plan: plan, unknown_source_key: true }
+      const input = { ...referenceInput(), unit_plan: plan }
       let result: WriteResult | StagingResult
       if (staged) {
         const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
-        for (const [key, value] of Object.entries(input)) expect(append({ ...session, key, value }, opts)).toMatchObject({ ok: true })
-        result = finalize({ ...session, expected_keys: Object.keys(input) }, opts)
+        result = append({ ...session, key: "unit_plan", value: plan }, opts)
       } else result = write_input({ reviewRoot, input }, opts)
-      expect(result).toMatchObject({ ok: true })
-      expect(JSON.parse(fs.readFileSync(join(reviewPath, "review-input.json"), "utf8"))).toEqual(input)
+      expect(result).toMatchObject({ ok: false, reason: "input-schema", pointer: "/unit_plan", detail: "unknown-key" })
+      expect(fs.existsSync(join(reviewPath, "review-input.json"))).toBe(false)
       expect(JSON.parse(createPersistExecutor(opts.reviewStateRoot)({ op: "write_input", reviewRoot, input: {}, unit_plan: plan })))
         .toEqual({ ok: false, reason: "invalid-arguments" })
     }),
@@ -459,10 +461,10 @@ describe("review persist staging", () => {
     expect(status(empty, opts)).toEqual({ ...summary, received: [] })
     expect(abort(empty, opts)).toEqual(summary)
     const session = start()
-    const fields = target === "document" ? { index: 0, body: "first" } : target === "input" ? { key: "description", value: "first" } : { field: "body", text: "first" }
+    const fields = target === "document" ? { index: 0, body: "first" } : target === "input" ? { key: "conventions", value: "first" } : { field: "body", text: "first" }
     expect(append({ ...session, ...fields, part: 0, parts: 3 }, opts)).toMatchObject({ ok: true })
     const gaps = target === "document" ? [{ index: 0, parts: [1, 2] }, { index: 1 }]
-      : [{ key: target === "input" ? "description" : "body", parts: [1, 2] }]
+      : [{ key: target === "input" ? "conventions" : "body", parts: [1, 2] }]
     expect(status(session, opts)).toMatchObject({ target, appended_parts: 1, missing: gaps })
     expect(abort(session, opts)).toEqual({ ok: true, staging_id: session.staging_id, target, appended_parts: 1, missing: gaps })
     expect(status(session, opts)).toEqual({ ok: false, reason: "unknown-staging" })
@@ -496,7 +498,7 @@ describe("review persist staging", () => {
 
   test.each(["document", "input"] as const)("rejects an oversized %s chunk without changing staging", target => withFixture(({ opts, reviewRoot }) => {
     const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target, ...(target === "document" ? { headSha: HEAD_SHA, expected_sections: 1 } : {}) }, opts)) }
-    const chunk = (length: number) => target === "document" ? { index: 0, body: "x".repeat(length) } : { key: "body", value: "x".repeat(length - 2) }
+    const chunk = (length: number) => target === "document" ? { index: 0, body: "x".repeat(length) } : { key: "conventions", value: "x".repeat(length - 2) }
     expect(append({ ...session, ...chunk(6_000) }, opts)).toMatchObject({ ok: true })
     const before = status(session, opts)
     expect(append({ ...session, ...chunk(6_001) }, opts)).toEqual({ ok: false, reason: "chunk-too-large", length: 6_001 })
@@ -532,44 +534,46 @@ describe("review persist staging", () => {
   }))
 
   test("merges string, array and object input parts identically to a single write", () => withFixture(({ opts, reviewRoot }) => {
-    const input = { description: "word ".repeat(400) + "end 👍", files: [{ path: "a.ts" }, { path: "b.ts" }], metadata: { first: true, second: 2 } }
+    const input = { ...referenceInput(), conventions: "word ".repeat(400) + "end 👍", file_notes: [{ path: "a.ts" }, { path: "b.ts" }], verified_facts: { first: true, second: 2 } }
     const direct = written(write_input({ reviewRoot, input }, opts))
     const bytes = fs.readFileSync(direct.path)
     const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+    for (const [key, value] of Object.entries(referenceInput())) expect(append({ ...session, key, value }, opts)).toMatchObject({ ok: true })
     const chunks = [
-      { key: "description", values: ["word ".repeat(400), "end 👍"] },
-      { key: "files", values: [[{ path: "a.ts" }], [{ path: "b.ts" }]] },
-      { key: "metadata", values: [{ first: true }, { second: 2 }] },
+      { key: "conventions", values: ["word ".repeat(400), "end 👍"] },
+      { key: "file_notes", values: [[{ path: "a.ts" }], [{ path: "b.ts" }]] },
+      { key: "verified_facts", values: [{ first: true }, { second: 2 }] },
     ]
     for (const { key, values } of chunks) for (const part of [1, 0]) {
       expect(append({ ...session, key, part, parts: 2, value: values[part] }, opts)).toMatchObject({ ok: true })
     }
-    expect(finalize({ ...session, expected_keys: Object.keys(input) }, opts)).toMatchObject({ ok: true, path: direct.path, sha256: direct.sha256, keys: Object.keys(input), parts: 6 })
+    expect(finalize({ ...session, expected_keys: Object.keys(input) }, opts)).toMatchObject({ ok: true, path: direct.path, sha256: direct.sha256, keys: Object.keys(input), parts: 12 })
     expect(fs.readFileSync(direct.path)).toEqual(bytes)
   }))
 
   test("roundtrips a nested path split and repeated object string keys in part order", () => withFixture(({ opts, reviewRoot }) => {
-    const patch = "line 👍\n".repeat(900)
-    const input = { file_map: { "src/a.ts": { patch, labels: ["a", "b"], note: "firstlast" } } }
+    const quote = "line 👍\n".repeat(900)
+    const input = { ...referenceInput(), conventions: { module: { quote, labels: ["a", "b"], note: "firstlast" } } }
     const direct = written(write_input({ reviewRoot, input }, opts))
     const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+    for (const [key, value] of Object.entries(referenceInput())) expect(append({ ...session, key, value }, opts)).toMatchObject({ ok: true })
     const parts = [
-      { value: { "src/a.ts": { labels: ["a"], note: "first" } } },
-      { path: ["src/a.ts", "patch"], chunk: patch.slice(0, 3500) },
-      { path: ["src/a.ts", "patch"], chunk: patch.slice(3500) },
-      { value: { "src/a.ts": { labels: ["b"], note: "last" } } },
+      { value: { module: { labels: ["a"], note: "first" } } },
+      { path: ["module", "quote"], chunk: quote.slice(0, 3500) },
+      { path: ["module", "quote"], chunk: quote.slice(3500) },
+      { value: { module: { labels: ["b"], note: "last" } } },
     ]
-    for (const part of [3, 2, 1, 0]) expect(append({ ...session, key: "file_map", part, parts: parts.length, ...parts[part] }, opts)).toMatchObject({ ok: true })
-    const result = finalize({ ...session, expected_keys: ["file_map"] }, opts)
+    for (const part of [3, 2, 1, 0]) expect(append({ ...session, key: "conventions", part, parts: parts.length, ...parts[part] }, opts)).toMatchObject({ ok: true })
+    const result = finalize({ ...session, expected_keys: Object.keys(input) }, opts)
     expect(result).toMatchObject({ ok: true })
     expect(JSON.parse(fs.readFileSync(direct.path, "utf8"))).toEqual(JSON.parse(direct.text))
   }))
 
   test("rejects conflicting non-string scalars without replacing an input checkpoint", () => withFixture(({ opts, reviewRoot }) => {
-    const direct = written(write_input({ reviewRoot, input: { metadata: { count: 1 } } }, opts))
+    const direct = written(write_input({ reviewRoot, input: { ...referenceInput(), conventions: { count: 1 } } }, opts))
     const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
-    expect(append({ ...session, key: "metadata", part: 0, parts: 2, value: { count: 1 } }, opts)).toMatchObject({ ok: true })
-    expect(append({ ...session, key: "metadata", part: 1, parts: 2, value: { count: 2 } }, opts)).toEqual({ ok: false, reason: "merge-conflict" })
+    expect(append({ ...session, key: "conventions", part: 0, parts: 2, value: { count: 1 } }, opts)).toMatchObject({ ok: true })
+    expect(append({ ...session, key: "conventions", part: 1, parts: 2, value: { count: 2 } }, opts)).toEqual({ ok: false, reason: "merge-conflict" })
     expect(fs.readFileSync(direct.path, "utf8")).toBe(direct.text)
   }))
 
@@ -583,62 +587,11 @@ describe("review persist staging", () => {
     })
   }))
 
-  test("rejects top-level chunk-field collisions on the append that creates them, in either order", () => withFixture(({ opts, reviewRoot }) => {
-    const long = "word ".repeat(400)
-    const pairs: Array<[[string, unknown], [string, unknown]]> = [
-      [["description", long], ["description_chunks", ["a"]]],
-      [["diff_hunks", ["@@ -1 +1 @@\n"]], ["hunk_lines", ["a"]]],
-      [["diff_hunks", ["@@ -1 +1 @@\n"]], ["hunks", "@@ -2 +2 @@\n"]],
-    ]
-    for (const pair of pairs) for (const [first, second] of [pair, [pair[1], pair[0]]]) {
-      const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
-      expect(append({ ...session, key: "unrelated", value: "x" }, opts)).toMatchObject({ ok: true })
-      expect(append({ ...session, key: first[0], value: first[1] }, opts)).toMatchObject({ ok: true })
-      expect(append({ ...session, key: second[0], value: second[1] }, opts)).toEqual({ ok: false, reason: "chunk-field-collision" })
-    }
-  }))
-
-  test("accepts a non-hunk diff_hunks value beside hunk_lines and finalizes like a single write", () => withFixture(({ opts, reviewRoot }) => {
-    const input = { diff_hunks: 42, hunk_lines: ["a"] }
-    const direct = written(write_input({ reviewRoot, input }, opts))
-    for (const order of [["diff_hunks", "hunk_lines"], ["hunk_lines", "diff_hunks"]] as const) {
-      const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
-      for (const key of order) expect(append({ ...session, key, value: input[key] }, opts)).toMatchObject({ ok: true })
-      expect(finalize({ ...session, expected_keys: [...order] }, opts)).toMatchObject({ ok: true })
-      expect(JSON.parse(fs.readFileSync(direct.path, "utf8"))).toEqual(JSON.parse(direct.text))
-    }
-  }))
-
-  test("append reads only the appended key's parts and possible colliders, not untouched siblings", () => withFixture(({ opts, reviewRoot }) => {
-    const writtenPaths = new Set<string>()
-    const priorReads: string[] = []
-    const io: ReviewPersistFs = {
-      ...fs,
-      renameSync(oldPath: string, newPath: string) {
-        fs.renameSync(oldPath, newPath)
-        if (newPath.endsWith(".part")) writtenPaths.add(newPath)
-      },
-      readFileSync(path: string) {
-        const bytes = fs.readFileSync(path)
-        if (path.endsWith(".part") && !writtenPaths.has(path)) priorReads.push(bytes.toString("utf8"))
-        return bytes
-      },
-    }
-    const counted = { ...opts, fs: io }
-    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, counted)) }
-    for (let key = 0; key < 5; key++) expect(append({ ...session, key: `sibling${key}`, value: `sibling ${key}` }, counted)).toMatchObject({ ok: true })
-    expect(append({ ...session, key: "notes", part: 0, parts: 2, value: "first " }, counted)).toMatchObject({ ok: true })
-    expect(append({ ...session, key: "description", value: "kept" }, counted)).toMatchObject({ ok: true })
-    writtenPaths.clear()
-    priorReads.length = 0
-    expect(append({ ...session, key: "notes", part: 1, parts: 2, value: "second" }, counted)).toMatchObject({ ok: true })
-    expect(priorReads).toEqual(['"first "'])
-    writtenPaths.clear()
-    priorReads.length = 0
-    expect(append({ ...session, key: "description_chunks", value: ["a"] }, counted)).toMatchObject({ ok: true })
-    expect(priorReads).toEqual(['"kept"'])
-    expect(finalize({ ...session, expected_keys: ["sibling0", "sibling1", "sibling2", "sibling3", "sibling4", "notes", "description", "description_chunks"] }, counted))
-      .toMatchObject({ ok: true })
+  test("validates accumulated reference fields even before the discriminator arrives", () => withFixture(({ opts, reviewRoot }) => {
+    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+    expect(append({ ...session, key: "mode", value: "local" }, opts)).toMatchObject({ ok: true })
+    expect(append({ ...session, key: "pr_number", value: 1 }, opts)).toMatchObject({ ok: false, reason: "input-schema", pointer: "/pr_number", detail: "mode-mismatch" })
+    expect(status(session, opts)).toMatchObject({ ok: true, appended_parts: 1 })
   }))
 })
 
@@ -982,23 +935,20 @@ describe("review persist structured data", () => {
     expect(fs.existsSync(join(workspace, ".corvus"))).toBe(false)
   }, true))
 
-  test("chunks long strings and hunk arrays losslessly into pretty JSON within the line ceiling", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+  test("splits long descriptions and requirement quotes losslessly within the line ceiling", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
     const description = `${BODY}\n${'"\\\t👍 word '.repeat(300)}`
     const hunks = ["@@ -1 +1 @@\n-old\n+new\n", `@@ -3 +3 @@\n+${"x".repeat(2_500)}\n`]
-    const input = { description, files: [{ path: "src/example.ts", diff_hunks: hunks }], exact: "a".repeat(1_500) }
+    const input = { ...referenceInput(), description: { source: "pr-body", text: description }, linked_issues_detail: { quote: hunks.join("") }, conventions: { exact: "a".repeat(1_500) } }
     const result = written(write_input({ reviewRoot, input }, opts))
     const parsed = JSON.parse(result.text)
     expect(result.path).toBe(join(reviewPath, "review-input.json"))
     expect(result.text).toBe(JSON.stringify(parsed, null, 2) + "\n")
-    expect(result.text).toContain('\n  "description_chunks": [\n    "')
-    expect(parsed.description).toBeUndefined()
-    expect(parsed.description_chunks.length).toBeGreaterThan(1)
-    expect(parsed.description_chunks.join("")).toBe(description)
-    expect(parsed.description_chunks.every((part: string) => part.length <= 1_500)).toBe(true)
-    expect(parsed.exact).toBe(input.exact)
-    expect(parsed.files[0].diff_hunks).toBeUndefined()
-    expect(parsed.files[0].hunk_lines.slice(0, 3)).toEqual(["@@ -1 +1 @@\n", "-old\n", "+new\n"])
-    expect(parsed.files[0].hunk_lines.join("")).toBe(hunks.join(""))
+    expect(parsed.description.text).toBeUndefined()
+    expect(parsed.description.text_chunks.length).toBeGreaterThan(1)
+    expect(parsed.description.text_chunks.join("")).toBe(description)
+    expect(parsed.description.text_chunks.every((part: string) => part.length <= 1_500)).toBe(true)
+    expect(parsed.conventions.exact).toBe(input.conventions.exact)
+    expect(parsed.linked_issues_detail.quote_chunks.join("")).toBe(hunks.join(""))
     expectLineLimit(result.text)
   }))
 
@@ -1011,25 +961,12 @@ describe("review persist structured data", () => {
     ]
     for (const [character, perChunk] of cases) {
       const text = character.repeat(perChunk * 2 + 7)
-      const result = written(write_input({ reviewRoot, input: { text } }, opts))
+      const result = written(write_input({ reviewRoot, input: { ...referenceInput(), conventions: { text } } }, opts))
       const parsed = JSON.parse(result.text)
-      expect(parsed.text_chunks).toEqual([character.repeat(perChunk), character.repeat(perChunk), character.repeat(7)])
+      expect(parsed.conventions.text_chunks.join("")).toBe(text)
+      expect(parsed.conventions.text_chunks.every((part: string) => part.length <= 1_500)).toBe(true)
       expectLineLimit(result.text)
     }
-  }))
-
-  test("splits diff hunks after every newline and cuts overlong hunk lines at the same bounds", () => withFixture(({ opts, reviewRoot }) => {
-    const short = Array.from({ length: 300 }, (_, line) => `+line ${line} "é👍\\\t\u0001"\n`)
-    const long = ["+" + "a".repeat(3_000) + "\n", '"'.repeat(1_000) + "\n", "+tail"]
-    const result = written(write_input({ reviewRoot, input: { files: [{ diff_hunks: [short.join(""), long.join("")] }] } }, opts))
-    const parsed = JSON.parse(result.text)
-    expect(parsed.files[0].hunk_lines).toEqual([
-      ...short,
-      "+" + "a".repeat(1_499), "a".repeat(1_500), "a\n",
-      '"'.repeat(944), '"'.repeat(56) + "\n",
-      "+tail",
-    ])
-    expectLineLimit(result.text)
   }))
 
   test("roundtrips metadata through js-yaml with deterministic nested key order", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
@@ -1074,10 +1011,154 @@ describe("review persist structured data", () => {
   }))
 })
 
+const referenceInput = () => ({
+  schema: REVIEW_INPUT_SCHEMA, mode: "pr", repo: "owner/repository", pr_number: 7,
+  evidence: { unavailable: "repository-unavailable" }, description: { source: "pr-body", text: "" },
+})
+
+function referenceInputOfSize(bytes: number) {
+  const value = { ...referenceInput(), gaps: [...Array<string>(46).fill("x".repeat(1_400)), ""] }
+  const padding = bytes - Buffer.byteLength(JSON.stringify(value, null, 2) + "\n")
+  expect(padding).toBeGreaterThanOrEqual(0)
+  expect(padding).toBeLessThanOrEqual(1_500)
+  value.gaps[value.gaps.length - 1] = "x".repeat(padding)
+  expect(Buffer.byteLength(JSON.stringify(value, null, 2) + "\n")).toBe(bytes)
+  return value
+}
+
+function stageReferenceInput(input: Record<string, unknown>, fixture: Pick<Fixture, "reviewRoot" | "opts">) {
+  const { reviewRoot, opts } = fixture
+  const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+  for (const [key, value] of Object.entries(input)) {
+    if (key === "gaps" && Array.isArray(value)) {
+      const parts = Math.ceil(value.length / 3)
+      for (let part = 0; part < parts; part++) expect(append({ ...session, key, value: value.slice(part * 3, (part + 1) * 3), part, parts }, opts)).toMatchObject({ ok: true })
+    } else expect(append({ ...session, key, value }, opts)).toMatchObject({ ok: true })
+  }
+  return session
+}
+
+function saveReferenceInput(staged: boolean, input: Record<string, unknown>, fixture: Pick<Fixture, "reviewRoot" | "opts">) {
+  if (!staged) return write_input({ reviewRoot: fixture.reviewRoot, input }, fixture.opts)
+  return finalize({ ...stageReferenceInput(input, fixture), expected_keys: Object.keys(input) }, fixture.opts)
+}
+
+describe("closed reference input persistence", () => {
+  test("checks input containment before content without creating rejected targets", () => withFixture(({ opts, reviewRoot, reviewPath, workspace }) => {
+    const execute = createPersistExecutor(opts.reviewStateRoot)
+    const outside = join(workspace, "outside")
+    const invalid = { nested: ["arbitrary"] }
+    for (const root of [workspace, outside, "../outside"]) {
+      expect(write_input({ reviewRoot: root, input: invalid }, opts)).toEqual({ ok: false, reason: "path-outside-root" })
+      expect(JSON.parse(execute({ op: "write_input", reviewRoot: root, input: invalid }))).toEqual({ ok: false, reason: "path-outside-root" })
+      expect(begin({ reviewRoot: root, target: "input", headSha: "invalid" }, opts)).toEqual({ ok: false, reason: "path-outside-root" })
+    }
+    expect(write_input({ reviewRoot, input: invalid }, opts)).toMatchObject({ ok: false, reason: "input-schema", pointer: "/nested" })
+    expect(fs.existsSync(reviewPath)).toBe(false)
+    expect(fs.existsSync(outside)).toBe(false)
+  }))
+
+  function withEvidence(fixture: Fixture, run: (identity: ReturnType<typeof sealEvidenceIdentity>, opts: PersistOptions) => void) {
+    const previous = process.env.XDG_CACHE_HOME
+    process.env.XDG_CACHE_HOME = join(fixture.workspace, "cache")
+    try {
+      const area = createRunArea(fixture.workspace, "evidence"), capture = newCaptureId(area)
+      const identity = sealEvidenceIdentity({ schema: "evidence/1", mode: "pr", owner: "owner", name: "repository", pr: 7, observed_head: HEAD_SHA, code_head: HEAD_SHA,
+        requested_base: "b".repeat(40), merge_base: "b".repeat(40), merge_base_source: "local", local_snapshot: null,
+        patch: { policy: "canonical-patch/1", id: capture, source: "git-objects", sha256: "c".repeat(64), files: 1, reviewable_files: 1, hunks: 1, bytes: 20 } })
+      writeIdentityRecord(area, identity)
+      run(identity, { ...fixture.opts, stateDirectory: fixture.workspace })
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CACHE_HOME
+      else process.env.XDG_CACHE_HOME = previous
+    }
+  }
+
+  test.each([false, true])("resolves writer references to the live record verbatim (staged=%s)", staged => withFixture(fixture => withEvidence(fixture, (identity, opts) => {
+    const input = { ...referenceInput(), evidence: { evidence_id: identity.evidence_id } }
+    expect(saveReferenceInput(staged, input, { ...fixture, opts })).toMatchObject({ ok: true })
+    const bytes = fs.readFileSync(join(fixture.reviewPath, "review-input.json"))
+    expect(JSON.parse(bytes.toString("utf8")).evidence).toEqual(identity)
+    expect(auditPersistedReviewInput(bytes)).toMatchObject({ ok: true })
+    expect(write_input({ reviewRoot: fixture.reviewRoot, input: { ...input, evidence: identity } }, opts)).toMatchObject({ ok: true })
+  })))
+
+  test("rejects forged, unknown and released identities and rechecks staged provenance", () => withFixture(fixture => withEvidence(fixture, (identity, opts) => {
+    const { reviewRoot, reviewPath } = fixture
+    for (const evidence of [{ ...identity, name: "forged" }, { evidence_id: "f".repeat(64) }, { evidence_id: identity.evidence_id, extra: true }]) {
+      expect(write_input({ reviewRoot, input: { ...referenceInput(), evidence } }, opts)).toMatchObject({ ok: false, reason: "evidence-unknown" })
+      const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+      expect(append({ ...session, key: "evidence", value: evidence }, opts)).toMatchObject({ ok: false, reason: "evidence-unknown" })
+      expect(status(session, opts)).toMatchObject({ ok: true, appended_parts: 0 })
+    }
+    const input = { ...referenceInput(), evidence: { evidence_id: identity.evidence_id } }, session = stageReferenceInput(input, { ...fixture, opts })
+    expect(releaseRunArea(fixture.workspace, "evidence")).toEqual({ state: "released" })
+    expect(finalize({ ...session, expected_keys: Object.keys(input) }, opts)).toMatchObject({ ok: false, reason: "evidence-unknown", detail: expect.stringContaining("released") })
+    expect(write_input({ reviewRoot, input }, opts)).toMatchObject({ ok: false, reason: "evidence-unknown", detail: expect.stringContaining("released") })
+    expect(fs.existsSync(join(reviewPath, "review-input.json"))).toBe(false)
+  })))
+
+  test("measures the byte ceiling after expanding an evidence reference", () => withFixture(fixture => withEvidence(fixture, (identity, opts) => {
+    const value = referenceInputOfSize(REVIEW_INPUT_MAX_BYTES - 100), input = { ...value, evidence: { evidence_id: identity.evidence_id } }
+    expect(Buffer.byteLength(JSON.stringify(input, null, 2) + "\n")).toBeLessThan(REVIEW_INPUT_MAX_BYTES)
+    expect(write_input({ reviewRoot: fixture.reviewRoot, input }, opts)).toMatchObject({ ok: false, reason: "input-too-large", limit: REVIEW_INPUT_MAX_BYTES })
+  })))
+
+  test("schema rejections are bounded, omit content and create no directory", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    const nested = { ...referenceInput(), conventions: { rules: [{ patch: BODY }] } }
+    expect(write_input({ reviewRoot, input: nested }, opts)).toMatchObject({ ok: false, reason: "input-schema", pointer: "/conventions/rules/0/patch", detail: "patch-transport-key" })
+    const result = write_input({ reviewRoot, input: { ...referenceInput(), ["x".repeat(10_000)]: BODY } }, opts)
+    expect(result).toMatchObject({ ok: false, reason: "input-schema", detail: "unknown-key" })
+    expect(JSON.stringify(result).length).toBeLessThan(500)
+    expect(JSON.stringify(result)).not.toContain(BODY)
+    expect(fs.existsSync(reviewPath)).toBe(false)
+  }))
+
+  test.each([false, true])("enforces the final persisted byte ceiling exactly and preserves the previous file (staged=%s)", staged => withFixture(fixture => {
+    const exact = referenceInputOfSize(REVIEW_INPUT_MAX_BYTES), tooLarge = referenceInputOfSize(REVIEW_INPUT_MAX_BYTES + 1)
+    expect(saveReferenceInput(staged, exact, fixture)).toMatchObject({ ok: true, bytes: 65_536 })
+    const path = join(fixture.reviewPath, "review-input.json"), bytes = fs.readFileSync(path)
+    expect(auditPersistedReviewInput(bytes)).toEqual({ ok: true, bytes: REVIEW_INPUT_MAX_BYTES })
+    const rejected = { ok: false, reason: "input-too-large", bytes: 65_537, limit: 65_536 }
+    const result = saveReferenceInput(staged, tooLarge, fixture)
+    expect(result).toMatchObject(rejected)
+    if (result.ok || !("largest_fields" in result)) throw new Error("Expected field sizes")
+    expect(result.largest_fields).toHaveLength(5)
+    expect(result.largest_fields?.[0].field).toBe("gaps")
+    expect(auditPersistedReviewInput(JSON.stringify(tooLarge, null, 2) + "\n")).toMatchObject(rejected)
+    expect(fs.readFileSync(path)).toEqual(bytes)
+  }))
+
+  test("staged appends and finalization use the same schema checks without counting rejected parts", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+    expect(append({ ...session, key: "diff_hunks", value: ["@@ -1 +1 @@\n"] }, opts)).toMatchObject({ ok: false, reason: "input-schema", pointer: "/diff_hunks", detail: "unknown-key" })
+    expect(append({ ...session, key: "conventions", path: ["rules", "patch"], chunk: BODY }, opts))
+      .toMatchObject({ ok: false, reason: "input-schema", pointer: "/conventions/rules/patch", detail: "patch-transport-key" })
+    expect(status(session, opts)).toMatchObject({ ok: true, appended_parts: 0 })
+    expect(append({ ...session, key: "schema", value: REVIEW_INPUT_SCHEMA }, opts)).toMatchObject({ ok: true })
+    expect(finalize({ ...session, expected_keys: ["schema"] }, opts)).toMatchObject({ ok: false, reason: "input-schema", pointer: "/mode", detail: "missing-field" })
+    expect(fs.existsSync(join(reviewPath, "review-input.json"))).toBe(false)
+  }))
+
+  test("rejects an append as soon as accumulated minimal JSON exceeds the byte limit", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
+    const session = { reviewRoot, staging_id: stagingId(begin({ reviewRoot, target: "input" }, opts)) }
+    expect(append({ ...session, key: "schema", value: REVIEW_INPUT_SCHEMA }, opts)).toMatchObject({ ok: true })
+    const part = "€".repeat(1_500)
+    for (let index = 0; index < 14; index++) {
+      expect(append({ ...session, key: "open_questions", value: [part], part: index, parts: 20 }, opts)).toMatchObject({ ok: true })
+    }
+    const before = status(session, opts)
+    expect(append({ ...session, key: "open_questions", value: [part], part: 14, parts: 20 }, opts))
+      .toMatchObject({ ok: false, reason: "input-too-large", limit: REVIEW_INPUT_MAX_BYTES })
+    expect(status(session, opts)).toEqual(before)
+    expect(fs.existsSync(join(reviewPath, "review-input.json"))).toBe(false)
+  }))
+})
+
 const operations = [
   { op: "write_document", args: { headSha: HEAD_SHA, sections: [{ heading: "Summary", body: BODY }] }, leaf: `${HEAD_SHA}/REVIEW_DOCUMENT.md` },
   { op: "read_document", args: { headSha: HEAD_SHA }, leaf: `${HEAD_SHA}/REVIEW_DOCUMENT.md` },
-  { op: "write_input", args: { input: { body: BODY } }, leaf: "review-input.json" },
+  { op: "write_input", args: { input: { ...referenceInput(), description: { source: "pr-body", text: BODY } } }, leaf: "review-input.json" },
   { op: "write_meta", args: { headSha: HEAD_SHA, meta: { body: BODY } }, leaf: `${HEAD_SHA}/meta.yaml` },
   { op: "write_candidate", args: { candidate }, leaf: "candidate.json" },
   { op: "write_facts", args: { facts: { facts: [], open_questions: [], config_absent_at_base: false } }, leaf: "verified_facts.yaml" },

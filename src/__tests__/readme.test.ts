@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
+import { GIT_FLOOR } from "../review-git"
 
 const ROOT = resolve(import.meta.dir, "../..")
 const readme = readFileSync(resolve(ROOT, "README.md"), "utf-8")
@@ -116,6 +117,7 @@ describe("README.md", () => {
     expect(requirements).toContain("other 2.x versions were not tested")
     expect(requirements).toContain('"engines": { "opencode": ">=2.0.20" }')
     expect(requirements).toContain("OpenCode 2 ignores this field")
+    expect(requirements).toContain(GIT_FLOOR.join("."))
   })
 
   test("leads OpenCode 1 upgrade guidance with the exact pin and explains config rejection and duplicate IDs", () => {
