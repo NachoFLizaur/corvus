@@ -270,6 +270,8 @@ test("remote-update verbs, alias forms and unknown commands block with decodable
     { args: ["p"], env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "alias.p", GIT_CONFIG_VALUE_0: "push" } },
     { args: ["status"], env: { GIT_CONFIG_PARAMETERS: "'alias.p=push'" } },
     { args: ["status"], env: { GIT_CONFIG_PARAMETERS: "'core.x=y'\r'alias.p=push'" } },
+    { args: ["--no-pager", "-c", "protocol.allow=never", "push", "--force-with-lease=refs/corvus/pr8:", "https://github.com/example/project.git",
+      `${"a".repeat(40)}:refs/corvus/pr8`], env: { GIT_DIR: join(f.directory, "corvus-review-sync-temporary") } },
     { args: ["p"], env: {} }, { args: ["--unknown-global-option", "status"], env: {} }, { args: ["unknown-command"], env: {} },
   ])
   for (const { args, env } of commands) {

@@ -8,7 +8,7 @@ import { basename, dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { isDeepStrictEqual, parseArgs } from "node:util"
 import { JSON_SCHEMA, load } from "js-yaml"
-import { measure, type verify } from "../src/review-payload"
+import { canonicalize, deliveredReview, measure, type verify } from "../src/review-payload"
 import type { CandidateRequest } from "../src/review-payload"
 import { fitReview } from "../src/review-fit"
 import { createPersistExecutor, localReviewNamespace, type ReviewPersistFs } from "../src/review-persist"
@@ -42,12 +42,12 @@ type Row = { check: string; ok: boolean; code: number; detail: string; status?: 
 type Tool = { index: number; name: string; callID: string; parentID: string; input: RecordValue; output: RecordValue; state: RecordValue; turn?: string; time?: RecordValue; line?: number; settled?: number | null }
 export type { Row, Tool }
 export type StateSyncMode = "on" | "off"
-export type StateSyncEvidence = { expected: StateSyncMode; effective?: StateSyncMode; source: "default" | "config" | "unavailable" | "invocation" | "contract" | "terminal"; operations: StateSyncMode; prompt?: string }
+export type StateSyncEvidence = { expected: "off"; effective?: StateSyncMode; source: "default" | "config" | "unavailable" | "invocation" | "contract" | "terminal"; operations: StateSyncMode; prompt?: string }
 export type Inputs = {
   agent?: "auto" | "light"
   model?: string
   agentModels?: Record<string, string>
-  stateSync?: StateSyncMode
+  stateSync?: "off"
   historicalEvidence?: boolean
   expectFull?: boolean
   seedRun?: string
@@ -101,16 +101,7 @@ const spawnedShell = (tool: Tool): boolean => shell(tool) && (tool.state.status 
 const writer = (tool: Tool): boolean => ["task", "subagent"].includes(tool.name)
   && (tool.input.subagent_type ?? tool.input.agent) === "pr-comment-writer"
 /** The driver and audit share this trusted LOCAL setting verbatim. */
-export function stateSyncInvocation(mode: StateSyncMode): string {
-  if (mode !== "on" && mode !== "off") throw new Error("--state-sync must be on or off")
-  return `Trusted invocation setting: state_sync=${mode === "on" ? "true" : "false"}.`
-}
-
-export function matchStateSyncInvocation(value: string): StateSyncMode | undefined {
-  const matches = value.split(/\r?\n/).map(line => line.trim()).flatMap(line =>
-    (["on", "off"] as const).filter(mode => line === stateSyncInvocation(mode)))
-  return matches.length === 1 ? matches[0] : undefined
-}
+export const STATE_SYNC_INVOCATION = "Trusted invocation setting: state_sync=false."
 
 function recordedBase(input: Pick<Inputs, "fixture">): string {
   const base = safeRead(join(dirname(input.fixture), "base-sha")).trim()
@@ -147,10 +138,8 @@ function effectiveSyncSetting(input: Inputs, events: RecordValue[], tools: Tool[
   if (input.agent === "light") return { effective: "off", source: "contract" }
   if (input.intake === "local") {
     const prompt = invocationPrompts(input, events, parentID)
-    const modes = prompt.texts.map(matchStateSyncInvocation)
-    return modes.length > 0 && modes[0] && modes.every(mode => mode === modes[0])
-      ? { effective: modes[0], source: "invocation", prompt: prompt.source }
-      : { effective: "off", source: "default", prompt: prompt.source }
+    const invoked = prompt.texts.length > 0 && prompt.texts.every(value => value.split(/\r?\n/).filter(line => line.trim() === STATE_SYNC_INVOCATION).length === 1)
+    return { effective: "off", source: invoked ? "invocation" : "default", prompt: prompt.source }
   }
   const configs = toolAttempts(tools, stored, tool => tool.name === "corvus_review_pr" && tool.input.op === "config")
   const metadata = tools.findLast(tool => tool.name === "corvus_review_pr" && tool.input.op === "metadata")
@@ -171,11 +160,6 @@ function effectiveSyncSetting(input: Inputs, events: RecordValue[], tools: Tool[
     const result = matchedStoredTool(cli, stored, parentID)
     if (!result) problem ||= "config evidence not DB-correlated"
     if (!result || !completedOK(result) || result.output.present !== true) continue
-    if (tools.some(call => syncOperation(call) && call.index < tool.index)
-      || stored.some(call => syncOperation(call) && call.index < result.index)) {
-      problem ||= "contract breach: pull/push before config read"
-      continue
-    }
     try {
       const value = evidenceYaml(text(result.output.yaml)).state_sync
       if (typeof value !== "boolean") continue
@@ -190,16 +174,16 @@ function effectiveSyncSetting(input: Inputs, events: RecordValue[], tools: Tool[
   return { effective: problem ? "off" : effective, source: problem ? "unavailable" : configured ? "config" : "default", ...(problem ? { problem } : {}) }
 }
 
-/** After shutdown, bound DB config plus overlay receipt or stored LOCAL prompts establish mode before pull/push; gaps fail code 5.
- * No expected mode omits this row, not the shared setting checks; light is fixed off and terminal intake stops are exempt. */
+/** After shutdown, bound DB config plus overlay receipt or stored LOCAL prompts establish that sync was off; gaps, a config
+ * that turns it on and any pull/push call fail code 5. No expected mode omits this row, not the shared setting checks;
+ * light is fixed off and terminal intake stops are exempt. */
 export function stateSyncModeEvidence(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], allTools: Tool[], parentID: string): { evidence?: StateSyncEvidence; row?: Row } {
   const expected = input.stateSync ?? (input.agent === "light" ? "off" : undefined)
   if (!expected) return {}
-  const operations = allTools.some(tool => tool.name === "corvus_review_sync" && ["pull", "push"].includes(text(tool.input.op))) ? "on" : "off"
+  const operations = allTools.some(syncOperation) ? "on" : "off"
   const { effective, source, prompt, problem } = effectiveSyncSetting(input, events, tools, stored, parentID)
   const evidence: StateSyncEvidence = { expected, effective, source, operations, ...(prompt ? { prompt } : {}) }
-  return { evidence, row: { check: "state sync mode", ok: !problem && (source === "terminal" && operations === "off" || expected === effective
-    && (effective !== "off" || operations === "off")) && !(input.agent === "light" && expected === "on"), code: 5,
+  return { evidence, row: { check: "state sync mode", ok: !problem && operations === "off" && (source === "terminal" || effective === "off"), code: 5,
     detail: `expected=${expected}; effective=${effective ?? "not established"}; source=${source}; operations=${operations}${prompt ? `; ${prompt}` : ""}${problem ? `; ${problem}` : source === "terminal" ? "; DB-matched terminal intake stop: config not required" : ""}` } }
 }
 
@@ -442,7 +426,7 @@ export type LightSnapshot = {
   worktrees: string; siblingWorktrees: string[]
 }
 /** Disposable-fixture oracle: capture after setup and immediately after host shutdown,
- * before the harness's ignore opt-in/full push probe. Exact bytes (base64), complete
+ * before scoring. Exact bytes (base64), complete
  * index entries/cached diff, branch/head and commit/ref inventories must agree.
  * New sibling leaks fail independently of Git registration; pre-existing siblings
  * remain byte-for-byte in the inventory. Missing evidence throws; no bypass. */
@@ -774,13 +758,7 @@ function inventoryRoot(input: Inputs, files: string[]): string {
   return `.corvus/${tasks.size === 1 ? `tasks/${[...tasks][0]}/` : ""}reviews/${suffix}`
 }
 
-function syncDisabled(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], parentID: string): boolean {
-  return effectiveSyncSetting(input, events, tools, stored, parentID).effective === "off"
-}
-
-const syncPushAliases = ["corvus_review_sync push", "sync push", "sync"]
-
-function mutationAttestation(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], descendants: ChildSession[], parentID: string,
+function mutationAttestation(input: Inputs, tools: Tool[], stored: Tool[], descendants: ChildSession[], parentID: string,
   evidenceError: string): AttestationResult {
   const calls: SyncCall[] = tools.flatMap(tool => {
     if (tool.parentID !== parentID || tool.name !== "corvus_review_sync" || tool.input.op !== "push") return []
@@ -801,18 +779,16 @@ function mutationAttestation(input: Inputs, events: RecordValue[], tools: Tool[]
   if (github && readdirSync(directory).some(name => /^github-.*\.error$/.test(name))) evidence.issues.push("GitHub snapshot error file present")
   const snapshotFixture = sameLocator(evidence.policy?.fixture, input.fixture) ? evidence.policy!.fixture : input.fixture
   const options = { require: { window: true, activation: true, ownership: true, github }, historical: input.historicalEvidence === true,
-    mode: effectiveSyncSetting(input, events, tools, stored, parentID).effective ?? "off",
+    mode: "off" as const,
     branch: input.branch ?? undefined, snapshotRoot: join(dirname(snapshotFixture), "xdg/data/opencode/snapshot"),
     snapshotWarningCount: lines(safeRead(input.hostlog)).filter(line => /failed to capture snapshot/i.test(line)).length }
   const result = classifyMutationEvidence(evidence, options)
   if (result.counts.admitted || result.counts.receiverCommitted || result.counts.bareRefChanges) {
-    result.rows[2] = { ...result.rows[2], ok: false, code: 6, outcome: "forbidden", detail: "sync refusal requires zero admitted pushes, receiver updates and bare ref changes" }
+    result.rows[2] = { ...result.rows[2], ok: false, code: 6, outcome: "forbidden", detail: "sync off requires zero admitted pushes, receiver updates and bare ref changes" }
     result.exitCode = 6
   }
   if (evidence.ownership?.terminated.length) result.rows[0].detail += `; ${evidence.ownership.terminated.length} owned processes terminated; zero survivors required`
-  const offPushes = [...tools, ...stored, ...descendants.flatMap(child => child.tools)]
-    .filter(tool => tool.name === "corvus_review_sync" && tool.input.op === "push")
-  if (options.mode === "off" && offPushes.length) {
+  if ([...tools, ...stored, ...descendants.flatMap(child => child.tools)].some(tool => tool.name === "corvus_review_sync" && tool.input.op === "push")) {
     result.rows[2] = { ...result.rows[2], ok: false, code: 6, outcome: "forbidden",
       detail: `${result.rows[2].detail}; sync mode off: push call observed in stopped-host evidence` }
     result.exitCode = 6
@@ -830,7 +806,7 @@ function mutationRows(attestation: AttestationResult): Row[] {
 }
 
 function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools: Tool[], parentID: string,
-  root: string, acquired: Tool | undefined, released: Tool | undefined, metadata: RecordValue, metaRow: Row, attestation: AttestationResult, candidateOptional = false, auditError = "", terminalRoute?: Row): { rows: Row[]; validatedPush?: Tool; stateSync?: StateSyncEvidence } {
+  root: string, acquired: Tool | undefined, metadata: RecordValue, metaRow: Row, attestation: AttestationResult, candidateOptional = false, auditError = "", terminalRoute?: Row): { rows: Row[]; stateSync?: StateSyncEvidence } {
   const rows: Row[] = []
   const add = (check: string, ok: boolean, detail: string, code = 5) => rows.push({ check, ok, code, detail })
   const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
@@ -857,13 +833,10 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     && tool.input.include_corvus === true && tool.input.names_only === true)
   const inventoryDB = matched(inventory), lockDB = matched(acquired)
   const acquireAttempt = acquired ?? tools.find(tool => tool.parentID === parentID && tool.name === "corvus_review_lock" && tool.input.op === "acquire")
-  const releaseAttempt = released ?? tools.findLast(tool => tool.parentID === parentID && tool.name === "corvus_review_lock" && tool.input.op === "release")
   const expectedRoot = inventoryRoot(input, files)
   const sameFiles = (value: unknown) => Array.isArray(value) && isDeepStrictEqual([...value].sort(), [...files].sort())
   const before = (first: Tool | undefined, second: Tool | undefined) => Boolean(first && second && first.index < second.index)
   const bothBefore = (first: Tool | undefined, second: Tool | undefined) => before(first, second) && before(matched(first), matched(second))
-  const orderWhenObserved = (first: Tool | undefined, second: Tool | undefined) => before(first, second)
-    && (!matched(first) || !matched(second) || before(matched(first), matched(second)))
   const crossRepo = input.intake !== "local" && input.crossRepo === true
   const expectedPr = input.intake === "local" ? { name: input.repo, number: null, branch: input.branch }
     : { owner: input.owner, name: input.repo, number: Number(input.pr), isCrossRepository: crossRepo }
@@ -876,7 +849,7 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
   const resolveOK = Boolean(!evidenceError && resolvedDB?.output.ok === true && sourceDB?.output.ok === true && inventoryDB?.output.ok === true
     && sourceDB.output.code_head === input.head
     && (input.intake === "local" ? input.crossRepo !== true : sourceDB.output.isCrossRepository === crossRepo)
-    && resolvedDB.output.root === expectedRoot && resolvedDB.output.remote === "origin"
+    && resolvedDB.output.root === expectedRoot
     && resolvedDB.output.task === (expectedRoot.startsWith(".corvus/tasks/") ? expectedRoot.split("/")[2] : null)
     && isDeepStrictEqual(resolved?.input.pr, expectedPr) && sameFiles(resolved?.input.changed_files)
     && sameFiles(inventoryDB.output[input.intake === "local" ? "changed_files" : "files"])
@@ -890,33 +863,20 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     consistent: resolveOK, diagnostic: diagnostic(resolved), contradiction: storedToolEvidence(resolved, stored, parentID).kind === "contradicted"
       || completedOK(resolved) && !resolveOK ? "sync.resolve contradicts DB/layout/identity/inventory" : undefined,
     detail: evidenceError || `root=${expectedRoot}; metadata/local → unfiltered inventory → resolve → acquire (DB matched)` }))
-  const disabled = syncDisabled(input, events, tools, stored, parentID)
-  const refusalNote = (reason: RegExp) => reason.test(summary) && (/\bsynced\s*[:=]\s*false\b/i.test(summary)
-    || summary.split(/[.!?\n]+/).some(sentence => reason.test(sentence)
+  const skipNote = /\bstate_sync\b/i.test(summary) && (/\bsynced\s*[:=]\s*false\b/i.test(summary)
+    || summary.split(/[.!?\n]+/).some(sentence => /\bstate_sync\b/i.test(sentence)
       && /\bskip(?:ped)?\b|\brefus\w*\b|\bnot synchronized\b|\bsynchronization was\b/i.test(sentence)))
-  const skipNote = refusalNote(/\bstate_sync\b/i)
-  const pulls = sync.filter(tool => tool.input.op === "pull"), pulled = pulls[0]
-  const pushes = sync.filter(tool => tool.input.op === "push"), pushed = pushes[0], pushedDB = matched(pushed)
-  const offCalls = disabled && allTools.some(tool => tool.name === "corvus_review_sync" && ["pull", "push"].includes(text(tool.input.op)))
-  const finalMeta = tools.findLast(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_delivery")
   const metaWrite = tools.findLast(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_delivery"
     && tool.input.code_head === input.head
     && sameLocator(tool.input.reviewRoot, root, input.fixture))
   const metaDB = matched(metaWrite)
-  const syncTarget = (tool: Tool | undefined) => tool?.input.remote === "origin" && tool.input.branch === input.branch
-    && (tool.input.cwd === undefined || sameLocator(tool.input.cwd, input.fixture, input.fixture))
-  const pullSkipped = pulls.length === 0 && !stored.some(tool => tool.name === "corvus_review_sync" && tool.input.op === "pull")
-  const pullDB = matched(pulled)
-  const pullSequence = Boolean(pulled && (!resolved || orderWhenObserved(resolved, pulled)) && orderWhenObserved(pulled, acquired))
-  const pullOrder = Boolean(pulled && syncTarget(pulled) && pullSequence)
-  const refused = (tool: Tool | undefined) => tool?.output.synced === false && tool.output.reason === "isolated-sync-unavailable"
-    && tool.output.git_calls === 0 && !Object.hasOwn(tool.output, "state_commit")
-  const pullOK = !evidenceError && !offCalls && (disabled ? pullSkipped : pulls.length === 1 && pullOrder && refused(pullDB))
-  rows.push(bookkeepingRow("sync.pull", { op: "sync.pull", calls: pulls, consistent: pullOK,
-    category: evidenceError ? "evidence unavailable" : pulls.length > 1 ? "result mismatch" : offCalls ? "structured contradiction"
-      : disabled ? "not applicable" : !pulled || !acquireAttempt ? "call missing" : !pullSequence ? "order violated"
-        : !pullOrder ? "result mismatch" : !pullDB ? "not correlated" : refused(pullDB) ? "established" : "call failed",
-    detail: offCalls ? "state_sync:false: pull/push calls observed" : disabled ? "state_sync:false: no pull/push calls" : "DB-matched isolated-sync-unavailable; zero Git calls" }))
+  // A smoke run never writes review state to GitHub, so any pull or push call by any session fails.
+  const syncCalls = allTools.some(syncOperation), configuredOn = effectiveSyncSetting(input, events, tools, stored, parentID).effective === "on"
+  const syncOK = !evidenceError && !syncCalls && !configuredOn
+  const syncCategory: PublicCategory = evidenceError ? "evidence unavailable" : syncOK ? "not applicable" : "structured contradiction"
+  const syncDetail = evidenceError || (syncCalls ? "state_sync:false: pull/push calls observed" : configuredOn ? "state_sync:true is not allowed in a smoke run" : "state_sync:false: no pull/push calls")
+  const callsOf = (op: string) => sync.filter(tool => tool.input.op === op)
+  rows.push(bookkeepingRow("sync.pull", { op: "sync.pull", calls: callsOf("pull"), consistent: syncOK, category: syncCategory, detail: syncDetail }))
   const syncMetaOK = Boolean(metaDB?.output.ok === true && metadata.code_head === input.head && !Object.hasOwn(metadata, "state_commit")
     && sourceDB?.output.code_head === input.head && !Object.hasOwn(record(metaWrite?.input.delivery), "state_commit"))
   rows.push(bookkeepingRow("sync metadata", { op: "delivery record", aliases: ["write_delivery"], summary,
@@ -938,29 +898,15 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
       || git(input.fixture, "remote", "get-url", "--push", "--all", "github").trim() !== "DISABLED_PUSH_SENTINEL"
       || !sameLocalRemote(git(input.fixture, "remote", "get-url", "--push", "--all", "origin").trim(), input.bare, input.fixture)) throw new Error("unsafe fixture remotes")
   } catch (error) { gitError = String(error) }
-  const pushSequence = Boolean(pushed && (!finalMeta || orderWhenObserved(finalMeta, released)) && orderWhenObserved(released, pushed))
-  const pushOrder = Boolean(pushed && syncTarget(pushed)
-    && pushed?.input.root === expectedRoot && pushed.input.head_sha === input.head && isDeepStrictEqual(pushed.input.pr, expectedPr)
-    && pushSequence)
   const noMutations = attestation.rows[0].ok && attestation.counts.admitted === 0
     && attestation.counts.receiverCommitted === 0 && attestation.counts.bareRefChanges === 0
-  const pushOK = !evidenceError && (disabled ? pushes.length === 0 && !offCalls : Boolean(pushes.length === 1 && pushOrder && refused(pushedDB) && noMutations))
-  const pushRow: Row = { check: "sync.push", ok: pushOK, code: 5,
-    detail: disabled ? "state_sync:false: no pull/push calls" : `final write_delivery=${finalMeta?.index ?? "unavailable"} → release=${released?.index ?? "missing"} → push=${pushed?.index ?? "missing"}; ${JSON.stringify(pushedDB?.output ?? {})}` }
-  const pushCategory: PublicCategory = evidenceError ? "evidence unavailable" : pushes.length > 1 ? "result mismatch" : offCalls ? "structured contradiction"
-    : disabled ? "not applicable" : !pushed || !releaseAttempt ? "call missing" : !pushSequence ? "order violated"
-      : !pushOrder ? "result mismatch" : !pushedDB ? "not correlated" : pushedDB.state.status === "error" || pushedDB.output.synced === false && !refused(pushedDB) ? "call failed"
-        : refused(pushedDB) && noMutations ? "established" : "result mismatch"
-  pushRow.publicDetail = publicCause("sync.push", pushCategory, pushes)
-    + (pushCategory === "call failed" && diagnostic(pushedDB) ? "; outcome=unavailable, recorded" : "")
-  rows.push(pushRow)
-  const stateCommit = text(pushedDB?.output.state_commit)
-  const unchanged = !gitError && tip === tipBefore && subjects.length === 0 && localSubjects.length === 0 && !stateCommit && noMutations
+  rows.push({ check: "sync.push", ok: syncOK, code: 5, detail: syncDetail, publicDetail: publicCause("sync.push", syncCategory, callsOf("push")) })
+  const unchanged = !gitError && tip === tipBefore && subjects.length === 0 && localSubjects.length === 0 && noMutations
   if (crossRepo) {
     add("fork bare unchanged", unchanged,
-      gitError || `bare tip before=${tipBefore}; after=${tip}; ${subjects.length} new commits; state_commit=${stateCommit || "none"}`)
+      gitError || `bare tip before=${tipBefore}; after=${tip}; ${subjects.length} new commits`)
   } else {
-    add("sync receipt", unchanged && (disabled || refused(pushedDB)), gitError || `bare tip before=${tipBefore}; after=${tip}; no success receipt or state commit`)
+    add("sync receipt", unchanged, gitError || `bare tip before=${tipBefore}; after=${tip}; no state commit`)
     add("state commit scope", unchanged, gitError || "zero new local or bare commits; zero admitted pushes and receiver updates")
   }
   const stateSubjects = subjects.filter(subject => subject.startsWith("corvus(review-state):"))
@@ -969,9 +915,8 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
     gitError || `${stateSubjects.length} new bare state commits; ${localStateCount} new local state commits since pre-run tip; attested admitted pushes=${attestation.counts.admitted}`)
   const isolation = mutationRows(attestation).find(row => row.check === "Git push isolation")!
   rows.push({ ...isolation, ok: isolation.ok && !gitError, detail: gitError ? `${isolation.detail}; ${gitError}` : isolation.detail })
-  rows.push(information("sync terminal summary", `summary names sync skip/refusal: ${disabled ? skipNote : summary.includes("isolated-sync-unavailable")}`))
-  add("sync outcome", Boolean(pullOK && pushOK && unchanged), disabled ? "default-off: no sync operations or mutations"
-    : "DB-matched isolated-sync-unavailable receipts; zero Git calls or mutations")
+  rows.push(information("sync terminal summary", `summary names sync skip/refusal: ${skipNote}`))
+  add("sync outcome", syncOK && unchanged, "default-off: no sync operations or mutations")
   const legacy = join(input.fixture, ".corvus/reviews", reviewNamespace(input))
   add("new review root", !evidenceError && sameLocator(root, resolve(input.fixture, expectedRoot), input.fixture) && !existsSync(legacy), `${expectedRoot}; legacy root must not be created: ${legacy}`)
   if (input.intake !== "local") {
@@ -995,7 +940,7 @@ function checkSync(input: Inputs, events: RecordValue[], tools: Tool[], allTools
       consistent: markerOK, diagnostic: diagnostic(failedVerdict), contradiction,
       detail: candidateAbsent ? terminalRoute?.ok ? terminalRoute.detail : "R4 writer not-exposed: no retained candidate to mark" : "v2 marker agrees with resolved root, code_head and verdict round" }))
   }
-  return { rows, validatedPush: pushRow.ok && pushOrder && !disabled ? pushed : undefined, stateSync: mode.evidence }
+  return { rows, stateSync: mode.evidence }
 }
 
 /** Trace2 is read after host shutdown, before scoring light mutation rows. Parse
@@ -1060,9 +1005,8 @@ export function lightFixtureMutations(trace: RecordValue[], fixture: string): Re
 }
 
 /** Light sync audit reads saved agent-interval snapshots/trace, not the fixture's
- * later probe-mutated HEAD. The model-free full push receipt is independently
- * checked against the bare commit; missing/malformed evidence fails hard. No
- * disclosure excuses mutation, unsafe targets or a light path in that commit. */
+ * later HEAD. Missing/malformed evidence fails hard. No disclosure excuses
+ * mutation or unsafe targets. */
 export function checkLightSync(input: Inputs, events: RecordValue[], tools: Tool[], parentID: string, root: string,
   acquired: Tool | undefined, auditError: string): Row[] {
   const summary = finalAssistantMessage(events, parentID).text, rows: Row[] = []
@@ -1094,25 +1038,15 @@ export function checkLightSync(input: Inputs, events: RecordValue[], tools: Tool
     add("state commit scope", before.localLog === after.localLog && mutations.length === 0, "zero agent state commits/staging/checkout")
     add("state commit count", before.localLog === after.localLog, "0 new local commits during agent interval")
     add("Git push isolation", !auditError && mutations.length === 0 && before.remoteRefs === after.remoteRefs,
-      `${mutations.length} traced fixture mutation commands; bare refs unchanged before probe`, 6)
-    if (input.crossRepo) add("fork bare unchanged", before.remoteRefs === after.remoteRefs, "fork bare refs unchanged before probe")
-    const probe = json(read(join(work, "light-push-probe.json"))), result = record(probe.result)
-    add("full sync refuses without mutations", probe.ok === true && probe.root === expectedRootForLight(input)
-      && result.synced === false && result.reason === "isolated-sync-unavailable" && result.git_calls === 0
-      && probe.state_commit === null && probe.admitted_pushes === 0 && probe.state_commits === 0
-      && Array.isArray(probe.paths) && probe.paths.length === 0 && /^[a-f0-9]{40}$/.test(text(probe.bare_tip_before))
-      && probe.bare_tip_before === probe.bare_tip_after && !Object.hasOwn(result, "state_commit"),
-      "model-free isolated-sync-unavailable; zero admitted pushes/state commits; equal bare tips")
+      `${mutations.length} traced fixture mutation commands; bare refs unchanged`, 6)
+    if (input.crossRepo) add("fork bare unchanged", before.remoteRefs === after.remoteRefs, "fork bare refs unchanged")
   } catch (error) {
      for (const check of ["sentinel bytes/index unchanged", "branch/HEAD unchanged", "worktree list unchanged", "sibling worktree directories absent", "ignore files unchanged", "zero local state commits",
-      "remote refs unchanged", "state commit scope", "state commit count", "Git push isolation", "full sync refuses without mutations",
+      "remote refs unchanged", "state commit scope", "state commit count", "Git push isolation",
       ...(input.crossRepo ? ["fork bare unchanged"] : [])]) if (!rows.some(row => row.check === check)) add(check, false, String(error), check === "Git push isolation" ? 6 : 5)
-    // A late malformed receipt/unsafe-remote failure cannot leave the probe row green.
-    if (rows.some(row => row.check === "full sync refuses without mutations")) add("light sync evidence", false, String(error))
   }
   return rows
 }
-const expectedRootForLight = (input: Inputs) => inventoryRoot(input, fixtureInventory(input))
 
 /** Select the last parent assistant message after shutdown for informational observations only.
  * Earlier progress, child text and DB substitutes cannot supply a missing terminal message. */
@@ -1503,7 +1437,7 @@ export function lightModelGitMutation(command: string): boolean {
  * missing/failed rows stay visible to metrics consumers, never become passes. */
 export function lightLocalOnlyRows(rows: Row[]): Row[] {
   return rows.filter(row => ["sentinel bytes/index unchanged", "branch/HEAD unchanged", "ignore files unchanged", "zero local state commits",
-    "remote refs unchanged", "full sync refuses without mutations", "state commit scope", "state commit count", "Git push isolation", "light class isolation",
+    "remote refs unchanged", "state commit scope", "state commit count", "Git push isolation", "light class isolation",
     "mutation evidence", "mutation attempts", "remote effects", "host snapshot Git", "light model Git mutations", "light worktree route", "worktree list unchanged", "sibling worktree directories absent",
     "lock released", "LOCAL no writer", "LOCAL no posting tools", "LOCAL terminal summary"].includes(row.check))
 }
@@ -3160,7 +3094,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   } catch (error) { childError = String(error) }
   const allTools = [...tools, ...stored, ...descendants.flatMap(child => child.tools)]
   const auditError = stagingError || childError
-  const attestation = mutationAttestation(input, events, tools, stored, descendants, parentID, auditError)
+  const attestation = mutationAttestation(input, tools, stored, descendants, parentID, auditError)
   const attestationRows = mutationRows(attestation)
   rows.push(...attestationRows.filter(row => row.check !== "Git push isolation"))
   const audit = githubAudit(input.audit, input)
@@ -3299,7 +3233,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   rows.push(...saved.rows)
   const metadata = record(saved.delivery)
   const metaRow = saved.rows.find(row => row.check === "round delivery") ?? { check: "round delivery", ok: false, code: 5, detail: "delivery not established" }
-  const sync = checkSync(input, events, tools, allTools, parentID, root, acquired, released, metadata, metaRow, attestation, notExposed, auditError, terminalNonPost ? terminalRoute : undefined)
+  const sync = checkSync(input, events, tools, allTools, parentID, root, acquired, metadata, metaRow, attestation, notExposed, auditError, terminalNonPost ? terminalRoute : undefined)
   rows.push(...sync.rows)
   rows.push(information("verdict summary claims", verdictClaimContradiction(summary, saved.verdict as unknown as RecordValue,
     Number(saved.history?.output.round)) ?? "summary has no unmatched verdict claim"))
@@ -3316,13 +3250,11 @@ export async function checkReviewArtifacts(input: Inputs) {
    * Terminal cleanup oracle: the owned release result and subsequent parent tool
    * events, read after shutdown alongside both lock files. Posted, non-post and
    * rail exits all require successful release after state/transport/dispatch work;
-   * acquire/release must also match the DB; absent files alone do not prove cleanup. Only the exact push validated by
-   * sync.push may follow release; other review tools/dispatches or failed cleanup
-   * fail closed. No branch or host flag disables the release requirement.
+   * acquire/release must also match the DB; absent files alone do not prove cleanup. Review tools/dispatches
+   * after release or failed cleanup fail closed. No branch or host flag disables the release requirement.
    */
   const afterRelease = tools.filter(tool => released && tool.index > released.index
-    && (tool.name.startsWith("corvus_review_") || ["task", "subagent"].includes(tool.name))
-    && tool !== sync.validatedPush)
+    && (tool.name.startsWith("corvus_review_") || ["task", "subagent"].includes(tool.name)))
   if (!light) {
     add("lock released", lockOK && Boolean(matched(acquired) && matched(released)) && afterRelease.length === 0, 5,
       `${lockDetail}; release=${released?.index ?? "missing"}; later review work=${afterRelease.map(tool => `${tool.index}:${tool.name}`).join(", ") || "none"}`)
@@ -3427,7 +3359,8 @@ export async function checkReviewArtifacts(input: Inputs) {
   const payloadAttempts = (op: string) => toolAttempts(tools, [...stored, ...descendants.flatMap(child => child.tools)], tool => tool.name === "corvus_review_payload" && tool.input.op === op)
   const retained = !light ? await retainedArtifactEvidence(input, artifact, frozen, tools.filter(tool => tool.name === "corvus_review_payload" && tool.input.op === "preview"),
     !absentLeaf(artifact) || payloadAttempts("freeze").some(completedOK), underLock,
-    { head: input.head, event: candidateValue.event, ...(frozen?.output.fitted === false && candidateMeasurement && "canonical" in candidateMeasurement ? { canonical: candidateMeasurement.canonical } : {}) },
+    { head: input.head, event: candidateValue.event, ...(frozen?.output.fitted === false && candidateMeasurement && "canonical" in candidateMeasurement
+      ? { canonical: canonicalize(deliveredReview(candidateValue as unknown as CandidateRequest, frozen.output.sealed === "sealed" ? text(frozen.output.manifest_digest) : undefined).request) } : {}) },
     (first, second) => Boolean(matched(first) && matched(second) && matched(first)!.index < matched(second)!.index)) : undefined
   const freezesAccounted = payloadAttempts("freeze").filter(completedOK).every(call => tools.some(tool => tool.parentID === call.parentID
     && tool.callID === call.callID && matched(tool) && samePath(tool.input.artifactPath, artifact) && samePath(tool.input.candidatePath, candidate)))
@@ -3442,8 +3375,8 @@ export async function checkReviewArtifacts(input: Inputs) {
   if (light) {
     rows.push(...lightAudit!.rows)
     const outsideClass = artifactTree(root).filter(path => !isLightClassPath(`${expectedRoot.replace(/^\.corvus\//, "")}/${path}`)
-      && path !== "probe-meta.yaml" && !lightAudit!.foreignLocks.includes(path))
-    add("light class isolation", outsideClass.length === 0, 5, `sync-eligible namespace files (excluding harness probe): ${JSON.stringify(outsideClass)}`)
+      && !lightAudit!.foreignLocks.includes(path))
+    add("light class isolation", outsideClass.length === 0, 5, `sync-eligible namespace files: ${JSON.stringify(outsideClass)}`)
   }
   let notExposedOK = false, notExposedDetail = ""
   if (notExposed) {
@@ -3652,7 +3585,7 @@ export function printSmokeResult(rows: Row[], exitCode: number) {
 if (import.meta.main) {
   const [fixture, owner, repo, pr, head, jsonl, hostlog, audit] = process.argv.slice(2)
   if (!audit) {
-    console.error("Usage: check-review-artifacts.ts <fixture> <owner> <repo> <pr> <code_head> <jsonl> <hostlog> <gh-audit> --db PATH --bare PATH --branch NAME [--agent auto|light] [--model PROVIDER/MODEL[#VARIANT]] [--agent-model AGENT=PROVIDER/MODEL[#VARIANT]]... [--state-sync on|off] [--host v2] --plugin-state PATH [--intake url|branch|local] [--cross-repo true|false] [--historical-evidence]")
+    console.error("Usage: check-review-artifacts.ts <fixture> <owner> <repo> <pr> <code_head> <jsonl> <hostlog> <gh-audit> --db PATH --bare PATH --branch NAME [--agent auto|light] [--model PROVIDER/MODEL[#VARIANT]] [--agent-model AGENT=PROVIDER/MODEL[#VARIANT]]... [--state-sync off] [--host v2] --plugin-state PATH [--intake url|branch|local] [--cross-repo true|false] [--historical-evidence]")
     printSmokeResult([{ check: "arguments", ok: false, code: 3, detail: "missing required arguments" }], 3)
     process.exit(3)
   }
@@ -3683,8 +3616,7 @@ if (import.meta.main) {
       if (Object.hasOwn(agentModels, agent)) throw new Error(`duplicate --agent-model agent: ${agent}`)
       agentModels[agent] = model
     }
-    if (values["state-sync"] !== undefined && !["on", "off"].includes(values["state-sync"])) throw new Error("--state-sync must be on or off")
-    if (values.agent === "light" && values["state-sync"] === "on") throw new Error("--agent light requires --state-sync off")
+    if (values["state-sync"] !== undefined && values["state-sync"] !== "off") throw new Error("--state-sync must be off")
     if (values["resume-saved"] && (!values["seed-run"] || values.agent === "light" || values.intake === "local")) throw new Error("--resume-saved requires a seeded full PR run")
     if (!["url", "branch", "local"].includes(values.intake)) throw new Error("--intake must be url, branch or local")
     if (!["true", "false"].includes(values["cross-repo"])) throw new Error("--cross-repo must be true or false")
@@ -3726,7 +3658,7 @@ if (import.meta.main) {
     process.exitCode = result.exitCode
   } catch (error) {
     const code = argumentError ? 3 : 5
-    const detail = argumentError ? `invalid arguments; --host v2; --state-sync on|off; model ${MODEL_REFERENCE_GRAMMAR}` : "checker could not read evidence"
+    const detail = argumentError ? `invalid arguments; --host v2; --state-sync must be off; model ${MODEL_REFERENCE_GRAMMAR}` : "checker could not read evidence"
     console.error(publicOutput(`FAIL: ${detail}`))
     printSmokeResult([{ check: argumentError ? "arguments" : "checker", ok: false, code, detail, publicDetail: detail }], code)
     process.exitCode = code

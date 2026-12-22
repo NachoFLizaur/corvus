@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createHash } from "node:crypto"
 import { resolve } from "node:path"
+import yaml from "js-yaml"
 import { isReviewCallerAllowed } from "./review-callers"
 import { findingIdsInText, parseFindingId } from "./review-finding-id"
 import { gitCommitReader, githubCommitReader, resolveCodeHead } from "./review-code-head"
@@ -1227,6 +1228,23 @@ export const repo = (input: PrRepoInput = {}, opts: PrOptions = {}) => perform("
 export const find = (input: PrFindInput = {}, opts: PrOptions = {}) => perform("find", input, opts)
 export const local = (input: PrLocalInput = {}, opts: PrOptions = {}) => perform("local", input, opts)
 export const config = (input: PrConfigInput, opts: PrOptions = {}) => perform("config", input, opts)
+
+const POSTED_REVIEWS = `query($owner:String!,$name:String!,$pr:Int!){viewer{login} repository(owner:$owner,name:$name){
+  object(expression:"HEAD:.opencode/review-config.yaml"){... on Blob{text isTruncated}}
+  pullRequest(number:$pr){reviews(last:100){nodes{fullDatabaseId body lastEditedAt}}}}}`
+/** Read for the proof of pulled rounds, not a tool operation: the asking account, the default branch's trusted_reviewers and the bodies of
+ * reviews that were never edited. An unusable list trusts nobody else; every other missing field rejects. */
+export async function postedReviews(owner: string, name: string, pr: number, options: PrOptions): Promise<{ viewer: string; trusted: string[]; bodies: Map<string, string> }> {
+  const result = await execute(["gh", "api", "--hostname", "github.com", "graphql", "-f", `query=${POSTED_REVIEWS}`, "-f", `owner=${owner}`,
+    "-f", `name=${name}`, "-F", `pr=${pr}`], options, options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  requireSuccess(result)
+  const { viewer, repository } = record(record(json(result.stdout)).data), { object, pullRequest } = record(repository)
+  const unedited = records(record(record(pullRequest).reviews).nodes).filter(node => node.lastEditedAt === null)
+  let list: unknown
+  try { if (record(object).isTruncated === false) list = record(yaml.load(string(record(object).text), { schema: yaml.JSON_SCHEMA })).trusted_reviewers } catch {}
+  return { viewer: string(login(viewer)).toLowerCase(), bodies: new Map(unedited.map(node => [string(node.fullDatabaseId), string(node.body)])),
+    trusted: Array.isArray(list) && list.every(item => matches(item, LOGIN)) ? list.map(item => item.toLowerCase()) : [] }
+}
 
 /** Capture host-only exec/deadline options; tool callers receive JSON strings. */
 export function createPrExecutor(options: PrOptions = {}): (input: unknown) => Promise<string> {

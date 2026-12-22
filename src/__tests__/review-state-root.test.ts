@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { reviewStateDirectory, reviewStorageDirectory } from "../review-state-root"
 import { cacheRoot } from "../review-run-area"
-import { createSyncExecutor, pull, push, resolve } from "../review-sync"
+import { createSyncExecutor, resolve } from "../review-sync"
 import { registerTools } from "../v2/register-tools"
 import { createFakeContext } from "./fake-context"
 
@@ -49,18 +49,6 @@ describe("durable main-worktree review state", () => {
       const light = createSyncExecutor({ cwd: f.linked })
       expect(JSON.parse(await light({ op: "resolve", pr, changed_files: [] }, "corvus-review-light")))
         .toMatchObject({ ok: true, root, state_directory: f.linked })
-    } finally { f.dispose() }
-  })
-
-  test("linked-worktree sync returns the same unavailable note without changing either tree", async () => {
-    const f = fixture()
-    try {
-      const before = [f.main, f.linked].map(cwd => f.git(cwd, "rev-parse", "HEAD"))
-      expect(await pull({ cwd: f.linked, branch: "review-temp" })).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
-      expect(await push({ cwd: f.linked, root, head_sha: f.head, pr, branch: "review-temp" })).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
-      expect([f.main, f.linked].map(cwd => f.git(cwd, "rev-parse", "HEAD"))).toEqual(before)
-      expect(f.git(f.main, "status", "--porcelain")).toBe("")
-      expect(f.git(f.linked, "status", "--porcelain")).toBe("")
     } finally { f.dispose() }
   })
 

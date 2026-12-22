@@ -124,60 +124,61 @@ and presentation revisions need separate identities. A generation binds the
 pre-fit candidate, compact controls, optional unit plan, evidence identity and
 verdict through member digests and a canonical manifest. The manifest includes
 ordered ancestry references to earlier published revisions because descent should
-remain checkable without their bodies (`src/review-generation-store.ts:33`,
-`src/review-generation-store.ts:229`, `src/review-generation-store.ts:602`).
+remain checkable without their bodies (`src/review-generation-store.ts:34`,
+`src/review-generation-store.ts:231`, `src/review-generation-store.ts:633`).
 
 Publication requests member/directory flushes, writes a pending receipt before
 installation and a published receipt afterward, because a rename sequence alone
 does not witness publication. Fresh entries install whole; revisions install a
-generation then replace the pointer (`src/review-generation-store.ts:656`).
+generation then replace the pointer (`src/review-generation-store.ts:687`).
 Readers select once from a receipt snapshot and validate the selected manifest,
 members and ancestry because the highest published receipt revision, not the
-pointer, chooses currentness (`src/review-generation-store.ts:238`,
-`src/review-generation-store.ts:388`). A disagreeing pointer is diagnostic;
+pointer, chooses currentness (`src/review-generation-store.ts:240`,
+`src/review-generation-store.ts:419`). A disagreeing pointer is diagnostic;
 a missing/invalid current revision is a gap, never fallback to an older revision.
 
 Recovery settles pending receipts under fresh lock ownership because an interrupted
 call may already have become visible. A valid fresh entry completes publication;
 a pending revision completes only when its pointer replacement is visible,
 otherwise that revision is abandoned and the prior published revision remains
-current (`src/review-generation-store.ts:430`). A receipted fresh allocation with
+current (`src/review-generation-store.ts:461`). A receipted fresh allocation with
 no valid entry remains a publication-outcome-unknown gap and consumes its number;
 failure before a durable receipt consumes no number. A visible publication is
 never rolled back and reports indeterminate durability when necessary because a
 reported error cannot prove that readers never saw it
-(`src/review-generation-store.ts:642`, `src/review-generation-store.ts:669`).
+(`src/review-generation-store.ts:673`, `src/review-generation-store.ts:700`).
 
 ### Local Publication Receipts and Stable Identity
 
+Amended by [ADR-0017](0017-shared-review-state-hidden-ref.md): an unedited posted review can also prove a round, in memory.
 The only trust anchor here is the local tool's publication receipt because state
 arriving with a checkout is writable independently of this tool. The shared
 `isTrustedGeneration` predicate requires a verified generation matching the
 highest published revision's receipt and manifest digest; history, resume and
 seeded revisions use this selection (`src/review-generation-contract.ts:20`,
-`src/review-generation-store.ts:341`).
+`src/review-generation-store.ts:343`).
 
 All platforms use `$XDG_STATE_HOME/corvus/review-receipts`, otherwise
 `~/.local/state/corvus/review-receipts`, with the absolute host override
 `CORVUS_REVIEW_RECEIPT_DIR` because CI must be able to preserve the independent
 witness. Lexical and resolved ancestor checks reject a directory inside any
-repository working tree before receipt mutation (`src/review-receipts.ts:82`).
+repository working tree before receipt mutation (`src/review-receipts.ts:83`).
 Tools report the effective directory. Receipts hold publication identifiers,
 round/revision numbers, digests, states and timestamps, not review bodies or
-credentials (`src/review-receipts.ts:30`). Pull-request receipt keys use repository,
+credentials (`src/review-receipts.ts:31`). Pull-request receipt keys use repository,
 number and namespace rather than checkout location because restored CI caches must
 match at another checkout location; LOCAL keys include the canonical state directory
-(`src/review-receipts.ts:109`). Receipts are not transported with review state.
+(`src/review-receipts.ts:110`). Receipts are not transported with review state.
 
 Each manifest is written once as canonical bytes containing seal-time fields only,
 and its SHA-256 is the single stable manifest digest because posting data must not
 change a generation's identity. Compute returns it; publication receipts, generation
-reads and delivery records carry it (`src/review-generation-store.ts:165`,
+reads and delivery records carry it (`src/review-generation-store.ts:167`,
 `src/review-round-compute.ts:219`, `src/review-saved-candidate.ts:111`,
 `src/review-generation-contract.ts:107`). This makes a later binding to a review
 posted by the authenticated account possible without a saved-format change.
 No additional hidden line is emitted and the round marker is unchanged because
-that later binding is not implemented by this decision.
+that later binding is not implemented by this decision. Amended by ADR-0017, which adds it.
 
 ### Candidate Counts, Controls and Coverage
 
@@ -347,20 +348,20 @@ completeness is re-derived against current history, not inherited.
 Identical revision inputs/history may reuse its result. Allocation skips every
 known or observed round number, including deleted or untrusted entries, because
 numbers must never be reused (`src/review-round-compute.ts:129`,
-`src/review-round-compute.ts:361`).
+`src/review-round-compute.ts:361`). Amended by ADR-0017: numbers far above the series are ignored.
 
 History uses one last-gap rule over authenticated-account markers and receipted
 allocations because foreign markers and unbacked state cannot grant coverage.
 Only the running account's markers count; positional v1 markers retain their
 existing numbering. Unavailable identity or incomplete history is unavailable,
-never empty (`src/review-history.ts:84`, `src/review-history.ts:210`,
+never empty (`src/review-history.ts:89`, `src/review-history.ts:213`,
 [Verdict History](../../skill/corvus-review-extras/state.md#verdict-history)).
 Posted light reviews share numbering but are gaps without saved full-review
 evidence. Closed gap reasons distinguish saved elsewhere without a local receipt,
 missing/corrupt evidence, receipt-store unavailability, unknown publication outcome,
 posted-without-saved-evidence, duplicate/contradictory records, missing numbers,
 read errors, over-limit records and truncated scans (`src/review-history.ts:20`,
-`src/review-history.ts:175`). Full scope seeds and recovers the chain; a delta is
+`src/review-history.ts:178`). Full scope seeds and recovers the chain; a delta is
 never first after a gap. Delta requires the previous backed complete round after
 the last gap; history returns its code head as `delta_base`, or null. An incomplete
 round remains backed but forces full scope next with `incomplete-previous-round`
@@ -368,15 +369,15 @@ and never counts toward convergence. Two consecutive clean complete rounds after
 the last gap establish convergence, with clean meaning no blocker, critical or major.
 The round-five polish stop follows that convergence; trusted override cannot prove
 base, ancestry, scope continuity or predecessor completeness because refusal and
-proof are distinct (`src/review-history.ts:259`).
+proof are distinct (`src/review-history.ts:262`).
 
 Old-format head/legacy-root records and unreceipted entries are detected and
 identified opaquely, never parsed as review evidence, because there is no trusted
 binding to their coverage. First observation records a stable record identity and
 frontier. Only a fresh receipted full round acknowledges it; revisions carry prior
 acknowledgements without clearing or repositioning new observations. Unacknowledged
-records remain a gap after the newest round (`src/review-history.ts:101`,
-`src/review-history.ts:197`, `src/review-history.ts:233`). This same rule handles
+records remain a gap after the newest round (`src/review-history.ts:104`,
+`src/review-history.ts:200`, `src/review-history.ts:236`). This same rule handles
 0.10/0.11 checkpoints without an inferred boundary, epoch, marker change or
 upgrade-specific behavior.
 
@@ -423,7 +424,7 @@ evidence must not be rewritten by fitting. Freeze replaces the artifact atomical
 reports `candidate_sha256` and `sealed: sealed | unsealed | unknown`, and does not
 enforce sealing because bookkeeping remains best-effort under
 [ADR-0006](0006-best-effort-bookkeeping-audit.md) (`src/review-payload.ts:260`,
-`src/review-payload.ts:374`, `src/review-payload.ts:455`). R4 attempts one revision save
+`src/review-payload.ts:392`, `src/review-payload.ts:474`). R4 attempts one revision save
 on a candidate mismatch only for eligible presentation-only differences, then discloses unresolved sealing status rather than
 vetoing delivery ([R4 Preflight](../../skill/corvus-review-r4/SKILL.md#preflight)).
 An in-session action/event change or added finding identity keeps the sealed round
@@ -445,7 +446,7 @@ because at most 70 plus 170 characters fits the 240-character reason ceiling.
 `posted_at` accepts UTC `Z` with seconds or milliseconds and stores millisecond
 form because shell/GitHub timestamps can omit fractional seconds
 (`src/review-state-io.ts:16`, `src/review-generation-contract.ts:105`). Writes require fresh lock ownership
-(`src/review-generation-store.ts:510`). LOCAL saves the same candidate-backed
+(`src/review-generation-store.ts:541`). LOCAL saves the same candidate-backed
 rounds and delivery records, may measure, and never freezes, previews or posts
 because it has no PR delivery target (`src/review-payload.ts:262`, `src/review-post.ts:103`).
 
@@ -453,6 +454,7 @@ Review-state transport is outside this record's scope because immutable local
 saving does not authorize or implement synchronization. State stays local;
 `state_sync` default-off behavior and explicit opt-in refusal remain
 [ADR-0012's decision](0012-revision-bound-evidence-and-snapshot-workspaces.md#decision).
+Amended by ADR-0017, which adds the transport.
 
 ## Consequences
 

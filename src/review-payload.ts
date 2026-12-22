@@ -331,9 +331,27 @@ function parse(bytes: Buffer): { ok: true; value: unknown } | { ok: false; reaso
   }
 }
 
+/** Reads body line 2. Freeze and the proof share it, so neither can miss a line that the other one sees. */
+export function roundDigestOf(body: string): string | undefined {
+  return /^<!-- corvus-review round-digest=([a-f0-9]{64}) -->$/.exec(body.trimEnd().split(/\r?\n/, 2)[1] ?? "")?.[1]
+}
+
+/** Builds what freeze writes for a schema-valid candidate, with its round digest on line 2 when there is room. Without a
+ * genuine line, a planted one becomes [removed]. The result depends only on the arguments, so a later review can rebuild it. */
+export function deliveredReview(candidate: CandidateRequest, roundDigest?: string): { request: CandidateRequest; fitted: boolean; omitted: ReviewOmissions } {
+  const fitted = !measure(candidate).ok
+  const reserve = roundDigest ? 128 : 0 // The line has 100 characters plus a line break, which JSON writes as two.
+  const { request, omitted } = fitted ? fitReview(candidate, { ...LIMITS, body: LIMITS.body - reserve, total: LIMITS.total - reserve })
+    : { request: candidate, omitted: { comments: 0, findings: 0 } }
+  const [first, ...rest] = request.body.split("\n"), withBody = (...lines: string[]) => ({ ...request, body: lines.join("\n") })
+  const named = roundDigest && withBody(first, `<!-- corvus-review round-digest=${roundDigest} -->`, ...rest)
+  if (named && measure(named).ok) return { request: named, fitted, omitted }
+  return { request: roundDigestOf(request.body) ? withBody(first, "[removed]", ...rest.slice(1)) : request, fitted, omitted }
+}
+
 /** Contained role/class paths precede replacement; an inode backup preserves prior bytes without reading them, and expected lengths bound new readback.
  * Failures restore prior state or retain its backup with a rollback error; full LOCAL/wrong-role paths reject without a bypass.
- * Seal lookup only reports status; no option disables integrity or fitting. */
+ * Seal lookup reports status and names the saved round on line 2, never refuses; no option disables integrity or fitting. */
 export function freeze(candidatePath: string, artifactPath: string, opts: ReviewPayloadOptions): FreezeResult {
   const fs = opts.fs ?? nodeFs
   const candidate = checkedPath(candidatePath, opts, fs, false, "candidate")
@@ -362,14 +380,14 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
     const lightPath = (path: string) => classifyReviewPath(relative(classRoot, path)).kind === "light"
     if (lightPath(candidate.path) || lightPath(artifact.path)) return { ok: false, reason: "artifact-event-not-allowed" }
   }
-  const fitted = !measured.ok
-  let omitted: ReviewOmissions = { comments: 0, findings: 0 }
-  if (fitted) {
-    const fit = fitReview(parsed.value as CandidateRequest)
-    omitted = fit.omitted
-    measured = measure(fit.request)
-    if ("reason" in measured || !measured.ok) throw new Error("Review fitting invariant violated")
+  let seal: DeliverySeal = { sealed: "unknown", sealed_reason: "seal-status-unavailable" }
+  if (opts.storageClass === "full" && opts.sealStatus) {
+    try { seal = opts.sealStatus(candidate.path, parsed.value as CandidateRequest, digest(bytes)) }
+    catch (error) { seal = { sealed: "unknown", sealed_reason: unexpectedReviewIo(error) ? "seal-read-error" : "seal-status-unavailable" } }
   }
+  const { request, fitted, omitted } = deliveredReview(parsed.value as CandidateRequest, seal.sealed === "sealed" ? seal.manifest_digest : undefined)
+  measured = measure(request)
+  if ("reason" in measured || !measured.ok) throw new Error("Review fitting invariant violated")
   const expected = Buffer.from(measured.canonical, "utf8")
   if (!fs.renameSync || !fs.unlinkSync) return { ok: false, reason: "atomic-rename-unavailable" }
   const temporary = resolve(dirname(artifact.path), `.${basename(artifact.path)}.${randomUUID()}.tmp`)
@@ -451,11 +469,6 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
       } else if (backup === "moved" && !exists(artifact.path)) throw new Error("Missing rollback backup")
     } catch { return { ok: false, reason: "artifact-rollback-error" } }
     return failure
-  }
-  let seal: DeliverySeal = { sealed: "unknown", sealed_reason: "seal-status-unavailable" }
-  if (opts.storageClass === "full" && opts.sealStatus) {
-    try { seal = opts.sealStatus(candidate.path, parsed.value as CandidateRequest, digest(bytes)) }
-    catch (error) { seal = { sealed: "unknown", sealed_reason: unexpectedReviewIo(error) ? "seal-read-error" : "seal-status-unavailable" } }
   }
   return { ok: true, artifactPath: artifact.path, sha256: measured.sha256, measurements: measured.measurements, fitted, omitted,
     ...(opts.storageClass === "full" ? { candidate_sha256: digest(bytes), ...seal } : {}) }

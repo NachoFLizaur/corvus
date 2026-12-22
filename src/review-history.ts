@@ -5,7 +5,7 @@ import { relative, resolve } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { validateControls } from "./review-controls"
 import { identityFromRoot, invocationIdentity, VerdictError, type Identity } from "./review-document-shape"
-import { inspectGenerations, inspectRecord, RECORD_SCAN_LIMIT, type CurrentGeneration, type GenerationInventory,
+import { acceptRounds, inspectGenerations, inspectRecord, RECORD_SCAN_LIMIT, type CurrentGeneration, type GenerationInventory,
   type GenerationOptions } from "./review-generation-store"
 import { deriveReceiptIdentity, isTrustedGeneration, ROUND_VERDICT_SCHEMA, SAVED_ROUND_GAP_REASONS, savedRoundGapReason } from "./review-generation-contract"
 export { deriveReceiptIdentity, isTrustedGeneration } from "./review-generation-contract"
@@ -78,10 +78,15 @@ export function inspectHistory(input: { reviewRoot: string }, identity: ReceiptI
   })
   return { ok: true, receiptDirectory: store.receiptDirectory, receiptStatus: store.ok ? "available" : "unavailable",
     ...(!store.ok ? { receiptDiagnostic: store.reason, ...(store.code ? { receiptCode: store.code } : {}) } : {}), receipts, allocations,
-    observedRoundNumbers: [...new Set(receipts.map(receipt => receipt.round))].sort((a, b) => a - b), recordLocations: [] }
+    ...acceptRounds(receipts, [], opts), recordLocations: [] }
 }
 
-function markers(history: AuthenticatedHistory | undefined, identity: Identity, namespace: string): HistoryMarker[] {
+/** A submitted review of exactly this PR on github.com. */
+export const submittedHere = (review: PrReview, identity: Extract<Identity, { mode: "pr" }>): boolean => typeof review.submitted_at === "string"
+  && Number.isFinite(Date.parse(review.submitted_at)) && typeof review.html_url === "string"
+  && review.html_url.startsWith(`https://github.com/${identity.owner}/${identity.repo}/pull/${identity.pr_number}#`)
+
+export function markers(history: AuthenticatedHistory | undefined, identity: Identity, namespace: string): HistoryMarker[] {
   if (!history?.ok || identity.mode !== "pr") return []
   const seen = new Set<number>()
   const rows = history.reviews.flatMap(review => {
@@ -89,9 +94,7 @@ function markers(history: AuthenticatedHistory | undefined, identity: Identity, 
     const marker = parseReviewMarker(review.body)
     if (!marker) return []
     const contradictory = (marker.path !== undefined && marker.path !== `.corvus/${namespace}`) || !positive(review.id) || seen.has(review.id)
-      || (!marker.path && review.commit_id !== marker.head) || !sha(review.commit_id) || typeof review.submitted_at !== "string"
-      || !Number.isFinite(Date.parse(review.submitted_at)) || typeof review.html_url !== "string"
-      || !review.html_url.startsWith(`https://github.com/${identity.owner}/${identity.repo}/pull/${identity.pr_number}#`)
+      || (!marker.path && review.commit_id !== marker.head) || !sha(review.commit_id) || !submittedHere(review, identity)
     seen.add(review.id)
     return [{ marker, review, contradictory }]
   }).sort((a, b) => Date.parse(a.review.submitted_at ?? "") - Date.parse(b.review.submitted_at ?? "") || a.review.id - b.review.id)
@@ -161,7 +164,7 @@ export function buildHistorySeries(context: Pick<HistoryContext, "inventory" | "
   const { inventory } = context, own = inventory.allocations.find(row => row.allocationId === context.excludedAllocationId)
   const unreceiptedRecords = inventory.recordLocations
   const allocations = inventory.allocations.filter(row => row.allocationId !== context.excludedAllocationId)
-  const allMarkers = markers(remote, context.identity, context.receiptIdentity.namespace)
+  const allMarkers = markers(remote, context.identity, context.receiptIdentity.namespace).filter(row => !inventory.outliers?.includes(row.round))
   const authenticated = allMarkers.filter(row => !own?.ok || row.round !== own.round || row.head !== own.manifest.code_head || row.contradictory
     || allMarkers.filter(other => other.round === row.round).length > 1)
     .map(row => ({ ...row, contradictory: row.contradictory || !!own?.ok && row.round === own.round && row.head !== own.manifest.code_head }))
@@ -172,7 +175,7 @@ export function buildHistorySeries(context: Pick<HistoryContext, "inventory" | "
     // Invalid verdicts supply no observations and become numbered gaps below.
     try { if (allocation.allocationId !== context.excludedAllocationId) views.push(readRoundVerdict(allocation).history_view) } catch {}
   }
-  for (let round = 1; round <= maximum; round++) {
+  for (let round = Math.max(1, maximum - 999); round <= maximum; round++) { // Older rounds cannot affect the next one.
     const entries = allocations.filter(row => row.round === round), posted = authenticated.filter(row => row.round === round)
     const unreceipted = unreceiptedRecords.filter(row => row.round === round)
     const gap = (reason: HistoryGapReason) => known_rounds.push({ round, status: "gap", reason })

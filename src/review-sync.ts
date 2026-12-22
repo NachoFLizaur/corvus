@@ -1,29 +1,40 @@
 import { spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import * as fs from "node:fs"
-import { isAbsolute, resolve as resolvePath } from "node:path"
-import { localReviewNamespace } from "./review-persist"
+import { tmpdir } from "node:os"
+import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path"
+import { transportProfile } from "./review-evidence-acquire"
+import { readPublishedAncestor, RECORD_LIMITS } from "./review-generation-store"
+import { createGitRunner, GitFailure, type GitExec } from "./review-git"
+import { localReviewNamespace, resolveReviewDirectory } from "./review-persist"
+import { readPublicationReceipts, type ReceiptIdentity, type ReceiptOptions } from "./review-receipts"
+import { canonicalJsonBytes, renameFlushed, writeFlushed } from "./review-state-io"
 import { reviewStateDirectory } from "./review-state-root"
+import { classifyReviewPath, generationDirectoryName, generationTemporaryName, GENERATION_MANIFEST_FILE, GENERATION_MEMBER_NAMES, roundEntryName } from "./review-storage-class"
 
 export type SyncExecResult = { code: number; stdout: string; stderr: string }
 export type SyncExec = (argv: string[], options: { cwd: string }) => Promise<SyncExecResult>
-export type SyncOptions = { cwd?: string; exec?: SyncExec; timeoutMs?: number }
+export type SyncOptions = { cwd?: string; exec?: SyncExec; timeoutMs?: number; gitExec?: GitExec; wait?: () => Promise<void>; receipts?: ReceiptOptions }
 export type SyncPr = { owner: string; name: string; number: number; isCrossRepository: boolean }
   | { name: string; number: null; branch: string }
 export type ResolveInput = { cwd?: string; pr: SyncPr; changed_files: string[] }
-export type PullInput = { cwd?: string; branch: string; remote?: string }
-export type PushInput = PullInput & { root: string; head_sha: string; pr: SyncPr }
-export type SyncResult = { synced: boolean; state_commit?: string; reason?: string; git_calls: number }
-export type ResolveResult = { ok: true; root: string; state_directory: string; task: string | null; remote: string; legacy_root?: string; git_calls: number }
+export type PullInput = { cwd?: string; root: string; pr: SyncPr }
+export type PushInput = PullInput
+export type SyncResult = { synced: boolean; state_commit?: string; reason?: string; imported?: string[]; git_calls: number }
+export type ResolveResult = { ok: true; root: string; state_directory: string; task: string | null; legacy_root?: string; git_calls: number }
   | { ok: false; reason: string; git_calls: number }
 type Op = "resolve" | "pull" | "push"
 const KEYS = {
-  resolve: ["cwd", "pr", "changed_files"], pull: ["cwd", "branch", "remote"],
-  push: ["cwd", "root", "head_sha", "pr", "branch", "remote"],
+  resolve: ["cwd", "pr", "changed_files"], pull: ["cwd", "root", "pr"], push: ["cwd", "root", "pr"],
 } satisfies Record<Op, string[]>
-const SHA = /^[a-f0-9]{40}$/
 const COMPONENT = /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/
 const ROOT = /^\.corvus\/(?:tasks\/[A-Za-z0-9._-]+\/)?reviews\/(?:pr[1-9][0-9]*|local-[A-Za-z0-9._-]+)$/
-const BRANCH = /^(?![/.])(?!.*(?:\.\.|@\{|\/\/|\/\.|\.lock(?:\/|$)))(?!.*[/.]$).+$/
+const PUSH_ATTEMPTS = 10
+// GitHub can answer a fetch from a copy that is a moment behind, so these texts count as "moved" even when the fetched tip looks the same.
+const MOVED = /stale info|fetch first|non-fast-forward|cannot lock ref|incorrect old value|reference already exists/i
+const DENIED = /returned error: 40[13]|denied|permission|authentication|could not read username/i
+const AUTHOR = { GIT_AUTHOR_NAME: "Corvus Review", GIT_AUTHOR_EMAIL: "corvus-review@noreply.invalid",
+  GIT_COMMITTER_NAME: "Corvus Review", GIT_COMMITTER_EMAIL: "corvus-review@noreply.invalid" }
 class SyncError extends Error {}
 const fail = (reason: string): never => { throw new SyncError(reason) }
 const matches = (value: unknown, pattern: RegExp): value is string => typeof value === "string" && pattern.exec(value)?.[0] === value
@@ -68,17 +79,13 @@ function execute(argv: string[], cwd: string, opts: SyncOptions): Promise<SyncEx
     } catch { error() }
   })
 }
-type Context = { cwd: string; calls: number; run(args: string[]): Promise<SyncExecResult>; read(args: string[]): Promise<string> }
+type Context = { cwd: string; calls: number; run(args: string[]): Promise<SyncExecResult> }
 function context(cwd: string, opts: SyncOptions): Context {
   const ctx: Context = { cwd, calls: 0, async run(args) {
     ctx.calls++
     const result = await execute(["git", ...args], cwd, opts)
     if (!result || !Number.isInteger(result.code) || typeof result.stdout !== "string" || typeof result.stderr !== "string") return fail("invalid-exec-result")
     return result
-  }, async read(args) {
-    const result = await ctx.run(args)
-    if (result.code !== 0) return fail("git-read-failed")
-    return result.stdout
   } }
   return ctx
 }
@@ -92,20 +99,6 @@ function rootPath(cwd: string, root: string): string {
     catch (error) { if (!missing(error)) throw error }
   }
   return path
-}
-async function chooseRemote(pr: SyncPr, ctx: Context): Promise<string> {
-  if (pr.number === null) return "origin"
-  const remotes = (await ctx.read(["remote"])).split(/\r?\n/).filter(Boolean)
-  for (const remote of remotes) {
-    if (!matches(remote, /^(?!-)[A-Za-z0-9._-]+$/)) continue
-    const urls = await ctx.run(["remote", "get-url", "--push", "--all", remote])
-    if (urls.code !== 0) continue
-    if (urls.stdout.split(/\r?\n/).some(url => {
-      const match = /^(?:git@github\.com:|ssh:\/\/git@github\.com(?::[0-9]+)?\/|https:\/\/github\.com\/)([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(url)
-      return match?.[0] === url && `${match[1]}/${match[2]}`.toLowerCase() === `${pr.owner}/${pr.name}`.toLowerCase()
-    })) return remote
-  }
-  return "origin"
 }
 async function resolveRoot(args: Record<string, unknown>, ctx: Context, light: boolean): Promise<Omit<Extract<ResolveResult, { ok: true }>, "git_calls">> {
   const pr = identity(args.pr)
@@ -126,7 +119,97 @@ async function resolveRoot(args: Record<string, unknown>, ctx: Context, light: b
     const path = resolvePath(state_directory, legacy)
     if (fs.lstatSync(path).isDirectory() && fs.realpathSync(path) === path) legacy_root = legacy
   } catch (error) { if (!missing(error)) throw error }
-  return { ok: true, root, state_directory, task, remote: await chooseRemote(pr, ctx), ...(legacy_root ? { legacy_root } : {}) }
+  return { ok: true, root, state_directory, task, ...(legacy_root ? { legacy_root } : {}) }
+}
+
+type RemotePr = Extract<SyncPr, { owner: string }>
+/** Only a receipt of this machine for exactly this PR exports a round; one that no longer verifies is left out. */
+function publishedFiles(root: string, pr: RemotePr, reviewStateRoot: string, receipts?: ReceiptOptions): [path: string, bytes: Buffer][] {
+  const identity: ReceiptIdentity = { mode: "pr", owner: pr.owner, name: pr.name, pr: pr.number, namespace: root.slice(".corvus/".length) }
+  const store = readPublicationReceipts(identity, receipts)
+  if (!store.ok) return fail(store.reason)
+  return store.receipts.flatMap(({ state, code_head, round, allocation_id, generation_id }) => {
+    const saved = state === "published" && readPublishedAncestor({ reviewRoot: root, identity, codeHead: code_head, round, generationId: generation_id }, { reviewStateRoot, receipts })
+    if (!saved || !saved.ok) return []
+    const path = `${code_head}/${roundEntryName(round, allocation_id)}/${generationDirectoryName(generation_id)}`
+    // The reader accepts canonical manifests only, so writing the parsed one again gives the same bytes.
+    return Object.entries({ ...saved.members, [GENERATION_MANIFEST_FILE]: canonicalJsonBytes(saved.manifest, false) })
+      .map(([name, bytes]): [string, Buffer] => [`${path}/${name}`, Buffer.from(bytes)])
+  })
+}
+
+/** All Git work happens in a private bare repository, so the user's repository is never touched. One runner gives the operation one deadline. */
+async function transfer(op: "pull" | "push", root: string, pr: RemotePr, ctx: Context, opts: SyncOptions): Promise<Omit<SyncResult, "git_calls">> {
+  const runner = createGitRunner({ timeoutMs: opts.timeoutMs, exec: opts.gitExec })
+  const stateDirectory = await reviewStateDirectory(ctx.cwd, args => ctx.run(args))
+  if (!stateDirectory) return fail("git-read-failed")
+  rootPath(stateDirectory, root)
+  const files = op === "push" ? publishedFiles(root, pr, join(stateDirectory, ".corvus"), opts.receipts) : []
+  if (op === "push" && !files.length) return { synced: true, reason: "unchanged" }
+  const url = `https://github.com/${pr.owner}/${pr.name}.git`, ref = `refs/corvus/pr${pr.number}`, fetched = "refs/corvus-sync/tip"
+  const directory = fs.mkdtempSync(join(tmpdir(), "corvus-review-sync-"))
+  const profile = transportProfile({ cwd: directory, gitDir: directory, env: AUTHOR }, url)
+  const run = (args: string[]) => { ctx.calls++; return runner.run(profile, args) }
+  const read = (args: string[], input?: Buffer) => { ctx.calls++; return runner.read(profile, args, { input }) }
+  const id = async (args: string[], input?: Buffer) => (await read(args, input)).toString("utf8").trim()
+  /** Null only for Git's own missing-ref answer; every other failure stops here. */
+  const fetchTip = async (): Promise<string | null> => {
+    const result = await run(["fetch", "--quiet", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-auto-maintenance", "--depth=1", url, `+${ref}:${fetched}`])
+    if (result.code === 0) return id(["rev-parse", "--verify", `${fetched}^{commit}`])
+    return result.stderr.split("\n").includes(`fatal: couldn't find remote ref ${ref}`) ? null : fail("fetch-failed")
+  }
+  const list = async (tree: string) => {
+    const rows = (await read(["ls-tree", "-r", "-z", "-l", tree])).toString("utf8").split("\0").filter(Boolean).map(row => {
+      const [mode, , oid, bytes] = row.split(/[ \t]+/, 4)
+      return { mode, oid, bytes: Number(bytes) || 0, path: row.slice(row.indexOf("\t") + 1) }
+    })
+    if (rows.length > RECORD_LIMITS.entries || rows.some(row => row.bytes > RECORD_LIMITS.fileBytes)
+      || rows.reduce((sum, row) => sum + row.bytes, 0) > RECORD_LIMITS.totalBytes) return fail("state-over-limit")
+    return rows
+  }
+  try {
+    await read(["init", "--quiet", "--bare", "--template="])
+    if (op === "pull") {
+      const tip = await fetchTip(), imported: string[] = []
+      const admitted = (tip ? await list(tip) : []).filter(({ mode, path }) => mode === "100644"
+        && ["manifest", "generation-member"].includes(classifyReviewPath(`${root.slice(".corvus/".length)}/${path}`).kind))
+      // A generation without its manifest is incomplete; installing it would block the complete copy later.
+      for (const path of admitted.filter(row => basename(row.path) === GENERATION_MANIFEST_FILE).map(row => dirname(row.path))) {
+        // Adding a file to a valid local generation would spoil it, so an existing one stays as it is.
+        if (fs.lstatSync(join(stateDirectory, root, path), { throwIfNoEntry: false })) continue
+        const parent = resolveReviewDirectory(`${root}/${dirname(path)}`, join(stateDirectory, ".corvus"), fs, true).path
+        const target = join(parent, basename(path)), temporary = join(parent, generationTemporaryName(basename(path), randomUUID()))
+        const members = admitted.filter(row => dirname(row.path) === path).map(row => ({ name: basename(row.path), oid: row.oid }))
+        try {
+          fs.mkdirSync(temporary, { mode: 0o700 })
+          for (const { name, oid } of members) writeFlushed(join(temporary, name), await read(["cat-file", "blob", oid]), fs)
+          renameFlushed(temporary, target, fs)
+        } finally { fs.rmSync(temporary, { recursive: true, force: true }) }
+        if (members.some(({ name }) => name === GENERATION_MEMBER_NAMES.candidate)) imported.push(join(target, GENERATION_MEMBER_NAMES.candidate))
+      }
+      return { synced: true, ...(tip ? { state_commit: tip } : {}), imported }
+    }
+    const entries: string[] = []
+    // Unlike --index-info, --cacheinfo refuses a file/directory clash instead of deleting the other entry.
+    for (const [path, bytes] of files) entries.push("--cacheinfo", `100644,${await id(["hash-object", "-w", "--stdin"], bytes)},${path}`)
+    let failed: { tip: string | null; stderr: string } | undefined
+    for (let attempt = 1; ; attempt++) {
+      const tip = await fetchTip()
+      await read(["read-tree", tip ?? "--empty"])
+      for (let at = 0; at < entries.length; at += 1000) await read(["update-index", "--add", ...entries.slice(at, at + 1000)])
+      const tree = await id(["write-tree"])
+      // After a failed push, an unchanged tree means that our rounds are there: the push had landed.
+      if (tip && tree === await id(["rev-parse", `${tip}^{tree}`])) return { synced: true, state_commit: tip, ...(failed ? {} : { reason: "unchanged" }) }
+      if (failed && failed.tip === tip && !MOVED.test(failed.stderr)) return fail(DENIED.test(failed.stderr) ? "no-rights" : "push-refused")
+      if (attempt > PUSH_ATTEMPTS) return fail("ref-keeps-moving")
+      await list(tree)
+      const commit = await id(["commit-tree", tree, ...(tip ? ["-p", tip] : []), "-m", `corvus(review-state): save rounds of ${suffix(pr)}`])
+      const pushed = await run(["push", `--force-with-lease=${ref}:${tip ?? ""}`, url, `${commit}:${ref}`]).catch(() => fail("outcome-unknown"))
+      if (pushed.code === 0) return { synced: true, state_commit: commit }
+      failed = { tip, stderr: pushed.stderr.replaceAll(url, "") } // The repository's name must not look like a reason.
+      await (opts.wait?.() ?? new Promise<void>(done => setTimeout(done, 100 + Math.random() * 800)))
+    }
+  } finally { try { fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3 }) } catch {} } // Cleanup cannot replace the outcome.
 }
 
 async function perform(op: Op, input: unknown, opts: SyncOptions, light = false): Promise<SyncResult | ResolveResult> {
@@ -141,24 +224,21 @@ async function perform(op: Op, input: unknown, opts: SyncOptions, light = false)
       ctx = context(resolvePath(cwd), opts)
       return { ...await resolveRoot(args, ctx, light), git_calls: ctx.calls }
     }
-    const remote = args.remote ?? "origin", branch = args.branch
-    if (!matches(remote, /^(?!-)[A-Za-z0-9._-]+$/) || typeof branch !== "string" || branch.startsWith("-") || /[\u0000-\u0020\u007f]/.test(branch)) return fail("invalid-ref")
-    if (!matches(branch, BRANCH) || /[~^:?*[\]\\]/.test(branch)) return fail("invalid-branch")
-    if (op === "push") {
-      const pr = identity(args.pr)
-      if (typeof args.root !== "string" || !matches(args.head_sha, SHA)) return fail("invalid-arguments")
-      if (!matches(args.root, ROOT) || args.root.split("/").some(part => part === "." || part === "..") || !args.root.endsWith(`/reviews/${suffix(pr)}`)) return fail("invalid-root")
-    }
-    return { synced: false, reason: "isolated-sync-unavailable", git_calls: 0 }
+    const pr = identity(args.pr)
+    if (pr.number === null) return fail("local-review-not-synced")
+    if (!matches(args.root, ROOT) || args.root.split("/").some(part => part === "." || part === "..") || !args.root.endsWith(`/reviews/${suffix(pr)}`)) return fail("invalid-root")
+    ctx = context(resolvePath(cwd), opts)
+    return { ...await transfer(op, args.root, pr, ctx, opts), git_calls: ctx.calls }
   } catch (error) {
-    return { ...(op === "resolve" ? { ok: false as const } : { synced: false }), reason: error instanceof SyncError ? error.message : "sync-failed", git_calls: ctx?.calls ?? 0 }
+    const stopped = error instanceof GitFailure ? { timeout: "timeout", "output-limit": "state-over-limit" }[error.reason] : undefined
+    return { ...(op === "resolve" ? { ok: false as const } : { synced: false }), reason: error instanceof SyncError ? error.message : stopped ?? "sync-failed", git_calls: ctx?.calls ?? 0 }
   }
 }
 export const resolve = (input: ResolveInput, opts: SyncOptions = {}) => perform("resolve", input, opts) as Promise<ResolveResult>
 export const pull = (input: PullInput, opts: SyncOptions = {}) => perform("pull", input, opts) as Promise<SyncResult>
 export const push = (input: PushInput, opts: SyncOptions = {}) => perform("push", input, opts) as Promise<SyncResult>
 
-/** Pull/push validate closed arguments before refusing without Git or writes; no caller or checkout shape disables refusal. */
+/** Closed arguments are validated before any Git call; Git's own error text never reaches a result. */
 export function createSyncExecutor(options: SyncOptions = {}): (input: unknown, caller?: string) => Promise<string> {
   const opts = { ...options }
   return async (input, caller) => {

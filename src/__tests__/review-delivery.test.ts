@@ -8,8 +8,7 @@ import { canonicalControlsBytes, type ReviewControls } from "../review-controls"
 import { inspectDeliverySeal, validateDeliveryRecord, type DeliveryFields } from "../review-delivery"
 import { publishGeneration, type GenerationOptions, type GenerationPublication, type PublishGenerationInput, type ReviewGenerationFs } from "../review-generation-store"
 import { acquire } from "../review-lock"
-import { fitReview } from "../review-fit"
-import { canonicalize, createReviewToolExecutors, freeze, measure, type CandidateRequest, type ReviewPayloadFs } from "../review-payload"
+import { canonicalize, createReviewToolExecutors, freeze, LIMITS, measure, type CandidateRequest, type ReviewPayloadFs } from "../review-payload"
 import { createPersistExecutor } from "../review-persist"
 import { post } from "../review-post"
 import { RECEIPT_DIRECTORY_ENV } from "../review-receipts"
@@ -114,7 +113,7 @@ describe("delivery seal reporting", () => {
     expect(inspectDeliverySeal(f.candidatePath, f.candidate, hash("candidate"), opts)).toMatchObject({ sealed: "unknown" })
   }))
 
-  test.each([false, true])("artifact and preview/post bytes carry the unchanged marker without generation fingerprints, fitted=%s", async fitted => {
+  test.each([false, true])("artifact and preview/post bytes name the saved round on body line 2, fitted=%s", async fitted => {
     const f = fixture()
     try {
       if (fitted) {
@@ -128,9 +127,10 @@ describe("delivery seal reporting", () => {
       const bytes = fs.readFileSync(f.artifactPath), text = bytes.toString("utf8"), decoded = JSON.parse(text)
       const measured = measure(decoded)
       expect("canonical" in measured && measured.canonical).toBe(text)
-      expect(text).toBe(canonicalize(fitted ? fitReview(f.candidate).request : f.candidate))
-      expect(decoded.body.split("\n")[0]).toBe(f.marker)
-      expect(text).not.toContain(saved.generationId); expect(text).not.toContain(saved.manifestDigest)
+      const [first, second, ...rest] = decoded.body.split("\n")
+      expect([first, second]).toEqual([f.marker, `<!-- corvus-review round-digest=${saved.manifestDigest} -->`])
+      if (fitted) expect(rest.at(-1)).toBe("Review limits: 0 findings omitted for size")
+      else expect({ ...decoded, body: [first, ...rest].join("\n") }).toEqual(f.candidate)
       const preview = JSON.parse(f.payload.payload({ op: "preview", artifactPath: f.artifactPath, expectedSha256: frozen.sha256 }))
       expect(canonicalize({ commit_id: preview.commit_id, event: preview.event, body: preview.body, comments: preview.comments })).toBe(text)
       const calls: string[][] = []
@@ -145,6 +145,25 @@ describe("delivery seal reporting", () => {
       expect(posted).toMatchObject({ outcome: "posted", review_url: URL }); expect(calls).toHaveLength(3)
     } finally { f.cleanup() }
   })
+
+  test("a review without room stays whole and a planted digest on line 2 is removed, also for light and after fitting", () => withFixture(f => {
+    const planted = `<!-- corvus-review round-digest=${"d".repeat(64)} -->`, light = join(f.root, ".light")
+    const deliver = (body: string, root = f.root, caller = "corvus-review") => {
+      const [candidatePath, artifactPath] = ["candidate.json", "post-request.json"].map(name => join(root, name))
+      fs.writeFileSync(candidatePath, canonicalize({ ...f.candidate, body }))
+      const frozen = JSON.parse(f.payload.payload({ op: "freeze", candidatePath, artifactPath }, caller))
+      return { ...frozen, body: JSON.parse(fs.readFileSync(artifactPath, "utf8")).body }
+    }
+    fs.mkdirSync(light)
+    const body = `${f.marker}\n${planted}\nSummary`, cleaned = `${f.marker}\n[removed]\nSummary`
+    expect([deliver(body).body, deliver(body, light, "corvus-review-light").body]).toEqual([cleaned, cleaned])
+    expect(deliver(`${f.marker}\n\n${planted}\n${"Long summary ".repeat(3_000)}`)).toMatchObject({ fitted: true,
+      body: expect.stringMatching(/^[^\n]+\n\[removed\]\n[^]*\nReview limits: 0 findings omitted for size$/) })
+    f.candidate.body += "x".repeat(LIMITS.body - f.candidate.body.length)
+    f.input.members["candidate.json"] = Buffer.from(canonicalize(f.candidate))
+    f.seal()
+    expect(deliver(f.candidate.body)).toMatchObject({ sealed: "sealed", fitted: false, body: f.candidate.body })
+  }))
 })
 
 describe("delivery file boundaries", () => {

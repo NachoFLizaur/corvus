@@ -35,6 +35,7 @@ possible), make any failure or absence a disclosed note, and have the audit dist
 [ADR-0012](0012-revision-bound-evidence-and-snapshot-workspaces.md), `state_sync` defaults off;
 explicit opt-in safely refuses because isolated sync is not available yet. Resolution and
 local persistence remain best-effort; keep review roots trackable for the normal commit handoff.
+Amended by [ADR-0017](0017-shared-review-state-hidden-ref.md): opt-in now syncs through a hidden ref; the refusal is gone.
 
 ## Considered Options
 
@@ -84,7 +85,7 @@ local persistence remain best-effort; keep review roots trackable for the normal
   genuinely cannot exist without a checkpoint.
 - A disclosed `corvus_review_sync` refusal after release follows the same bookkeeping precedence,
   because `isolated-sync-unavailable` with zero Git calls is truthful unavailability, not a
-  successful push or a posting veto (ADR-0012).
+  successful push or a posting veto (ADR-0012). Retired by ADR-0017: smoke runs never sync.
 - The overflow path is a success path. Candidate production is established by either a successful
   single-call `write_candidate` or a successful staged-candidate `finalize`; the staged route is
   admitted only when its `begin` names the candidate target, every `append` between that begin and

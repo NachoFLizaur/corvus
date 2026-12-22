@@ -31,6 +31,7 @@ Product review runs expect zero admitted pushes and zero state commits; opted-in
 pull/push return `isolated-sync-unavailable` with zero Git calls. The push/retry and
 persistence-success cases below describe guard capability and historical product behavior;
 guard controls still exercise admission, not product synchronization success.
+Amended by [ADR-0017](0017-shared-review-state-hidden-ref.md): opt-in works in the product, and the sync-on smoke mode is retired.
 
 ## Context And Problem
 
@@ -195,7 +196,7 @@ exit 3. No-follow fixture-content writes reject linked leaves/checked parents wi
 PR inventory at base/head merge base, encode base-ref segments and separate code head from raw tip,
 examining up to 50 commits and skipping state subjects. Re-read PR head/base before dispatch; movement/read failure
 exits 4, an unavailable GitHub baseline 6. Sync-on admission needs an OPEN same-repository PR or LOCAL
-upstream; the CLOSED cross-repository default and fork refusal do not exercise it.
+upstream; the CLOSED cross-repository default and fork refusal do not exercise it. Retired by ADR-0017.
 
 Establish sync mode from DB-matched owner/repository/base-bound config plus overlay receipt before
 pull/push, or the stored trusted LOCAL prompt. Resolution may precede config. A matched terminal intake

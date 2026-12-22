@@ -248,7 +248,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     let base: CurrentGeneration | undefined
     if (args.intent === "revision") {
       const receipt = inventory.receipts.find(row => row.round === args.round && row.generation_id === args.base_generation)
-      if (!receipt) return fail("stale-generation")
+      if (!receipt || opts.receipts?.proven?.includes(receipt)) return fail("stale-generation") // A proven round is not stored here.
       const selected = readCurrentGeneration({ ...query, codeHead: args.code_head, round: args.round!, allocationId: receipt.allocation_id, generationId: args.base_generation }, opts)
       if (!selected.ok && selected.reason.endsWith("-read-error")) return { ok: false, reason: selected.reason, ...reviewIoDiagnostic(selected) }
       if (!selected.ok || !isTrustedGeneration(selected, inventory.receipts)) {

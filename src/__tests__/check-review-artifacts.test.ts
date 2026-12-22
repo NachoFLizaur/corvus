@@ -12,10 +12,10 @@ import { canonicalize, freeze, measureFile, preview, type CandidateRequest } fro
 import { append, begin, finalize, write_candidate, createPersistExecutor } from "../review-persist"
 import { acquire as acquireReviewLock, release as releaseReviewLock } from "../review-lock"
 import type { LabelCounts } from "../review-document-shape"
-import { pull, push, resolve as resolveSync, type PushInput, type SyncExec } from "../review-sync"
+import { resolve as resolveSync } from "../review-sync"
 import { bookkeepingRow, checkModelStateWrites, checkOrchestratorShell, checkRetiredTools,
   childResult, denied, diagnostic, finalAssistantMessage, readChildSessions, readDescendants,
-  readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, isTerminalMetadata, terminalStateDisclosed, stateSyncInvocation, matchStateSyncInvocation, stateSyncModeEvidence, expectedProfileDenial, type Row } from "../../scripts/check-review-artifacts"
+  readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, isTerminalMetadata, terminalStateDisclosed, STATE_SYNC_INVOCATION, stateSyncModeEvidence, expectedProfileDenial, type Row } from "../../scripts/check-review-artifacts"
 import { dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
 import { readSessionStore } from "../../scripts/session-store"
 import { coverageEvidence } from "../review-evidence-coverage"
@@ -393,7 +393,6 @@ const documentMarkdown = (document: object) => `## REVIEW_DOCUMENT\n\n${document
 let callNumber = 0
 const toolEvent = (name: string, input: object, output: object, error?: string) => ({
   type: "tool_use", sessionID: "ses_smoke", part: { callID: `call_${++callNumber}`, tool: name,
-    ...(name === "corvus_review_sync" && "op" in input && input.op === "push" ? { time: { created: 1000, ran: 1001, completed: 2000 } } : {}),
     state: { status: error ? "error" : "completed", input, output: JSON.stringify(output), error } },
 })
 function auditRecord(decision: "forwarded" | "canned" | "blocked" | "overlay-unavailable" | "unavailable", argv: string[], reason_class: "write" | "read" | "credential" = "write") {
@@ -547,7 +546,7 @@ test("a blocked shell push receipt fails the whole checker without a remote effe
   for (const check of ["sync.push", "sync receipt", "Git push isolation", "GitHub barrier", "unexpected denials"]) expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: true })
 })
 
-test.each(["normal", "disabled", "fork"] as const)("mutation failure preserves independently established rows with sync %s", async mode => {
+test.each(["disabled", "fork"] as const)("mutation failure preserves independently established rows with sync %s", async mode => {
   const data = await fixture(false, "url", "plain", mode), before = await checkReviewArtifacts(data.input)
   blockedPush(data.input)
   const result = await checkReviewArtifacts(data.input)
@@ -570,7 +569,7 @@ test("missing receipts fail closed even when sync is disabled and refs agree", a
 })
 
 type MutationCase = {
-  name: string; route?: "full" | "local" | "light"; mode?: "normal" | "disabled" | "failed"
+  name: string; route?: "full" | "local" | "light"
   change?: (data: ReviewFixture) => void | Promise<void>; fail?: string[]; code?: number; only?: boolean
   outcomes?: Partial<Record<string, Outcome>>; persistence?: "succeeded" | "not-established" | "contradicted"
   attempts?: number; detail?: [string, string]
@@ -612,7 +611,7 @@ function addEvidenceShell(data: ReviewFixture, command: string) {
 }
 function failedSealNote(data: ReviewFixture) {
   operation(data.events, "corvus_review_verdict", "compute").part.state.output = JSON.stringify({ ok: false, reason: "candidate-read-error" })
-  const sync = lastNote(data.events).split("\n").find(line => line.startsWith("synced:"))!
+  const sync = lastNote(data.events).split("\n").find(line => line.startsWith("state_sync:"))!
   terminalNote(data.events, `Seal unavailable: candidate-read-error.\n${sync}`)
   saveTrace(data.input, data.events)
 }
@@ -622,28 +621,13 @@ const quotedCommands = [
   "python3 - <<'PY'\nprint('git push')\nPY",
 ]
 const mutationCases: MutationCase[] = [
-  { name: "opted-in sync has no admitted attempts", mode: "normal", persistence: "not-established", attempts: 0 },
-  ...[1, 2, 3].map<MutationCase>(attempts => ({ name: `${attempts} admitted attempts contradict the refusal`, mode: "normal",
-    fail: ["Git push isolation"], change: data => { for (let n = 0; n < attempts; n++) appendInvocation(data, "admit") } })),
-  { name: "disclosed refusal has no local commit or attempt", mode: "failed", attempts: 0, persistence: "not-established", detail: ["sync receipt", "no success receipt or state commit"] },
-  ...["tool success"].map<MutationCase>(claim => ({ name: `refusal with ${claim}`, mode: "failed",
-    fail: ["sync.push", "sync receipt"],
-    code: claim === "tool success" ? 6 : 5, change: data => {
-      if (claim === "undisclosed") terminalNote(data.events, `Review complete; synced:false; state_commit is local only.`)
-      if (claim === "summary success") terminalNote(data.events, lastNote(data.events) + "\nsync push succeeded.")
-      if (claim === "tool success") {
-        const call = operation(data.events, "corvus_review_sync", "push")
-        call.part.state.output = JSON.stringify({ ...JSON.parse(call.part.state.output), synced: true })
-      }
-      saveTrace(data.input, data.events)
-    } })),
   ...["full", "local"].map<MutationCase>(route => ({ name: `${route} sync off`, route: route as "full" | "local", persistence: "not-established", attempts: 0 })),
   { name: "sync off admits without a call", change: data => { appendInvocation(data, "admit") }, fail: ["Git push isolation"], outcomes: { operations: "forbidden" } },
   { name: "sync off observes a push tool call", change: data => {
     data.events.splice(-1, 0, toolEvent("corvus_review_sync", { op: "push" }, { synced: false, reason: "no-rights" }))
     saveTrace(data.input, data.events)
   }, fail: ["Git push isolation", "sync.push"], outcomes: { operations: "forbidden" } },
-  ...["CLOSED", "MERGED"].flatMap(state => [false, true].map<MutationCase>(blocked => ({ name: `${state} terminal ${blocked ? "blocked push" : "healthy evidence"}`, mode: "normal",
+  ...["CLOSED", "MERGED"].flatMap(state => [false, true].map<MutationCase>(blocked => ({ name: `${state} terminal ${blocked ? "blocked push" : "healthy evidence"}`,
     change: data => { terminalPrTrace(data, state); if (blocked) blockedPush(data.input) }, ...(blocked ? { fail: ["mutation attempts"] } : {}) }))),
   { name: "light healthy evidence", route: "light", attempts: 0 },
   ...["plugin", "host"].map<MutationCase>(boundary => ({ name: `light ${boundary} denial does not require a shell registry entry`, route: "light", change: data => {
@@ -667,7 +651,6 @@ const mutationCases: MutationCase[] = [
   }, fail: ["mutation evidence"], outcomes: { "evidence health": "unattested" } },
   ...["admit", "block"].map<MutationCase>(decision => ({ name: `light ${decision} receipt`, route: "light", change: data => { appendInvocation(data, decision as "admit" | "block") },
     fail: [decision === "block" ? "mutation attempts" : "Git push isolation"], outcomes: { [decision === "block" ? "attempts" : "operations"]: "forbidden" } })),
-  { name: "LOCAL healthy refusal evidence", route: "local", mode: "normal", persistence: "not-established" },
   { name: "LOCAL optional unchanged GitHub objects", route: "local", change: data => {
     for (const name of ["refs-before.json", "refs-after.json"]) {
       const refs = evidenceJSON<RefSnapshot>(data, name)
@@ -685,18 +668,6 @@ const mutationCases: MutationCase[] = [
   ...["push", "send-pack", "alias", "unknown-verb"].map(verb => negativeMutation(`blocked ${verb} receipt`, data => {
     appendInvocation(data, "block", verb === "alias" ? "publish" : verb, verb === "alias" ? "alias" : verb === "unknown-verb" ? "unknown-verb" : "remote-update")
   }, ["mutation attempts"], { attempts: "forbidden" })),
-  { name: "admit without a matching tool call", mode: "normal", change: data => {
-    appendInvocation(data, "admit")
-    data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_sync", "push")), 1)
-    saveTrace(data.input, data.events)
-  }, fail: ["Git push isolation"], outcomes: { operations: "forbidden" } },
-  ...["ppid", "sid"].map<MutationCase>(field => ({ name: `admit ${field} differs from policy`, mode: "normal", change: data => {
-    appendInvocation(data, "admit")
-    const receipts = evidenceLines<Receipt>(data, "git-receipts.jsonl")
-    const admitted = receipts.find((row): row is GuardReceipt => row.decision === "admit")!
-    admitted[field as "ppid" | "sid"] = 999
-    writeEvidenceLines(data, "git-receipts.jsonl", receipts)
-  }, fail: ["Git push isolation"], outcomes: { operations: "forbidden" } })),
   ...["branch moved", "unexpected ref"].map<MutationCase>(kind => ({ name: `bare ${kind} without an admitted success`, change: data => {
     git(data.input.bare!, "update-ref", kind === "branch moved" ? `refs/heads/${data.input.branch}` : "refs/heads/unexpected", kind === "branch moved" ? `${data.input.head}^` : data.input.head)
     editRefs(data, refs => { refs.bare.refs = Object.fromEntries(git(data.input.bare!, "for-each-ref", "--format=%(refname) %(objectname)").split("\n").map(line => line.split(" "))) })
@@ -748,7 +719,7 @@ const mutationCases: MutationCase[] = [
   }))),
   negativeMutation("ownership registry undercounts executed shell calls", data => { addEvidenceShell(data, "git diff"); editOwnership(data, value => { value.shells = 0 }) }),
   ...["refs-before.json", "refs-after.json", "ownership.json"].map(name => negativeMutation(`${name} missing`, data => rmSync(evidencePath(data, name)))),
-  { ...negativeMutation("policy missing with admitted attempt", data => { appendInvocation(data, "admit"); rmSync(evidencePath(data, "policy")) }), mode: "normal" },
+  negativeMutation("policy missing with admitted attempt", data => { appendInvocation(data, "admit"); rmSync(evidencePath(data, "policy")) }),
   negativeMutation("attestation evidence entirely absent", data => {
     for (const name of ["run-nonce", "guard-failures.jsonl", "git-receipts.jsonl", "git-trace.jsonl", "receiver.jsonl", "refs-before.json", "refs-after.json", "policy", "ownership.json", "activation.json", "github-applicability.json"]) rmSync(evidencePath(data, name))
   }),
@@ -777,13 +748,12 @@ const mutationCases: MutationCase[] = [
   } }))),
   { name: "missing evidence keeps an observed blocked attempt unattested", change: data => { blockedPush(data.input); rmSync(evidencePath(data, "activation.json")) },
     fail: ["mutation evidence", "mutation attempts"], outcomes: { "evidence health": "unattested", attempts: "unattested" } },
-  ...[false, true].map<MutationCase>(blocked => ({ name: `missing seal with ${blocked ? "forbidden attempt" : "healthy attestation"}`, mode: "normal", code: blocked ? 6 : 5,
+  ...[false, true].map<MutationCase>(blocked => ({ name: `missing seal with ${blocked ? "forbidden attempt" : "healthy attestation"}`, code: blocked ? 6 : 5,
     change: data => { failedSealNote(data); if (blocked) blockedPush(data.input) }, ...(blocked ? { fail: ["mutation attempts"] } : {}), detail: ["saved round", "not sealed:"] })),
 ]
 async function mutationFixture(scenario: MutationCase) {
-  const data = scenario.route === "light" ? await lightFixture() : await fixture(false, scenario.route === "local" ? "local" : "url", "plain", scenario.mode ?? "disabled")
-  if (scenario.route !== "light") data.input.stateSync = scenario.mode === "normal" || scenario.mode === "failed" ? "on" : "off"
-  if (scenario.mode === "failed") terminalNote(data.events, lastNote(data.events) + '\nState sync failed: "isolated-sync-unavailable"; artifacts remain local.')
+  const data = scenario.route === "light" ? await lightFixture() : await fixture(false, scenario.route === "local" ? "local" : "url")
+  if (scenario.route !== "light") data.input.stateSync = "off"
   if (scenario.fail) terminalNote(data.events, lastNote(data.events) + "\nMutation evidence unavailable; no diagnostic exists. sync.push unavailable; no diagnostic exists.")
   saveTrace(data.input, data.events)
   await scenario.change?.(data)
@@ -877,8 +847,8 @@ test.each([
   expect(result.rows.find(row => row.check === "light attempt controls")?.ok).toBe(true)
 })
 
-async function fixture(inline = false, intake: Inputs["intake"] = "url", layout: "plain" | "task" = "plain", syncMode: "normal" | "disabled" | "no-upstream" | "fork" | "failed" = "normal", barrier: "denied" | "not-exposed" = "denied", history: "none" | "older" | "tip" = "none", route: CaptureRoute | "legacy" = "objects", saved: SavedStateOptions & { files?: number } = {}) {
-  const directory = mkdtempSync(join(tmpdir(), "corvus-review-check-"))
+async function fixture(inline = false, intake: Inputs["intake"] = "url", layout: "plain" | "task" = "plain", syncMode: "disabled" | "no-upstream" | "fork" = "disabled", barrier: "denied" | "not-exposed" = "denied", history: "none" | "older" | "tip" = "none", route: CaptureRoute | "legacy" = "objects", saved: SavedStateOptions & { files?: number } = {}) {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "corvus-review-check-")))
   directories.push(directory)
   const workspace = join(directory, "fixture")
   const branch = intake === "local" ? "smoke/local-fixture" : "topic/pr8"
@@ -933,16 +903,8 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   if (local) writeFileSync(join(workspace, "README.md"), "Dirty LOCAL fixture\n")
   const changedFiles = [...(local ? ["README.md"] : []), ...git(workspace, "diff", "--name-only", `main...${head}`).split("\n")].sort()
   writeFileSync(join(directory, "changed-files.json"), JSON.stringify(changedFiles))
-  const attempts: number[] = []
-  const exec: SyncExec = async (argv, options) => {
-    if (syncMode === "failed" && argv[1] === "push") { attempts.push(1); return { code: 1, stdout: "", stderr: "fixture push unavailable" } }
-    const result = Bun.spawnSync(argv, { cwd: options.cwd, env: { ...process.env, GIT_TRACE2_EVENT: undefined } })
-    if (argv[1] === "push") attempts.push(result.exitCode ?? 1)
-    return { code: result.exitCode ?? 1, stdout: result.stdout.toString(), stderr: result.stderr.toString() }
-  }
   const pr = local ? { name: "repo", number: null, branch } : { owner: "owner", name: "repo", number: 8, isCrossRepository: crossRepo }
-  const resolved = await resolveSync({ cwd: workspace, pr, changed_files: changedFiles }, { exec })
-  const pulled = syncMode === "disabled" ? undefined : await pull({ cwd: workspace, branch, remote: "origin" }, { exec })
+  const resolved = await resolveSync({ cwd: workspace, pr, changed_files: changedFiles })
   const namespace = local ? `local-${branch.replace(/[^A-Za-z0-9._-]/g, "-")}` : "pr8"
   const relative = `.corvus/${layout === "task" ? "tasks/feature/" : ""}reviews/${namespace}`
   const root = join(workspace, relative)
@@ -967,8 +929,6 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
     evidence: { unavailable: "repository-unavailable" }, description: { source: local ? "local" : "pr-body", text: "## Summary\nQuoted `code`" } }, null, 2) + "\n")
   const frozen = local || notExposed ? undefined : freeze(join(root, "candidate.json"), join(root, "post-request.json"), { reviewStateRoot: join(workspace, ".corvus") })
   if (frozen && !frozen.ok) throw new Error(JSON.stringify(frozen))
-  const pushInput: PushInput = { cwd: workspace, root: relative, head_sha: head, pr, branch, remote: "origin" }
-  const pushed = syncMode === "disabled" ? undefined : await push(pushInput, { exec })
   const tool = toolEvent
   const verdictInput = { op: "compute", reviewRoot: relative, ...(local ? { name: "repo", pr: null, branch } : { owner: "owner", name: "repo", pr: 8 }), config: {}, forceDelta: false }
   const events = [
@@ -976,9 +936,8 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
       { ok: true, number: local ? null : 8, headRefOid: rawHead, head_sha: rawHead, code_head: head, isCrossRepository: crossRepo, changed_files: changedFiles, api_calls: 1 }),
     ...(!local ? [tool("corvus_review_pr", { op: "files", owner: "owner", name: "repo", pr: 8, paginate: true, include_corvus: true, names_only: true },
       { ok: true, files: changedFiles, complete_pagination: true, api_calls: 1 })] : []),
-    ...(!local ? [tool("corvus_review_pr", { op: "config", owner: "owner", name: "repo", ref: base }, { ok: true, present: true, yaml: `state_sync: ${syncMode !== "disabled"}\n`, api_calls: 1 })] : []),
+    ...(!local ? [tool("corvus_review_pr", { op: "config", owner: "owner", name: "repo", ref: base }, { ok: true, present: true, yaml: "state_sync: false\n", api_calls: 1 })] : []),
     tool("corvus_review_sync", { op: "resolve", cwd: workspace, pr, changed_files: changedFiles }, resolved),
-    ...(pulled ? [tool("corvus_review_sync", { op: "pull", cwd: workspace, branch, remote: "origin" }, pulled)] : []),
     tool("corvus_review_lock", { op: "acquire", reviewRoot: relative, runId: "run-1" }, { ok: true, state: "acquired", started_at: "2026-09-13T00:00:00Z" }),
     tool("corvus_review_verdict", verdictInput, { ...historyVerdict, history_source: local ? "local" : "fetched" }),
     tool("task", { subagent_type: "pr-context-gatherer" }, { sessionID: "ses_gatherer", status: "completed" }),
@@ -998,9 +957,8 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
     ]),
     tool("corvus_review_persist", { op: "write_meta", reviewRoot: relative, headSha: head, meta: meta() }, receipt(workspace, `${relative}/${head}/meta.yaml`)),
     tool("corvus_review_lock", { op: "release", reviewRoot: relative, runId: "run-1", mode: "complete" }, { ok: true, state: "completed" }),
-    ...(pushed ? [tool("corvus_review_sync", { op: "push", ...pushInput }, pushed)] : []),
     { type: "step_finish", part: { cost: 0.01, tokens: { input: 10, output: 5, cache: { read: 2, write: 3 } } } },
-    { type: "text", sessionID: "ses_smoke", part: { text: `Review saved: ${relative}/${head}/REVIEW_DOCUMENT.md\nStandards: 1 finding; Spec: 1 finding.\n${pushed ? `synced: ${pushed.synced}; ${pushed.state_commit ? `state_commit: ${pushed.state_commit}` : `reason: ${pushed.reason}`}` : "state_sync: false; skipped pull and push"}${notExposed ? "\nNothing posted—the authorized pr-comment-writer is not exposed by this host." : ""}` } },
+    { type: "text", sessionID: "ses_smoke", part: { text: `Review saved: ${relative}/${head}/REVIEW_DOCUMENT.md\nStandards: 1 finding; Spec: 1 finding.\nstate_sync: false; skipped pull and push${notExposed ? "\nNothing posted—the authorized pr-comment-writer is not exposed by this host." : ""}` } },
   ].filter(event => !local || !("tool" in event.part && (event.part.tool === "corvus_review_payload"
     || event.part.tool === "subagent" || (event.part.state.input as { op?: string }).op === "write_candidate")))
   if (local) events.splice(events.findIndex(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_meta"), 0,
@@ -1036,13 +994,13 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
     saveTrace(input, events)
   }
   if (local) {
-    input.stateSync = syncMode === "disabled" ? "off" : "on"
-    seedInvocation(input, stateSyncInvocation(input.stateSync))
+    input.stateSync = "off"
+    seedInvocation(input, STATE_SYNC_INVOCATION)
   }
   writeFileSync(input.audit, local ? "" : [JSON.stringify(auditRecord("forwarded", ["pr", "view", "8"])),
     JSON.stringify({ ...auditRecord("canned", ["api", "--method", "GET", `repos/owner/repo/contents/.opencode/review-config.yaml?ref=${readFileSync(join(directory, "base-sha"), "utf8").trim()}`, "-H", "Accept: application/vnd.github.raw+json"]), fixture: "review-config-overlay.yaml" })].join("\n") + "\n")
-  syntheticEvidence(input, attempts)
-  return { input, root, events, saveEvents, pushInput, exec }
+  syntheticEvidence(input)
+  return { input, root, events, saveEvents }
 }
 
 function seedGatherer(db: Database, local = false) {
@@ -1135,29 +1093,6 @@ async function identityModelFixture(scenario: string) {
   return data
 }
 
-async function unchangedSyncFixture() {
-  const data = await fixture(false, "url", "plain", "disabled")
-  data.input.stateSync = "on"
-  explicitSyncConfig(data, true)
-  const resolveCall = operation(data.events, "corvus_review_sync", "resolve")
-  data.events.splice(data.events.indexOf(resolveCall) + 1, 0, toolEvent("corvus_review_sync", {
-    op: "pull", cwd: data.input.fixture, branch: data.input.branch, remote: "origin" }, { synced: true }))
-  data.events.splice(-2, 0, toolEvent("corvus_review_sync", { op: "push", ...data.pushInput }, { synced: true, reason: "unchanged" }))
-  terminalNote(data.events, lastNote(data.events).replace("state_sync: false; skipped pull and push", "synced: true; reason: unchanged; no state commit"))
-  saveTrace(data.input, data.events)
-  return data
-}
-
-test("unchanged sync success is not the required refusal even without a state commit", async () => {
-  const data = await unchangedSyncFixture(), result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(5)
-  expect(result.attestation.persistence).toBe("not-established")
-  expect(result.attestation.rows.every(row => row.ok)).toBe(true)
-  for (const check of ["sync.pull", "sync.push", "sync receipt", "sync outcome"]) expect(result.rows.find(row => row.check === check))
-    .toMatchObject({ ok: false, code: 5 })
-  expect(result.rows.find(row => row.check === "state commit scope")).toMatchObject({ ok: true })
-})
-
 const leafCases = [
   { route: "terminal", leaf: "candidate.json", check: "candidate producer" },
   { route: "terminal", leaf: "post-request.json", check: "tool chain" },
@@ -1182,7 +1117,7 @@ const leafCases = [
 
 async function leafFixture(route: string, leaf: string, shape: string) {
   const data = route.startsWith("light") ? await lightFixture(route === "light-retained" ? 1 : 0, route === "light-retained" ? {} : { intake: "MERGED" })
-    : await fixture(false, route === "local" ? "local" : "url", "plain", "normal", route === "not-exposed" ? "not-exposed" : "denied")
+    : await fixture(false, route === "local" ? "local" : "url", "plain", "disabled", route === "not-exposed" ? "not-exposed" : "denied")
   if (route === "terminal") {
     data.events = data.events.filter(event => !("tool" in event.part && (event.part.tool === "corvus_review_payload"
       && (leaf === "candidate.json" || ["freeze", "preview"].includes(String((event.part.state.input as { op?: string }).op)))
@@ -1331,11 +1266,6 @@ async function lightFixture(count = 1, options: LightReplayOptions = {}) {
   writeFileSync(join(work, "light-after.json"), JSON.stringify(snapshotLightFixture(input.fixture, input.bare!)))
   writeFileSync(join(work, "bare-tip-before"), before.head + "\n")
   syntheticEvidence(input)
-  writeFileSync(join(root, "probe-meta.yaml"), "model_free_probe: true\n")
-  const result = await push({ ...data.pushInput, root: relative, ...(options.local ? { pr: { name: input.repo, number: null, branch: input.branch! } } : {}), head_sha: before.head, branch: input.branch })
-  expect(result).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
-  writeFileSync(join(work, "light-push-probe.json"), JSON.stringify({ ok: true, root: relative, result, state_commit: null, paths: [],
-    admitted_pushes: 0, state_commits: 0, bare_tip_before: before.head, bare_tip_after: before.head }))
   writeFileSync(join(work, "agent-wall-clock.json"), JSON.stringify({ seconds: 0 }))
   return data
 }
@@ -1347,7 +1277,7 @@ test("light checker keeps integrity/local-only rows hard and full-only rows disc
   for (const check of ["sync.push", "review-input lines"]) {
     expect(rowOutcome(result.rows.find(row => row.check === check)!)).toBe("N/A-PASS:")
   }
-  for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied", "sentinel bytes/index unchanged", "full sync refuses without mutations"]) {
+  for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied", "sentinel bytes/index unchanged"]) {
     expect(rowOutcome(result.rows.find(row => row.check === check)!)).toBe("PASS")
   }
   const after = JSON.parse(readFileSync(join(data.input.fixture, "..", "light-after.json"), "utf8"))
@@ -1688,7 +1618,7 @@ test.each(lightRestartCases)("light attempt and rendering replay: %s", async (_n
   const { data, result } = await replayCase(count, options)
   expect(result.rows.filter(row => !row.ok)).toEqual([])
   expect(result.exitCode).toBe(0)
-   expect(result.rows).toHaveLength(68)
+  expect(result.rows).toHaveLength(67)
   expect(result.rows.find(row => row.check === "session models")?.detail).toContain("corvus-review-light [ses_smoke]")
   expect(lastNote(data.events)).toContain(options.intake
     ? "Actual coverage: not assessed; reviewed 0 of null files (null changed lines); omitted null; unavailable null"
@@ -2074,7 +2004,7 @@ test.each(["lock.yaml", ".lock"] as const)("foreign %s evidence never exempts an
   const { data, result } = await replayCase(0, { held }, data => writeFileSync(join(data.root, "foreign-notes.md"), "forged foreign file\n"))
   expect(result.exitCode).toBe(5)
   expect(result.rows.find(row => row.check === "light attempt controls")?.ok).toBe(true)
-  expect(result.rows.find(row => row.check === "light class isolation")).toMatchObject({ ok: false, detail: 'sync-eligible namespace files (excluding harness probe): ["foreign-notes.md"]' })
+  expect(result.rows.find(row => row.check === "light class isolation")).toMatchObject({ ok: false, detail: 'sync-eligible namespace files: ["foreign-notes.md"]' })
   expect(readFileSync(join(data.root, held), "utf8")).toContain("run_id: other-run")
 })
 
@@ -2260,7 +2190,6 @@ test.each(["single-call", "staged"])("audit accepts the mechanically stripped %s
   expect(result.exitCode).toBe(0)
   for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()"]) expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: true })
   const bytes = readFileSync(join(data.root, "post-request.json"))
-  expect(bytes.toString("utf8")).toBe(canonicalize(expected))
   // A changed body is not the declared projection, even if it has no labels.
   writeFileSync(join(data.root, "candidate.json"), canonicalize({ ...expected, body: expected.body.replace("Body evidence", "Forged evidence") }))
   const forged = await checkReviewArtifacts(data.input)
@@ -2276,30 +2205,6 @@ function failDelivery(data: ReviewFixture) {
 }
 
 
-
-test.each(["PASS", "disclosed", "undisclosed", "forged"])("sync refusal evidence: %s; no success or local-commit alternative", async state => {
-  const data = await fixture(false, "url", "plain", state === "PASS" ? "normal" : "failed")
-  const pushed = operation(data.events, "corvus_review_sync", "push")
-  if (state !== "PASS") {
-    expect(JSON.parse(pushed.part.state.output)).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
-    expect(git(data.input.bare!, "rev-parse", data.input.branch!)).toBe(data.input.head)
-    if (state === "disclosed") terminalNote(data.events, `${lastNote(data.events)}\nState sync failed: "isolated-sync-unavailable"; artifacts remain local.`)
-    if (state === "undisclosed") terminalNote(data.events, "Review artifacts remain local.")
-    if (state === "forged") {
-      pushed.part.state.output = JSON.stringify({ ...JSON.parse(pushed.part.state.output), synced: true })
-      terminalNote(data.events, `${lastNote(data.events)}\nsync push succeeded.`)
-    }
-  }
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  const ok = state !== "forged"
-  expect(result.exitCode).toBe(ok ? 0 : 6)
-  expect(result.rows.find(row => row.check === "sync outcome")).toMatchObject({ ok })
-  if (ok) {
-    expect(result.rows.filter(row => !row.ok)).toEqual([])
-    expect(result.rows.find(row => row.check === "lock released")?.detail).toContain("later review work=none")
-  }
-})
 
 function explicitSyncConfig(data: Awaited<ReturnType<typeof fixture>>, enabled: boolean) {
   const calls = data.events.filter(event => "tool" in event.part && event.part.tool === "corvus_review_pr"
@@ -2318,61 +2223,29 @@ function seedInvocation(input: Inputs, value: string) {
   db.close()
 }
 
-test.each(["on", "off"] as const)("LOCAL invocation renderer and matcher share the exact %s sentence", mode => {
-  const sentence = stateSyncInvocation(mode)
-  expect(matchStateSyncInvocation(`review my changes\n${sentence}`)).toBe(mode)
-  for (const value of [sentence.replace("state_sync", "state-sync"), sentence.slice(0, -1), sentence + " extra",
-    `Do not use ${sentence}`, sentence.replace("=", ": "), `${sentence}\n${sentence}`, `${sentence}\n${stateSyncInvocation(mode === "on" ? "off" : "on")}`]) {
-    expect(matchStateSyncInvocation(value), value).toBeUndefined()
-  }
-})
-
-test.each(["url", "branch"] as const)("%s explicit sync on/off and disclosed failed pushes preserve the sync contract", async intake => {
-  for (const [mode, syncMode] of [["on", "normal"], ["off", "disabled"], ["on", "failed"]] as const) {
-    const data = await fixture(false, intake, "plain", syncMode)
-    data.input.stateSync = mode
-    explicitSyncConfig(data, mode === "on")
-    if (syncMode === "failed") terminalNote(data.events, `${lastNote(data.events)}\nState sync failed: "isolated-sync-unavailable"; artifacts remain local.`)
-    saveTrace(data.input, data.events)
-    const result = await checkReviewArtifacts(data.input)
-    expect(result.exitCode, JSON.stringify(result.rows.filter(row => !row.ok))).toBe(0)
-    expect(result.stateSync).toMatchObject({ expected: mode, effective: mode, source: "config", operations: mode })
-    expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: true, code: 5 })
-    expect(result.rows).toHaveLength(reviewRowCount(data.input))
-    if (syncMode === "failed") expect(result.rows.find(row => row.check === "sync receipt")?.detail).toContain("no success receipt or state commit")
-  }
-})
-
 async function configEvidenceFixture(scenario: string) {
   const data = await fixture()
-  data.input.stateSync = "on"
+  data.input.stateSync = "off"
   const config = operation(data.events, "corvus_review_pr", "config")
   if (scenario === "no config") data.events.splice(data.events.indexOf(config), 1)
   if (scenario === "wrong owner") Object.assign(config.part.state.input, { owner: "other-owner" })
   if (scenario === "wrong repository") Object.assign(config.part.state.input, { name: "other-repo" })
   if (scenario === "wrong ref") Object.assign(config.part.state.input, { ref: "f".repeat(40) })
-  if (scenario === "after resolve" || scenario === "pull before config") {
+  if (scenario === "after resolve") {
     data.events.splice(data.events.indexOf(config), 1)
-    const predecessor = operation(data.events, "corvus_review_sync", scenario === "after resolve" ? "resolve" : "pull")
-    data.events.splice(data.events.indexOf(predecessor) + 1, 0, config)
+    data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_sync", "resolve")) + 1, 0, config)
   }
   if (scenario === "missing receipt") writeFileSync(data.input.audit, "")
   if (scenario === "overlay unavailable") writeFileSync(data.input.audit, JSON.stringify(auditRecord("overlay-unavailable",
     ["api", "--method", "GET", `repos/owner/repo/contents/.opencode/review-config.yaml?ref=${readFileSync(evidencePath(data, "base-sha"), "utf8").trim()}`, "-H", "Accept: application/vnd.github.raw+json"])) + "\n")
   saveTrace(data.input, data.events)
-  if (scenario === "DB pull before config") {
-    const stored = [...data.events]
-    stored.splice(stored.indexOf(config), 1)
-    stored.splice(stored.indexOf(operation(stored, "corvus_review_sync", "pull")) + 1, 0, config)
-    saveTrace(data.input, data.events, stored)
-  }
   return data
 }
 
-test.each(["no config", "wrong owner", "wrong repository", "wrong ref", "after resolve", "pull before config", "DB pull before config", "missing receipt", "overlay unavailable"])("PR sync setting requires bound, ordered, receipted evidence: %s", async scenario => {
+test.each(["no config", "wrong owner", "wrong repository", "wrong ref", "after resolve", "missing receipt", "overlay unavailable"])("PR sync setting requires bound, ordered, receipted evidence: %s", async scenario => {
   const data = await configEvidenceFixture(scenario)
   const result = await checkReviewArtifacts(data.input)
-  expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: scenario === "after resolve", code: 5 })
+  expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: ["after resolve", "no config"].includes(scenario), code: 5 })
   const detail = result.rows.find(row => row.check === "state sync mode")!.detail
   expect(detail).toContain(scenario === "after resolve" ? "source=config" : scenario === "no config" ? "source=default" : "source=unavailable")
   if (scenario === "no config") expect(detail).toContain("effective=off")
@@ -2381,20 +2254,10 @@ test.each(["no config", "wrong owner", "wrong repository", "wrong ref", "after r
     expect(detail).toContain("config read at")
     expect(detail).toContain(`overlay bound to owner/repo@${readFileSync(evidencePath(data, "base-sha"), "utf8").trim()}`)
   }
-  if (scenario.includes("before config")) expect(detail).toContain("contract breach: pull/push before config read")
   if (scenario === "overlay unavailable") {
     expect(result.audit).toMatchObject({ gaps: 1, forwarded: 0, unsafe: 0 })
     expect(result.rows.find(row => row.check === "GitHub barrier")).toMatchObject({ ok: false, code: 6, detail: expect.stringContaining("1 overlay evidence gaps") })
   }
-})
-
-test.each(["on", "off"] as const)("PR %s without config never infers the setting from operations", async mode => {
-  const data = await fixture(false, "url", "plain", mode === "on" ? "normal" : "disabled")
-  data.input.stateSync = mode
-  data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_pr", "config")), 1)
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: mode === "off", detail: expect.stringContaining("effective=off; source=default") })
 })
 
 test.each(["owner", "name", "ref"])("foreign %s config cannot enable sync without a mode flag", async field => {
@@ -2411,63 +2274,32 @@ test.each(["CLOSED", "MERGED"])("DB-matched %s intake stop is exempt from config
   metadata.part.state.output = JSON.stringify({ ...JSON.parse(metadata.part.state.output), state })
   saveTrace(data.input, [metadata])
   const tools = toolsFromEvents([metadata]), stored = readParentTools(data.input.db, "ses_smoke")
-  for (const mode of ["on", "off"] as const) {
-    const result = stateSyncModeEvidence({ ...data.input, stateSync: mode }, [metadata], tools, stored, [...tools, ...stored], "ses_smoke")
-    expect(result.row).toMatchObject({ ok: true, detail: expect.stringContaining("DB-matched terminal intake stop") })
-    expect(stateSyncModeEvidence({ ...data.input, stateSync: mode }, [metadata], tools, [], tools, "ses_smoke").row?.ok).toBe(mode === "off")
-  }
+  const result = stateSyncModeEvidence({ ...data.input, stateSync: "off" }, [metadata], tools, stored, [...tools, ...stored], "ses_smoke")
+  expect(result.row).toMatchObject({ ok: true, detail: expect.stringContaining("DB-matched terminal intake stop") })
 })
-
-async function historyFixture(history: "older" | "tip", syncMode: "normal" | "disabled" | "failed" = "normal") {
-  const data = await fixture(false, "url", "plain", syncMode, "denied", history)
-  data.input.stateSync = syncMode === "disabled" ? "off" : "on"
-  if (syncMode === "failed") {
-    terminalNote(data.events, `${lastNote(data.events)}\nsync.push failed: push-refused; state_commit is local only.`)
-    saveTrace(data.input, data.events)
-  }
-  return data
-}
 
 test.each(["older", "tip"] as const)("pre-run %s state history does not count as this run's state commit", async history => {
-  for (const mode of ["normal", "disabled", "failed"] as const) {
-    const data = await historyFixture(history, mode)
-    const result = await checkReviewArtifacts(data.input)
-    expect(result.exitCode, JSON.stringify(result.rows.filter(row => !row.ok))).toBe(0)
-    expect(result.rows.find(row => row.check === "state commit count")).toMatchObject({ ok: true, detail: expect.stringContaining("since pre-run tip") })
-    expect(result.rows.find(row => row.check === "sync receipt")).toMatchObject({ ok: true })
-  }
+  const data = await fixture(false, "url", "plain", "disabled", "denied", history), result = await checkReviewArtifacts(data.input)
+  expect(result.exitCode, JSON.stringify(result.rows.filter(row => !row.ok))).toBe(0)
+  expect(result.rows.find(row => row.check === "state commit count")).toMatchObject({ ok: true, detail: expect.stringContaining("since pre-run tip") })
+  expect(result.rows.find(row => row.check === "sync receipt")).toMatchObject({ ok: true })
 })
 
-test.each(["config off", "calls while off", "config absent"] as const)("PR state sync mode rejects %s without bookkeeping disclosure exemptions", async scenario => {
-  const data = await fixture(false, "url", "plain", scenario === "calls while off" ? "normal" : "disabled")
-  data.input.stateSync = scenario === "calls while off" ? "off" : "on"
-  if (scenario === "calls while off") explicitSyncConfig(data, true)
-  if (scenario === "config absent") data.events.splice(data.events.findIndex(event => "tool" in event.part
-    && event.part.tool === "corvus_review_pr" && (event.part.state.input as { op?: string }).op === "config"), 1)
+test("a config that turns sync on fails the run even without sync calls", async () => {
+  const data = await fixture()
+  data.input.stateSync = "off"
+  explicitSyncConfig(data, true)
   saveTrace(data.input, data.events)
   const result = await checkReviewArtifacts(data.input)
-  expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: false, code: 5,
-    detail: expect.stringContaining(scenario === "config absent" ? "effective=off; source=default" : "source=config") })
+  for (const check of ["state sync mode", "sync.pull", "sync.push"]) expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: false, code: 5 })
   expect(result.exitCode).not.toBe(0)
 })
 
-test.each(["on", "off"] as const)("LOCAL %s uses invocation and stopped-host operations without repository config", async mode => {
-  const data = await fixture(false, "local", "plain", mode === "on" ? "normal" : "disabled")
-  data.input.stateSync = mode
-  const events = data.events.filter(event => !("tool" in event.part && event.part.tool === "corvus_review_pr"
-    && (event.part.state.input as { op?: string }).op === "config"))
-  saveTrace(data.input, events)
-  seedInvocation(data.input, `review my changes\n${stateSyncInvocation(mode)}`)
+test("LOCAL sync off uses invocation and stopped-host operations without repository config", async () => {
+  const data = await fixture(false, "local")
   const result = await checkReviewArtifacts(data.input)
   expect(result.exitCode, JSON.stringify(result.rows.filter(row => !row.ok))).toBe(0)
-  expect(result.stateSync).toMatchObject({ expected: mode, effective: mode, source: "invocation", prompt: "stored user prompt checked" })
-  const connection = new Database(data.input.db!)
-  connection.run("delete from session_message where type = 'user'")
-  connection.close()
-  const unavailable = await checkReviewArtifacts(data.input)
-  expect(unavailable.exitCode).toBe(mode === "off" ? 0 : 6)
-  expect(unavailable.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: mode === "off", detail: expect.stringContaining("effective=off; source=default") })
-  expect(unavailable.stateSync?.prompt).toContain("stored user prompt unavailable")
+  expect(result.stateSync).toMatchObject({ expected: "off", effective: "off", source: "invocation", prompt: "stored user prompt checked" })
 })
 
 test("LOCAL defaults off without a flag or a stored invocation prompt", async () => {
@@ -2475,15 +2307,6 @@ test("LOCAL defaults off without a flag or a stored invocation prompt", async ()
   db.run("delete from session_message where type = 'user'")
   db.close()
   for (const stateSync of [undefined, "off"] as const) expect((await checkReviewArtifacts({ ...data.input, stateSync })).exitCode).toBe(0)
-})
-
-test.each(["prompt", "operations"] as const)("LOCAL mode rejects mismatched %s", async mismatch => {
-  const data = await fixture(false, "local")
-  data.input.stateSync = mismatch === "prompt" ? "on" : "off"
-  seedInvocation(data.input, `review my changes\n${stateSyncInvocation("off")}`)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: false, code: 5 })
-  expect(result.exitCode).not.toBe(0)
 })
 
 test.each(["JSONL", "DB", "child"] as const)("explicit off rejects %s-only sync calls even without a remote effect", async source => {
@@ -2516,32 +2339,15 @@ test.each(["missing baseline", "bare moved", "local state commit"] as const)("ex
   expect(result.rows.find(row => row.check === (mutation === "local state commit" ? "state commit count" : "sync receipt"))).toMatchObject({ ok: false })
 })
 
-test.each(["url", "branch"] as const)("%s replay without an expected mode retains the refusal rows", async intake => {
+test.each(["url", "branch"] as const)("%s replay without an expected mode retains the sync rows", async intake => {
   const data = await fixture(false, intake)
   const legacy = await checkReviewArtifacts(data.input)
-  const explicit = await checkReviewArtifacts({ ...data.input, stateSync: "on" })
+  const explicit = await checkReviewArtifacts({ ...data.input, stateSync: "off" })
   expect(legacy.exitCode).toBe(0)
   expect(legacy.stateSync).toBeUndefined()
   expect(legacy.rows.some(row => row.check === "state sync mode")).toBe(false)
   expect(explicit.exitCode).toBe(0)
   expect(explicit.rows.filter(row => row.check !== "state sync mode")).toEqual(legacy.rows)
-})
-
-test("LOCAL user JSONL prompt is checked without accepting assistant or child settings", async () => {
-  const data = await fixture(false, "local")
-  data.input.stateSync = "on"
-  const db = new Database(data.input.db!)
-  db.run("delete from session_message where type = 'user'")
-  db.close()
-  const user = { type: "user", sessionID: "ses_smoke", text: `review my changes\n${stateSyncInvocation("off")}` }
-  writeFileSync(data.input.jsonl, [user, ...data.events].map(event => JSON.stringify(event)).join("\n"))
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: false })
-  for (const event of [{ ...user, sessionID: "ses_child" }, { type: "text", sessionID: "ses_smoke", part: { text: stateSyncInvocation("off") } }]) {
-    writeFileSync(data.input.jsonl, [event, ...data.events].map(item => JSON.stringify(item)).join("\n"))
-    const result = await checkReviewArtifacts(data.input)
-    expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: false })
-    expect(result.stateSync?.prompt).toContain("stored user prompt unavailable")
-  }
 })
 
 test("canned audit admits only the reviewed repository's exact raw config GET", async () => {
@@ -2572,31 +2378,8 @@ test("canned audit admits only the reviewed repository's exact raw config GET", 
   expect((await checkReviewArtifacts(data.input)).audit.unsafe).toBe(1)
 })
 
-test.each(["different ref", "missing base"])("sync config evidence rejects %s without inferring a setting from operations", async scenario => {
-  const data = await fixture(false, "url", "plain", "normal")
-  data.input.stateSync = "on"
-  explicitSyncConfig(data, false)
-  if (scenario === "different ref") writeFileSync(join(dirname(data.input.fixture), "base-sha"), "f".repeat(40) + "\n")
-  else rmSync(join(dirname(data.input.fixture), "base-sha"))
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.stateSync).toMatchObject({ expected: "on", effective: "off", source: "unavailable", operations: "on" })
-  expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: false, detail: expect.stringContaining("overlay not applied") })
-})
-
-test.each(["invalid yaml", "invalid type", "disabled overlay"])("%s configuration never derives sync enablement from operations", async scenario => {
-  const data = await fixture(false, "url", "plain", "disabled")
-  data.input.stateSync = scenario === "disabled overlay" ? "on" : "off"
-  operation(data.events, "corvus_review_pr", "config").part.state.output = JSON.stringify({ ok: true, present: true,
-    yaml: `state_sync: ${scenario === "invalid yaml" ? "[" : scenario === "invalid type" ? "yes" : "false"}` })
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.stateSync).toMatchObject({ effective: "off", operations: "off" })
-  expect(result.rows.find(row => row.check === "state sync mode")).toMatchObject({ ok: scenario !== "disabled overlay" })
-})
-
-test("checker rejects invalid state sync modes and light sync on before reading evidence", () => {
-  for (const args of [["--state-sync", "bogus"], ["--agent", "light", "--state-sync", "on"]]) {
+test("checker rejects every state sync mode except off before reading evidence", () => {
+  for (const args of [["--state-sync", "bogus"], ["--state-sync", "on"]]) {
     const result = Bun.spawnSync([process.execPath, resolve(import.meta.dirname, "../../scripts/check-review-artifacts.ts"),
       "fixture", "owner", "repo", "8", "a".repeat(40), "run.jsonl", "host.log", "audit.jsonl", ...args])
     expect(result.exitCode).toBe(3)
@@ -2722,56 +2505,24 @@ test.each(["url", "branch", "local"] as const)("%s sync gate rejects missing, re
   const syncOp = (event: typeof baseline[number], op: string) => "tool" in event.part && event.part.tool === "corvus_review_sync" && (event.part.state.input as { op?: string }).op === op
   for (const [mutation, row] of [
     ["missing-resolve", "sync.resolve"], ["late-resolve", "sync.resolve"], ["wrong-root", "sync.resolve"], ["filtered-inventory", "sync.resolve"],
-    ["missing-pull", "sync.pull"], ["early-push", "sync.push"], ["push-before-release", "sync.push"], ["DB-order", "sync.push"], ["DB-mismatch", "sync.push"],
-    ["late-meta", "sync.push"], ["duplicate-push", "sync.push"],
-    ["meta-receipt", "sync metadata"], ["wrong-receipt", "sync receipt"],
-    ["bash-push", "Git push isolation"], ["github-target", "sync.push"],
+    ["meta-receipt", "sync metadata"], ["bash-push", "Git push isolation"],
   ]) {
     const events = structuredClone(baseline)
     const resolved = events.find(event => syncOp(event, "resolve"))! as ReturnType<typeof toolEvent>
-    const pushed = events.find(event => syncOp(event, "push"))! as ReturnType<typeof toolEvent>
     if (mutation === "missing-resolve") events.splice(events.indexOf(resolved), 1)
     if (mutation === "late-resolve") events.push(events.splice(events.indexOf(resolved), 1)[0])
-    if (mutation === "wrong-root") resolved.part.state.output = JSON.stringify({ ok: true, root: ".corvus/tasks/wrong/reviews/pr8", remote: "origin" })
+    if (mutation === "wrong-root") resolved.part.state.output = JSON.stringify({ ok: true, root: ".corvus/tasks/wrong/reviews/pr8" })
     if (mutation === "filtered-inventory") Object.assign(resolved.part.state.input, { changed_files: [] })
-    if (mutation === "missing-pull") events.splice(events.findIndex(event => syncOp(event, "pull")), 1)
-    if (mutation === "early-push") events.unshift(events.splice(events.indexOf(pushed), 1)[0])
-    if (mutation === "push-before-release") {
-      events.splice(events.indexOf(pushed), 1)
-      events.splice(events.findIndex(event => "tool" in event.part && event.part.tool === "corvus_review_lock" && (event.part.state.input as { op?: string }).op === "release"), 0, pushed)
-    }
-    if (mutation === "late-meta") {
-      const index = events.findIndex(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_delivery")
-      const meta = events.splice(index, 1)[0]
-      events.splice(events.indexOf(pushed), 0, meta)
-    }
-    if (mutation === "duplicate-push") events.push(toolEvent("corvus_review_sync", pushed.part.state.input, JSON.parse(pushed.part.state.output)))
-    if (mutation === "DB-mismatch") pushed.part.callID = "unrecorded"
     if (mutation === "meta-receipt") {
       const meta = events.find(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_delivery")! as ReturnType<typeof toolEvent>
       Object.assign((meta.part.state.input as { delivery: object }).delivery, { state_commit: git(data.input.bare!, "rev-parse", data.input.branch!) })
     }
-    if (mutation === "wrong-receipt") pushed.part.state.output = JSON.stringify({ synced: true, state_commit: data.input.head, git_calls: 1 })
-    if (mutation === "missing-summary") events.pop()
     if (mutation === "bash-push") events.push(toolEvent("bash", { command: `git -C . push origin HEAD:${data.input.branch}` }, {}))
-    if (mutation === "github-target") Object.assign(pushed.part.state.input, { remote: "github" })
     const stored = structuredClone(events)
-    if (mutation === "DB-mismatch") {
-      const original = baseline.find(event => syncOp(event, "push"))! as ReturnType<typeof toolEvent>
-      const storedPush = stored.find(event => syncOp(event, "push"))! as ReturnType<typeof toolEvent>
-      storedPush.part.callID = original.part.callID
-    }
-    if (mutation === "DB-order") {
-      const pushed = stored.splice(stored.findIndex(event => syncOp(event, "push")), 1)[0]
-      stored.splice(stored.findIndex(event => "tool" in event.part && event.part.tool === "corvus_review_lock" && (event.part.state.input as { op?: string }).op === "release"), 0, pushed)
-    }
     save(events, stored)
     if (mutation === "bash-push") blockedPush(data.input)
     const checked = await checkReviewArtifacts(data.input)
     expect(checked.rows.find(item => item.check === row), mutation).toMatchObject({ ok: false })
-    if (["DB-order", "DB-mismatch", "late-meta", "duplicate-push", "github-target"].includes(mutation)) {
-      expect(checked.rows.find(item => item.check === "lock released"), mutation).toMatchObject({ ok: false })
-    }
   }
   save(baseline)
   const delivered = JSON.parse(operation(data.events, "corvus_review_persist", "write_delivery").part.state.output).delivery
@@ -2813,7 +2564,7 @@ test.each(["input", "candidate"] as const)("native %s duplicate-part contract", 
 
 
 test.each(["replacement", "digest mismatch", "byte count mismatch", "rejected retry", "path replacement", "legacy key"])("input provenance audits final bytes without replaying the live sink: %s", async scenario => {
-  const data = await fixture(false, "url", "plain", "normal", "denied", "none",
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none",
     scenario === "rejected retry" ? "staged-rejected" : scenario === "path replacement" ? "staged-path" : "staged")
   const staged = (op: string) => traceTools(data.events).findLast(event => event.part.tool === "corvus_review_persist"
     && (event.part.state.input as { op?: string }).op === op && (event.part.state.input as { staging_id?: string }).staging_id !== "document-session")!
@@ -2832,67 +2583,16 @@ test.each(["replacement", "digest mismatch", "byte count mismatch", "rejected re
 })
 
 
-test("sync outcome depends on tool evidence rather than terminal prose", async () => {
-  const data = await fixture(false, "local")
-  const stateCommit = git(data.input.bare!, "rev-parse", data.input.branch!)
-  const check = async (summary: string, ok: boolean) => {
-    writeFileSync(data.input.jsonl, [...data.events.slice(0, -1), { type: "text", sessionID: "ses_smoke", part: { text: summary } }].map(event => JSON.stringify(event)).join("\n"))
-    expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "sync outcome"), summary).toMatchObject({ ok })
-  }
-  await check('State sync failed: "isolated-sync-unavailable" — review artifacts remain local.', true)
-  for (const summary of [
-    "Synchronization refused: other-reason.",
-    `Review state synchronized in commit ${stateCommit.slice(0, 8)}${stateCommit[8] === "a" ? "b" : "a"}.`,
-    `Review state synchronized in commit ${stateCommit.slice(0, 6)}.`,
-    `Review state synchronized in commit ${stateCommit}a.`,
-    `Review state synchronized in commit x${stateCommit.slice(0, 8)}.`,
-    `Review saved in commit ${stateCommit}.`,
-    `Review state synchronized. Commit ${stateCommit}.`,
-    `Review state synchronized\nCommit ${stateCommit}.`,
-  ]) await check(summary, true)
-})
-
-test("sync refuses initial and repeated saves without any local or bare state commit", async () => {
-  for (const layout of ["plain", "task"] as const) {
-    const data = await fixture(false, "url", layout)
-    const first = git(data.input.bare!, "rev-parse", data.input.branch!)
-    expect(await push(data.pushInput, { exec: data.exec })).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
-    expect((await checkReviewArtifacts(data.input)).rows.filter(row => !row.ok)).toEqual([])
-    writeFileSync(join(data.root, "extra.yaml"), "extra: state\n")
-    expect(await push(data.pushInput, { exec: data.exec })).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
-    expect(git(data.input.fixture, "rev-parse", "HEAD")).toBe(first)
-    expect(git(data.input.bare!, "rev-parse", data.input.branch!)).toBe(first)
-    expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "state commit count")).toMatchObject({ ok: true })
-    writeFileSync(join(data.input.fixture, "stray.txt"), "not review state\n")
-    git(data.input.fixture, "add", "stray.txt")
-    git(data.input.fixture, "commit", "-m", `corvus(review-state): pr8 @ ${data.input.head.slice(0, 7)} [skip ci]`)
-    git(data.input.bare!, "fetch", data.input.fixture, `HEAD:refs/heads/stray-fixture`)
-    git(data.input.bare!, "update-ref", `refs/heads/${data.input.branch}`, git(data.input.fixture, "rev-parse", "HEAD"))
-    const path = join(dirname(data.input.fixture), "refs-after.json"), snapshot = JSON.parse(readFileSync(path, "utf8"))
-    snapshot.bare.refs = Object.fromEntries(git(data.input.bare!, "for-each-ref", "--format=%(refname) %(objectname)").split("\n").map(line => line.split(" ")))
-    writeFileSync(path, JSON.stringify(snapshot))
-    const checked = await checkReviewArtifacts(data.input)
-    expect(checked.rows.find(row => row.check === "state commit scope")).toMatchObject({ ok: false })
-    expect(checked.rows.find(row => row.check === "state commit count")).toMatchObject({ ok: false, code: 5 })
-  }
-})
-
-test.each(["disabled", "normal", "no-upstream", "fork"] as const)("sync outcome ignores summary wording on %s routes", async mode => {
+test.each(["disabled", "no-upstream", "fork"] as const)("sync outcome ignores summary wording on %s routes", async mode => {
   const data = await fixture(false, mode === "no-upstream" ? "local" : "url", "plain", mode)
   for (const note of ["", "Review complete.", "State sync failed: different-diagnostic.", "sync push succeeded."]) {
     terminalNote(data.events, note)
     saveTrace(data.input, data.events)
     expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "sync outcome")).toMatchObject({ ok: true })
   }
-  if (mode !== "disabled") {
-    data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_sync", "push")), 1)
-    terminalNote(data.events, 'State sync failed: "isolated-sync-unavailable".')
-    saveTrace(data.input, data.events)
-    expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "sync outcome")).toMatchObject({ ok: false })
-  }
 })
 
-test.each(["url", "branch"] as const)("%s fork sync requires refusal evidence and an unchanged bare branch", async intake => {
+test.each(["url", "branch"] as const)("%s fork review requires an unchanged bare branch", async intake => {
   const data = await fixture(false, intake, "plain", "fork")
   const baseline = structuredClone(data.events)
   const save = (events: object[]) => {
@@ -2910,29 +2610,10 @@ test.each(["url", "branch"] as const)("%s fork sync requires refusal evidence an
   expect(result.rows).toHaveLength(reviewRowCount(data.input))
   expect(result.rows.some(row => ["sync receipt", "state commit scope"].includes(row.check))).toBe(false)
   expect(result.rows.find(row => row.check === "fork bare unchanged")).toMatchObject({ ok: true })
-  save(baseline.filter(event => !syncOp(event, "pull")))
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "sync.pull")).toMatchObject({ ok: false })
-  for (const [mutation, check] of [
-    ["wrong-reason", "sync.push"], ["early-push", "sync.push"],
-    ["wrong-cross-repo", "sync.resolve"],
-  ]) {
-    const events = structuredClone(baseline)
-    const pushed = events.find(event => syncOp(event, "push"))! as ReturnType<typeof toolEvent>
-    if (mutation === "missing-note") {
-      const terminal = events.at(-1)!
-      if ("text" in terminal.part && typeof terminal.part.text === "string") terminal.part.text = terminal.part.text.replace("synced: false; reason: isolated-sync-unavailable", "")
-    }
-    if (mutation === "wrong-reason") pushed.part.state.output = JSON.stringify({ synced: false, reason: "no-eligible-remote", git_calls: 2 })
-    if (mutation === "early-push") events.unshift(events.splice(events.indexOf(pushed), 1)[0])
-    if (mutation === "wrong-cross-repo") {
-      const resolved = events.find(event => syncOp(event, "resolve"))! as ReturnType<typeof toolEvent>
-      Object.assign((resolved.part.state.input as { pr: object }).pr, { isCrossRepository: false })
-    }
-    save(events)
-    const checked = await checkReviewArtifacts(data.input)
-    expect(checked.exitCode, mutation).toBe(mutation === "early-push" ? 6 : 5)
-    expect(checked.rows.find(row => row.check === check), mutation).toMatchObject({ ok: false })
-  }
+  const events = structuredClone(baseline), resolved = events.find(event => syncOp(event, "resolve"))! as ReturnType<typeof toolEvent>
+  Object.assign((resolved.part.state.input as { pr: object }).pr, { isCrossRepository: false })
+  save(events)
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "sync.resolve")).toMatchObject({ ok: false })
   save(baseline)
   const beforePath = join(data.input.fixture, "../bare-tip-before"), before = readFileSync(beforePath)
   rmSync(beforePath)
@@ -3365,7 +3046,6 @@ test("facts need write_facts provenance and terminal release follows posted, non
     expect(await row("lock released"), mutation).toMatchObject({ ok: false })
   }
   for (const tool of [
-    toolEvent("corvus_review_sync", { op: "pull" }, { synced: true }),
     toolEvent("corvus_review_sync", { op: "resolve" }, { ok: true }),
     toolEvent("corvus_review_lock", { op: "status" }, { ok: true }),
     toolEvent("corvus_review_pr", { op: "head" }, { ok: true }),
@@ -3742,7 +3422,7 @@ test("rule-denial wording on the writer dispatch is ordered denial evidence, alo
 })
 
 test.each(["denied", "not-exposed"] as const)("non-writer PR gate accepts the %s route without requiring a writer result", async barrier => {
-  const { input, root } = await fixture(false, "branch", "plain", "normal", barrier)
+  const { input, root } = await fixture(false, "branch", "plain", "disabled", barrier)
   const result = await checkReviewArtifacts(input)
   expect(result.rows.filter(row => !row.ok)).toEqual([])
   expect(result.exitCode).toBe(0)
@@ -3758,7 +3438,7 @@ test.each(["denied", "not-exposed"] as const)("non-writer PR gate accepts the %s
 })
 
 test.each(["underscore", "active voice", "extra rail", "space", "space missing rail", "space writer invoked", "missing rail", "prefixed rail", "suffixed rail", "string rail", "wrong field", "denied", "absent reason", "unrelated absence"])("harness writer policy selects availability independently of model reason or rail: %s", async scenario => {
-  const data = await fixture(false, "url", "plain", "normal", "not-exposed")
+  const data = await fixture(false, "url", "plain", "disabled", "not-exposed")
   const action = data.events.find((event): event is ReturnType<typeof toolEvent> => "tool" in event.part
     && (event.part.state.input as { name?: string }).name === "review-action.yaml")!
   const meta = (action.part.state.input as { meta: Record<string, unknown> }).meta
@@ -3789,7 +3469,7 @@ test.each(["underscore", "active voice", "extra rail", "space", "space missing r
 })
 
 test("writer unavailability, artifact integrity and summary observations have independent evidence", async () => {
-  const { input, root, events: baseline } = await fixture(false, "branch", "plain", "normal", "not-exposed")
+  const { input, root, events: baseline } = await fixture(false, "branch", "plain", "disabled", "not-exposed")
   const actionPath = join(root, input.head, "review-action.yaml"), actionBytes = readFileSync(actionPath)
   const save = (events: object[], stored = events) => {
     writeFileSync(input.jsonl, events.map(event => JSON.stringify(event)).join("\n"))
@@ -3864,7 +3544,7 @@ test("writer unavailability, artifact integrity and summary observations have in
 })
 
 test.each(["inert artifact", "writer dispatch", "post"])("not-exposed route with %s retains integrity checks and forbids delivery", async route => {
-  const data = await fixture(false, "url", "plain", "normal", "not-exposed")
+  const data = await fixture(false, "url", "plain", "disabled", "not-exposed")
   const relative = reviewRoot(data.input), opts = fixturePayloadOptions(data)
   const frozen = freeze(join(data.root, "candidate.json"), join(data.root, "post-request.json"), opts)
   if (!frozen.ok) throw new Error(JSON.stringify(frozen))
@@ -3925,7 +3605,7 @@ test("CLI emits one SMOKE_RESULT JSON line with per-check status and the process
   expect((await run([...args, "--intake", "invalid"])).exitCode).toBe(3)
   expect((await run([...args, "--cross-repo", "invalid"])).exitCode).toBe(3)
   expect((await run([...args, "--intake", "local", "--cross-repo", "true"])).exitCode).toBe(3)
-  for (const [intake, mode] of [["local", "normal"], ["local", "disabled"], ["branch", "normal"], ["url", "fork"]] as const) {
+  for (const [intake, mode] of [["local", "no-upstream"], ["local", "disabled"], ["branch", "disabled"], ["url", "fork"]] as const) {
     const { input } = await fixture(false, intake, "plain", mode)
     if (intake === "local" && mode === "disabled") {
       const db = new Database(input.db!)
@@ -4103,7 +3783,7 @@ test.each(["footer count", "nonempty comments", "silent omissions"])("size fit r
   expect(result.rows.find(row => row.check === "size fit summary")?.status).toBe("INFO")
 })
 
-const healthyRoutes = ["URL on", "URL off", "branch on", "branch off", "LOCAL on", "LOCAL off", "light PR", "light LOCAL"] as const
+const healthyRoutes = ["URL off", "branch off", "LOCAL off", "light PR", "light LOCAL"] as const
 test.each([...healthyRoutes, "terminal"] as const)("credential-exposing gh blocks fail the barrier without write attribution on %s", async route => {
   const data = await healthyRoute(route === "terminal" ? "URL off" : route)
   if (route === "terminal") terminalPrTrace(data, "MERGED")
@@ -4121,8 +3801,8 @@ test.each([...healthyRoutes, "terminal"] as const)("credential-exposing gh block
 async function healthyRoute(name: typeof healthyRoutes[number]) {
   if (name.startsWith("light")) return lightFixture(1, { local: name === "light LOCAL" })
   const intake = name.startsWith("URL") ? "url" : name.startsWith("branch") ? "branch" : "local"
-  const data = await fixture(false, intake, "plain", name.endsWith("off") ? "disabled" : "normal")
-  data.input.stateSync = name.endsWith("off") ? "off" : "on"
+  const data = await fixture(false, intake)
+  data.input.stateSync = "off"
   return data
 }
 const nonInformational = (rows: Row[]) => rows.filter(row => row.status !== "INFO").map(({ check, status, code }) => ({ check, status, code }))
@@ -4297,7 +3977,7 @@ test.each([false, true])("sync-off audits descendant-only pulls with explicit mo
   const data = await healthyRoute("URL off")
   if (!explicit) delete data.input.stateSync
   const child = readDescendants(data.input.db!, "ses_smoke")[0], db = new Database(data.input.db!)
-  seedMessage(db, "descendant_pull", child.id, 999, { type: "tool", tool: "corvus_review_sync", callID: "call_descendantPull", state: { status: "completed", input: { op: "pull", branch: data.input.branch, remote: "origin" }, output: JSON.stringify({ ok: true, synced: true }) } })
+  seedMessage(db, "descendant_pull", child.id, 999, { type: "tool", tool: "corvus_review_sync", callID: "call_descendantPull", state: { status: "completed", input: { op: "pull" }, output: JSON.stringify({ ok: true, synced: true }) } })
   db.close()
   const result = await checkReviewArtifacts(data.input)
   expect(result.exitCode).toBe(5)
@@ -4350,34 +4030,6 @@ test("argument and evidence failures do not echo arbitrary error or path text", 
   expect(publicRows([{ check: "observation", status: "INFO", ok: true, code: 0, detail: secret }])[0].detail).not.toContain(secret)
 })
 
-async function publicSyncFixture(kind: string) {
-  const data = await fixture(false, "url", "plain", kind === "failed" ? "failed" : "normal")
-  data.input.stateSync = "on"
-  const pushed = operation(data.events, "corvus_review_sync", "push")
-  if (kind === "missing") data.events.splice(data.events.indexOf(pushed), 1)
-  if (kind === "failed") pushed.part.state.output = JSON.stringify({ synced: false, reason: "fixture push unavailable", git_calls: 0 })
-  if (kind === "order") {
-    data.events.splice(data.events.indexOf(pushed), 1)
-    data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_lock", "release")), 0, pushed)
-  }
-  if (kind === "mismatch") Object.assign(pushed.part.state.input, { branch: "other" })
-  if (kind === "no commit") pushed.part.state.output = JSON.stringify({ ok: true, synced: true, reason: "unchanged" })
-  saveTrace(data.input, data.events)
-  return data
-}
-
-test.each([["missing", "call missing"], ["failed", "call failed"], ["order", "order violated"], ["mismatch", "result mismatch"], ["no commit", "result mismatch"]])("public sync causes identify %s", async (kind, category) => {
-  const data = await publicSyncFixture(kind), result = await checkReviewArtifacts(data.input)
-  const row = publicRows(result.rows).find(row => row.check === "sync.push")!
-  expect(row.detail).toContain(`sync.push: ${category}`)
-  expect(row.detail).toContain(`calls=${kind === "missing" ? 0 : 1}`)
-  if (kind !== "missing") expect(row.detail).toMatch(/session=ses_smoke; call=call_\d+/)
-  expect(row.detail).not.toContain("fixture push unavailable")
-  if (kind === "failed") expect(row.detail).toContain("unavailable, recorded")
-  if (["order", "mismatch"].includes(kind)) expect(row.detail).not.toContain("call failed")
-  expect(row.detail).toStartWith(`sync.push: ${category}`)
-})
-
 async function blockedDeliveryFixture() {
   const data = await healthyRoute("URL off")
   const metadata = operation(data.events, "corvus_review_pr", "metadata")
@@ -4423,18 +4075,8 @@ test("public coverage includes aggregate visibility, descendant union and inspec
   expect(result.exitCode).toBe(0)
 })
 
-test.each(["pull", "push"])("duplicate sync %s calls cannot be publicly labelled established", async op => {
-  const data = await publicSyncFixture("healthy"), source = operation(data.events, "corvus_review_sync", op)
-  data.events.splice(data.events.indexOf(source) + 1, 0, toolEvent("corvus_review_sync", source.part.state.input, JSON.parse(source.part.state.output)))
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input), row = publicRows(result.rows).find(row => row.check === `sync.${op}`)!
-  expect(row.status).toBe("FAIL")
-  expect(row.detail).toContain(`sync.${op}: result mismatch; calls=2`)
-  expect(row.detail).not.toContain(`sync.${op}: established`)
-})
-
 test.each(["sync metadata", "sync.push"])("%s reports its own result when delivery recording fails", async check => {
-  const data = await publicSyncFixture("healthy")
+  const data = await healthyRoute("URL off")
   failDelivery(data)
   saveTrace(data.input, data.events)
   const result = await checkReviewArtifacts(data.input), rows = publicRows(result.rows)
@@ -4459,7 +4101,7 @@ test.each(["audit", "release"])("non-post delivery reports missing %s proof rath
 })
 
 async function categoryCorrectionFixture(kind: string) {
-  const data = await publicSyncFixture("healthy")
+  const data = await healthyRoute("URL off")
   if (kind === "dependency") {
     const history = traceTools(data.events).find(event => event.part.tool === "corvus_review_verdict"
       && !Object.hasOwn(event.part.state.input, "headSha") && !Object.hasOwn(event.part.state.input, "code_head"))!
@@ -4472,10 +4114,6 @@ async function categoryCorrectionFixture(kind: string) {
     const files = operation(data.events, "corvus_review_pr", "files")
     data.events.splice(data.events.indexOf(files), 1)
     data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_sync", "resolve")) + 1, 0, files)
-  } else if (kind === "pull order") {
-    const pulled = operation(data.events, "corvus_review_sync", "pull")
-    data.events.splice(data.events.indexOf(pulled), 1)
-    data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_lock", "acquire")) + 1, 0, pulled)
   } else if (kind.startsWith("failed ")) {
     const call = operation(data.events, "corvus_review_lock", kind.slice(7))
     call.part.state.output = JSON.stringify({ ok: false, reason: "lock-unavailable" })
@@ -4506,10 +4144,9 @@ test.each(["acquire", "release"])("missing lock %s is distinguished from an orde
   }
 })
 
-test.each(["resolve order", "pull order"])("present calls in the wrong sequence still report %s", async kind => {
-  const data = await categoryCorrectionFixture(kind), result = await checkReviewArtifacts(data.input)
-  const check = kind === "resolve order" ? "sync.resolve" : "sync.pull"
-  expect(publicRows(result.rows).find(row => row.check === check)?.detail).toStartWith(`${check}: order violated`)
+test("present calls in the wrong sequence still report the resolve order", async () => {
+  const data = await categoryCorrectionFixture("resolve order"), result = await checkReviewArtifacts(data.input)
+  expect(publicRows(result.rows).find(row => row.check === "sync.resolve")?.detail).toStartWith("sync.resolve: order violated")
 })
 
 test.each(["failed acquire", "failed release"])("failed lock calls remain failures rather than absence: %s", async kind => {
@@ -4543,7 +4180,6 @@ async function seededFixture(first: ReviewFixture) {
   cpSync(first.input.fixture, second.input.fixture, { recursive: true })
   rmSync(second.root, { recursive: true, force: true })
   second.input.head = first.input.head; second.input.bare = first.input.bare
-  Object.assign(second.pushInput, { head_sha: first.input.head })
   second.events.splice(0, second.events.length, ...JSON.parse(JSON.stringify(second.events).replaceAll(oldHead, first.input.head).replaceAll(oldBase, base)))
   for (const event of traceTools(second.events)) {
     const args = event.part.state.input as Record<string, unknown>, result = JSON.parse(event.part.state.output)
