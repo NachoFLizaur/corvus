@@ -253,6 +253,11 @@ export function runFailingAtCall(sandbox: Sandbox, args: readonly string[], poin
   return runInstrumented(sandbox, args, point, "before", "throw Object.assign(new Error('injected failure'), { code: 'EIO' })")
 }
 
+/** Run a staged installer that runs a script, with the filesystem module in scope as fs, just before its Nth mutating filesystem call. */
+export function runActingAtCall(sandbox: Sandbox, args: readonly string[], point: number, script: string): KilledRun {
+  return runInstrumented(sandbox, args, point, "before", script)
+}
+
 function runInstrumented(sandbox: Sandbox, args: readonly string[], point: number | string, timing: "before" | "after", effect: string): KilledRun {
   assertIsolatedAncestors(sandbox)
   const staged = join(sandbox.root, "installer")

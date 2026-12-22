@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url"
 
 type Document = { text: string | null; status: string }
 type Input = { path: string; bytes: Buffer | null; document: Document }
-type Change = { path: string; expected: Buffer | null; next: string; removed: number }
+type Change = { path: string; expected: Buffer | null; next: string; removed: number; entries: { index: number; spec: string }[] }
 type Plan = { changes: Change[]; blocked?: { path: string; code: string; offset: number; length: number } }
 interface PlanModule {
   isCorvusSpec(spec: unknown): boolean
@@ -112,6 +112,11 @@ describe("install plan", () => {
     expect(plan.changes[0]!.next.startsWith(text.slice(0, -2))).toBe(true)
   })
 
+  test("each change names the entries the plan sets, in document order, with the spec each held", () => {
+    const plan = planInstall(pair(native(["other", "corvus-ai@{env:VERSION}", { package: old, options: {} }, { package: "corvus-ai", options: 7 }]), native([{ package: "corvus-ai@{file:v.txt}" }])), pin)
+    expect(plan.changes.map(change => change.entries.map(entry => [entry.index, entry.spec]))).toEqual([[[1, "corvus-ai@{env:VERSION}"], [2, old]], [[0, "corvus-ai@{file:v.txt}"]]])
+  })
+
   test("never edits the legacy key or an array-form entry in the native key", () => {
     const text = `{"plugin":["${old}",["corvus-ai",{}]],"plugins":[["${old}",{}]]}`
     expect(written(planInstall([input(text)], pin))).toEqual({ "opencode.json": `{"plugin":["${old}",["corvus-ai",{}]],"plugins":[["${old}",{}], "${pin}"]}` })
@@ -123,6 +128,11 @@ describe("uninstall plan", () => {
     const plan = planUninstall(pair(native([old, "other", { package: "corvus-ai", options: null }, "-corvus"]), native(["corvus-ai@latest"])))
     expect(written(plan)).toEqual({ "opencode.json": native(["other", "-corvus"]), "opencode.jsonc": "{}" })
     expect(plan.changes.map(change => change.removed)).toEqual([2, 1])
+  })
+
+  test("each change names the entries the plan removes, in document order, with the spec each held", () => {
+    const plan = planUninstall(pair(native(["corvus-ai@{env:VERSION}", "other", { package: "corvus-ai@{file:v.txt}", options: 7 }, old]), native(["{env:PLUGIN}", "corvus-ai"])))
+    expect(plan.changes.map(change => change.entries.map(entry => [entry.index, entry.spec]))).toEqual([[[0, "corvus-ai@{env:VERSION}"], [2, "corvus-ai@{file:v.txt}"], [3, old]], [[1, "corvus-ai"]]])
   })
 
   test("drops an emptied key unless a comment stays inside the property", () => {

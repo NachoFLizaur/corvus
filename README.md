@@ -109,24 +109,22 @@ Once the pin loads, agents, commands, skills, review tools and the default `web-
 
 - Each valid Corvus package entry (`corvus-ai`, or `corvus-ai@…` unless it aliases another npm package, as a string or an object's `package`) in the `plugins` arrays of the two global files, `opencode.json` and `opencode.jsonc`, is set to the pin in place; an object entry keeps its options. With none to set, one is added: to `opencode.jsonc` if both files exist, otherwise to the existing file, otherwise to a new `opencode.json`. Install removes no entry, and the legacy `plugin` key and project files are never edited.
 - The directory is `OPENCODE_CONFIG_DIR` when set, otherwise `$XDG_CONFIG_HOME/opencode`, otherwise `~/.config/opencode`: use the values OpenCode runs with, for example `XDG_CONFIG_HOME=… npx corvus-ai@0.12.0`.
-- Only the top-level `plugins` property changes; comments and every other property are kept byte for byte. A file the installer cannot parse is refused with a position.
+- Only the top-level `plugins` property changes; every other property, and every comment outside an entry uninstall removes, is kept byte for byte, though an added entry or key goes before a comment that trailed the last one.
 - An existing file is rewritten in place behind a backup, `<file name>.corvus-backup` beside it (for a symlinked config, beside the link's target, under the target's file name), deleted once the new content is read back. This keeps ownership, permissions, ACLs, extended attributes and links, and it is not atomic: a reader, or a run killed mid-write, can find a partly written config with the backup beside it.
-- While a leftover backup exists, install and uninstall (dry-runs included) report it and refuse: delete it to keep the current config, or copy it back over the config and then delete it. The report prints the commands when it safely can.
-- The result states the saved pin and its file, not what OpenCode loads. Other Corvus entries the run saw, such as legacy `plugin` entries, are listed with file, key and line; they may load instead of, or duplicate, the pin ([load order](#moving-to-opencode-2)), so remove the ones you do not want by hand.
+- While a leftover backup exists, install and uninstall (dry-runs included) report it and refuse: delete it to keep the current config, or copy it back over the config and then delete it. The report prints the commands it safely can (for an empty backup, only the first).
+- The result states the saved pin and its file, not what OpenCode loads. Other Corvus entries, such as legacy `plugin` entries, are listed with file, key and line; they may load instead of, or duplicate, the pin ([load order](#moving-to-opencode-2)), so remove the ones you do not want.
 
 #### Options, Uninstall And Limits
 
-`--dry-run` shows what would change and writes nothing. `--force` answers the uninstall confirmation. See `npx corvus-ai@0.12.0 --help` for all options.
+`--dry-run` shows what would change and writes nothing; `--force` answers the uninstall confirmation; `npx corvus-ai@0.12.0 --help` lists all options.
 
-`--uninstall` removes Corvus package entries from `plugins` in the two global files only; an emptied `plugins` key is removed unless a comment sits inside the property. Corvus entries in the legacy `plugin` key and in project config files are listed, not edited, and it inspects and deletes no package.
+`--uninstall` removes Corvus package entries from `plugins` in the two global files only; an emptied `plugins` key is removed unless a comment is left inside the property. Corvus entries in the legacy `plugin` key and in project config files are listed, not edited, and it inspects and deletes no package.
 
-Limits that still apply:
+Limits that still apply (the [decision record](https://github.com/NachoFLizaur/corvus/blob/main/docs/decisions/0015-installer-ownership-and-config-editing.md) gives the reasons):
 
 - There is no lock: do not run two installer processes at once, or another program that writes the same files.
-- `{env:…}` and `{file:…}` substitutions are not evaluated: a config is read and edited as written.
+- `{env:…}` and `{file:…}` substitutions are not evaluated: a config is read and edited as written. A `corvus-ai@…` entry is Corvus whatever follows the `@` (the npm alias above aside), a substitution included: install replaces it and uninstall removes it, each naming the old text on screen. Other entries with a substitution in the package name are listed as undetermined and left as written.
 - Only macOS was exercised: Linux, Windows, power loss and the `bunx`, `pnpm dlx` and `yarn dlx` runners are untested, and Node 18 support rests on the APIs used, not on a Node 18 run.
-
-The [decision record](https://github.com/NachoFLizaur/corvus/blob/main/docs/decisions/0015-installer-ownership-and-config-editing.md) gives the reasons behind these rules.
 
 ### Manual Install
 
@@ -155,32 +153,37 @@ OpenCode 2 discovers these directories (singular or plural names) and automatica
 
 #### Coming From A Manual Install
 
-The installer does not remove manual-install files (`--migrate` was removed in 0.12.0). These are entries named like the packaged agents, commands and skills ([What's Included](#whats-included)) in the config directory's `agent` or `agents`, `command` or `commands`, and `skill` or `skills` folders: the three symlinks above, or copies. Install prints a notice when it sees such names. Remove them yourself, because OpenCode may load them instead of, or alongside, the plugin's. The commands below use the default config directory; change `CFG` for another.
+The installer does not remove manual-install files (`--migrate` was removed in 0.12.0). These are entries named like the packaged agents, commands and skills ([What's Included](#whats-included)) in the config directory's `agent` or `agents`, `command` or `commands`, and `skill` or `skills` folders: the three symlinks above, or copies. Install prints a notice when it sees such names. Remove them yourself, because OpenCode may load them instead of, or alongside, the plugin's. In both snippets set `SRC` to the checkout you installed from (quote a path with spaces) and `CFG` to your config directory.
 
-For the symlink install, remove the links themselves; a real directory is left alone:
-
-```bash
-CFG="$HOME/.config/opencode"
-for d in agent command skill; do
-  if [ -L "$CFG/$d" ]; then rm "$CFG/$d"; fi
-done
-```
-
-For copies, set `SRC` to the checkout they were copied from, quoting a path that contains spaces. Each file that also exists in the checkout is offered for removal, one question per file, under the singular and plural folder names; answer `n` to keep a copy you edited. Nothing is removed recursively or through a link, links are left alone, and a skill directory goes only when it is left empty, so files of yours under other names stay, and you are asked before each removal:
+Links: every link at those six names, or directly inside one that is a real folder, is printed with its target. One that leads to a directory that is `SRC` or inside it, compared by physical path, is removed; any other, a link to a single file included, is `kept` for you to remove by hand. No real file or directory is removed:
 
 ```bash
 SRC=/path/to/corvus
 CFG="$HOME/.config/opencode"
-nolink() { [ "$(cd "$CFG/$1" 2>/dev/null && pwd -P)" = "$(cd "$CFG" && pwd -P)/$1" ]; }
-find "$SRC/agent" "$SRC/command" "$SRC/skill" -type f | while IFS= read -r f; do
-  r=${f#"$SRC"/}
-  for t in "$r" "${r%%/*}s/${r#*/}"; do
-    nolink "${t%/*}" && [ -f "$CFG/$t" ] && [ ! -L "$CFG/$t" ] && [ ! "$CFG/$t" -ef "$f" ] && rm -i "$CFG/$t" </dev/tty
-  done
+src=$(CDPATH= cd -P -- "${SRC:?}" && pwd -P)
+for d in agent agents command commands skill skills; do find "$CFG/$d" -maxdepth 1 -type l 2>/dev/null; done |
+while IFS= read -r l; do
+  t=$(CDPATH= cd -P -- "$l" 2>/dev/null && pwd -P)
+  case "${src:+$t/}" in
+    "$src"/*) rm -- "$l" && echo "removed $l -> $t" ;;
+    *) echo "kept $l -> $(readlink "$l")" ;;
+  esac
 done
-find "$SRC/skill" -mindepth 1 -depth -type d | while IFS= read -r d; do
-  r=${d#"$SRC"/}
-  for t in "$r" "skills/${r#*/}"; do nolink "$t" && rmdir "$CFG/$t" 2>/dev/null; done
+```
+
+Copies: each file git tracks in the checkout's `agent`, `command` and `skill` folders that also exists as a separate regular file under the singular or plural folder is offered for removal, one question per file, answered at the terminal; answer `n` to keep a copy you edited. Other files are never offered, nothing is removed recursively, and links at or below those folders are not followed, so linked files and directories are skipped (the config directory itself may be reached through a link). Below those folders, an empty directory that holds tracked files in the checkout is removed without a question, even if it never held a copy; any other directory stays, empty or not:
+
+```bash
+SRC=/path/to/corvus
+CFG="$HOME/.config/opencode"
+nolink() { [ "$(CDPATH= cd -- "$CFG/$1" 2>/dev/null && pwd -P)" = "$(CDPATH= cd -- "$CFG" && pwd -P)/$1" ]; }
+git -C "${SRC:?}" ls-files agent command skill | while IFS= read -r r; do
+  for t in "$r" "${r%%/*}s/${r#*/}"; do
+    nolink "${t%/*}" || continue
+    [ -f "$CFG/$t" ] && [ ! -L "$CFG/$t" ] && [ ! "$CFG/$t" -ef "$SRC/$r" ] && rm -i -- "$CFG/$t" </dev/tty
+    d=${t%/*}
+    while [ "$d" != "${d%/*}" ] && rmdir -- "$CFG/$d" 2>/dev/null; do d=${d%/*}; done
+  done
 done
 ```
 

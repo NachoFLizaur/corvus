@@ -276,6 +276,33 @@ describe("the removed --migrate option", () => {
   })
 })
 
+describe("a run that ends early on a pipe that is already full", () => {
+  const lateReader = `{ dd if=/dev/zero bs=65536 count=4 2>/dev/null & filler=$!; sleep 0.3; "$0" "$@"; echo "exit=$?"; wait "$filler"; } 2>&1 | { sleep 1; LC_ALL=C tr -d '\\000'; }`
+
+  test.each<{ name: string; args: string[]; env: Record<string, string>; status: number; phrase: string }>([
+    { name: "the removed --migrate option", args: ["--migrate"], env: {}, status: 1, phrase: "[error] --migrate was removed in" },
+    { name: "an empty OPENCODE_CONFIG_DIR", args: ["--uninstall"], env: { OPENCODE_CONFIG_DIR: "" }, status: 1, phrase: "[error] Uninstall refused. No files were changed." },
+    { name: "an unknown option", args: ["--unknown"], env: {}, status: 1, phrase: `[error] Run '${COMMAND} --help' for usage.` },
+    { name: "help", args: ["--help"], env: {}, status: 0, phrase: 'Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1' },
+  ])("$name still prints its whole text once the reader starts, exits $status, and reads and changes nothing", ({ args, env, status, phrase }) => {
+    const base = createSandbox({ xdg: true })
+    const sandbox = { ...base, env: { ...base.env, ...env } }
+    seed(sandbox, '{"plugins": ["corvus-ai@0.0.1"]}\n')
+    const before = stateOf(sandbox)
+    const direct = run(sandbox, args)
+    expect(direct.status).toBe(status)
+    expect(direct.output).toContain(phrase)
+
+    const piped = spawnSync("/bin/sh", ["-c", lateReader, NODE, CLI, ...args], { cwd: sandbox.cwd, env: { ...sandbox.env, PATH: "/usr/bin:/bin" }, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], timeout: 20000 })
+
+    expect([piped.status, piped.stderr]).toEqual([0, ""])
+    expect(piped.stdout).toBe(`${direct.output}exit=${status}\n`)
+    const traced = runKilledAtCall(sandbox, args)
+    expect([traced.status, traced.calls, traced.accessed]).toEqual([status, [], []])
+    expect(stateOf(sandbox)).toEqual(before)
+  })
+})
+
 describe("cli output order", () => {
   test("captures interleaved stdout and stderr in emission order and accepts stdin", () => {
     const sandbox = createSandbox({ xdg: true })

@@ -3,7 +3,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, rea
 import { dirname, join, relative } from "node:path"
 import jsonc from "jsonc-parser"
 import {
-  ENTRY, RUN_MODES, EVERY_FLOW, COMMIT_ORIGINAL, COMMIT_UNINSTALLED, killedCommitCases, backupOf, backupLines, backupReports, runPrinted, runWithUmask, runKilledAtCall, runFailingAtCall, decorate, attributesOf, ATTRIBUTE_TOOLS, stateOf, cleanupSandboxes, configFile, createSandbox, readRaw, run, seed,
+  ENTRY, RUN_MODES, EVERY_FLOW, COMMIT_ORIGINAL, COMMIT_UNINSTALLED, killedCommitCases, backupOf, backupLines, backupReports, runPrinted, runWithUmask, runKilledAtCall, runFailingAtCall, runActingAtCall, decorate, attributesOf, ATTRIBUTE_TOOLS, stateOf, cleanupSandboxes, configFile, createSandbox, readRaw, run, seed,
   snapshot, writeFixture, stageInstaller, COMMAND, ROOT, type Sandbox,
 } from "./fixtures/installer-sandbox"
 
@@ -360,17 +360,17 @@ describe("files an earlier version or a manual install left behind", () => {
 })
 
 describe("substitution tokens", () => {
-  test.each([{ flow: [], next: (text: string) => text.replace(old, ENTRY) }, { flow: ["--uninstall", "--force"], next: (text: string) => text.replace(`"${old}",`, "") }])("a token anywhere in a config that parses as written changes no line of the preview and is written back as it was: $flow", ({ flow, next }) => {
+  test.each([{ flow: [], next: (text: string) => text.replace(old, ENTRY) }, { flow: ["--uninstall", "--force"], next: (text: string) => text.replace(`"${old}",`, "") }])("a token outside a package name, in a config that parses as written, changes no line of the preview and is written back as it was: $flow", ({ flow, next }) => {
     const sandbox = createSandbox({ xdg: true })
-    const plain = `{\n  "plugins": ["${old}", "other-plugin"],\n  "provider": {"key": "literal"} // note\n}\n`
-    const tokens = plain.replace("other-plugin", "{env:OTHER_PLUGIN}").replace("literal", "{file:~/.secrets/key}").replace("note", "{env:UNSET_VARIABLE}")
+    const plain = `{\n  "plugins": ["${old}", {"package": "other-plugin", "options": {"key": "plain"}}],\n  "provider": {"key": "literal"} // note\n}\n`
+    const tokens = plain.replace("plain", "{env:OTHER_OPTION}").replace("literal", "{file:~/.secrets/key}").replace("note", "{env:UNSET_VARIABLE}")
     const target = seed(sandbox, plain)
     const reference = run(sandbox, [...flow, "--dry-run"])
     seed(sandbox, tokens)
     expect(run(sandbox, [...flow, "--dry-run"]).output).toBe(reference.output)
     const result = run(sandbox, flow)
     expect(result.status).toBe(0)
-    expect(result.output).not.toMatch(/substitution|OTHER_PLUGIN|secrets|UNSET_VARIABLE|\[warn\](?!  (?:OpenCode 1 users|Keep corvus-ai@0\.11\.2))/)
+    expect(result.output).not.toMatch(/substitution|OTHER_OPTION|secrets|UNSET_VARIABLE|\[warn\](?!  (?:OpenCode 1 users|Keep corvus-ai@0\.11\.2))/)
     expect(readRaw(target)).toBe(next(tokens))
   })
 
@@ -385,6 +385,99 @@ describe("substitution tokens", () => {
       expect(result.output).not.toMatch(/PLUGIN_LIST|oops/)
       expect(snapshot(sandbox)).toEqual(before)
     }
+  })
+})
+
+describe("a Corvus entry whose version is written as a substitution", () => {
+  const marker = "VALUE_THAT_MUST_NOT_BE_PRINTED"
+  const replaced = (spec: string, file: string, line: number, dry: boolean): string => `[warn]  ${dry ? "Would replace" : "Replaced"} the "plugins" entry "${spec}" with "${ENTRY}" in "${file}", line ${line}; the installer does not evaluate substitutions.\n`
+  const layouts = [
+    { layout: "alone as a string", text: (spec: string) => `{\n  "plugins": [\n    "${spec}"\n  ]\n}\n`, lines: [3] },
+    { layout: "alone as an object with options", text: (spec: string) => `{\n  "plugins": [\n    {"package": "${spec}", "options": {"a": 1}}\n  ]\n}\n`, lines: [3] },
+    { layout: "as a string and an object beside other entries", text: (spec: string) => `{\n  "plugins": [\n    "other",\n    "${spec}",\n    {"package": "${spec}", "options": {"a": 1}},\n    "${old}"\n  ]\n}\n`, lines: [4, 5] },
+  ]
+
+  test.each(["{env:V}", "{file:v.txt}"].flatMap(token => layouts.flatMap(row => ["opencode.json", "opencode.jsonc"].flatMap(name => RUN_MODES.map(({ args }) => ({ token, ...row, name, args })))))
+  )("corvus-ai@$token $layout in $name is set to the pin in place and named once with file and line, without its value, at the usual result level: $args", ({ token, text, lines, name, args }) => {
+    const base = createSandbox({ xdg: true })
+    const sandbox = { ...base, env: { ...base.env, V: marker } }
+    for (const directory of [sandbox.configDir, sandbox.cwd]) writeFixture(join(directory, "v.txt"), marker)
+    const spec = `corvus-ai@${token}`
+    const target = seed(sandbox, text(spec), name)
+    const before = snapshot(sandbox)
+    const dry = args.includes("--dry-run")
+    const result = run(sandbox, args)
+    expect(result.status).toBe(0)
+    for (const line of lines) expect(result.output.split(replaced(spec, name, line, dry))).toHaveLength(2)
+    expect(result.output.match(/does not evaluate substitutions/g)).toHaveLength(lines.length)
+    expect(result.output).not.toContain(marker)
+    expect(result.output).not.toContain("Other Corvus entries")
+    expect(result.output).toContain(`\n${dry ? "[info]  Would save" : "[ok]    Saved"} "${ENTRY}" in "${name}".\n`)
+    expectOnly(sandbox, before, dry ? {} : { [target]: text(ENTRY).replace(old, ENTRY) })
+    if (dry) return
+    const settled = snapshot(sandbox)
+    const again = run(sandbox, [])
+    expect(again.status).toBe(0)
+    expect(again.output).toContain(`[ok]    "${ENTRY}" is already saved in "${name}". Nothing to change.`)
+    expect(again.output).not.toMatch(/substitution|Replaced/)
+    expect(snapshot(sandbox)).toEqual(settled)
+  })
+
+  test.each(RUN_MODES)("an entry without a substitution is set to the pin with no such line: %j", ({ args }) => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, native([old, { package: "corvus-ai@latest", options: {} }]))
+    const result = run(sandbox, args)
+    expect(result.status).toBe(0)
+    expect(result.output).not.toMatch(/substitution|Replaced|Would replace/)
+  })
+})
+
+describe("entries whose package name holds a substitution and is not a Corvus spec", () => {
+  const marker = "VALUE_THAT_MUST_NOT_BE_PRINTED"
+  const lead = "[info]  Entries whose package name holds a substitution:"
+  const sentence = "[info]  The installer does not evaluate substitutions, so whether these are Corvus cannot be determined; they are left as written."
+  const withValues = (): Sandbox => {
+    const base = createSandbox({ xdg: true })
+    const sandbox = { ...base, env: { ...base.env, PLUGIN: marker, N: marker, OPTION: marker, NOTE: marker } }
+    for (const directory of [sandbox.configDir, sandbox.cwd]) writeFixture(join(directory, "p.txt"), marker)
+    return sandbox
+  }
+
+  test.each(RUN_MODES)("install lists each once with file, key and line, as a string, an object package, a legacy string and a tuple head, and leaves them as written: %j", ({ args }) => {
+    const sandbox = withValues()
+    const text = `{\n  "plugin": ["{env:PLUGIN}", "{file:p.txt}", ["my-{env:N}", {"x": "{env:OPTION}"}], ["plain", {"x": "{env:OPTION}"}]],\n  "plugins": [\n    "{env:PLUGIN}",\n    {"package": "{file:p.txt}", "options": {"x": "{env:OPTION}"}},\n    "my-{env:N}",\n    {"package": "plain", "options": {"x": "{env:OPTION}"}}\n  ],\n  "note": "{env:NOTE}"\n}\n`
+    seed(sandbox, text)
+    const second = seed(sandbox, '{"plugins": ["{env:PLUGIN}"]}', "opencode.jsonc")
+    writeFixture(join(sandbox.cwd, "opencode.json"), text)
+    const before = snapshot(sandbox)
+    const dry = args.includes("--dry-run")
+    const result = run(sandbox, args)
+    expect(result.status).toBe(0)
+    expect(result.output).toContain([
+      lead, '[info]    "plugin" in "opencode.json", line 2: "{env:PLUGIN}"', '[info]    "plugin" in "opencode.json", line 2: "{file:p.txt}"', '[info]    "plugin" in "opencode.json", line 2: "my-{env:N}"',
+      '[info]    "plugins" in "opencode.json", line 4: "{env:PLUGIN}"', '[info]    "plugins" in "opencode.json", line 5: "{file:p.txt}"', '[info]    "plugins" in "opencode.json", line 6: "my-{env:N}"',
+      '[info]    "plugins" in "opencode.jsonc", line 1: "{env:PLUGIN}"', sentence, "",
+      `${dry ? "[info]  Would save" : "[ok]    Saved"} "${ENTRY}" in "opencode.jsonc".`,
+    ].join("\n"))
+    expect(result.output.split(lead)).toHaveLength(2)
+    expect(result.output).not.toMatch(new RegExp(`Other Corvus entries|OPTION|NOTE|plain|Replaced|Would replace|${marker}`))
+    expectOnly(sandbox, before, dry ? {} : { [second]: `{"plugins": ["{env:PLUGIN}", "${ENTRY}"]}` })
+  })
+
+  test("they follow the list of other Corvus entries, and only that list changes the result line", () => {
+    const sandbox = withValues()
+    const text = `{"plugin": ["${old}", "{env:PLUGIN}"], "plugins": ["${ENTRY}"]}`
+    seed(sandbox, text)
+    const before = snapshot(sandbox)
+    const result = run(sandbox, [])
+    expect(result.status).toBe(0)
+    expect(result.output).toContain([
+      listHeading, `[warn]    "plugin" in "opencode.json", line 1: "${old}"`, installAdvice,
+      lead, '[info]    "plugin" in "opencode.json", line 1: "{env:PLUGIN}"', sentence, "",
+      `[warn]  "${ENTRY}" is already saved in "opencode.json". Nothing to change.${listedAbove}`,
+    ].join("\n"))
+    expect(result.output).not.toContain(marker)
+    expect(snapshot(sandbox)).toEqual(before)
   })
 })
 
@@ -460,6 +553,21 @@ describe("installer referents and refusals", () => {
     expect(result.output).toContain(`${saved()}\n`)
     expect(readlinkSync(alias)).toBe(physical)
     expectOnly(sandbox, before, { [target]: native([ENTRY]) })
+  })
+
+  test.each(["opencode.json", "opencode.jsonc"])("a second name for the physical %s that is retargeted after inspection, as the write begins, is refused by that name, and no file is written or left behind", physical => {
+    const sandbox = createSandbox({ xdg: true })
+    const target = seed(sandbox, native([old]), physical)
+    const alias = configFile(sandbox, physical === "opencode.json" ? "opencode.jsonc" : "opencode.json")
+    symlinkSync(physical, alias)
+    const elsewhere = seed(sandbox, native([old, "elsewhere"]), "elsewhere.json")
+    const result = runActingAtCall(sandbox, [], 1, `fs.unlinkSync(${JSON.stringify(alias)}); fs.symlinkSync("elsewhere.json", ${JSON.stringify(alias)})`)
+    expect(result.calls.length > 0).toBe(true)
+    expect(result.status).toBe(1)
+    expect(result.output).toContain(`\n[error] Stopped: ${JSON.stringify(alias)} changed after the installer read it.\n[error] Install failed. No files were changed. Check that ${JSON.stringify(alias)} is as you want it, then run '${COMMAND}' again.\n`)
+    expect(result.output).not.toMatch(/\[ok\]|Saved/)
+    expect([readRaw(target), readRaw(elsewhere), readlinkSync(alias)]).toEqual([native([old]), native([old, "elsewhere"]), "elsewhere.json"])
+    expect(readdirSync(sandbox.configDir).sort()).toEqual(["elsewhere.json", "opencode.json", "opencode.jsonc"])
   })
 
   test("updates an external config referent without changing its mode or link", () => {
@@ -660,7 +768,8 @@ describe("a backup left beside a config by an interrupted write", () => {
         "The installer cannot verify that the backup is the complete earlier config.",
         "To keep the current config, delete the backup:",
         `rm -- '${backup}'`,
-        ...(identical ? [] : ["To go back to the backup, copy its bytes onto the config file in place, then delete the backup:", `[ -r '${backup}' ] && cat -- '${backup}' > '${file}' && rm -- '${backup}'`]),
+        ...(identical ? [] : backups[index] === "" ? ["The backup is empty: going back to it would empty the config, so no command for that is printed."]
+          : ["To go back to the backup, copy its bytes onto the config file in place, then delete the backup:", `[ -r '${backup}' ] && cat -- '${backup}' > '${file}' && rm -- '${backup}'`]),
       ])
     })
     expect(result.output.trimEnd().split("\n").at(-1)).toBe(`[error] ${name} refused. No files were changed. Resolve ${JSON.stringify(expected[0]!.backup)} as described above, then run '${COMMAND}${args.includes("--uninstall") ? " --uninstall" : ""}' again.`)
@@ -674,7 +783,7 @@ describe("a backup left beside a config by an interrupted write", () => {
       if (!report) break
       const index = files.map(backupOf).indexOf(report.backup)
       const command = choice === "restore" ? report.restore ?? report.keep : report.keep
-      expect(report.restore === undefined).toBe(backups[index] === documents[index])
+      expect(report.restore === undefined).toBe(backups[index] === documents[index] || backups[index] === "")
       const before = stateOf(sandbox)
       const attributes = files.map(attributesOf)
       const held = readRaw(report.backup)
@@ -691,7 +800,7 @@ describe("a backup left beside a config by an interrupted write", () => {
     expect(result.status).toBe(damaged ? 1 : 0)
     expect(backupLines(result.output)).toEqual([])
     if (damaged) expect(result.output).toMatch(/\[error\] Failed to parse .*\n\[error\] Uninstall refused\. No files were changed\./)
-    else expect(files.map(readRaw)).toEqual(readRaw(files[0]!) === "" ? ["", to[1]] : [...to])
+    else expect(files.map(readRaw)).toEqual([...to])
   })
 
   test.each([

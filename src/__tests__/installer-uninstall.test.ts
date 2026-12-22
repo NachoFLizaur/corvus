@@ -178,6 +178,108 @@ describe("which plugins entries uninstall treats as Corvus", () => {
   })
 })
 
+describe("a Corvus entry whose version is written as a substitution", () => {
+  const marker = "VALUE_THAT_MUST_NOT_BE_PRINTED"
+  const gone = (spec: string, file: string, line: number, dry: boolean): string => `[warn]  ${dry ? "Would remove" : "Removed"} the "plugins" entry "${spec}" from "${file}", line ${line}; the installer does not evaluate substitutions.\n`
+  const layouts = [
+    { layout: "alone as a string", text: (spec: string) => `{\n  "plugins": [\n    "${spec}"\n  ]\n}\n`, lines: [3], left: {} },
+    { layout: "alone as an object with options", text: (spec: string) => `{\n  "plugins": [\n    {"package": "${spec}", "options": {"a": 1}}\n  ]\n}\n`, lines: [3], left: {} },
+    { layout: "as a string and an object beside other entries", text: (spec: string) => `{\n  "plugins": [\n    "other",\n    "${spec}",\n    {"package": "${spec}", "options": {"a": 1}},\n    "${old}"\n  ]\n}\n`, lines: [4, 5], left: { plugins: ["other"] } },
+  ]
+
+  test.each(["{env:V}", "{file:v.txt}"].flatMap(token => layouts.flatMap(row => ["opencode.json", "opencode.jsonc"].flatMap(name => RUN_MODES.map(({ args }) => ({ token, ...row, name, args })))))
+  )("corvus-ai@$token $layout in $name is removed and named once with file and line, without its value, at the usual result level: $args", ({ token, text, lines, left, name, args }) => {
+    const base = setup()
+    const sandbox = { ...base, env: { ...base.env, V: marker } }
+    for (const directory of [sandbox.configDir, sandbox.cwd]) writeFixture(join(directory, "v.txt"), marker)
+    const spec = `corvus-ai@${token}`
+    const file = seed(sandbox, text(spec), name)
+    const before = snapshot(sandbox)
+    const dry = args.includes("--dry-run")
+    const count = lines.length === 1 ? 1 : 3
+    const result = run(sandbox, ["--uninstall", "--force", ...args])
+    expect(result.status).toBe(0)
+    for (const line of lines) expect(result.output.split(gone(spec, name, line, dry))).toHaveLength(2)
+    expect(result.output.match(/does not evaluate substitutions/g)).toHaveLength(lines.length)
+    expect(result.output).not.toContain(marker)
+    expect(result.output).not.toContain("Other Corvus entries")
+    expect(result.output).toContain(`\n${dry ? "[info]  Would remove" : "[ok]    Removed"} ${count} Corvus ${count === 1 ? "entry" : "entries"} from "${name}".\n`)
+    if (dry) return expectChanges(sandbox, before)
+    expect(JSON.parse(readRaw(file))).toEqual(left)
+    const settled = snapshot(sandbox)
+    const again = run(sandbox, ["--uninstall", "--force"])
+    expect(again.status).toBe(0)
+    expect(again.output).toContain('[ok]    No Corvus entry found in "plugins" in the global config files; nothing to remove.')
+    expect(again.output).not.toMatch(/substitution|Removed/)
+    expect(snapshot(sandbox)).toEqual(settled)
+  })
+
+  test.each(RUN_MODES)("an entry without a substitution is removed with no such line: %j", ({ args }) => {
+    const sandbox = setup()
+    seed(sandbox, native([old, { package: "corvus-ai@latest", options: {} }]))
+    const result = run(sandbox, ["--uninstall", "--force", ...args])
+    expect(result.status).toBe(0)
+    expect(result.output).not.toMatch(/substitution|the "plugins" entry/)
+  })
+})
+
+describe("entries whose package name holds a substitution and is not a Corvus spec", () => {
+  const marker = "VALUE_THAT_MUST_NOT_BE_PRINTED"
+  const lead = "[info]  Entries whose package name holds a substitution:"
+  const sentence = "[info]  The installer does not evaluate substitutions, so whether these are Corvus cannot be determined; they are left as written."
+  const text = '{\n  "plugin": ["{env:PLUGIN}", ["{file:p.txt}", {"x": "{env:OPTION}"}], ["plain", {"x": "{env:OPTION}"}]],\n  "plugins": [\n    "my-{env:N}",\n    {"package": "{env:PLUGIN}", "options": {"x": "{env:OPTION}"}},\n    {"package": "plain", "options": {"x": "{env:OPTION}"}}\n  ],\n  "note": "{env:NOTE}"\n}\n'
+  const rows = (file: string): string[] => [`[info]    "plugin" in ${file}, line 2: "{env:PLUGIN}"`, `[info]    "plugin" in ${file}, line 2: "{file:p.txt}"`, `[info]    "plugins" in ${file}, line 4: "my-{env:N}"`, `[info]    "plugins" in ${file}, line 5: "{env:PLUGIN}"`]
+  const withValues = (): Sandbox => {
+    const base = setup()
+    const sandbox = { ...base, env: { ...base.env, PLUGIN: marker, N: marker, OPTION: marker, NOTE: marker } }
+    for (const directory of [sandbox.configDir, sandbox.cwd]) writeFixture(join(directory, "p.txt"), marker)
+    return sandbox
+  }
+
+  test.each(RUN_MODES)("uninstall lists each once from the global files and from a project file, leaves them as written and still reports that no Corvus entry was found: %j", ({ args }) => {
+    const sandbox = withValues()
+    seed(sandbox, text)
+    seed(sandbox, '{"plugins": ["{file:p.txt}"]}', "opencode.jsonc")
+    const project = join(sandbox.cwd, "opencode.json")
+    writeFixture(project, text)
+    const before = snapshot(sandbox)
+    const result = run(sandbox, ["--uninstall", "--force", ...args])
+    expect(result.status).toBe(0)
+    expect(result.output).toContain([lead, ...rows('"opencode.json"'), '[info]    "plugins" in "opencode.jsonc", line 1: "{file:p.txt}"', ...rows(JSON.stringify(project)), sentence, noPackages, "",
+      '[ok]    No Corvus entry found in "plugins" in the global config files; nothing to remove.'].join("\n"))
+    expect(result.output.split(lead)).toHaveLength(2)
+    expect(result.output).not.toMatch(new RegExp(`Other Corvus entries|OPTION|NOTE|plain|Removed|Would remove|${marker}`))
+    expectChanges(sandbox, before)
+  })
+
+  test.each(RUN_MODES)("they follow the list of other Corvus entries, stay byte-identical beside a removed entry, and only that list changes the result line: %j", ({ args }) => {
+    const sandbox = withValues()
+    const listed = seed(sandbox, `{"plugin": ["${old}", "{env:PLUGIN}"], "plugins": ["${ENTRY}", "my-{env:N}"]}`)
+    const unlisted = seed(sandbox, `{"plugins": ["{env:PLUGIN}", "${ENTRY}"]}`, "opencode.jsonc")
+    const before = snapshot(sandbox)
+    const dry = args.includes("--dry-run")
+    const result = run(sandbox, ["--uninstall", "--force", ...args])
+    expect(result.status).toBe(0)
+    expect(result.output).toContain([
+      listHeading, `[warn]    "plugin" in "opencode.json", line 1: "${old}"`, advice,
+      lead, '[info]    "plugin" in "opencode.json", line 1: "{env:PLUGIN}"', '[info]    "plugins" in "opencode.json", line 1: "my-{env:N}"', '[info]    "plugins" in "opencode.jsonc", line 1: "{env:PLUGIN}"', sentence, noPackages, "",
+      `[warn]  ${dry ? "Would remove" : "Removed"} 2 Corvus entries from "opencode.json" and "opencode.jsonc".${listedAbove}`,
+    ].join("\n"))
+    expect(result.output).not.toContain(marker)
+    expectChanges(sandbox, before, dry ? {} : { [listed]: `{"plugin": ["${old}", "{env:PLUGIN}"], "plugins": [ "my-{env:N}"]}`, [unlisted]: '{"plugins": ["{env:PLUGIN}" ]}' })
+  })
+
+  test("with no other Corvus entry to list, a removal beside them ends at the usual level without pointing at a list", () => {
+    const sandbox = withValues()
+    const file = seed(sandbox, `{"plugins": ["{env:PLUGIN}", "${ENTRY}"]}`)
+    const result = run(sandbox, ["--uninstall", "--force"])
+    expect(result.status).toBe(0)
+    expect(result.output).toContain(`${sentence}\n${noPackages}\n\n[ok]    ${removed()}\n`)
+    expect(result.output).not.toMatch(/Other Corvus entries|listed above/)
+    expect(readRaw(file)).toBe('{"plugins": ["{env:PLUGIN}" ]}')
+  })
+})
+
 describe("a plugins key that uninstall empties", () => {
   const dropped = (planned: boolean): string => `[info]  The emptied "plugins" key ${planned ? "would be" : "was"} removed from "opencode.json".`
   const kept = (planned: boolean): string => `[warn]  "plugins" in "opencode.json" ${planned ? "would stay" : "stays"} as an empty array because the property carries a comment; OpenCode 1.18.15 and older reject a config containing "plugins".`
@@ -388,6 +490,39 @@ describe("uninstall refusal and consent", () => {
       `[error] Uninstall failed. No files were changed. Check that ${JSON.stringify(named)} is as you want it, then run '${COMMAND} --uninstall' again.\n`)
     expect(result.output).not.toMatch(/\[ok\]|Removed|invalid value/)
     expect(snapshot(sandbox, { modes: true })).toEqual(waiting)
+  })
+
+  test.each(["opencode.json", "opencode.jsonc"].flatMap(physical => ["retargeted to another file holding a Corvus entry", "replaced by a regular file", "removed"].map(change => ({ physical, change }))))(
+    "with the other global name a link to the physical $physical, that link $change while the confirmation waits is refused after the answer by its name, and no file is written or left behind", async ({ physical, change }) => {
+      const sandbox = setup()
+      seed(sandbox, native([ENTRY]), physical)
+      const alias = configFile(sandbox, physical === "opencode.json" ? "opencode.jsonc" : "opencode.json")
+      symlinkSync(physical, alias)
+      seed(sandbox, native([ENTRY, "elsewhere"]), "elsewhere.json")
+      let waiting: Record<string, string> = {}
+      const result = await runAfterPrompt(sandbox, ["--uninstall"], () => {
+        rmSync(alias)
+        if (change.startsWith("retargeted")) symlinkSync("elsewhere.json", alias)
+        if (change.startsWith("replaced")) writeFileSync(alias, native([ENTRY]))
+        waiting = snapshot(sandbox, { modes: true })
+      })
+      expect(result.status).toBe(1)
+      expect(result.output).toContain(`\n[error] Stopped: ${JSON.stringify(alias)} changed after the installer read it.\n` +
+        `[error] Uninstall failed. No files were changed. Check that ${JSON.stringify(alias)} is as you want it, then run '${COMMAND} --uninstall' again.\n`)
+      expect(result.output).not.toMatch(/\[ok\]|Removed|invalid value/)
+      expect(snapshot(sandbox, { modes: true })).toEqual(waiting)
+    })
+
+  test.each(["opencode.json", "opencode.jsonc"])("with the other global name a link to the physical %s and nothing changed while the confirmation waits, the document is written once and the link stays", async physical => {
+    const sandbox = setup()
+    const file = seed(sandbox, native([ENTRY]), physical)
+    const alias = configFile(sandbox, physical === "opencode.json" ? "opencode.jsonc" : "opencode.json")
+    symlinkSync(physical, alias)
+    let waiting: Record<string, string> = {}
+    const result = await runAfterPrompt(sandbox, ["--uninstall"], () => { waiting = snapshot(sandbox) })
+    expect(result.status).toBe(0)
+    expect(result.output).toContain(`\n[ok]    ${removed()}\n`)
+    expectChanges(sandbox, waiting, { [file]: "{}" })
   })
 
   test("a config link retargeted, while the confirmation waits, to a different file holding the same bytes is refused, and neither file is written", async () => {

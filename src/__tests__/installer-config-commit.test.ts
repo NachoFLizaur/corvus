@@ -1028,6 +1028,38 @@ describe("a config that is no longer what was inspected", () => {
     refusedUntouched(root, requests, { step: "check", path: alias, code: "ESTALE" })
   })
 
+  test.each<[string, (alias: string, root: string) => void]>([
+    ["retargeted to another file", (alias, root) => { seed(root, "elsewhere.json"); nodeFs.symlinkSync("elsewhere.json", alias) }],
+    ["replaced by a regular file holding the same bytes", alias => nodeFs.writeFileSync(alias, original, { mode: 0o600 })],
+    ["removed", () => {}],
+  ])("a second name inspected as a link to the same document and then %s is refused by that name before any backup is made, and nothing is written", (_name, change) => {
+    const root = fixture()
+    const path = seed(root, "config.json")
+    const alias = join(root, "alias.json")
+    nodeFs.symlinkSync("config.json", alias)
+    const requests = [inspectedRequest(path), inspectedRequest(alias)]
+    nodeFs.rmSync(alias)
+    change(alias, root)
+    refusedUntouched(root, requests, { step: "check", path: alias, code: "ESTALE" })
+  })
+
+  test("a second name retargeted between the first check and the write is refused by that name, with the document untouched and its backup removed", () => {
+    const root = fixture()
+    const path = seed(root, "config.json")
+    const alias = join(root, "alias.json")
+    nodeFs.symlinkSync("config.json", alias)
+    seed(root, "elsewhere.json")
+    const requests = [inspectedRequest(path), inspectedRequest(alias)]
+    const before = snapshot(root)
+    const { fs } = wrapped(call => {
+      if (call.method === "openSync" && call.at === 1) { nodeFs.rmSync(alias); nodeFs.symlinkSync("elsewhere.json", alias) }
+    })
+    const result = commitReplacements(requests, { fs })
+    expect(result.failure).toEqual({ step: "check", path: alias, code: "ESTALE" })
+    expect([result.committed, result.written, result.backups]).toEqual([false, [], []])
+    expect(snapshot(root)).toEqual(before.map(entry => entry.path === "alias.json" ? { ...entry, target: "elsewhere.json" } : entry))
+  })
+
   test("a file that appeared where inspection saw none is not overwritten, whether or not the batch meant to create it", () => {
     for (const to of [next, null]) {
       const root = fixture()

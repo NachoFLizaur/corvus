@@ -117,43 +117,48 @@ rerun command from its own version (`bin/cli.mjs:38`).
   because a valid original does not prove a valid, correctly targeted replacement.
 - Refuse a malformed or comments-only document, a non-object root, a duplicate top-level `plugins`,
   a non-array `plugins` (`bin/config-document.mjs:46`) and a file that is not valid UTF-8
-  (`bin/cli.mjs:239`), because the host's last-wins and skip behaviors are too ambiguous for editing
+  (`bin/cli.mjs:243`), because the host's last-wins and skip behaviors are too ambiguous for editing
   a user's file. Treat an absent or blank file as an empty object (`bin/config-document.mjs:92`),
   because install needs a defined creation case. Report a position, never a source excerpt
   (`bin/output.mjs:31`), because config text can hold credentials.
 - Edit only the elements of the top-level `plugins` array, adding the property when install needs
   it, because every other byte belongs to the user. When uninstall empties the array, drop the key
-  unless a comment sits anywhere in the property (`bin/plugin-effects.mjs:33`,
+  unless a comment sits anywhere in the property (`bin/plugin-effects.mjs:34`,
   `bin/config-document.mjs:79`), because OpenCode 1.18.15 and older reject a config that holds the
   key, while dropping a commented property would delete text the user wrote; say which of the two
-  happened (`bin/cli.mjs:467`), because the user cannot otherwise tell why the key stayed.
-- Recognize a Corvus package entry by spelling: `corvus-ai`, or `corvus-ai@` plus any suffix
-  (`bin/plugin-effects.mjs:4`), as a `plugins` string, an object's `package`, a legacy string or
-  the head of a legacy tuple (`bin/config-document.mjs:60`), because the previous installer treated
-  those as Corvus, so an upgrade or uninstall never leaves an older Corvus entry behind unnoticed;
-  not an npm alias of another package (`corvus-ai@npm:other@…`), because it installs that package.
-  Leave everything else as written and unlisted, because what it resolves to is not known.
+  happened (`bin/cli.mjs:497`), because the user cannot otherwise tell why the key stayed.
+- Recognize a Corvus package entry by spelling: `corvus-ai`, or `corvus-ai@` plus any suffix, a
+  `{env:…}` or `{file:…}` substitution included (`bin/plugin-effects.mjs:4`), as a `plugins` string,
+  an object's `package`, a legacy string or the head of a legacy tuple
+  (`bin/config-document.mjs:60`), because the previous installer treated those as Corvus, so an
+  upgrade or uninstall never leaves an older Corvus entry behind unnoticed, and an entry skipped for
+  its substitution would stay configured beside the pin; not an npm alias of another package
+  (`corvus-ai@npm:other@…`), because it installs that package. When install sets or uninstall
+  removes an entry whose spec holds a substitution, name the text that was replaced or removed, with
+  file and line, at warning level and without changing the result or the exit code
+  (`bin/plugin-effects.mjs:13`, `bin/cli.mjs:299`), because the edit discards an indirection the
+  user wrote. Leave everything else as written, because what it resolves to is not known.
 - Install sets every recognized `plugins` entry in both global files to the pin in place, changing
-  only `package` in an object, and never removes or reorders one (`bin/plugin-effects.mjs:20`,
+  only `package` in an object, and never removes or reorders one (`bin/plugin-effects.mjs:21`,
   `bin/config-document.mjs:209`), because the host replaces repeated identical targets, so equal
   pins need no consolidation, and an entry after a directive keeps doing what it did. Leave an
   object whose `options` is not an object as written, list it, and set or add a pin instead of
-  treating it as one (`bin/config-document.mjs:69`, `bin/plugin-effects.mjs:22`), because the
+  treating it as one (`bin/config-document.mjs:69`, `bin/plugin-effects.mjs:23`), because the
   installer does not observe what the host does with it. With no entry to set, append one string
   entry to the last existing global file, else to a new `opencode.json`
-  (`bin/plugin-effects.mjs:23`), because the host's updater edits that file and the previous
+  (`bin/plugin-effects.mjs:24`), because the host's updater edits that file and the previous
   installer created that one.
 - Read and edit a file as written and never evaluate a substitution, because the expansion is not
   the installer's to know; add one clause to the refusal of a malformed file that holds a token
-  (`bin/cli.mjs:254`), because that file may parse for the host.
+  (`bin/cli.mjs:258`), because that file may parse for the host.
 - Resolve the directory as `OPENCODE_CONFIG_DIR`, else `opencode` under the XDG config home, else
   under `~/.config` (`bin/config-locations.mjs:11`), because that is what the host reads. Refuse an
-  empty override and warn about a relative directory (`bin/cli.mjs:492`, `bin/cli.mjs:200`), because
+  empty override and warn about a relative directory (`bin/cli.mjs:522`, `bin/cli.mjs:204`), because
   the current directory is not a safe implicit target.
-- Send every config write through one function (`bin/config-commit.mjs:261`, `bin/cli.mjs:367`) and
+- Send every config write through one function (`bin/config-commit.mjs:261`, `bin/cli.mjs:390`) and
   call no mutating filesystem function anywhere else under `bin/`, because each check below sits at
   the moment of its operation, where a second writer would skip it. A source scan enforces this
-  (`src/__tests__/installer-config-commit.test.ts:1208`), and the user's files are reached through
+  (`src/__tests__/installer-config-commit.test.ts:1240`), and the user's files are reached through
   one injected object (`bin/fs-facade.mjs:3`), because tests must be able to fail or stop the write
   at every call without a fault hook in the shipped path.
 - Write an existing config in place: open it without truncating, write the full new content from
@@ -166,14 +171,17 @@ rerun command from its own version (`bin/cli.mjs:38`).
   tail of the old content, only when the old content was longer; or the complete new bytes — never
   an empty file where the original was not empty. This is not atomic, because readers are not
   excluded during a write.
-- Write only the file that was inspected: give the write, for every inspected global document, the
-  resolved target, device, inode, mode and bytes seen at inspection (`bin/cli.mjs:233`,
-  `bin/cli.mjs:368`); compare them before any backup is made, again immediately before each write,
+- Write only the file that was inspected: give the write, for every inspected global name, the
+  resolved target, device, inode and mode seen at inspection, with its document's bytes
+  (`bin/cli.mjs:237`, `bin/cli.mjs:391`), and for both names when one is a link to the other
+  (`bin/cli.mjs:414`); compare them before any backup is made, again immediately before each write,
   and on the open descriptor before the first byte changes (`bin/config-commit.mjs:138`,
   `bin/config-commit.mjs:296`, `bin/config-commit.mjs:306`, `bin/config-commit.mjs:238`); refuse any
   difference, because a confirmation can wait for any length of time and the edit was computed for
-  the bytes that were read. Check the documents an edit leaves alone too, because a config appearing
-  beside the edited one changes what the edit means.
+  the bytes that were read, and a second name retargeted, replaced or removed meanwhile would leave
+  a config the edit never reached behind a result that says it was written. Check the documents an
+  edit leaves alone too, because a config appearing beside the edited one changes what the edit
+  means.
 - Before the first byte of any config changes, back up every existing file about to be written,
   beside its resolved file as `<file name>.corvus-backup`: created exclusively, owner-only, flushed,
   read back and compared with the original (`bin/config-commit.mjs:12`, `bin/config-commit.mjs:193`,
@@ -191,11 +199,11 @@ rerun command from its own version (`bin/cli.mjs:38`).
   `bin/config-commit.mjs:241`, `bin/config-commit.mjs:205`), because a half-applied change is not
   what the user asked for and anything else there is not this run's. Name what could not be put
   back, including a directory whose identity could not be read when it was made
-  (`bin/config-commit.mjs:162`, `bin/cli.mjs:359`), and call a restored file restored
-  (`bin/cli.mjs:347`), because a write did happen to it. After that point undo nothing: remove each
+  (`bin/config-commit.mjs:162`, `bin/cli.mjs:382`), and call a restored file restored
+  (`bin/cli.mjs:370`), because a write did happen to it. After that point undo nothing: remove each
   backup while it is still the file this run created (`bin/config-commit.mjs:273`,
   `bin/config-commit.mjs:213`), and report one that could not be removed as a saved config with a
-  warning and a failing exit (`bin/cli.mjs:351`), because the new content is verified on disk and
+  warning and a failing exit (`bin/cli.mjs:374`), because the new content is verified on disk and
   undoing a finished write is the larger risk.
 - Create a new config exclusively with the default mode (`bin/config-commit.mjs:311`), because the
   umask is the user's policy for new files. Write a symlinked config through its link, and two names
@@ -205,40 +213,49 @@ rerun command from its own version (`bin/cli.mjs:38`).
   write.
 - At the start of every install and uninstall, dry-runs included, look for the backup name beside
   each global config's resolved file, and when it is taken report it and refuse before changing
-  anything (`bin/config-commit.mjs:108`, `bin/cli.mjs:385`), because it may hold the only complete
+  anything (`bin/config-commit.mjs:108`, `bin/cli.mjs:409`), because it may hold the only complete
   copy of a config that an interrupted write damaged, and the next write needs the name. Never
-  restore or delete it, and say that its completeness cannot be verified (`bin/cli.mjs:319`),
+  restore or delete it, and say that its completeness cannot be verified (`bin/cli.mjs:341`),
   because a file under a fixed name is not proof that this installer wrote it or finished writing
   it. Print two advisory commands (delete the backup; or test that it is readable, `cat` it onto the
   config and delete it) only when both are regular single-link files, the name is not a config's own
   file or a link it resolves through, and every path is a printable-ASCII shell word, and only the
-  first when the bytes are identical (`bin/cli.mjs:314`, `bin/cli.mjs:324`,
-  `bin/config-commit.mjs:127`), because a command must not be offered for a path the output cannot
-  quote or for a config itself. Test readability first, because the redirect would otherwise empty
-  the config; use `cat`, not `cp`, because on macOS `cp` dropped the destination's extended
-  attributes.
+  first when the bytes are identical or the backup is empty while the config is not
+  (`bin/cli.mjs:336`, `bin/cli.mjs:346`, `bin/cli.mjs:349`, `bin/config-commit.mjs:127`), because a
+  command must not be offered for a path the output cannot quote or for a config itself, and an
+  interruption between creating a backup and filling it leaves an empty one that would empty the
+  config if copied back. Test readability first, because the redirect would otherwise empty the
+  config; use `cat`, not `cp`, because on macOS `cp` dropped the destination's extended attributes.
 - State in a result only what the write did and verified — saved, already saved, removed, nothing to
-  remove (`bin/cli.mjs:411`, `bin/cli.mjs:445`) — and never what OpenCode loads, because the
+  remove (`bin/cli.mjs:438`, `bin/cli.mjs:473`) — and never what OpenCode loads, because the
   installer does not observe the host. List the other Corvus entries the run saw with file, key and
-  line, under one sentence that they may load instead of, or duplicate, the pin (`bin/cli.mjs:272`,
-  `bin/cli.mjs:277`), because that is everything the installer knows. Use `ok`, or `info` for a
-  dry-run, only when nothing is listed and `warn` otherwise, with the same exit code
-  (`bin/cli.mjs:56`), because a saved pin beside such an entry is not an all-clear. Print install's
-  list and ADR-0011's OpenCode 1 notice before the write (`bin/cli.mjs:405`), because the user
-  should see both while the file is still as found.
+  line, under one sentence that they may load instead of, or duplicate, the pin (`bin/cli.mjs:278`,
+  `bin/cli.mjs:283`), because that is everything the installer knows. Use `ok`, or `info` for a
+  dry-run, only when no such entry is listed and `warn` otherwise, with the same exit code
+  (`bin/cli.mjs:57`), because a saved pin beside such an entry is not an all-clear. After that list,
+  name at `info` level every entry of either key, in the files the run reads, whose package name
+  holds a substitution and is not recognized, under one sentence that the installer does not
+  evaluate substitutions and so cannot determine whether they are Corvus (`bin/cli.mjs:291`),
+  because the host substitutes before it parses, so such an entry can be Corvus when OpenCode
+  starts; never edit one, and leave the result as it is, because nothing is known about it. Print
+  install's list and ADR-0011's OpenCode 1 notice before the write (`bin/cli.mjs:431`), because the
+  user should see both while the file is still as found.
 - Uninstall removes every recognized entry from `plugins` in the global files and nothing else,
   after one confirmation that `--force` or a piped answer satisfies and that input ending without an
-  answer refuses (`bin/plugin-effects.mjs:30`, `bin/prompt.mjs:4`, `bin/cli.mjs:450`), because an
+  answer refuses (`bin/plugin-effects.mjs:31`, `bin/prompt.mjs:4`, `bin/cli.mjs:479`), because an
   unattended script needs an explicit failing outcome. List the legacy entries and the entries of
-  project config files, each physical file once (`bin/cli.mjs:431`, `bin/config-locations.mjs:17`),
+  project config files, each physical file once (`bin/cli.mjs:458`, `bin/config-locations.mjs:17`),
   and never edit them, because the legacy key may serve OpenCode 1 and project configuration belongs
-  to the project. Inspect and delete no package, and say so (`bin/cli.mjs:442`), because a package
+  to the project. Inspect and delete no package, and say so (`bin/cli.mjs:470`), because a package
   name proves no ownership.
-- Remove `--migrate`: the flag prints one line and exits with an error before any config is read
+- Remove `--migrate`: the flag prints one line and ends with an error before any config is read
   (`bin/cli.mjs:114`), because safe automatic deletion needed the machinery listed under Considered
-  Options. Keep one notice on install: check, by existence only, for packaged agent, command and
-  skill names in the config directory's singular and plural folders and point to the README
-  (`bin/cli.mjs:285`), because a user coming from a manual install would otherwise get no pointer.
+  Options. End that refusal, an unknown option, an empty override and help by letting the process
+  finish with its exit status set and nothing further run (`bin/cli.mjs:532`), never by exiting at
+  once, because an immediate exit drops text still queued for a pipe that is full. Keep one notice
+  on install: check, by existence only, for packaged agent, command and skill names in the config
+  directory's singular and plural folders and point to the README (`bin/cli.mjs:307`), because a
+  user coming from a manual install would otherwise get no pointer.
 - Print paths, specs and arguments as JSON-quoted printable ASCII (`bin/output.mjs:1`), because
   terminal controls and bidirectional text can forge readable output; shell-quote the two backup
   commands and print neither for a path that is not printable ASCII (`bin/output.mjs:14`), because
@@ -261,16 +278,19 @@ entry the backup is readable by whoever that entry names for as long as it exist
 owner-only mode. Nothing removes manual-install files or leftover packages automatically; the user
 follows the README. No statement is made about what loads, so a legacy or project entry, or Corvus
 under a path, a URL or another package name, can shadow or duplicate the pin until the user removes
-it. A hard-linked config is refused. Editing is stricter than host loading for
-malformed or ambiguous documents. Two installer processes at once, or another writer of the same
-file, can make a run refuse or fail, because there is no lock. A rollback can itself fail; what
-remains is named. Every package install gains one more runtime dependency. Only macOS was exercised:
-Linux, Windows and power loss are untested, as are the Bun, pnpm and Yarn package runners, and Node
-18 compatibility rests on the APIs used and a syntax check, not on a Node 18 run.
+it; an entry listed as undetermined may be one of them. Setting or removing a `corvus-ai@…` entry
+discards a substitution written after the `@`; the run names the text but does not keep it. A
+hard-linked config is refused. Editing is stricter than host loading for malformed or ambiguous
+documents. Two installer processes at once, or another writer of the same file, can make a run
+refuse or fail, because there is no lock. A rollback can itself fail; what remains is named. Every
+package install gains one more runtime dependency. Only macOS was exercised: Linux, Windows and
+power loss are untested, as are the Bun, pnpm and Yarn package runners, and Node 18 compatibility
+rests on the APIs used and a syntax check, not on a Node 18 run.
 
-**Neutral**: spacing is not tidied: a removed entry can leave an empty line. The manual-install
-notice matches exact packaged names only. When the installer cannot read its own version it falls
-back to `corvus-ai@latest` with a warning.
+**Neutral**: spacing is not tidied: a removed entry can leave an empty line. A comment inside an
+entry that uninstall removes goes with it, and an added entry goes before a comment that trailed the
+last one. The manual-install notice matches exact packaged names only. When the installer cannot
+read its own version it falls back to `corvus-ai@latest` with a warning.
 
 ## Verification
 
@@ -284,8 +304,10 @@ Run `bun run build`, then `bun test`. The installer suites are in `src/__tests__
   under the umask, and the source scan for mutating calls.
 - `installer-install.test.ts`, `installer-uninstall.test.ts` and `cli-v2.test.ts`: whole runs on
   isolated roots (`fixtures/installer-sandbox.ts`), including kills at each write call, the
-  found-backup report and its commands, preserved file attributes, the lists of other entries, the
-  manual-install notice, the confirmation, the removed `--migrate` option and escaped output.
+  found-backup report and its commands, preserved file attributes, the lists of other entries,
+  entries holding a substitution, names changed while the confirmation waits, the manual-install
+  notice, the confirmation, the removed `--migrate` option, early returns on a full pipe and escaped
+  output.
 - `installer-output.test.ts`, `installer-prompt.test.ts` and `installer-docs.test.ts`: ASCII quoting
   and shell words; answered, piped and unanswered input; pinned commands in the README.
 

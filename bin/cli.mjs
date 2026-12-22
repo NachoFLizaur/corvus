@@ -39,6 +39,7 @@ const OWN_VERSION = readOwnVersion();
 const V2_PLUGIN_ENTRY = OWN_VERSION ? `corvus-ai@${OWN_VERSION}` : PLUGIN_ENTRY;
 const INSTALLER_COMMAND = `npx ${OWN_VERSION ? V2_PLUGIN_ENTRY : 'corvus-ai'}`;
 const COMMAND_HAZARD = 'Use an explicit installer version: an unqualified npx corvus-ai can run an older copy installed in the current project.';
+const SUBSTITUTION = /\{(?:env|file):[^}]+\}/;
 let commandHazardShown = false;
 let backupLeft = false;
 
@@ -110,13 +111,15 @@ let uninstallMode = false;
 let dryRun = false;
 
 const args = process.argv.slice(2);
+let stop = args.includes('--migrate');
 
-if (args.includes('--migrate')) {
+if (stop) {
   err(`--migrate was removed in 0.12.0. Remove manual-install files by hand; see "Manual Install" in the README: ${DOCS}`);
-  process.exit(1);
+  process.exitCode = 1;
 }
 
 for (const arg of args) {
+  if (stop) break;
   switch (arg) {
     case '--global':
       globalInstall = true;
@@ -135,13 +138,14 @@ for (const arg of args) {
     case '--help':
     case '-h':
       printHelp();
-      process.exit(0);
+      stop = true;
       break;
     default:
       printCommandHazard();
       err(message`Unknown option: ${arg}`);
       err(`Run '${INSTALLER_COMMAND} --help' for usage.`);
-      process.exit(1);
+      process.exitCode = 1;
+      stop = true;
   }
 }
 
@@ -183,7 +187,7 @@ Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1; remove the "plugins" key if th
 // OpenCode v2 helpers
 // ---------------------------------------------------------------------------
 
-const configLocations = resolveConfigLocations({ env: process.env, home: os.homedir(), cwd: process.cwd() });
+const configLocations = stop ? null : resolveConfigLocations({ env: process.env, home: os.homedir(), cwd: process.cwd() });
 
 function getV2ConfigDir() {
   return configLocations.absoluteDirectory;
@@ -251,7 +255,7 @@ function diagnosticMessages(item) {
   const at = position ? ` at line ${position.line}, column ${position.column}` : '';
   const file = quote(item.path);
   switch (item.code) {
-    case 'malformed': return [`${parseFailure(item.path, item.text, item.offset)}${/\{(?:env|file):[^}]+\}/.test(item.text) ? ' The installer reads the file as written, without applying substitutions.' : ''}`];
+    case 'malformed': return [`${parseFailure(item.path, item.text, item.offset)}${SUBSTITUTION.test(item.text) ? ' The installer reads the file as written, without applying substitutions.' : ''}`];
     case 'non-array-plugins': return [`"plugins" in ${file} is not an array${at}.`, 'OpenCode 2 expects "plugins": ["corvus-ai@1.2.3"]. Fix the key manually, then re-run.'];
     case 'duplicate-plugins': return [`"plugins" appears more than once in ${file}${at}; the installer does not choose between them.`];
     case 'non-object-root': return [`Config ${file}${at} must have an object at the root.`];
@@ -269,9 +273,11 @@ function diagnosticMessages(item) {
   }
 }
 
-function entryRows(config, key, keep = () => true) {
-  return (key === 'plugin' ? config.document.legacy : config.document.plugins).entries.filter(entry => isCorvusSpec(entry.spec) && keep(entry))
-    .map(entry => `${quote(key)} in ${displayPath(config.path)}, line ${lineColumn(config.document.text, entry.span.offset).line}: ${quote(entry.spec)}${entry.ignored ? ' (left as written: its "options" is not an object)' : ''}`);
+const isCorvus = entry => isCorvusSpec(entry.spec);
+
+function entryRows(config, key, keep = isCorvus) {
+  return (key === 'plugin' ? config.document.legacy : config.document.plugins).entries.filter(keep)
+    .map(entry => `${quote(key)} in ${displayPath(config.path)}, line ${lineColumn(config.document.text, entry.span.offset).line}: ${quote(entry.spec)}${entry.ignored && isCorvus(entry) ? ' (left as written: its "options" is not an object)' : ''}`);
 }
 
 function reportOtherEntries(rows) {
@@ -280,6 +286,22 @@ function reportOtherEntries(rows) {
   for (const row of rows) warn(`  ${row}`);
   warn(`These entries ${uninstallMode ? "stay configured and may still load Corvus (a project file's entries in that project)" : 'may load instead of, or duplicate, the pin'}. Remove the ones you do not want by hand; the installer ${uninstallMode ? 'never edits the "plugin" key or a project file' : 'does not edit them'}.`);
   return true;
+}
+
+function reportUndetermined(configs) {
+  const rows = configs.flatMap(config => ['plugin', 'plugins'].flatMap(key => entryRows(config, key, entry => SUBSTITUTION.test(entry.spec) && !isCorvus(entry))));
+  if (!rows.length) return;
+  info('Entries whose package name holds a substitution:');
+  for (const row of rows) info(`  ${row}`);
+  info('The installer does not evaluate substitutions, so whether these are Corvus cannot be determined; they are left as written.');
+}
+
+function reportSubstitutions(changes) {
+  for (const change of changes) for (const entry of change.entries.filter(entry => SUBSTITUTION.test(entry.spec))) {
+    const act = uninstallMode ? `${dryRun ? 'Would remove' : 'Removed'} the "plugins" entry ${quote(entry.spec)} from`
+      : `${dryRun ? 'Would replace' : 'Replaced'} the "plugins" entry ${quote(entry.spec)} with ${quote(V2_PLUGIN_ENTRY)} in`;
+    warn(`${act} ${displayPath(change.path)}, line ${lineColumn(String(change.expected), entry.span.offset).line}; the installer does not evaluate substitutions.`);
+  }
 }
 
 function reportManualInstall() {
@@ -324,6 +346,7 @@ function reportConfigBackup({ path: file, referent, backup, config, identical, u
   warn('  To keep the current config, delete the backup:');
   warn(`    ${removalHint(backup.path)}`);
   if (identical) return;
+  if (!backup.size && config.size) return warn('  The backup is empty: going back to it would empty the config, so no command for that is printed.');
   warn('  To go back to the backup, copy its bytes onto the config file in place, then delete the backup:');
   warn(`    [ -r ${shellWord(backup.path)} ] && cat -- ${shellWord(backup.path)} > ${shellWord(referent)} && ${removalHint(backup.path)}`);
 }
@@ -365,9 +388,10 @@ function reportCommitFailure(committed) {
 }
 
 function commit(plan, configs) {
-  const committed = commitReplacements(configs.map(config => {
+  const committed = commitReplacements(configs.flatMap(config => {
     const change = plan.changes.find(item => item.path === config.path);
-    return { path: config.path, inspected: config.inspected, expected: config.bytes, next: change ? Buffer.from(change.next, 'utf8') : config.bytes };
+    const next = change ? Buffer.from(change.next, 'utf8') : config.bytes;
+    return [config, ...config.aliases].map(({ path: name, inspected }) => ({ path: name, inspected, expected: config.bytes, next }));
   }), { fs: fsFacade });
   if (committed.committed) reportLeftoverBackups(committed.backups, true);
   else reportCommitFailure(committed);
@@ -386,7 +410,9 @@ function begin(title) {
   const configs = new Map();
   for (const file of configLocations.globalFiles) {
     const found = readConfig(file);
-    if (!configs.has(found.physicalId ?? file)) configs.set(found.physicalId ?? file, found);
+    const first = configs.get(found.physicalId ?? file);
+    if (first) first.aliases.push(found);
+    else configs.set(found.physicalId ?? file, { ...found, aliases: [] });
   }
   printV2Header(title);
   for (const found of backups) reportConfigBackup(found);
@@ -403,17 +429,18 @@ async function installV2() {
   if (refusePlan(plan)) return;
   reportManualInstall();
   if (plan.changes.length) printV2CompatibilityNotice(plan.changes.map(change => quote(change.path)).join(' and '));
-  const listed = reportOtherEntries(configs.flatMap(config => [...entryRows(config, 'plugin'), ...entryRows(config, 'plugins', entry => entry.ignored)]));
+  const listed = reportOtherEntries(configs.flatMap(config => [...entryRows(config, 'plugin'), ...entryRows(config, 'plugins', entry => isCorvus(entry) && entry.ignored)]));
+  reportUndetermined(configs);
   const pin = quote(V2_PLUGIN_ENTRY);
   const files = displayPaths(plan.changes.map(change => change.path));
   if (!plan.changes.length) {
     const holders = configs.filter(config => config.document.plugins.entries.some(entry => entry.spec === V2_PLUGIN_ENTRY && !entry.ignored));
     printResult(`${pin} is already saved in ${displayPaths(holders.map(config => config.path))}. Nothing to change.`, listed);
-  } else if (dryRun) printResult(`Would save ${pin} in ${files}.`, listed, true);
-  else {
-    if (!commit(plan, configs)) return;
-    printResult(`Saved ${pin} in ${files}.`, listed);
-    printV2NextSteps();
+  } else {
+    if (!dryRun && !commit(plan, configs)) return;
+    reportSubstitutions(plan.changes);
+    printResult(`${dryRun ? 'Would save' : 'Saved'} ${pin} in ${files}.`, listed, dryRun);
+    if (!dryRun) printV2NextSteps();
   }
   printDocs();
   if (dryRun) info('Dry run complete. No files were changed.');
@@ -439,11 +466,13 @@ async function uninstall() {
   }
   const listed = reportOtherEntries([...configs.flatMap(config => entryRows(config, 'plugin')),
     ...projects.flatMap(config => [...entryRows(config, 'plugin'), ...entryRows(config, 'plugins')])]);
+  reportUndetermined([...configs, ...projects]);
   info('No package is inspected or deleted; uninstall only edits "plugins" in the global config files.');
   const count = plan.changes.reduce((total, change) => total + change.removed, 0);
   const entries = `${count} Corvus ${count === 1 ? 'entry' : 'entries'} from ${displayPaths(plan.changes.map(change => change.path))}`;
   if (!count) printResult('No Corvus entry found in "plugins" in the global config files; nothing to remove.', listed);
   else if (dryRun) {
+    reportSubstitutions(plan.changes);
     reportEmptiedKeys(plan.changes);
     printResult(`Would remove ${entries}.`, listed, true);
   } else {
@@ -457,6 +486,7 @@ async function uninstall() {
       return;
     }
     if (!commit(plan, configs)) return;
+    reportSubstitutions(plan.changes);
     reportEmptiedKeys(plan.changes);
     printResult(`Removed ${entries}.`, listed);
   }
@@ -475,27 +505,28 @@ function reportEmptiedKeys(changes) {
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
-if (args.includes('--v2')) {
-  info('--v2 is deprecated and no longer needed; OpenCode 2 is the only supported host (no-op).');
-}
-if (globalInstall) {
-  info('The installer always targets the global OpenCode 2 config, so --global is implied (no-op).');
-}
-if (!OWN_VERSION) {
-  warn(
-    message`Could not read this package's version; using ${V2_PLUGIN_ENTRY}. A moving tag can change the installed version on a later resolution; pin an explicit version in "plugins" to keep it fixed.`
-  );
-  printCommandHazard();
+async function main() {
+  if (args.includes('--v2')) {
+    info('--v2 is deprecated and no longer needed; OpenCode 2 is the only supported host (no-op).');
+  }
+  if (globalInstall) {
+    info('The installer always targets the global OpenCode 2 config, so --global is implied (no-op).');
+  }
+  if (!OWN_VERSION) {
+    warn(
+      message`Could not read this package's version; using ${V2_PLUGIN_ENTRY}. A moving tag can change the installed version on a later resolution; pin an explicit version in "plugins" to keep it fixed.`
+    );
+    printCommandHazard();
+  }
+  try {
+    if (configLocations.emptyOverride) {
+      err('OPENCODE_CONFIG_DIR is empty. Unset it or give a directory; no config was read or written.');
+      closeRefusal('empty');
+    } else await (uninstallMode ? uninstall() : installV2());
+  } catch (error) {
+    err(`Operation failed while checking files: ${failureCode(error.code)}.`);
+    closeRefusal('filesystem', getV2ConfigDir(), { failure: true, summary: 'Inspect any completed changes reported above before retrying.' });
+  }
 }
 
-try {
-  if (configLocations.emptyOverride) {
-    err('OPENCODE_CONFIG_DIR is empty. Unset it or give a directory; no config was read or written.');
-    closeRefusal('empty');
-    process.exit(1);
-  }
-  await (uninstallMode ? uninstall() : installV2());
-} catch (error) {
-  err(`Operation failed while checking files: ${failureCode(error.code)}.`);
-  closeRefusal('filesystem', getV2ConfigDir(), { failure: true, summary: 'Inspect any completed changes reported above before retrying.' });
-}
+if (!stop) await main();

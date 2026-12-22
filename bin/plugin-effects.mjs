@@ -10,13 +10,14 @@ function render(plans) {
   for (const { path, bytes, document, operations } of plans.filter(plan => plan.operations.length)) {
     const rendered = planEdit(document, operations);
     if (rendered.refused) return { changes: [], blocked: { path, ...rendered.refused } };
-    if (rendered.text !== document.text) changes.push({ path, expected: bytes, next: rendered.text, removed: operations.filter(op => op.type === 'remove').length });
+    const entries = operations.filter(op => op.index !== undefined).map(op => document.plugins.entries[op.index]).sort((a, b) => a.index - b.index);
+    if (rendered.text !== document.text) changes.push({ path, expected: bytes, next: rendered.text, removed: operations.filter(op => op.type === 'remove').length, entries });
   }
   return { changes };
 }
 
 /** Plan the install edit over the global documents: every recognised "plugins" entry the host accepts is set to spec in place;
- * with none, one string entry is appended to the last existing document, else the first. Nothing is removed. */
+ * with none, one string entry is appended to the last existing document, else the first. Nothing is removed. Each change lists the entries it sets. */
 export function planInstall(documents, spec) {
   const plans = documents.map(item => ({ ...item, operations: item.document.plugins.entries
     .filter(entry => isCorvusSpec(entry.spec) && !entry.ignored).map(entry => ({ type: 'replace', index: entry.index, spec })) }));
@@ -26,7 +27,7 @@ export function planInstall(documents, spec) {
   return render(plans);
 }
 
-/** Plan removal of every recognised "plugins" entry from the global documents; an emptied key is dropped unless the property carries a comment. */
+/** Plan removal of every recognised "plugins" entry from the global documents; an emptied key is dropped unless the property carries a comment. Each change lists the entries it removes. */
 export function planUninstall(documents) {
   return render(documents.map(item => {
     const operations = item.document.plugins.entries.filter(entry => isCorvusSpec(entry.spec)).reverse().map(entry => ({ type: 'remove', index: entry.index }));
