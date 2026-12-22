@@ -50,7 +50,7 @@ Use [shared unit shapes and namespaces](../corvus-review-extras/dual-pass.md#dec
 | test_area | pr-code-reviewer | One light pass per coherent assertion/data area: requirement → assertion → reached behavior, fixture → schema/shape/version; declared distinct-shape/boundary samples |
 | config_docs | pr-code-reviewer | Focused settings/guarantees and their implementation/contract consumers |
 | inventory | pr-code-reviewer | Inventory all generated/vendor/lock/data members; spot-check provenance, each shape, first/last changed records and sensitive metadata; validators located, not executed |
-| security | security-reviewer | One independent Standards/security unit over its assigned surfaces, advisories and elevated paths, security_baseline true, spec_dimensions []; methods above never omit security-sensitive logic; whole-scope unit_id security |
+| security | security-reviewer | One independent Standards/security unit over its assigned surfaces, advisories and elevated paths, plus a secret search of every file, security_baseline true, spec_dimensions []; methods above never omit security-sensitive logic; whole-scope unit_id security |
 Keep families/areas coherent rather than fan out per data file or raw JSON hunk; all kinds share the number of groups in [Unit Contributions](../corvus-review-extras/dual-pass.md#unit-contributions). Done when every planned unit has a method and every requirement and boundary has work or an explicit gap.
 
 ## Evidence Envelope

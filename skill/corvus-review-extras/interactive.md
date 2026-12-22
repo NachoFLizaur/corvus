@@ -1,6 +1,6 @@
 # Interactive Review Decision
 
-Load only after R4 selects interactive mode and passes Preflight. The autonomous branch never loads this procedure.
+Load only after R4 selects interactive mode and passes Preflight.
 
 ## Preview and Choose
 
