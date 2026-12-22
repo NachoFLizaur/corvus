@@ -7,11 +7,11 @@ import { aggregateCaptures, COVERAGE_MAX_SETTLEMENTS, COVERAGE_RESULT_MAX_BYTES,
 import { captured, resolveEvidenceRecord, size } from "./review-evidence-ops"
 import { cacheRoot, locateCaptureArea, locateIdentityArea, repositoryKey } from "./review-run-area"
 
-const GROUP_MAX_CODE_LINES = 800, GROUP_MAX_LINES = 3_200
+const GROUP_MAX_CODE_LINES = 800, GROUP_MAX_LINES = 3_200, GROUP_FULL_CODE_LINES = 600, GROUP_FULL_LINES = 2_000
 const TEST_PATH = /(^|\/)(__tests__|tests?|spec|fixtures|test-utils)\/|[._-](test|spec)\.[^/]+$/i
 const DATA_PATH = /(^|\/)docs\/|\.(mdx?|txt|rst|lock|snap|csv|svg|example)$|lock\.(json|ya?ml)$/i
 export type PlanRequest = { unit_plan: UnitTuple[]; groups?: Record<string, string[]>; final?: boolean; delta_base?: string }
-export type PlanReport = { delta_base: string | null; items: Record<string, unknown>[]; total_items: number }
+export type PlanReport = { delta_base: string | null; items: Record<string, unknown>[]; total_items: number; groups: number; suggested: number }
 type CheckedPlan = { evidence_id: string; captures: string[]; unit_plan: UnitTuple[]; delta_base: string | null; assigned: Record<string, { capture: string; coordinates: string[] }[]> }
 type Part = { capture: string; coordinate: string; path: string; lines: number }
 
@@ -45,10 +45,9 @@ export function planEvidence(stateDirectory: string, evidence_id: string, head: 
   } catch { return undefined }
 }
 
-export const capturedByRun = (stateDirectory: string, runKey: string, head: string) =>
-  entries(join(cacheRoot(), repositoryKey(stateDirectory), runKey, "identities")).flatMap(name => planEvidence(stateDirectory, name.slice(0, -5), head) ?? [])
+export const capturedByRun = (stateDirectory: string, runKey: string, head: string) => entries(join(cacheRoot(), repositoryKey(stateDirectory), runKey, "identities")).flatMap(name => planEvidence(stateDirectory, name.slice(0, -5), head) ?? [])
 
-/** Unavailable records and views are real gaps, never required, named or filled. Degraded captures are planned like any other. */
+/** Unavailable records and views are real gaps, never required, named or filled. Degraded captures are planned like any other. `suggested`: well-filled groups the required files need; information, never a refusal. */
 export function checkPlan({ identity, root, scopes }: NonNullable<ReturnType<typeof planEvidence>>, request: PlanRequest): { plan?: CheckedPlan; report: PlanReport } {
   const lineage = `${request.delta_base}-${identity.code_head}.json`, narrowed = identity.mode === "pr" && entries(join(root, "lineage")).includes(lineage)
   const changed = narrowed ? readJson<CaptureFile[]>(join(root, "lineage", lineage), COVERAGE_RESULT_MAX_BYTES).flatMap(file => [file.path, file.old_path]) : undefined
@@ -107,7 +106,8 @@ export function checkPlan({ identity, root, scopes }: NonNullable<ReturnType<typ
   }
   const left: PlanReport["items"] = missing().map(({ capture, coordinate, lines }) => ({ kind: "missing", view: scopes.get(capture)!.binding.view, coordinate, lines }))
   if (detailed.size && !checks.length) left.push({ kind: "no-enabled-check", expected: "plain/std rows for the Standards checks that the detailed rows use" })
-  const delta_base = narrowed ? request.delta_base! : null, report = { delta_base, items: indexedPages([...items, ...left], 4_096)[0], total_items: items.length + left.length }
+  const { code_lines, lines } = sizeOf([...needed].flatMap(([key, file]) => partOf(key.slice(0, -file.path.length), `${file.path}#*`) ?? [])), suggested = Math.ceil(Math.max(code_lines / GROUP_FULL_CODE_LINES, lines / GROUP_FULL_LINES))
+  const delta_base = narrowed ? request.delta_base! : null, report = { delta_base, items: indexedPages([...items, ...left], 4_096)[0], total_items: items.length + left.length, groups: detailed.size, suggested }
   if (left.length || items.length && !(request.final && request.groups)) return { report }
   return { report, plan: { evidence_id: identity.evidence_id, captures: [...scopes.keys()], unit_plan: planned.filter(row => assigned.get(row[1])!.length), delta_base, assigned: Object.fromEntries([...assigned].map(([unit, parts]) => [unit, byCapture(parts)])) } }
 }

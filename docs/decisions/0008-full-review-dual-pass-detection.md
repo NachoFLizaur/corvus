@@ -90,7 +90,7 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
 - In-session unit rows reference finding IDs in the source axis maps rather than duplicating
   Finding objects, and the four-slot projection is status-only. R2 writes `unit_plan` via
   `write_meta` to `<review_root>/<code_head>/unit-plan.yaml` immediately before dispatch;
-  detectors never receive or read this parent-only file. Recovery/rerun units extend the plan,
+  detectors never receive or read this parent-only file. Rerun units extend the plan,
   and undispatched errors retain error rows, because a pre-result inventory catches
   dropped units that self-consistency alone cannot. The write also carries the file groups,
   because a model-made split can leave files out: the tool checks them against the capture,

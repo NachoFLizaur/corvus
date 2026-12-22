@@ -230,7 +230,6 @@ describe("full-review documentation matches prompt contracts", () => {
       "single bounded staged section", "single head-verdict settlement repair", "checkpoint repair remains best effort",
       "metadata before file inventory", "R4 exact writer rail", "R5 exact writer rail",
       "terminal named operation and diagnostic", "persist warnings share single repair", "repair rebuilds explicit settlements", "repair uses new document staging", "repair verifies changed checkpoint", "repair records second verdict",
-      "single head-verdict owner", "verdict pointer after success", "R4 reuses head verdict", "unchanged verdict is not retry", "orchestrator exact shell forms", "line disputes use tools",
     ]) {
       expect(pins).toContain(`name: "${savedPinNames[name] ?? name}"`)
       expect(detection).toContain(`\`${savedPinNames[name] ?? name}\``)

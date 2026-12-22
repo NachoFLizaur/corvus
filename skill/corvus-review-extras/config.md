@@ -8,7 +8,7 @@ R0 calls `corvus_review_pr` op `config` at the verified immutable base SHA; pres
 | severity_threshold | `nitpick` | blocker, critical, major, minor, nitpick |
 | post_converged_summary | `false` | Boolean; see [convergence](SKILL.md#convergence-and-continuation) |
 | force_delta | `false` | Boolean, trusted invocation only; ignore base-config values with a warning |
-| state_sync | `false` | Boolean; only explicit schema-valid true from base config or trusted invocation opts in; missing, invalid or unavailable config never enables it. False skips pull/push, not root resolution or local persistence. True shares saved rounds with everyone who can read the PR's base repository. Every verdict call passes the effective value in `config`; see [state](state.md) |
+| state_sync | `false` | Boolean; only explicit schema-valid true from base config or trusted invocation opts in; missing, invalid or unavailable config never enables it. False skips pull/push, not root resolution or local persistence. True shares saved rounds with everyone who can read the PR's base repository. Every verdict call passes the effective value in `config`; see [Verdict History](state.md#verdict-history) |
 | trusted_reviewers | `[]` | List of GitHub logins whose posted reviews, besides the own account's, may prove a round saved elsewhere. The verdict tool reads it itself, only from this file on the repository's default branch; values from the PR's base config or an invocation are ignored. Missing or invalid: own account only. Do not list accounts that write PRs, nor `github-actions[bot]`, which anyone with write access can drive through a workflow. If the session's account is the PR author, trusting its own posts is self-trust |
 | workspace_mode | `auto` | auto, isolated; base config and trusted invocation may set it; invalid → auto with a warning |
 | passes | All four true | Boolean architecture, correctness, conventions, security keys |
@@ -25,7 +25,7 @@ R0 calls `corvus_review_pr` op `config` at the verified immutable base SHA; pres
 
 Defaults are hard totals across both axes: `max_nits: 3` (non-negative integer) and `max_minors: 6` (positive integer), allocated by [R3's budgets](../corvus-review-r3/SKILL.md#budgets-and-ordering-within-each-axis). Validate workspace_mode independently: auto admits exact-clean in-place reads, isolated always requests a snapshot; unavailable checks isolate or report no workspace under [Workspace Lifecycle](state.md#workspace-lifecycle).
 
-`passes` toggles dimensions, not axis names or agent identities. A disabled dimension disables both its axes. With a spec, the specialist still runs eligible Spec work when security is disabled; without a spec, enabled independent security still runs. [R2](../corvus-review-r2/SKILL.md) owns dispatch/exclusion mapping.
+`passes` toggles dimensions, not axis names or agent identities. A disabled dimension disables both its axes. With a spec, the specialist still runs eligible Spec work when security is disabled; without a spec, enabled independent security still runs. R2 owns dispatch/exclusion mapping.
 
 `path_rules` entries require a valid glob `pattern` and recognized optional fields: `suppress_below` (severity label), `elevate_security` (boolean), `skip_passes` (list of dimension names). R2 applies exclusions to that dimension in both axes, and security elevation to security work; R3 applies suppression. Multiple matching exclusions accumulate.
 
