@@ -5,7 +5,7 @@ import { createLocalState, withLocalEnvironment } from "./fixtures/review-local-
 import { withTemporaryDirectory } from "./fixtures/review-repo-preservation"
 import { scriptedDetection } from "./fixtures/review-scripted-detection"
 
-test.each(["one", "five", "focused", "primary"] as const)("scripted %s settlement reconciles both frozen views without repository mutation", async pattern => {
+test.each(["one", "five", "focused", "primary", "split-labels"] as const)("scripted %s settlement reconciles both frozen views without repository mutation", async pattern => {
   const fixture = createLocalState("staged-original-disk")
   try {
     if (pattern === "focused") {
@@ -17,9 +17,25 @@ test.each(["one", "five", "focused", "primary"] as const)("scripted %s settlemen
       expect(result.captured.staged_capture).toBeString()
       expect(result.assigned).toContainEqual({ capture: result.captured.staged_capture, coordinates: ["file.txt#*"] })
       expect(result.coverage.run.totals.covered_units).toBe(pattern === "primary" ? 1 : 12)
-      expect(result.planned.every(unit => /^(plain|v3)\/[^/]+\/(standards|spec)$/.test(unit.unit))).toBe(true)
-      expect(new Set(result.planned.map(unit => unit.session)).size).toBe(result.planned.length)
-      expect(result.runCoverageRecord.units.every(unit => unit.settled_session === result.planned.find(planned => planned.unit === unit.unit)?.session)).toBe(true)
+      expect(result.dispatched.every(unit => /^(plain|v3)\/[^/]+$/.test(unit.unit))).toBe(true)
+      expect(new Set(result.dispatched.map(unit => unit.session)).size).toBe(result.dispatched.length)
+      expect(new Set(result.unitPlan.map(([pass, unit]) => `${pass}/${unit}`))).toEqual(new Set(result.dispatched.map(unit => unit.unit)))
+      expect(result.runCoverageRecord.units.every(unit => unit.settled_session === (unit.status === "covered" ? result.planned.find(planned => planned.unit === unit.unit)?.session : null))).toBe(true)
+      if (pattern !== "primary") {
+        expect(result.unitPlan).toContainEqual(["plain", "sec", "spec", "security"])
+        expect(result.unitPlan).toContainEqual(["plain", "sec", "standards", "security"])
+        const security = result.planned.filter(unit => unit.unit.startsWith("plain/sec"))
+        expect(security.map(unit => unit.unit)).toEqual(pattern === "split-labels" ? ["plain/sec/spec", "plain/sec/standards"] : ["plain/sec"])
+        expect(new Set(security.map(unit => unit.session)).size).toBe(1)
+      }
+      for (const response of result.settlements) {
+        expect(response.details_complete).toBe(response.page === response.pages)
+        expect(Object.hasOwn(response, "complete")).toBe(false)
+      }
+      if (pattern === "split-labels") expect(result.runCoverageRecord.units.filter(unit => unit.unit.startsWith("plain/sec")).map(({ unit, status, settled_session }) => ({ unit, status, settled_session }))).toEqual([
+        { unit: "plain/sec/spec", status: "covered", settled_session: result.dispatched.find(unit => unit.unit === "plain/sec")!.session },
+        { unit: "plain/sec/standards", status: "no-delivery", settled_session: null },
+      ])
       expect(result.settlements).toHaveLength(pattern === "five" ? 5 : pattern === "focused" ? 2 : 1)
       expect(result.calls.filter(call => call.endsWith("corvus_review_pr:coverage"))).toHaveLength(result.settlements.length)
       expect(result.coverageRecord.coverage_id).toBe(result.coverage.coverage_id)
@@ -32,7 +48,7 @@ test.each(["one", "five", "focused", "primary"] as const)("scripted %s settlemen
         expect(result.runCoverageRecord.captures[1].uncovered).toEqual([{ coordinate: "file.txt#1", reason: "not-covered", detail: "not-retrieved" }])
       } else {
         expect(result.coverage.run.captures.every((capture: { uncovered_hunks: number; uncovered_records: number }) => capture.uncovered_hunks === 0 && capture.uncovered_records === 0)).toBe(true)
-        expect(result.runCoverageRecord.totals).toMatchObject({ units: 12, covered_units: 12 })
+        expect(result.runCoverageRecord.totals).toMatchObject({ units: pattern === "split-labels" ? 13 : 12, covered_units: 12, units_without_delivery: pattern === "split-labels" ? 1 : 0 })
         expect(result.runCoverageRecord.captures[1].covered_hunks).toBe(1)
       }
       if (pattern === "focused") expect(result.coverage.summary.captures.some((capture: { uncovered_hunks: number }) => capture.uncovered_hunks > 0)).toBe(true)

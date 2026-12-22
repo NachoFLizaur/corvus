@@ -40,7 +40,7 @@ export type CoverageRecord = {
 type Detail = { unit: string; session: string; agent: string; status: "covered" | "gaps"; assigned: number; covered: number; gaps: Gap[] }
   | ({ capture: string } & Uncovered)
   | { capture: string; coordinate: string; excluded: string }
-export type CoverageSuccess = { ok: true; settled: true; coverage_id: string; run: RunSummary; page: number; pages: number; complete: boolean; totals: { units: number; covered_units: number; units_with_gaps: number; units_without_delivery: number }; summary: { units: UnitSummary[]; captures: CaptureCounts[] }; summary_complete: true; details: Detail[] }
+export type CoverageSuccess = { ok: true; settled: true; coverage_id: string; run: RunSummary; page: number; pages: number; details_complete: boolean; totals: { units: number; covered_units: number; units_with_gaps: number; units_without_delivery: number }; summary: { units: UnitSummary[]; captures: CaptureCounts[] }; summary_complete: true; details: Detail[] }
 const coverageLocations = new Map<string, string>()
 const runLocations = new Map<string, string>()
 type CaptureScope = { view: ReturnType<typeof openCapture>; binding: { evidence_id: string; view: "primary" | "staged" }; unavailable: Map<string, string>; unavailableReason?: string }
@@ -957,7 +957,7 @@ export function coverageEvidence(input: CoverageInput, options: EvidenceOptions)
     const preview = computeRunCoverage(options.stateDirectory!, identity.identity.evidence_id, record)
     if (!preview.ok) return { ok: false, reason: preview.reason === "coverage-result-limit" ? preview.reason : "coverage-record-invalid" }
     const summary = { units, captures: summaries }, run = runSummary(preview.record)
-    const envelope = { ok: true, settled: true, coverage_id: record.coverage_id, run: maximumCounts(run), page: Number.MAX_SAFE_INTEGER, pages: Number.MAX_SAFE_INTEGER, complete: false, totals, summary, summary_complete: true, details: [], api_calls: 0 }
+    const envelope = { ok: true, settled: true, coverage_id: record.coverage_id, run: maximumCounts(run), page: Number.MAX_SAFE_INTEGER, pages: Number.MAX_SAFE_INTEGER, details_complete: false, totals, summary, summary_complete: true, details: [], api_calls: 0 }
     if (size(envelope) > EVIDENCE_RESPONSE_MAX_BYTES || size(run) > EVIDENCE_RESPONSE_MAX_BYTES) return { ok: false, reason: "coverage-result-limit" }
     for (const [index, unit] of input.units.entries()) {
       const other = [...new Set(recordUnits[index].sessions.map(session => session.session))].find(session => session !== unit.session)
@@ -966,7 +966,7 @@ export function coverageEvidence(input: CoverageInput, options: EvidenceOptions)
       if (size(envelope) + 4096 > EVIDENCE_RESPONSE_MAX_BYTES) { units[index].other_sessions = []; units[index].other_sessions_omitted++ }
     }
     const pages = indexedPages(details, size(envelope))
-    const results: CoverageSuccess[] = pages.map((details, index) => ({ ok: true, settled: true, coverage_id: record.coverage_id, run, page: index + 1, pages: pages.length, complete: index + 1 === pages.length, totals, summary, summary_complete: true, details }))
+    const results: CoverageSuccess[] = pages.map((details, index) => ({ ok: true, settled: true, coverage_id: record.coverage_id, run, page: index + 1, pages: pages.length, details_complete: index + 1 === pages.length, totals, summary, summary_complete: true, details }))
     if (results.reduce((count, value) => count + size(value), 0) > COVERAGE_RESULT_MAX_BYTES) return { ok: false, reason: "coverage-result-limit" }
     writeResponse(area!, input.units, results, false)
     settleRecord(area!, record, options)

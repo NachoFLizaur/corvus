@@ -867,7 +867,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
     git(workspace, "commit", "-m", "corvus(review-state): previous review")
   }
   if (history === "older") stateCommit()
-  writeFileSync(join(workspace, "x"), ["missing page", "missing page disclosed", "continued unit", "redispatched unit", "split sessions"].includes(scenario)
+  writeFileSync(join(workspace, "x"), ["missing page", "missing page disclosed", "continued unit", "redispatched unit", "split sessions", "focused recovery"].includes(scenario)
     ? Array.from({ length: 1600 }, (_, index) => `${index.toString().padStart(5, "0")} ${"x".repeat(75)}\n`).join("") : "line\n")
   if (["five calls page one", "focused call run covered", "detail pages", "inconsistent detail page"].includes(scenario)) {
     for (let index = 0; index < (scenario === "focused call run covered" ? 1 : 121); index++) writeFileSync(join(workspace, `item-${index}.txt`), "Another changed file\n")
@@ -912,7 +912,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   const root = join(workspace, relative)
   const meta = () => ({ ...verdictMeta(head), head_sha: rawHead, ...(local ? { mode: "local", owner: null, repo: "repo", pr_number: null, branch,
     base_sha: "b".repeat(40), merge_base: "b".repeat(40), default_branch: "main", dirty: true } : {}) })
-  const document = scenario === "several dimensions" ? dualPassDocument({ head, root: relative, owner: "owner", repo: "repo", pr: 8,
+  const document = ["several dimensions", "thirteen units", "legacy labels and response"].includes(scenario) ? dualPassDocument({ head, root: relative, owner: "owner", repo: "repo", pr: 8,
     findings: reviewDocument(head, relative).findings }) : reviewDocument(head, relative, local ? { branch } : undefined)
   mkdirSync(join(root, head), { recursive: true })
   if (!local) {
@@ -3332,14 +3332,18 @@ test.each(capturedReviewCases)("captured evidence whole-checker replay: %s", asy
     expect(plan.filter(tuple => tuple.slice(0, 3).join("/") === "plain/std/standards").length).toBeGreaterThan(1)
     const coverage = traceTools(data.events).filter(item => (item.part.state.input as { op?: string }).op === "coverage")
       .flatMap(item => JSON.parse(item.part.state.output).summary.units)
-    expect(coverage.find(unit => unit.unit === "plain/std/standards")).toMatchObject({ status: "covered", sessions: 1 })
+    expect(coverage.find(unit => unit.unit === "plain/std")).toMatchObject({ status: "covered", sessions: 1 })
   }
   if (name.endsWith("-side slice")) expect(result.rows.find(row => row.check === "evidence coverage")?.detail).toContain(name === "base-side slice" ? "head-side-uncovered" : "base-side-uncovered")
   if (name !== "no coverage call") expect(result.rows.find(row => row.check === "evidence coverage")?.detail).toContain("coverage_id=")
   const settlements = traceTools(data.events).filter(item => item.part.tool === "corvus_review_pr"
     && (item.part.state.input as { op?: string }).op === "coverage")
-  const settled = settlements.map(item => JSON.parse(item.part.state.output) as CoverageSuccess).filter(output => output.ok && output.page === 1)
+  const settled = settlements.map(item => JSON.parse(item.part.state.output) as CoverageSuccess & { api_calls: number }).filter(output => output.ok && output.page === 1)
   const finalSettlement = settled.at(-1)!
+  if (name !== "legacy labels and response") for (const output of settled) {
+    expect(Object.keys(output).sort()).toEqual(["ok", "settled", "coverage_id", "run", "page", "pages", "details_complete", "totals", "summary", "summary_complete", "details", "api_calls"].sort())
+    expect(output.details_complete).toBe(output.page === output.pages)
+  }
   if (name === "twelve units page one") {
     expect(settlements).toHaveLength(1)
     expect(settled[0]).toMatchObject({ settled: true, summary_complete: true, run: { totals: { units: 12, covered_units: 12 } } })
@@ -3347,7 +3351,7 @@ test.each(capturedReviewCases)("captured evidence whole-checker replay: %s", asy
   if (name === "five calls page one") {
     expect(settlements).toHaveLength(5)
     expect(settlements.every(item => (item.part.state.input as { page?: number }).page === undefined)).toBe(true)
-    expect(settled.some(output => output.pages > 1 && output.complete === false)).toBe(true)
+    expect(settled.some(output => output.pages > 1 && output.details_complete === false)).toBe(true)
   }
   if (["five calls page one", "focused call run covered"].includes(name)) {
     expect(settled.some(output => output.summary.captures.some(capture => capture.uncovered_hunks > 0))).toBe(true)
@@ -3358,13 +3362,13 @@ test.each(capturedReviewCases)("captured evidence whole-checker replay: %s", asy
     expect(settlements.every(item => (item.part.state.input as { units: unknown[] }).units.length <= 64)).toBe(true)
     expect(finalSettlement.run.totals).toMatchObject({ units: 65, covered_units: 65 })
   }
-  if (name === "covered by wrong child") {
+  if (name === "same-agent dispatch permutation") {
     expect(settled[0].summary.units.every(unit => unit.status === "covered")).toBe(true)
-    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("settlement session differs from the dispatched child")
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.ok).toBe(true)
   }
   if (name === "other child only") {
     expect(settled[0].summary.units[0]).toMatchObject({ status: "no-delivery", other_sessions: ["ses_detector_0_other"] })
-    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("plain/std/standards: no-delivery")
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("plain/std: no-delivery")
   }
   if (name === "miscopied session corrected") {
     expect(settled[0].summary.units[0].status).toBe("no-delivery")
@@ -3377,15 +3381,55 @@ test.each(capturedReviewCases)("captured evidence whole-checker replay: %s", asy
     expect(readDescendants(data.input.db!, "ses_smoke").find(child => child.id === "ses_detector_0")!.tools.some(tool => tool.input.op === "evidence")).toBe(false)
     expect(finalSettlement.run.totals.units).toBe(3)
   }
-  if (name === "stale predecessor settlement") expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("#2: coverage settlement missing")
+  if (["stale predecessor settlement", "unsettled latest attempt"].includes(name)) expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("#2 have no current settlement")
   if (name === "unavailable staged view") {
     expect(finalSettlement.run.captures.find(capture => capture.view === "staged")!.uncovered_by_reason.unavailable).toBeGreaterThan(0)
     expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("staged view:")
   }
-  if (name === "unlabelled dispatch") expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("no parseable unambiguous evidence_unit label")
+  if (name === "unlabelled dispatch") expect(result.rows.find(row => row.check === "dispatched units covered")?.ok).toBe(true)
+  if (["thirteen units", "legacy labels and response"].includes(name)) {
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("units=13; covered units=13; planned units=13")
+    const plan = (load(readFileSync(join(data.root, data.input.head, "unit-plan.yaml"), "utf8")) as { unit_plan: string[][] }).unit_plan
+    expect(plan.filter(tuple => tuple[0] === "plain" && tuple[1] === "sec").some(tuple => tuple[2] === "standards")).toBe(true)
+    expect(plan.filter(tuple => tuple[0] === "plain" && tuple[1] === "sec").some(tuple => tuple[2] === "spec")).toBe(true)
+  }
+  if (name === "legacy labels and response") {
+    expect(settled.every(output => !Object.hasOwn(output, "settled") && !Object.hasOwn(output, "details_complete") && typeof (output as CoverageSuccess & { complete?: boolean }).complete === "boolean")).toBe(true)
+    expect(settled[0].summary.units.some(unit => unit.unit === "plain/sec/spec")).toBe(true)
+  }
+  if (name === "focused recovery") {
+    expect((settlements.at(-1)!.part.state.input as { units: unknown[] }).units).toHaveLength(1)
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("covered units=2")
+  }
+  const mismatches: Partial<Record<typeof name, string>> = { "foreign child": "session is not a child of the orchestrator", "non-detector dispatch": "session was not created by a detector dispatch",
+    "agent mismatch": "detector dispatch agent differs from child's stored agent", "different read label": "child read under a different label than the one settled",
+    "unnamed labelled child": "are not superseded" }
+  const mismatch = mismatches[name]
+  if (mismatch) expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain(mismatch)
+  if (["silent planned gap", "omitted planned unit"].includes(name)) expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("v3/m999: planned unit has no covered settlement")
+  if (name === "silent child") expect(result.rows.find(row => row.check === "coverage accounting")).toMatchObject({ status: "INFO", detail: expect.stringContaining("silent unnamed children=1") })
+  if (["no saved plan", "unreadable plan", "opaque label without plan"].includes(name)) {
+    expect(result.rows.find(row => row.check === "coverage accounting")).toMatchObject({ status: "INFO", detail: expect.stringContaining("saved unit plan unavailable") })
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("planned units=unavailable")
+  }
+  if (name === "unplanned settled unit") expect(result.rows.find(row => row.check === "coverage accounting")).toMatchObject({ status: "INFO", detail: expect.stringContaining("v3/m777: settled unit not in the saved plan") })
   if (name === "spill read") expect(result.rows.find(row => row.check === "child tool evidence")?.detail).toContain("session=ses_detector_0: produced=1; inline=0; recovered=1; covered=1")
   if (name === "spill unread") expect(result.rows.find(row => row.check === "dispatched units covered")?.ok).toBe(false)
 }, 60_000)
+
+test("detector dispatch wording does not select coverage", async () => {
+  const data = await fixture(false, "url", "plain", "disabled")
+  const statuses = (rows: Row[]) => rows.map(({ check, ok, status }) => ({ check, ok, status }))
+  const baseline = statuses((await checkReviewArtifacts(data.input)).rows)
+  for (const prompt of ["Read the assigned evidence.", "Review label plain/sec.", "Use evidence_unit plain/std.", "Review misleading label v3/other."]) {
+    for (const call of traceTools(data.events)) {
+      const input = call.part.state.input as { agent?: string; prompt?: string }
+      if (["pr-code-reviewer", "security-reviewer"].includes(input.agent ?? "")) input.prompt = prompt
+    }
+    saveTrace(data.input, data.events)
+    expect(statuses((await checkReviewArtifacts(data.input)).rows)).toEqual(baseline)
+  }
+}, 30_000)
 
 test.each(["covered then gaps", "covered then gaps disclosed", "rejected extra label", "failed invalid call"])("coverage settlement supersession: %s", async scenario => {
   const data = await fixture(false, "url", "plain", "disabled", "denied", "objects", scenario)
@@ -3403,7 +3447,7 @@ test.each(["covered then gaps", "covered then gaps disclosed", "rejected extra l
   expect(result.rows.find(row => row.check === "child tool evidence")).toMatchObject({ ok: true })
   expect(result.rows.find(row => row.check === "evidence coverage")).toMatchObject({ ok: scenario !== "covered then gaps" })
   expect(result.rows.find(row => row.check === "dispatched units covered")).toMatchObject({ ok: !scenario.startsWith("covered then gaps") })
-  if (scenario.startsWith("covered then gaps")) expect(result.rows.find(row => row.check === "evidence coverage")?.detail).toContain("plain/std/standards: gaps")
+  if (scenario.startsWith("covered then gaps")) expect(result.rows.find(row => row.check === "evidence coverage")?.detail).toContain("plain/std: gaps")
   if (["rejected extra label", "failed invalid call"].includes(scenario)) expect(result.rows.find(row => row.check === "coverage rejected calls")?.status).toBe("INFO")
 }, 60_000)
 

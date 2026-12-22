@@ -280,7 +280,9 @@ describe("review tool hooks", () => {
     const cleanup = await registerTools(fake.ctx)
     try {
       const description = fake.tools.get("corvus_review_pr")!.description
-      expect(description.length).toBe(3_494)
+      expect(description.length).toBe(3_533)
+      expect(description).toContain("Pages <=32KiB: coverage page/pages/details_complete; others complete/next (evidence also page/pages)")
+      expect(description).not.toContain("evidence/coverage: page/pages")
       expect(description).toStartWith("Read PR metadata and capture/retrieve revision-bound review evidence.")
       for (const form of ["path#n (hunk)", "path#a-b (inclusive hunks)", "path#* (file record)", "path#n:L<a>-<b>/path#n:R<a>-<b>", "#* (one reviewable capture)", "split at last #", "positive safe decimals without leading zeros"])
         expect(description).toContain(form)

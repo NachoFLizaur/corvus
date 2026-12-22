@@ -90,6 +90,8 @@ test("complete labelled delivery covers text and metadata records in one session
   const result = await call({ op: "coverage", units: [{ unit: "whole", assigned: [{ capture, coordinates: ["#*"] }] }] })
   expect(result).toMatchObject({ ok: true, totals: { units: 1, covered_units: 1, units_with_gaps: 0, units_without_delivery: 0 }, summary: { units: [{ unit: "whole", status: "covered", sessions: 1, assigned: 1, covered: 1, gaps: {} }] } })
   expect(result.summary.captures[0]).toMatchObject({ covered_hunks: 2, uncovered_hunks: 0, uncovered_records: 0 })
+  expect(result.details_complete).toBe(true)
+  expect(Object.keys(result).sort().join(",")).toBe("api_calls,coverage_id,details,details_complete,ok,page,pages,run,settled,summary,summary_complete,totals")
   expect(result.details).toContainEqual(expect.objectContaining({ session: "child-whole", status: "covered" }))
 }))
 
@@ -226,6 +228,8 @@ test("coverage pages retain complete summary counts and enumerate all session ga
   let gaps = first.details.filter((detail: Value) => detail.unit).length
   expect(first.settled).toBe(true)
   expect(first.summary_complete).toBe(true)
+  expect(first.details_complete).toBe(false)
+  expect(Object.hasOwn(first, "complete")).toBe(false)
   expect(first.summary.units).toHaveLength(1)
   for (let page = 2; page <= first.pages; page++) {
     const result = await call({ op: "coverage", units, page })
@@ -235,6 +239,8 @@ test("coverage pages retain complete summary counts and enumerate all session ga
     expect(result.summary_complete).toBe(true)
     expect(result.run).toEqual(first.run)
     expect(result.settled).toBe(true)
+    expect(result.details_complete).toBe(page === first.pages)
+    expect(Object.hasOwn(result, "complete")).toBe(false)
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(EVIDENCE_RESPONSE_MAX_BYTES)
     gaps += result.details.filter((detail: Value) => detail.unit).length
   }
@@ -629,7 +635,8 @@ test("detail pages retain their first-page run snapshot without settling again",
   const units = [{ unit: "paged", assigned: [{ capture, coordinates: ["mixed.txt#*", ...Array.from({ length: 12 }, (_, index) => `missing-${index}#*`)] }] }]
   const first = await call({ op: "coverage", units })
   expect(first.pages).toBeGreaterThan(1)
-  expect(first.complete).toBe(false)
+  expect(first.details_complete).toBe(false)
+  expect(Object.hasOwn(first, "complete")).toBe(false)
   expect(first.settled).toBe(true)
   expect(first.summary.units).toHaveLength(1)
   const located = locateCapture(root, capture)
@@ -645,7 +652,8 @@ test("detail pages retain their first-page run snapshot without settling again",
   expect(last.summary).toEqual(first.summary)
   expect(last.coverage_id).toBe(first.coverage_id)
   expect(last.settled).toBe(true)
-  expect(last.complete).toBe(true)
+  expect(last.details_complete).toBe(true)
+  expect(Object.hasOwn(last, "complete")).toBe(false)
   expect(readdirSync(journal)).toHaveLength(before)
 }))
 
@@ -655,6 +663,19 @@ test("a detail-page request without a first-page snapshot cannot settle units", 
   const located = locateCapture(root, capture)
   if (!located.ok) throw new Error(located.reason)
   expect(existsSync(join(located.area.root, "coverage-order"))).toBe(false)
+}))
+
+test("the last detail page does not assert delivery for unnamed units", () => withFixture(async ({ capture, call, deliver }) => {
+  const intended = Array.from({ length: 14 }, (_, index) => ({ unit: `unit-${index}`, assigned: [{ capture, coordinates: ["mixed.txt#*"] }] }))
+  const named = intended.slice(0, 13)
+  for (const unit of named) await deliver(unit.unit, unit.assigned[0].coordinates)
+  const response = await call({ op: "coverage", units: named })
+  expect(response.settled).toBe(true)
+  expect(response.details_complete).toBe(true)
+  expect(Object.hasOwn(response, "complete")).toBe(false)
+  expect(response.totals.units).toBe(13)
+  expect(response.summary.units.map((unit: Value) => unit.unit)).toEqual(named.map(unit => unit.unit))
+  expect(response.summary.units.some((unit: Value) => unit.unit === intended[13].unit)).toBe(false)
 }))
 
 test("a focused settlement keeps per-call gaps but exposes whole-run coverage immediately", () => withFixture(async ({ capture, stagedCapture, root, call, deliver }) => {

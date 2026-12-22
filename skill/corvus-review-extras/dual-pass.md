@@ -20,7 +20,7 @@ Tier values are `production`, `tests`, `fixtures`, `contracts`, `config`, `docs`
 
 ## Decomposition Map
 
-`REVIEW_CONTEXT.module_map` contains `chunks`, `requirements`, `boundaries`, `units`, `producer_contexts`, `spec_sources`, `probe_tasks`, `gaps`, `coverage_ledger`, `unit_results`, `raw_reports` and `brief_measurements`. Empty inventories are explicit arrays/maps with reasons. Each unit has its own key, not a compressed range of IDs.
+`REVIEW_CONTEXT.module_map` contains `chunks`, `requirements`, `boundaries`, `units`, `producer_contexts`, `spec_sources`, `probe_tasks`, `gaps`, `coverage_ledger`, `unit_results`, `raw_reports` and `brief_measurements`. Empty inventories are explicit arrays/maps with reasons. Each unit has its own key, not a compressed range of IDs. Within a pass style, distinct units have distinct ids; all tuples sharing `(pass_style, unit_id)` belong to one assignment and one detector session per attempt, including cross-axis contributions. Give colliding distinct units different ids before grouping and dispatch.
 
 | Record | Fields |
 |--------|--------|
