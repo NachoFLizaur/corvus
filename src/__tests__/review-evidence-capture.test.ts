@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process"
 import { syncBuiltinESMExports } from "node:module"
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { captureApiBracketed, captureTrees, openCapture, patchSummary, REVIEW_STATE_EXCLUSION, type CaptureManifest, type PrFilesApi, type PrHeadsApi, type RawPrFileRecord } from "../review-evidence-capture"
+import { captureApiBracketed, captureTrees, openCapture, patchSummary, REVIEW_STATE_EXCLUSION, type CaptureFile, type CaptureManifest, type PrFilesApi, type PrHeadsApi, type RawPrFileRecord } from "../review-evidence-capture"
 import { createGitRunner, type GitRunner } from "../review-git"
 import { createRunArea, initEvidenceStore, releaseRunArea } from "../review-run-area"
 import { resolveCoordinates } from "../review-evidence-coordinates"
@@ -189,8 +189,31 @@ describe("object-backed captures", () => {
   })
 
   test("enforces the byte ceiling without leaving partial capture files", async () => {
-    await withTrees(async ({ capture, directory }) => {
-      expect(await capture("small", { ceilingBytes: 1 })).toEqual({ ok: false, reason: "patch-too-large" })
+    await withTrees(async ({ fixture, capture, directory }) => {
+      const entries = (tree: string) => new Map(fixture.repo.git(["ls-tree", "-r", "-z", tree]).toString().split("\0").filter(Boolean).map(row => {
+        const separator = row.indexOf("\t"), [mode, , oid] = row.slice(0, separator).split(" ")
+        return [row.slice(separator + 1), { mode, oid }]
+      }))
+      const before = entries(fixture.oldTree), after = entries(fixture.newTree)
+      const changes: [string, CaptureFile["status"], CaptureFile["kind"], number | null, number | null][] = [
+        [".corvus/moved.txt", "D", "text", 0, 1], [".corvus/reviews/state.json", "M", "text", 1, 1],
+        ["added.txt", "A", "text", 1, 0], ["binary.dat", "M", "binary", null, null], ["deleted.txt", "D", "text", 0, 1],
+        ["edited-new.txt", "A", "text", 20, 0], ["edited-old.txt", "D", "text", 0, 20], ["empty-added.txt", "A", "empty", 0, 0],
+        ["file-to-link", "T", "type-change", 1, 1], ["gitlink-add", "A", "gitlink", 1, 0], ["gitlink-change", "M", "gitlink", 1, 1],
+        ["link-add", "A", "symlink", 1, 0], ["link-change", "M", "symlink", 1, 1], ["link-to-file", "T", "type-change", 1, 1],
+        ["mode.txt", "M", "mode-only", 0, 0], ["modified.txt", "M", "text", 1, 1], ["new-name.txt", "A", "text", 1, 0],
+        ["no-newline.txt", "M", "text", 1, 1], ["old-name.txt", "D", "text", 0, 1], ["state-export.txt", "A", "text", 1, 0],
+      ]
+      for (const path of LITERAL_PATHS) changes.push([path, "A", "text", 1, 0])
+      const files: CaptureFile[] = changes.sort(([left], [right]) => Buffer.compare(Buffer.from(left), Buffer.from(right))).map(([path, status, kind, additions, deletions]) => ({
+        path, status, kind, additions, deletions,
+        old_mode: before.get(path)?.mode ?? "000000", new_mode: after.get(path)?.mode ?? "000000",
+        old_oid: before.get(path)?.oid ?? "0".repeat(40), new_oid: after.get(path)?.oid ?? "0".repeat(40),
+        ...(path.startsWith(".corvus/") ? { excluded: REVIEW_STATE_EXCLUSION } : {}),
+        ...(["with\ttab.txt", "with\nnewline.txt", "with\\slash.txt"].includes(path) ? { unavailable: "unsupported-path" } : {}),
+        hunks: [], sections: [], hunk_spans: [],
+      }))
+      expect(await capture("small", { ceilingBytes: 1 })).toEqual({ ok: false, reason: "patch-too-large", files })
       expect(readdirSync(join(directory, "small"))).toEqual([])
     })
   })
@@ -207,7 +230,12 @@ describe("object-backed captures", () => {
   test("rejects mismatched headers instead of guessing section ownership", async () => {
     await withTemporaryDirectory(async directory => {
       const oid = "a".repeat(40), runner = createGitRunner({ exec: async argv => ({ code: 0, stderr: "", stdout: Buffer.from(argv.includes("--raw") ? `:100644 100644 ${oid} ${oid} M\0expected\0` : argv.includes("--numstat") ? "1\t1\texpected\0" : "diff --git a/other b/other\n@@ -1 +1 @@\n-old\n+new\n") }) })
-      expect(await captureTrees({ runner, profile: { cwd: directory }, base: oid, head: oid, directory, captureId: "capture", ceilingBytes: 4096 })).toEqual({ ok: false, reason: "capture-failed" })
+      expect(await captureTrees({ runner, profile: { cwd: directory }, base: oid, head: oid, directory, captureId: "capture", ceilingBytes: 4096 })).toEqual({
+        ok: false, reason: "capture-failed", files: [{
+          path: "expected", status: "M", kind: "text", old_mode: "100644", new_mode: "100644", old_oid: oid, new_oid: oid,
+          additions: 1, deletions: 1, hunks: [], sections: [], hunk_spans: [],
+        }],
+      })
       expect(readdirSync(directory)).toEqual([])
     })
   })

@@ -22,7 +22,7 @@ export type CaptureManifest = {
   base: string; head: string; git_version?: string; rename_detection: "complete" | "limited" | "disabled" | "not-applicable"
   files: CaptureFile[]; sha256: string; bytes: number; hunks: number; reviewable_files: number; gaps: string[]
 }
-type CaptureResult = { ok: true; manifest: CaptureManifest } | { ok: false; reason: PatchUnavailableReason }
+type CaptureResult = { ok: true; manifest: CaptureManifest } | { ok: false; reason: PatchUnavailableReason; files?: CaptureFile[] }
 type Span = { offset: number; length: number }
 
 export const REVIEW_STATE_EXCLUSION = "review-state"
@@ -101,6 +101,19 @@ function gitFiles(raw: Buffer, numstat: Buffer, patch: Buffer): CaptureFile[] {
   return files
 }
 
+function unavailableInventory(raw: Buffer, numstat: Buffer): CaptureFile[] {
+  const counts = new Map(rawNumstatEntries(parseNumstat(numstat)).map(entry => [entry.path.toString("hex"), entry]))
+  return parseRawRecords(raw).map(record => {
+    const original = rawRecordPaths(record), count = counts.get(original.path.toString("hex"))
+    if (!count) throw new CaptureFailure()
+    const modes = [record.old_mode, record.new_mode]
+    const kind: CaptureFile["kind"] = record.status === "T" ? "type-change" : modes.includes("160000") ? "gitlink" : modes.includes("120000") ? "symlink"
+      : count.additions === null ? "binary" : record.old_oid === record.new_oid && record.old_mode !== record.new_mode ? "mode-only"
+      : record.status === "R" && record.old_oid === record.new_oid ? "rename-only" : count.additions === 0 && count.deletions === 0 ? "empty" : "text"
+    return { ...record, kind, additions: count.additions, deletions: count.deletions, ...pathFlags(record.path, record.old_path), hunks: [], sections: [], hunk_spans: [] }
+  })
+}
+
 function totals(files: CaptureFile[]): Pick<CaptureManifest, "hunks" | "reviewable_files"> {
   const reviewable = files.filter(file => file.excluded === undefined)
   return { hunks: reviewable.reduce((count, file) => count + file.hunks.length, 0), reviewable_files: reviewable.length }
@@ -134,7 +147,7 @@ export async function captureTrees(input: {
   runner: GitRunner; profile: GitProfile; base: string; head: string; directory: string
   captureId: string; ceilingBytes: number; gitVersion?: string; gaps?: string[]
 }): Promise<CaptureResult> {
-  let started = false
+  let started = false, inventory: CaptureFile[] | undefined
   try {
     fresh(input.directory, input.ceilingBytes)
     if ([input.base, input.head].some(ref => !ref || ref.startsWith("-") || ref.includes("\0"))) throw new CaptureFailure()
@@ -153,6 +166,7 @@ export async function captureTrees(input: {
     }
     const counts = await input.runner.run(profile, args(["--numstat", "-z"]))
     if (counts.code !== 0) throw new CaptureFailure()
+    inventory = unavailableInventory(raw.stdout, counts.stdout)
     const streamed = await input.runner.stream(profile, args(["-p", "--unified=3"]), { path: join(input.directory, "patch"), ceilingBytes: input.ceilingBytes })
     if (streamed.exceeded) throw new CaptureFailure("patch-too-large")
     if (streamed.code !== 0) throw new CaptureFailure()
@@ -167,7 +181,10 @@ export async function captureTrees(input: {
     }
     publish(input.directory, manifest)
     return { ok: true, manifest }
-  } catch (error) { if (started && !discard(input.directory)) return { ok: false, reason: "capture-failed" }; return failure(error) }
+  } catch (error) {
+    if (started && !discard(input.directory)) return { ok: false, reason: "capture-failed", ...(inventory ? { files: inventory } : {}) }
+    return { ...failure(error), ...(inventory ? { files: inventory } : {}) }
+  }
 }
 
 /** Matching before/after heads and a complete listing gate all writes; movement adds a caller gap instead of publishing evidence.

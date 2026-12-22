@@ -13,6 +13,7 @@ const commit = (overrides: Partial<Commit> = {}): Commit => ({ sha: TIP, parents
 const rawCommit = (value: CommitHeader) => `tree ${OTHER}\n${value.parents.map(parent => `parent ${parent}\n`).join("")}author Fixture <fixture@example.invalid> 0 +0000\ncommitter Fixture <fixture@example.invalid> 0 +0000\n\n${value.subject}\n`
 const page = (value: Commit, files: { filename: string; previous_filename?: string }[] = value.paths.map(filename => ({ filename }))) => ({ sha: value.sha, parents: value.parents.map(sha => ({ sha })), commit: { message: value.subject }, files })
 const apiArgv = (sha: string) => ["gh", "api", "--method", "GET", "--paginate", "--slurp", `repos/example/project/commits/${sha}`, "-H", "Accept: application/vnd.github+json"]
+const headerArgv = (sha: string) => ["gh", "api", "--method", "GET", `repos/example/project/commits/${sha}`, "-H", "Accept: application/vnd.github+json"]
 
 function fakeReader(provider: "git" | "github", commits: Commit[]) {
   const calls: string[][] = []
@@ -31,13 +32,13 @@ function fakeReader(provider: "git" | "github", commits: Commit[]) {
   })
   else reader = githubCommitReader(async argv => {
     calls.push(argv)
-    const sha = argv[6].split("/").at(-1)!
-    expect(argv).toEqual(apiArgv(sha))
+    const paginated = argv.includes("--paginate"), sha = argv[paginated ? 6 : 4].split("/").at(-1)!
+    expect(argv).toEqual(paginated ? apiArgv(sha) : headerArgv(sha))
     const value = bySha.get(sha)
     if (!value) return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" }
     const pages = []
     for (let from = 0; from < Math.max(1, value.paths.length); from += 300) pages.push(page(value, value.paths.slice(from, from + 300).map(filename => ({ filename }))))
-    return { code: 0, stdout: JSON.stringify(pages), stderr: "" }
+    return { code: 0, stdout: JSON.stringify(paginated ? pages : page(value)), stderr: "" }
   }, { owner: "example", name: "project" })
   return { reader, calls, append: (value: Commit) => bySha.set(value.sha, value) }
 }
@@ -159,13 +160,75 @@ describe("single-commit API completeness", () => {
   test.each([403, 404, 422, 503])("failed file pagination retains HTTP %i without establishing identity", async status => {
     const { reader, calls } = response(JSON.stringify([page(commit())]), 1, `gh: Request failed (HTTP ${status})`)
     expect(await resolveCodeHead(TIP, reader)).toEqual({ ok: false, reason: "code-head-unverified", at: TIP, http_status: status })
-    expect(await reader.paths(TIP)).toMatchObject({ ok: true, value: { complete: false } })
+    expect(await reader.header(TIP)).toMatchObject({ ok: true, commit: { sha: TIP } })
+    expect(await reader.paths(TIP)).toMatchObject({ ok: false, http_status: status })
     expect(calls).toHaveLength(1)
   })
 
   test("missing commit responses distinguish object absence from transport", async () => {
     expect(await response("", 1, "gh: Not Found (HTTP 404)").reader.header(TIP)).toEqual({ ok: false, reason: "objects-unavailable", http_status: 404 })
     expect(await response("", 1, "gh: Service Unavailable (HTTP 503)").reader.header(TIP)).toEqual({ ok: false, reason: "transport", http_status: 503 })
+  })
+
+  test.each([{ code: 1, stderr: "" }, { code: 1, stderr: "HTTP 503" }, { code: 0, stderr: "HTTP 503" }])("ordinary first-page headers survive pagination failures: %j", async ({ code, stderr }) => {
+    const value = commit({ subject: "Product change" }), { reader, calls } = response(JSON.stringify([page(value)]), code, stderr)
+    expect(await resolveCodeHead(TIP, reader)).toEqual({ ok: true, code_head: TIP, skipped: 0 })
+    expect(await reader.paths(TIP)).toMatchObject({ ok: false })
+    expect(calls).toEqual([apiArgv(TIP)])
+  })
+
+  test("ordinary subjects never consult the path reader", async () => {
+    let paths = 0
+    const reader: CommitReader = { header: async () => ({ ok: true, commit: commit({ subject: "Product change" }) }),
+      paths: async () => { paths++; throw new Error("Paths must not be needed") } }
+    expect(await resolveCodeHead(TIP, reader)).toEqual({ ok: true, code_head: TIP, skipped: 0 })
+    expect(paths).toBe(0)
+  })
+
+  test.each([false, true])("unparseable pagination permits one cached header-only read (state subject=%s)", async isState => {
+    const value = commit({ subject: isState ? state : "Product change" }), calls: string[][] = []
+    const reader = githubCommitReader(async argv => {
+      calls.push(argv)
+      return argv.includes("--paginate") ? { code: 1, stdout: "[truncated", stderr: "HTTP 503" }
+        : { code: 0, stdout: JSON.stringify(page(value)), stderr: "" }
+    }, { owner: "example", name: "project" })
+    const [header, paths, again] = await Promise.all([reader.header(TIP), reader.paths(TIP), reader.header(TIP)])
+    expect(header).toMatchObject({ ok: true, commit: { sha: TIP, subject: value.subject } })
+    expect(again).toEqual(header)
+    expect(paths).toMatchObject({ ok: false, http_status: 503 })
+    expect(await resolveCodeHead(TIP, reader)).toEqual(isState ? { ok: false, reason: "code-head-unverified", at: TIP, http_status: 503 } : { ok: true, code_head: TIP, skipped: 0 })
+    expect(calls).toEqual([apiArgv(TIP), headerArgv(TIP)])
+  })
+
+  test("a failed pagination execution can recover only its header", async () => {
+    const calls: string[][] = []
+    const reader = githubCommitReader(async argv => {
+      calls.push(argv)
+      if (argv.includes("--paginate")) throw new Error("No output")
+      return { code: 0, stdout: JSON.stringify(page(commit({ subject: "Product change" }))), stderr: "" }
+    }, { owner: "example", name: "project" })
+    expect(await resolveCodeHead(TIP, reader)).toEqual({ ok: true, code_head: TIP, skipped: 0 })
+    expect(await reader.paths(TIP)).toMatchObject({ ok: false, reason: "transport" })
+    expect(calls).toEqual([apiArgv(TIP), headerArgv(TIP)])
+  })
+
+  test("a mismatched first-page header is not replaced by another request", async () => {
+    const { reader, calls } = response(JSON.stringify([page(commit({ sha: OTHER, subject: "Product change" }))]))
+    expect(await resolveCodeHead(TIP, reader)).toEqual({ ok: false, reason: "code-head-unverified", at: TIP })
+    expect(calls).toEqual([apiArgv(TIP)])
+  })
+
+  test.each(["malformed", "mismatch", "http", "throw"] as const)("a %s header-only response cannot establish identity or trigger another retry", async mode => {
+    const calls: string[][] = []
+    const reader = githubCommitReader(async argv => {
+      calls.push(argv)
+      if (argv.includes("--paginate")) return { code: 1, stdout: "[truncated", stderr: "HTTP 503" }
+      if (mode === "throw") throw new Error("No header")
+      return { code: mode === "http" ? 1 : 0, stdout: mode === "malformed" ? "{" : JSON.stringify(page(commit({ sha: mode === "mismatch" ? OTHER : TIP, subject: "Product change" }))), stderr: mode === "http" ? "HTTP 404" : "" }
+    }, { owner: "example", name: "project" })
+    expect(await resolveCodeHead(TIP, reader)).toEqual({ ok: false, reason: "code-head-unverified", at: TIP, http_status: 503 })
+    expect(await reader.header(TIP)).toMatchObject({ ok: false })
+    expect(calls).toEqual([apiArgv(TIP), headerArgv(TIP)])
   })
 })
 

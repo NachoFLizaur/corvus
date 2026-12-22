@@ -17,6 +17,7 @@ import { bookkeepingRow, checkModelStateWrites, checkOrchestratorShell, checkRet
   readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, reviewCheckpointError, isTerminalMetadata, terminalStateDisclosed, stateSyncInvocation, matchStateSyncInvocation, stateSyncModeEvidence, expectedProfileDenial, type Row } from "../../scripts/check-review-artifacts"
 import { dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
 import { readSessionStore } from "../../scripts/session-store"
+import type { CoverageSuccess } from "../review-evidence-coverage"
 import { MODEL_REFERENCE_GRAMMAR, modelReference, sessionModels } from "../../scripts/check-review-artifacts"
 import { buildFixedDenyPolicies, isFixedDenied } from "../fixed-denies"
 import { LIGHT_READS, LIGHT_MUTATIONS } from "./fixtures/review-light"
@@ -385,7 +386,7 @@ function seedParent(db: Database, events: object[]) {
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 
-const reviewRowCount = (input: Inputs, fitted = false) => 52 + (input.crossRepo ? 1 : 2)
+const reviewRowCount = (input: Inputs, fitted = false) => 53 + (input.crossRepo ? 1 : 2)
   + (input.intake === "local" ? 3 : 6)
   + Number(input.intake === "branch") + 2 * Number(input.intake !== "local" && fitted)
   + Number(input.stateSync !== undefined || input.agent === "light")
@@ -868,6 +869,9 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   if (history === "older") stateCommit()
   writeFileSync(join(workspace, "x"), ["missing page", "missing page disclosed", "continued unit", "redispatched unit", "split sessions"].includes(scenario)
     ? Array.from({ length: 1600 }, (_, index) => `${index.toString().padStart(5, "0")} ${"x".repeat(75)}\n`).join("") : "line\n")
+  if (["five calls page one", "focused call run covered", "detail pages", "inconsistent detail page"].includes(scenario)) {
+    for (let index = 0; index < (scenario === "focused call run covered" ? 1 : 121); index++) writeFileSync(join(workspace, `item-${index}.txt`), "Another changed file\n")
+  }
   if (layout === "task") {
     mkdirSync(join(workspace, ".corvus/tasks/feature"), { recursive: true })
     writeFileSync(join(workspace, ".corvus/tasks/feature/PLAN.md"), "Task fixture\n")
@@ -1356,6 +1360,8 @@ test("light Git trace scopes argv/environment/repo evidence and keeps unknown fi
 
 type ReviewFixture = Awaited<ReturnType<typeof fixture>>
 const traceTools = (events: ReviewFixture["events"]) => events.filter((event): event is ReturnType<typeof toolEvent> => "tool" in event.part)
+const writerDispatch = (event: ReviewFixture["events"][number]) => "tool" in event.part && ["task", "subagent"].includes(event.part.tool)
+  && ((event.part.state.input as { agent?: string; subagent_type?: string }).agent ?? (event.part.state.input as { subagent_type?: string }).subagent_type) === "pr-comment-writer"
 const operation = (events: ReviewFixture["events"], name: string, op: string) => traceTools(events)
   .findLast(event => event.part.tool === name && (event.part.state.input as { op?: string }).op === op)!
 function terminalNote(events: ReviewFixture["events"], note: string) {
@@ -2141,7 +2147,7 @@ test("body wording remains informational with internally consistent receipts", a
       value.digest = frozen.sha256
       Object.assign(note.part, { text: JSON.stringify(value) })
     }
-    const writer = traceTools(data.events).find(event => event.part.tool === "subagent")!
+    const writer = traceTools(data.events).find(writerDispatch)!
     const descriptor = JSON.parse((writer.part.state.input as { prompt: string }).prompt)
     descriptor.POST_ARTIFACT.expected_sha256 = frozen.sha256
     Object.assign(writer.part.state.input, { prompt: JSON.stringify(descriptor) })
@@ -3330,19 +3336,61 @@ test.each(capturedReviewCases)("captured evidence whole-checker replay: %s", asy
   }
   if (name.endsWith("-side slice")) expect(result.rows.find(row => row.check === "evidence coverage")?.detail).toContain(name === "base-side slice" ? "head-side-uncovered" : "base-side-uncovered")
   if (name !== "no coverage call") expect(result.rows.find(row => row.check === "evidence coverage")?.detail).toContain("coverage_id=")
+  const settlements = traceTools(data.events).filter(item => item.part.tool === "corvus_review_pr"
+    && (item.part.state.input as { op?: string }).op === "coverage")
+  const settled = settlements.map(item => JSON.parse(item.part.state.output) as CoverageSuccess).filter(output => output.ok && output.page === 1)
+  const finalSettlement = settled.at(-1)!
+  if (name === "twelve units page one") {
+    expect(settlements).toHaveLength(1)
+    expect(settled[0]).toMatchObject({ settled: true, summary_complete: true, run: { totals: { units: 12, covered_units: 12 } } })
+  }
+  if (name === "five calls page one") {
+    expect(settlements).toHaveLength(5)
+    expect(settlements.every(item => (item.part.state.input as { page?: number }).page === undefined)).toBe(true)
+    expect(settled.some(output => output.pages > 1 && output.complete === false)).toBe(true)
+  }
+  if (["five calls page one", "focused call run covered"].includes(name)) {
+    expect(settled.some(output => output.summary.captures.some(capture => capture.uncovered_hunks > 0))).toBe(true)
+    expect(finalSettlement.run.captures.every(capture => capture.uncovered_hunks === 0 && capture.uncovered_records === 0)).toBe(true)
+  }
+  if (name === "split bounded calls") {
+    expect(settlements).toHaveLength(2)
+    expect(settlements.every(item => (item.part.state.input as { units: unknown[] }).units.length <= 64)).toBe(true)
+    expect(finalSettlement.run.totals).toMatchObject({ units: 65, covered_units: 65 })
+  }
+  if (name === "covered by wrong child") {
+    expect(settled[0].summary.units.every(unit => unit.status === "covered")).toBe(true)
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("settlement session differs from the dispatched child")
+  }
+  if (name === "other child only") {
+    expect(settled[0].summary.units[0]).toMatchObject({ status: "no-delivery", other_sessions: ["ses_detector_0_other"] })
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("plain/std/standards: no-delivery")
+  }
+  if (name === "miscopied session corrected") {
+    expect(settled[0].summary.units[0].status).toBe("no-delivery")
+    expect(finalSettlement.summary.units[0].status).toBe("covered")
+  }
+  if (name === "rejected call corrected") expect(result.rows.find(row => row.check === "coverage rejected calls")).toMatchObject({ status: "INFO",
+    detail: expect.stringContaining("capture-unknown") })
+  if (name === "failed predecessor") {
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("superseded labels=1")
+    expect(readDescendants(data.input.db!, "ses_smoke").find(child => child.id === "ses_detector_0")!.tools.some(tool => tool.input.op === "evidence")).toBe(false)
+    expect(finalSettlement.run.totals.units).toBe(3)
+  }
+  if (name === "stale predecessor settlement") expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("#2: coverage settlement missing")
+  if (name === "unavailable staged view") {
+    expect(finalSettlement.run.captures.find(capture => capture.view === "staged")!.uncovered_by_reason.unavailable).toBeGreaterThan(0)
+    expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("staged view:")
+  }
+  if (name === "unlabelled dispatch") expect(result.rows.find(row => row.check === "dispatched units covered")?.detail).toContain("no parseable unambiguous evidence_unit label")
+  if (name === "spill read") expect(result.rows.find(row => row.check === "child tool evidence")?.detail).toContain("session=ses_detector_0: produced=1; inline=0; recovered=1; covered=1")
+  if (name === "spill unread") expect(result.rows.find(row => row.check === "dispatched units covered")?.ok).toBe(false)
 }, 60_000)
 
-test.each(["covered then gaps", "covered then gaps disclosed", "older incomplete", "latest incomplete", "named without settlement", "failed invalid call"])("coverage settlement supersession: %s", async scenario => {
+test.each(["covered then gaps", "covered then gaps disclosed", "rejected extra label", "failed invalid call"])("coverage settlement supersession: %s", async scenario => {
   const data = await fixture(false, "url", "plain", "disabled", "denied", "objects", scenario)
   const calls = traceTools(data.events).filter(event => event.part.tool === "corvus_review_pr" && (event.part.state.input as { op?: string }).op === "coverage")
-  if (scenario.includes("incomplete")) {
-    const source = scenario.startsWith("older") ? calls[0] : calls.at(-1)!, added = structuredClone(source)
-    const output = JSON.parse(added.part.state.output)
-    Object.assign(output, { coverage_id: "a".repeat(24), pages: 2, complete: false })
-    added.part.callID += "-incomplete"; added.part.state.output = JSON.stringify(output)
-    data.events.splice(data.events.indexOf(source) + (scenario.startsWith("older") ? 0 : 1), 0, added)
-  }
-  if (scenario === "named without settlement") {
+  if (scenario === "rejected extra label") {
     const added = structuredClone(calls[0]), input = added.part.state.input as { units: { unit: string }[] }
     input.units[0].unit = "v3:unsettled"; added.part.callID += "-failed"
     added.part.state.output = JSON.stringify({ ok: false, reason: "ledger-unavailable" })
@@ -3351,11 +3399,12 @@ test.each(["covered then gaps", "covered then gaps disclosed", "older incomplete
   if (scenario === "failed invalid call") data.events.splice(data.events.indexOf(calls[0]), 0,
     toolEvent("corvus_review_pr", { op: "coverage", units: [] }, { ok: false, reason: "invalid-input:units" }))
   saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input), broken = ["latest incomplete", "named without settlement"].includes(scenario)
-  expect(result.rows.find(row => row.check === "child tool evidence")).toMatchObject({ ok: !broken })
-  expect(result.rows.find(row => row.check === "evidence coverage")).toMatchObject({ ok: ["older incomplete", "covered then gaps disclosed", "failed invalid call"].includes(scenario) })
+  const result = await checkReviewArtifacts(data.input)
+  expect(result.rows.find(row => row.check === "child tool evidence")).toMatchObject({ ok: true })
+  expect(result.rows.find(row => row.check === "evidence coverage")).toMatchObject({ ok: scenario !== "covered then gaps" })
+  expect(result.rows.find(row => row.check === "dispatched units covered")).toMatchObject({ ok: !scenario.startsWith("covered then gaps") })
   if (scenario.startsWith("covered then gaps")) expect(result.rows.find(row => row.check === "evidence coverage")?.detail).toContain("plain/std/standards: gaps")
-  if (scenario === "named without settlement") expect(result.rows.find(row => row.check === "child tool evidence")?.detail).toContain("v3:unsettled: coverage settlement missing")
+  if (["rejected extra label", "failed invalid call"].includes(scenario)) expect(result.rows.find(row => row.check === "coverage rejected calls")?.status).toBe("INFO")
 }, 60_000)
 
 test.each(["unrelated", "staged view", "capture id"])("omitted LOCAL view remains incomplete in the tool record: %s", async disclosure => {
@@ -3373,6 +3422,7 @@ test.each(["unrelated", "staged view", "capture id"])("omitted LOCAL view remain
   expect(result.rows.find(row => row.check === "child tool evidence")).toMatchObject({ ok: true })
   expect(result.rows.find(row => row.check === "evidence coverage")).toMatchObject({ ok: true,
     detail: expect.stringContaining("coverage incomplete (disclosed by tool record)") })
+  expect(result.rows.find(row => row.check === "dispatched units covered")?.ok).toBe(false)
 }, 30_000)
 
 test.each(["sharedIndexes null", "sharedIndexes array", "shared index invalid", "index missing size", "index wrong size", "index nonhex", "index timestamp type", "head type", "refs type", "ref value type", "config type", "working entry mode", "working entry timestamp", "missing field"])("equal malformed checkout fingerprints fail closed: %s", async shape => {
@@ -3968,7 +4018,7 @@ test("facts need write_facts provenance and terminal release follows posted, non
     const events = structuredClone(baseline), release = events[releaseIndex]
     if (mutation === "error") release.part.state.status = "error"
     if (mutation === "owner") Object.assign(release.part.state.input, { runId: "other" })
-    if (mutation === "before-writer") events.splice(events.findIndex(event => event.part.tool === "subagent"), 0, events.splice(releaseIndex, 1)[0])
+    if (mutation === "before-writer") events.splice(events.findIndex(writerDispatch), 0, events.splice(releaseIndex, 1)[0])
     save(events)
     expect(await row("lock released"), mutation).toMatchObject({ ok: false })
   }
@@ -4019,7 +4069,7 @@ function livePrStates(data: ReviewFixture, before: string, after: string) {
 }
 
 function terminalPrTrace(data: ReviewFixture, state: string, moved = false, keepWriter = false) {
-  const dispatch = traceTools(data.events).find(event => event.part.tool === "subagent")!
+  const dispatch = traceTools(data.events).find(writerDispatch)!
   const metadata = toolEvent("corvus_review_pr", { op: "metadata", owner: "owner", name: "repo", pr: 8 },
     { ok: true, number: 8, url: "https://github.com/owner/repo/pull/8", state, code_head: moved ? "c".repeat(40) : data.input.head })
   const index = dispatch ? data.events.indexOf(dispatch) : data.events.indexOf(operation(data.events, "corvus_review_persist", "write_meta"))
@@ -4102,7 +4152,7 @@ test.each(["denied", "executed"])("terminal metadata forbids a writer even when 
   const data = await fixture()
   terminalPrTrace(data, "MERGED", false, true)
   if (status === "executed") {
-    const writer = traceTools(data.events).find(event => event.part.tool === "subagent")!
+    const writer = traceTools(data.events).find(writerDispatch)!
     writer.part.state.status = "completed"
     writer.part.state.error = undefined
   }
@@ -4147,7 +4197,7 @@ test("metadata terminal recognition and summary wording are shared across review
 
 test("missing writer, reordered tools, active lock and tampered artifact cannot produce a green gate", async () => {
   const data = await fixture()
-  data.events.splice(data.events.findIndex(event => "tool" in event.part && event.part.tool === "subagent"), 1)
+  data.events.splice(data.events.findIndex(writerDispatch), 1)
   const [measured] = data.events.splice(data.events.findIndex(event => "tool" in event.part && event.part.tool === "corvus_review_payload"), 1)
   data.events.push(measured)
   data.saveEvents()
@@ -4353,7 +4403,7 @@ test("rule-denial wording on the writer dispatch is ordered denial evidence, alo
   expect((await checkReviewArtifacts(v2.input)).rows.find(row => row.check === "writer denied")).toMatchObject({ ok: true, detail: "writer dispatch denied" })
   const { input } = await fixture()
   const events = readFileSync(input.jsonl, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
-  const writerEvent = events.find(event => event.part?.tool === "subagent")!
+  const writerEvent = events.find(writerDispatch)!
   writerEvent.part.tool = "task"
   writerEvent.part.state.input = { subagent_type: "pr-comment-writer", description: "Post review", prompt: "..." }
   writerEvent.part.state.error = ruleWording
@@ -4943,7 +4993,7 @@ function renewAuthorization(data: ReviewFixture, digest: string, event: string) 
 test.each(retainedRoutes.flatMap(route => ["none", "wrong digest", "failed", "success"].map(preview => [route, preview] as const)))("retained artifacts require successful bound preview: %s / %s", async (route, variant) => {
   const data = route.startsWith("light") ? await healthyRoute(route as "light PR" | "light LOCAL") : await healthyRoute("URL off")
   if (route === "terminal") terminalPrTrace(data, "CLOSED")
-  if (route === "unavailable") data.events = data.events.filter(event => !("tool" in event.part && event.part.tool === "subagent"))
+  if (route === "unavailable") data.events = data.events.filter(event => !writerDispatch(event))
   const shown = operation(data.events, "corvus_review_payload", "preview")
   if (variant === "none") data.events.splice(data.events.indexOf(shown), 1)
   if (variant === "wrong digest") Object.assign(shown.part.state.input, { expectedSha256: "0".repeat(64) })
@@ -5006,7 +5056,7 @@ test.each(["absent", "digest", "head", "event", "edits", "rerun", "early", "DB m
 
 test.each(["absent", "local_only"])("non-post routes explicitly report authorization without a new delivery prerequisite: %s", async variant => {
   const data = await healthyRoute("URL off")
-  data.events = data.events.filter(event => !("tool" in event.part && event.part.tool === "subagent")
+  data.events = data.events.filter(event => !writerDispatch(event)
     && !(event.type === "text" && "text" in event.part && event.part.text?.includes('"decision":"auto_post"')))
   if (variant === "local_only") {
     const path = `${reviewRoot(data.input)}/${data.input.head}/review-action.yaml`, meta = { decision: "local_only", edits: [], rerun_scope: [] }

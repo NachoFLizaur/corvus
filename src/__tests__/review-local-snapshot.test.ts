@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
 import { dirname, join } from "node:path"
-import { captureLocalSnapshot, localSnapshotCommit, LOCAL_FILE_MAX_BYTES, LOCAL_READ_CHUNK_BYTES, LOCAL_DISCLOSURE_MAX_PATHS, type LocalCaptureResult } from "../review-local-snapshot"
+import { captureLocalSnapshot, localLiveProfile, localSnapshotCommit, LOCAL_FILE_MAX_BYTES, LOCAL_READ_CHUNK_BYTES, LOCAL_DISCLOSURE_MAX_PATHS, type LocalCaptureResult } from "../review-local-snapshot"
 import { createGitRunner } from "../review-git"
 import { initEvidenceStore, withEphemeralRunArea } from "../review-run-area"
 import { commitFiles, createRecordingGit, diffFingerprints, fingerprintRepository, hostileEnvironment, makeStatDirty, readMarkers } from "./fixtures/review-repo-preservation"
@@ -459,6 +459,112 @@ describe("frozen local snapshots", () => {
       const runner = createGitRunner(); runner.remainingMs = () => 0
       const result = await withEphemeralRunArea(fixture.repo.root, area => captureLocalSnapshot({ repoRoot: fixture.repo.root, area, runner }))
       expect(result).toEqual({ ok: false, reason: "local-state-unsupported", detail: "listing-deadline" })
+    }) } finally { fixture.cleanup() }
+  })
+
+  test("directory listings are reused only within one capture and case checks remain fresh across captures", async () => {
+    const fixture = createLocalState("clean")
+    try { await withLocalEnvironment(fixture.env, async () => {
+      commitFiles(fixture.repo, Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`bulk/file-${String(i).padStart(4, "0")}.txt`, "contents\n"])))
+      const directory = join(fixture.repo.root, "bulk"), mutable = require("node:fs") as typeof fs, read = mutable.readdirSync
+      const before = fingerprintRepository(fixture.repo.root)
+      let listings = 0
+      mutable.readdirSync = ((...args: Parameters<typeof fs.readdirSync>) => {
+        if (String(args[0]) === directory) listings++
+        return Reflect.apply(read, fs, args)
+      }) as typeof fs.readdirSync
+      try {
+        const first = await capture(fixture)
+        expect(first).toMatchObject({ ok: true, dirty: false })
+        expect(listings).toBe(1)
+        expect(diffFingerprints(before, fingerprintRepository(fixture.repo.root))).toEqual([])
+        fs.renameSync(join(directory, "file-0000.txt"), join(directory, "FILE-0000.txt"))
+        listings = 0
+        const second = await capture(fixture)
+        expect(second).toMatchObject({ ok: true, dirty: true })
+        if (!second.ok) throw new Error("Expected snapshot")
+        expect(second.disclosures).toContainEqual({ kind: "case-or-normalization-mismatch", paths: ["bulk/file-0000.txt"] })
+        expect(listings).toBe(1)
+      } finally { mutable.readdirSync = read }
+    }) } finally { fixture.cleanup() }
+  }, 15_000)
+
+  test("directory changes invalidate a capture-local listing rather than publishing stale names", async () => {
+    const fixture = createLocalState("clean")
+    try { await withLocalEnvironment(fixture.env, async () => {
+      commitFiles(fixture.repo, { "bulk/a.txt": "A\n", "bulk/b.txt": "B\n" })
+      const mutable = require("node:fs") as typeof fs, open = mutable.openSync
+      let changed = false
+      mutable.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+        const fd = open(...args)
+        if (!changed && String(args[0]) === join(fixture.repo.root, "bulk/a.txt")) {
+          changed = true; fs.writeFileSync(join(fixture.repo.root, "bulk/new.txt"), "concurrent\n")
+        }
+        return fd
+      }) as typeof fs.openSync
+      try { expect(await capture(fixture)).toMatchObject({ ok: false, reason: "local-state-unsupported", detail: "concurrent-modification", paths: ["bulk"] }) }
+      finally { mutable.openSync = open }
+    }) } finally { fixture.cleanup() }
+  })
+
+  test.each(["file", "dangling", "directory", "loop"] as const)("global ignore symlinks preserve the %s target outcome", async kind => {
+    const fixture = createLocalState("clean")
+    try { await withLocalEnvironment(fixture.env, async () => {
+      const link = join(fixture.env.HOME!, "ignore-link"), target = join(fixture.env.HOME!, "ignore-target")
+      if (kind === "file") fs.writeFileSync(target, "ignored.txt\n")
+      if (kind === "directory") fs.mkdirSync(target)
+      if (kind === "loop") fs.symlinkSync(link, target)
+      fs.symlinkSync(target, link)
+      fs.writeFileSync(join(fixture.env.HOME!, ".gitconfig"), `[core]\n excludesFile = ${JSON.stringify(link)}\n`)
+      fs.writeFileSync(join(fixture.repo.root, "ignored.txt"), "not reviewed\n")
+      const before = fingerprintRepository(fixture.repo.root), result = await capture(fixture)
+      if (kind === "file") expect(result).toMatchObject({ ok: true, dirty: false, untracked: 0, disclosures: [] })
+      else expect(result).toMatchObject({ ok: false, reason: "local-state-unsupported", detail: "unsupported-administration-file" })
+      await withEphemeralRunArea(fixture.repo.root, async area => {
+        const runner = createGitRunner(), head = fixture.repo.git(["rev-parse", "HEAD"]).toString().trim()
+        const profile = localLiveProfile({ repoRoot: fixture.repo.root, head, area, runner })
+        if (kind === "file") {
+          const live = await profile
+          expect((await runner.read(live.profile, ["ls-files", "-o", "--exclude-standard", "-z"])).toString()).toBe("")
+        } else await expect(profile).rejects.toMatchObject({ reason: "local-state-unsupported", detail: "unsupported-administration-file" })
+      })
+      expect(diffFingerprints(before, fingerprintRepository(fixture.repo.root))).toEqual([])
+    }) } finally { fixture.cleanup() }
+  })
+
+  test.each(["ignored", "visible", "tracked", "attributes"] as const)("special-file disclosure respects %s eligibility", async kind => {
+    const fixture = createLocalState("clean")
+    try { await withLocalEnvironment(fixture.env, async () => {
+      const path = kind === "tracked" ? "file.txt" : kind === "attributes" ? ".gitattributes" : "pipe"
+      commitFiles(fixture.repo, { ".gitignore": kind === "visible" ? "other\n" : `${path}\n` })
+      if (kind === "tracked") fs.unlinkSync(join(fixture.repo.root, path))
+      expect(spawnSync("mkfifo", [join(fixture.repo.root, path)]).status).toBe(0)
+      const before = fingerprintRepository(fixture.repo.root), result = await capture(fixture)
+      expect(result).toMatchObject({ ok: true, dirty: kind !== "ignored" })
+      if (!result.ok) throw new Error("Expected snapshot")
+      if (kind === "ignored") expect(result.disclosures).toEqual([])
+      else expect(result.disclosures).toContainEqual({ kind: "special-file", paths: [path] })
+      expect(diffFingerprints(before, fingerprintRepository(fixture.repo.root))).toEqual([])
+    }) } finally { fixture.cleanup() }
+  })
+
+  test("symbolic global ignore targets are size-checked before opening", async () => {
+    const fixture = createLocalState("clean")
+    try { await withLocalEnvironment(fixture.env, async () => {
+      const target = join(fixture.env.HOME!, "ignore-target"), link = join(fixture.env.HOME!, "ignore-link")
+      fs.writeFileSync(target, "ignored.txt\n"); fs.truncateSync(target, LOCAL_FILE_MAX_BYTES + 1)
+      fs.symlinkSync(target, link)
+      fs.writeFileSync(join(fixture.env.HOME!, ".gitconfig"), `[core]\n excludesFile = ${JSON.stringify(link)}\n`)
+      const mutable = require("node:fs") as typeof fs, open = mutable.openSync
+      let opens = 0
+      mutable.openSync = ((...args: Parameters<typeof fs.openSync>) => {
+        if (String(args[0]) === target) opens++
+        return open(...args)
+      }) as typeof fs.openSync
+      try {
+        expect(await capture(fixture)).toMatchObject({ ok: false, reason: "local-state-unsupported", detail: "file-too-large" })
+        expect(opens).toBe(0)
+      } finally { mutable.openSync = open }
     }) } finally { fixture.cleanup() }
   })
 

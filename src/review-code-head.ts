@@ -115,23 +115,35 @@ function responseHeader(value: unknown, expected: string): CommitHeader | undefi
   return { sha: value.sha.toLowerCase(), parents: value.parents.map(parent => (parent.sha as string).toLowerCase()), subject: value.commit.message.split(/\r?\n/, 1)[0] }
 }
 
+/** Parsed matching headers survive file-page failures; incomplete paths cannot establish state-only identity.
+ * Missing first pages allow one cached header-only retry; mismatches and failed retries remain unavailable, without an override. */
 export function githubCommitReader(run: (argv: string[]) => Promise<{ code: number; stdout: string; stderr: string }>, repo: { owner: string; name: string }): CommitReader {
   type Read = { header: Awaited<ReturnType<CommitReader["header"]>>; paths: Awaited<ReturnType<CommitReader["paths"]>> }
   const cache = new Map<string, Promise<Read>>()
+  const failed = (failure: CommitReadFailure): Read => ({ header: failure, paths: failure })
+  async function headerOnly(sha: string, failure: CommitReadFailure): Promise<Read> {
+    try {
+      const single = await run(["gh", "api", "--method", "GET", `repos/${repo.owner}/${repo.name}/commits/${sha}`, "-H", "Accept: application/vnd.github+json"])
+      if (single.code !== 0 || /\bHTTP\s+[45][0-9]{2}\b/.test(single.stderr)) return failed(failure)
+      const header = responseHeader(JSON.parse(single.stdout), sha)
+      return header ? { header: { ok: true, commit: header }, paths: failure } : failed(failure)
+    } catch { return failed(failure) }
+  }
   async function read(sha: string): Promise<Read> {
-    const failed = (failure: CommitReadFailure): Read => ({ header: failure, paths: failure })
     if (!isSha(sha)) return failed(unavailable())
     try {
-      const result = await run(["gh", "api", "--method", "GET", "--paginate", "--slurp", `repos/${repo.owner}/${repo.name}/commits/${sha}`, "-H", "Accept: application/vnd.github+json"])
+      let result: Awaited<ReturnType<typeof run>>
+      try { result = await run(["gh", "api", "--method", "GET", "--paginate", "--slurp", `repos/${repo.owner}/${repo.name}/commits/${sha}`, "-H", "Accept: application/vnd.github+json"]) }
+      catch { return headerOnly(sha, transport()) }
       const status = /\bHTTP\s+([45][0-9]{2})\b/.exec(result.stderr)
       const http_status = status ? Number(status[1]) : undefined
       const failure: CommitReadFailure = { ok: false, reason: http_status === 404 || http_status === 422 ? "objects-unavailable" : "transport", ...(http_status === undefined ? {} : { http_status }) }
       let pages: unknown
-      try { pages = JSON.parse(result.stdout) } catch { return failed(failure) }
-      if (!Array.isArray(pages) || !pages.length) return failed(failure)
+      try { pages = JSON.parse(result.stdout) } catch {}
+      if (!Array.isArray(pages) || !pages.length) return headerOnly(sha, failure)
       const header = responseHeader(pages[0], sha)
       if (!header) return failed(failure)
-      if (result.code !== 0 || http_status !== undefined) return { header: failure, paths: { ok: true, value: { paths: [], complete: false } } }
+      if (result.code !== 0 || http_status !== undefined) return { header: { ok: true, commit: header }, paths: failure }
       const paths = new Set<string>()
       let complete = true, files = 0
       for (const page of pages) {

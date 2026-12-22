@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
 import { join } from "node:path"
-import { captureEvidence, EVIDENCE_COORDINATE_MAX_LENGTH, EVIDENCE_RESPONSE_MAX_BYTES, inventoryEvidence, readEvidence } from "../review-evidence-ops"
+import { captureEvidence, digest, EVIDENCE_COORDINATE_MAX_LENGTH, EVIDENCE_LAYOUT_DISK_MAX_BYTES, EVIDENCE_LAYOUT_MAX_REQUESTS, EVIDENCE_RESPONSE_MAX_BYTES, inventoryEvidence, readEvidence, type EvidenceOptions, type EvidenceSuccess } from "../review-evidence-ops"
+import { coverageEvidence } from "../review-evidence-coverage"
 import { captureApiBracketed, captureTrees, openCapture } from "../review-evidence-capture"
 import { MERGE_BASE_UNAVAILABLE_GAP, MERGE_BASE_UNVERIFIED_GAP } from "../review-evidence-acquire"
 import { COORDINATE_ERRORS } from "../review-evidence-coordinates"
@@ -527,3 +529,86 @@ describe("revision-bound evidence operations", () => {
     }
   })
 })
+
+async function withLayoutCache(verify: (capture: string, options: EvidenceOptions, root: string) => Promise<void>, large = "entry\n".repeat(20_000)) {
+  const repo = createFixtureRepository({ files: Object.fromEntries(Array.from({ length: 140 }, (_, index) => [`file-${index}.txt`, "before\n"])) })
+  try {
+    const base = repo.git(["rev-parse", "HEAD"]).toString().trim()
+    commitFiles(repo, { ...Object.fromEntries(Array.from({ length: 140 }, (_, index) => [`file-${index}.txt`, "after\n"])), "large.txt": large })
+    await withTemporaryDirectory(directory => withLocalEnvironment({ ...repo.env, XDG_CACHE_HOME: join(directory, "cache") }, async () => {
+      const options = { stateDirectory: repo.root, cwd: repo.root }, captured = await captureEvidence({ mode: "local", name: "project", runId: "cache", base }, options)
+      if (!captured.ok || !captured.capture) throw new Error("Capture unavailable")
+      const located = locateCapture(repo.root, captured.capture)
+      if (!located.ok) throw new Error(located.reason)
+      await verify(captured.capture, options, located.area.root)
+    }))
+  } finally { repo.cleanup() }
+}
+
+function pageHash(page: EvidenceSuccess): string {
+  const { receipt, ...body } = page
+  return createHash("sha256").update(JSON.stringify(body)).digest("hex")
+}
+
+test("single-file resolves do not occupy layouts or prevent complete detector delivery", () => withLayoutCache(async (capture, options, root) => {
+  for (let index = 0; index < 64; index++) {
+    const coordinates = [`file-${index}.txt#*`]
+    expect(readEvidence({ capture, coordinates, resolve_only: true }, options).ok).toBe(true)
+  }
+  expect(existsSync(join(root, "layouts"))).toBe(false)
+  for (let index = 0; index < 64; index++) expect(readEvidence({ capture, coordinates: [`file-${index}.txt#*`] }, { ...options, agent: "pr-context-gatherer", sessionId: "gatherer" }).ok).toBe(true)
+  const input = { capture, coordinates: ["#*"], unit: "plain/std/standards" }, detector = { ...options, agent: "pr-code-reviewer", sessionId: "child" }
+  const first = readEvidence(input, detector)
+  if (!first.ok) throw new Error(first.reason)
+  const remaining = await Promise.all(Array.from({ length: first.pages - 1 }, (_, index) => Promise.resolve(readEvidence({ ...input, page: index + 2 }, detector))))
+  expect(remaining.every(page => page.ok)).toBe(true)
+  const result = coverageEvidence({ units: [{ unit: input.unit, session: "child", assigned: [{ capture, coordinates: input.coordinates }] }] }, options)
+  expect(result.ok && result.summary.units[0].status).toBe("covered")
+}))
+
+test("evicted layouts rebuild identical pages and preserve a paused session's delivery", () => withLayoutCache(async (capture, options, root) => {
+  const coordinates = ["#*"], reference: string[] = []
+  const referenceOptions = { ...options, agent: "pr-code-reviewer", sessionId: "reference" }
+  let pages = 1
+  for (let page = 1; page <= pages; page++) {
+    const result = readEvidence({ capture, coordinates, unit: "reference", page }, referenceOptions)
+    if (!result.ok) throw new Error(result.reason)
+    pages = result.pages; reference.push(pageHash(result))
+  }
+  expect(pages).toBeGreaterThan(1)
+  const detector = { ...options, agent: "pr-code-reviewer", sessionId: "paused" }, input = { capture, coordinates, unit: "paused" }
+  const first = readEvidence({ ...input, page: 1 }, detector)
+  if (!first.ok) throw new Error(first.reason)
+  const artifact = join(root, "layouts", `${digest({ capture, request: digest({ coordinates, resolve_only: false }) })}.bin`)
+  for (let index = 0; index < 130; index++) expect(readEvidence({ capture, coordinates: [`file-${index}.txt#*`] }, options).ok).toBe(true)
+  expect(existsSync(artifact)).toBe(false)
+  expect(readdirSync(join(root, "layouts")).filter(name => name.endsWith(".bin")).length).toBeLessThanOrEqual(EVIDENCE_LAYOUT_MAX_REQUESTS)
+  expect(readdirSync(join(root, "layouts")).reduce((bytes, name) => bytes + statSync(join(root, "layouts", name)).size, 0)).toBeLessThanOrEqual(EVIDENCE_LAYOUT_DISK_MAX_BYTES)
+  const remaining = await Promise.all(Array.from({ length: pages - 1 }, (_, index) => Promise.resolve(readEvidence({ ...input, page: index + 2 }, detector))))
+  expect([first, ...remaining].map(result => result.ok ? pageHash(result) : result.reason)).toEqual(reference)
+  expect(remaining.at(-1)!.ok && "receipt" in remaining.at(-1)!).toBe(true)
+  const covered = coverageEvidence({ units: [{ unit: "paused", session: "paused", assigned: [{ capture, coordinates }] }] }, options)
+  expect(covered.ok && covered.summary.units[0].status).toBe("covered")
+}))
+
+test("an open immutable layout remains readable while another request evicts it", () => withLayoutCache(async (capture, options, root) => {
+  const input = { capture, coordinates: ["#*"] }, first = readEvidence(input, options)
+  if (!first.ok) throw new Error(first.reason)
+  const artifact = join(root, "layouts", `${digest({ capture, request: digest({ coordinates: input.coordinates, resolve_only: false }) })}.bin`)
+  const fd = openSync(artifact, "r"), bytes = Buffer.from(JSON.stringify(first))
+  try {
+    for (let index = 0; index < 130; index++) expect(readEvidence({ capture, coordinates: [`file-${index}.txt#*`] }, options).ok).toBe(true)
+    expect(existsSync(artifact)).toBe(false)
+    const pinned = Buffer.alloc(bytes.length)
+    expect(readSync(fd, pinned, 0, pinned.length, 0)).toBe(bytes.length)
+    expect(pinned.equals(bytes)).toBe(true)
+    const second = readEvidence(input, options)
+    expect(second.ok && pageHash(second)).toBe(pageHash(first))
+  } finally { closeSync(fd) }
+}))
+
+test("a single oversized layout is explicit without disabling other requests", () => withLayoutCache(async (capture, options) => {
+  const oversized = readEvidence({ capture, coordinates: Array(50).fill("large.txt#*") }, options)
+  expect(oversized).toEqual({ ok: false, reason: "evidence-layout-limit" })
+  expect(readEvidence({ capture, coordinates: ["file-0.txt#*"] }, options).ok).toBe(true)
+}, `${"x".repeat(2000)}\n`.repeat(1400)), 60_000)

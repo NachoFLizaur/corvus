@@ -385,6 +385,17 @@ export function locateCapture(stateDirectory: string, captureId: string, env?: N
   } catch { return { ok: false, reason: "unknown" } }
 }
 
+/** Owner lookup permits missing capture data only for a separately validated view declaration. */
+export function locateCaptureArea(stateDirectory: string, captureId: string): RunArea | null {
+  try {
+    const match = CAPTURE.exec(captureId), repoKey = repositoryKey(stateDirectory)
+    if (!match || match[1] !== repoKey) return null
+    const area = { root: join(cacheRoot(), repoKey, match[2]), repoKey, runKey: match[2], runId: "" }
+    marker(area)
+    return area
+  } catch { return null }
+}
+
 /** Identity validation precedes atomic storage; malformed identities are rejected without a bypass. */
 export function writeIdentityRecord(area: RunArea, identity: EvidenceIdentity): void {
   const result = validateEvidenceIdentity(identity)

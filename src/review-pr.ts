@@ -7,7 +7,7 @@ import { gitCommitReader, githubCommitReader, resolveCodeHead } from "./review-c
 import { captureEvidence, EVIDENCE_COORDINATE_MAX_LENGTH, inventoryEvidence, readEvidence, type CaptureApi, type CaptureInput, type CaptureSuccess, type EvidenceInput, type EvidenceOptions, type EvidenceSuccess, type InventoryInput, type InventorySuccess } from "./review-evidence-ops"
 import type { RawPrFileRecord } from "./review-evidence-capture"
 import { readContextJson, type ContextJson } from "./review-evidence-context"
-import { coverageEvidence, validCoverageInput, validUnit, type CoverageInput, type CoverageSuccess } from "./review-evidence-coverage"
+import { coverageEvidence, coverageInputReason, validUnit, type CoverageInput, type CoverageSuccess } from "./review-evidence-coverage"
 import { BLAME_MAX_LINES, HISTORY_MAX_COMMITS, readBlame, readContent, readHistory, readLineage, validReadPath, type BlameInput, type BlameSuccess, type ContentInput, type ContentSuccess, type HistoryInput, type HistorySuccess, type LineageInput, type LineageSuccess } from "./review-evidence-reads"
 
 export type PrExecResult = { code: number; stdout: string; stderr: string; stdout_truncated?: true }
@@ -239,8 +239,9 @@ function target(op: PrOperation, input: unknown): Target {
   const args = argumentsObject(input)
   if (Object.keys(args).some(key => !KEYS[op].includes(key))) return fail("invalid-arguments")
   if (op === "coverage") {
-    if (!validCoverageInput(args) || Buffer.byteLength(JSON.stringify({ op, ...args })) > 65_536) return fail("invalid-input:units")
-    return { repo: "", endpoint: "", pr: "", coverageInput: args }
+    const reason = coverageInputReason(args)
+    if (reason) return fail(reason)
+    return { repo: "", endpoint: "", pr: "", coverageInput: args as CoverageInput }
   }
   if (["content", "history", "blame", "lineage"].includes(op)) {
     if (typeof args.capture !== "string" || !args.capture.length || args.capture.length > 256) return fail("capture-unknown")
@@ -880,13 +881,13 @@ async function defaultBranch(context: Context): Promise<{ name: string; ref: str
 }
 
 async function localChanges(target: Target, context: Context): Promise<OperationResult<"local">> {
-  const { createGitRunner, GitFailure, CANONICAL_DIFF_CONFIG, CANONICAL_DIFF_FLAGS } = await import("./review-git")
+  const { checkGitFloor, createGitRunner, GitFailure, CANONICAL_DIFF_CONFIG, CANONICAL_DIFF_FLAGS } = await import("./review-git")
   const { crossesReviewStateBoundary, parseRawRecords } = await import("./review-evidence-manifest")
   const fs = await import("node:fs")
   const { join } = await import("node:path")
   const { withEphemeralRunArea } = await import("./review-run-area")
   const { reviewStateDirectory } = await import("./review-state-root")
-  const { captureLocalSnapshot } = await import("./review-local-snapshot")
+  const { captureLocalSnapshot, localLiveProfile } = await import("./review-local-snapshot")
   const { isReviewStatePath } = await import("./review-code-head")
   const locator = createGitRunner({ exec: async (argv, options) => {
     const result = await context.run(["git", ...argv], options.maxBytes, { env: options.env })
@@ -902,16 +903,55 @@ async function localChanges(target: Target, context: Context): Promise<Operation
   if (!stateDirectory) return fail("repository-unavailable")
   const operation = async (area: import("./review-run-area").RunArea): Promise<OperationResult<"local">> => {
     const captured = await captureLocalSnapshot({ repoRoot, base: target.base, area, runner })
+    if (!captured.ok && captured.reason === "git-unsupported") {
+      const floor = await checkGitFloor(runner, repoRoot)
+      if (!floor.ok || (floor.version.split(".").map((part, i) => Number(part) - [2, 36, 0][i]).find(value => value !== 0) ?? 0) >= 0) return fail("git-unsupported")
+      let profile: import("./review-git").GitProfile = { cwd: repoRoot, indexFile: join(area.root, "unused-index"), config: [["core.fsmonitor", ""]] }
+      const run = async (args: string[]) => {
+        const value = await runner.run(profile, args)
+        return { code: value.code, stdout: value.stdout.toString("utf8"), stderr: value.stderr }
+      }
+      const read = async (args: string[]) => {
+        const value = await run(args)
+        if (value.code !== 0) return fail("git-read-failed")
+        return value.stdout
+      }
+      const branch = (await read(["branch", "--show-current"])).trimEnd() || null
+      const head_sha = sha((await read(["rev-parse", "HEAD"])).trim())
+      const { gitCommitReader } = await import("./review-code-head")
+      const code = await resolveCodeHead(head_sha, gitCommitReader(run))
+      if (!code.ok) return fail(code.reason)
+      const base = await defaultBranch({ ...context, run: argv => run(argv.slice(1)) })
+      const merge_base = sha((await read(["merge-base", target.base ?? base.ref, head_sha])).trim())
+      const aheadText = (await read(["rev-list", "--count", `${merge_base}..${head_sha}`])).trim()
+      if (!matches(aheadText, /^[0-9]+$/)) return fail("invalid-response")
+      const live = await localLiveProfile({ repoRoot, head: head_sha, area, runner }).catch(() => fail(runner.remainingMs() ? "git-read-failed" : "timeout"))
+      profile = live.profile
+      const ahead = count(Number(aheadText)), flags = ["--no-ext-diff", "--no-textconv", "--no-color"]
+      const stat = await read(["diff", ...flags, "--stat", merge_base, "--", ".", ":(top,exclude).corvus/**"])
+      const names = await read(["diff", ...flags, "--name-only", "-z", merge_base, "--"])
+      const status = await run(["status", "--porcelain"]), indexFlags = await run(["ls-files", "-v", "-z"])
+      const dirty = status.code !== 0 || status.stdout.length > 0 || indexFlags.code !== 0
+        || indexFlags.stdout.split("\0").some(record => /^[a-zS] /.test(record)) || live.configuredFilters
+      const path = join(area.root, "local-live.patch")
+      const patch = await runner.stream(profile, ["diff", ...flags, "-p", merge_base, "--", ".", ":(top,exclude).corvus/**"], { path, ceilingBytes: MAX_DIFF_BYTES })
+      if (!patch.exceeded && patch.code !== 0) return fail("git-read-failed")
+      if (!runner.remainingMs()) return fail("timeout")
+      const bounded = patch.exceeded ? { diff: "", oversized: true } : boundedDiff({ code: 0, stdout: fs.readFileSync(path, "utf8"), stderr: "" })
+      return { ok: true, branch, head_sha, code_head: code.code_head, default_branch: base.name, merge_base, ahead,
+        excluded_corvus: names.split("\0").filter(isCorvusFile).length, changed_files: names.split("\0").filter(Boolean), stat, ...bounded, dirty,
+        disclosures: [{ kind: "local-snapshot-unavailable", detail: `Git ${floor.version}: live tracked-file diff only; frozen staged/disk views and untracked-file patches are unavailable. Content filters are disabled; configured filters, index flags or unavailable status count as dirty.` }] }
+    }
     if (!captured.ok) return fail(captured.detail === "listing-deadline" ? "timeout" : captured.detail === "no-default-branch" ? captured.detail : captured.reason)
     if (captured.merge_base === null || captured.base_tree === null) return fail(captured.patch_unavailable ?? "objects-unavailable")
     const { branch, code_head, default_branch, merge_base, dirty, disclosures } = captured
     const profile = { ...captured.store.read, config: [...captured.store.read.config ?? [], ...CANONICAL_DIFF_CONFIG] }
     const pair = [captured.base_tree, captured.worktree_tree, "--"]
     let inventory = parseRawRecords(await runner.read(profile, ["diff", ...CANONICAL_DIFF_FLAGS, "--raw", "-z", ...pair]))
-    const flags = inventory.some(record => (record.status === "R" || record.status === "C") && record.old_path !== undefined && crossesReviewStateBoundary(record.path, record.old_path))
+    const flags = inventory.some(record => (record.status === "R" || record.status === "C") && record.old_path !== undefined
+      && (crossesReviewStateBoundary(record.path, record.old_path) || isCorvusFile(record.path) !== isCorvusFile(record.old_path)))
       ? [...CANONICAL_DIFF_FLAGS.filter(flag => !/^-[MCl]/.test(flag)), "--no-renames"] : CANONICAL_DIFF_FLAGS
     if (flags !== CANONICAL_DIFF_FLAGS) inventory = parseRawRecords(await runner.read(profile, ["diff", ...flags, "--raw", "-z", ...pair]))
-    const excludedSections = inventory.flatMap(record => Array<boolean>(record.status === "T" ? 2 : 1).fill(isCorvusFile(record.path)))
     const names = (await runner.read(profile, ["diff", ...flags, "--name-only", "-z", ...pair])).toString("utf8")
     const committed = (await runner.read(profile, ["diff", ...CANONICAL_DIFF_FLAGS, "--no-renames", "--name-only", "-z", merge_base, captured.observed_head, "--"])).toString("utf8")
     const changed_files = [...new Set([...names.split("\0").filter(Boolean), ...committed.split("\0").filter(isReviewStatePath)])]
@@ -934,7 +974,10 @@ async function localChanges(target: Target, context: Context): Promise<Operation
       stat = included.length ? [...rows.flatMap((row, index) => row.excluded ? [] : [lines[index]]), summary, ""].join("\n") : ""
     }
     const patchPath = join(area.root, "local.patch")
-    const streamed = await runner.stream(profile, ["diff", ...flags, "-p", "-U3", ...pair], { path: patchPath, ceilingBytes: MAX_DIFF_BYTES })
+    const patchPair = [...pair, ".", ":(top,exclude).corvus/**"]
+    const patchInventory = parseRawRecords(await runner.read(profile, ["diff", ...flags, "--raw", "-z", ...patchPair]))
+    const excludedSections = patchInventory.flatMap(record => Array<boolean>(record.status === "T" ? 2 : 1).fill(false))
+    const streamed = await runner.stream(profile, ["diff", ...flags, "-p", "-U3", ...patchPair], { path: patchPath, ceilingBytes: MAX_DIFF_BYTES })
     const result = (bounded: { diff: string; oversized: boolean }): OperationResult<"local"> => ({ ok: true, branch, head_sha: captured.observed_head, code_head, default_branch, merge_base,
       ahead: captured.ahead!, changed_files, stat, ...bounded, dirty, disclosures, excluded_corvus: changed_files.filter(isCorvusFile).length })
     if (streamed.exceeded) return result({ diff: "", oversized: true })

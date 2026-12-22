@@ -120,6 +120,67 @@ function reusableIdentity(stateDirectory: string, area: RunArea, identity: Evide
   return identity
 }
 
+export type CaptureViews = { schema: "capture-views/1"; evidence_id: string; primary: string; staged: { capture: string; manifest: CaptureManifest; unavailable?: string }; sha256: string }
+const CAPTURE_VIEWS_MAX_BYTES = 64 * 1024 * 1024
+
+/** Checksummed declarations bind a secondary handle to a live identity before fallback metadata can be used. */
+export function readCaptureViews(area: RunArea, identity: EvidenceIdentity): { ok: true; record: CaptureViews } | { ok: false; reason: "absent" | "invalid" } {
+  const path = join(area.root, "capture-views", `${identity.evidence_id}.json`)
+  try {
+    if (!fs.existsSync(path)) return { ok: false, reason: "absent" }
+    const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    let value: CaptureViews
+    try {
+      const stat = fs.fstatSync(fd)
+      if (!stat.isFile() || stat.size > CAPTURE_VIEWS_MAX_BYTES) return { ok: false, reason: "invalid" }
+      value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(fs.readFileSync(fd))) as CaptureViews
+    } finally { fs.closeSync(fd) }
+    const { sha256, ...body } = value, manifest = value.staged?.manifest
+    if (value.schema !== "capture-views/1" || value.evidence_id !== identity.evidence_id || !("id" in identity.patch) || value.primary !== identity.patch.id
+      || sha256 !== digest(body) || !value.staged.capture.startsWith(`capture-${area.repoKey}-${area.runKey}-`) || !/^[a-f0-9]{32}$/.test(value.staged.capture.slice(-32))
+      || manifest?.policy !== "canonical-patch/1" || manifest.capture_id !== value.staged.capture || !Array.isArray(manifest.files)
+      || identity.mode !== "local" || manifest.head !== identity.local_snapshot?.index_tree) return { ok: false, reason: "invalid" }
+    return { ok: true, record: value }
+  } catch { return { ok: false, reason: "invalid" } }
+}
+
+function publishCaptureViews(area: RunArea, identity: EvidenceIdentity, staged: string, fallback?: CaptureManifest, unavailable?: string): void {
+  const existing = readCaptureViews(area, identity)
+  if (existing.ok) { if (existing.record.staged.capture !== staged) throw new Error("capture-view-invalid"); return }
+  if (existing.reason === "invalid" || !("id" in identity.patch)) throw new Error("capture-view-invalid")
+  const manifest = fallback ?? openCapture(captureDirectory(area, staged)).manifest
+  const body = { schema: "capture-views/1" as const, evidence_id: identity.evidence_id, primary: identity.patch.id, staged: { capture: staged, manifest, ...(unavailable ? { unavailable } : {}) } }
+  const bytes = canonicalEvidenceJson({ ...body, sha256: digest(body) })
+  if (Buffer.byteLength(bytes) > CAPTURE_VIEWS_MAX_BYTES) throw new Error("capture-view-limit")
+  const directory = join(area.root, "capture-views")
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
+  if (fs.realpathSync(directory) !== directory || !fs.lstatSync(directory).isDirectory()) throw new Error("capture-view-invalid")
+  const temporary = join(directory, `pending-${randomUUID()}`), path = join(directory, `${identity.evidence_id}.json`)
+  try {
+    fs.writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 })
+    try { fs.linkSync(temporary, path) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      const winner = readCaptureViews(area, identity)
+      if (!winner.ok || winner.record.staged.capture !== staged) throw new Error("capture-view-invalid")
+    }
+  } finally { fs.rmSync(temporary, { force: true }) }
+}
+
+function reusableStaged(area: RunArea, identity: EvidenceIdentity, base: string, head: string): string | undefined {
+  const declared = readCaptureViews(area, identity)
+  if (declared.ok) return declared.record.staged.capture
+  if (declared.reason === "invalid") throw new OperationFailure("capture-unavailable", "repository-unavailable")
+  const candidates: { id: string; created: number }[] = []
+  for (const suffix of fs.readdirSync(join(area.root, "captures"))) {
+    if (!/^[a-f0-9]{32}$/.test(suffix)) continue
+    const path = join(area.root, "captures", suffix), manifestPath = join(path, "manifest.json")
+    if (!fs.existsSync(manifestPath)) continue
+    const manifest = openCapture(path).manifest
+    if (manifest.base === base && manifest.head === head) candidates.push({ id: manifest.capture_id, created: fs.statSync(manifestPath).birthtimeMs })
+  }
+  return candidates.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id))[0]?.id
+}
+
 /** Host state ownership and exact admitted revisions precede acquisition; failures downgrade identity or patch, never substitute a live tip. */
 export async function captureEvidence(input: CaptureInput, options: EvidenceOptions, api?: CaptureApi): Promise<CaptureSuccess | CaptureFailure> {
   const stateDirectory = options.stateDirectory
@@ -135,15 +196,15 @@ export async function captureEvidence(input: CaptureInput, options: EvidenceOpti
     const runner: GitRunner = { ...underlying, run: (profile, args, io) => args.length === 1 && args[0] === "--version" ? Promise.resolve(version) : underlying.run(profile, args, io) }
     const floor = await checkGitFloor(runner, cwd)
     gitVersion = floor.version ?? null
-    let fields: Omit<EvidenceIdentityFields, "patch">, patch: EvidencePatch, primary: string | null = null, staged: string | undefined
+    let fields: Omit<EvidenceIdentityFields, "patch">, patch: EvidencePatch, primary: string | null = null, staged: string | undefined, stagedManifest: CaptureManifest | undefined, stagedUnavailable: string | undefined
     let source: CaptureSuccess["source"] = "git-objects", gaps: string[] = [], disclosures: LocalDisclosure[] | undefined
     if (input.mode === "local" && !floor.ok && !input.committed_range) return refuse("git-unsupported", "git-unsupported", ["LOCAL snapshots require Git 2.36.0; the shared object-acquisition floor is 2.29.0."], { git_version: gitVersion, git_floor: GIT_FLOOR.join("."), local_git_floor: "2.36.0", pruned })
     const local = input.mode === "local" ? await location(runner, resolve(cwd, input.cwd ?? "."), area, !floor.ok) : null
     if (input.mode === "local" && !local) return refuse("repository-unavailable", "repository-unavailable", gaps, { git_version: gitVersion, pruned })
     const origin = input.mode === "local" ? { commonDir: local!.common } : await prSource(runner, cwd, area, input.owner, input.name)
     const store = floor.ok || input.mode === "local" ? await openEvidenceStore(area, runner, origin).catch(() => { throw new OperationFailure("evidence-store-unavailable", "repository-unavailable") }) : { gitDir: "", read: { cwd: area.root }, write: { cwd: area.root } }
-    const capture = async (base: string, head: string) => {
-      const id = ownedArea(() => newCaptureId(area)), directory = ownedArea(() => captureDirectory(area, id))
+    const capture = async (base: string, head: string, captureId?: string) => {
+      const id = captureId ?? ownedArea(() => newCaptureId(area)), directory = ownedArea(() => captureDirectory(area, id))
       return captureTrees({ runner, profile: store.read, base, head, directory, captureId: id, ceilingBytes: EVIDENCE_CAPTURE_MAX_BYTES, ...(gitVersion === null ? {} : { gitVersion }), gaps })
     }
     if (input.mode === "local") {
@@ -193,9 +254,21 @@ export async function captureEvidence(input: CaptureInput, options: EvidenceOpti
         patch = result?.ok ? patchSummary(result.manifest) : { unavailable: result && !result.ok ? result.reason : snapshot.patch_unavailable ?? "capture-failed" }
         if (result?.ok) gaps = result.manifest.gaps
         if (snapshot.views_differ && snapshot.base_tree !== null) {
-          const secondary = await capture(snapshot.base_tree, snapshot.index_tree)
-          if (secondary.ok) { staged = secondary.manifest.capture_id; gaps = [...new Set([...gaps, ...secondary.manifest.gaps])] }
-          else gaps.push(`The staged capture is unavailable: ${secondary.reason}.`)
+          const candidate = sealEvidenceIdentity({ ...fields, patch } as EvidenceIdentityFields), previous = reusableIdentity(stateDirectory, area, candidate)
+          if (previous.evidence_id !== candidate.evidence_id) staged = reusableStaged(area, previous, snapshot.base_tree, snapshot.index_tree)
+          if (!staged) {
+            staged = ownedArea(() => newCaptureId(area))
+            const secondary = await capture(snapshot.base_tree, snapshot.index_tree, staged)
+            if (secondary.ok) { staged = secondary.manifest.capture_id; gaps = [...new Set([...gaps, ...secondary.manifest.gaps])] }
+            else {
+              stagedUnavailable = secondary.reason
+              const files = (secondary.files ?? []).map(file => ({ ...file, unavailable: secondary.reason }))
+              stagedManifest = { policy: "canonical-patch/1", capture_id: staged, source: "git-objects", base: snapshot.base_tree, head: snapshot.index_tree,
+                rename_detection: "not-applicable", files, sha256: createHash("sha256").update("").digest("hex"), bytes: 0, hunks: 0,
+                reviewable_files: files.filter(file => file.excluded === undefined).length, gaps: [] }
+              gaps.push(`The staged capture is unavailable: ${secondary.reason}.`)
+            }
+          }
         }
       }
     } else {
@@ -221,7 +294,11 @@ export async function captureEvidence(input: CaptureInput, options: EvidenceOpti
     if ("unavailable" in patch) gaps = [...new Set([...gaps, `Canonical patch unavailable: ${patch.unavailable}.`])]
     const identity = reusableIdentity(stateDirectory, area, sealEvidenceIdentity({ ...fields, patch } as EvidenceIdentityFields))
     primary = "id" in identity.patch ? identity.patch.id : null
-    if (primary !== null && "id" in patch && primary !== patch.id) gaps = [...new Set([...gaps, ...openCapture(ownedArea(() => captureDirectory(area, primary!))).manifest.gaps])]
+    if (primary !== null && "id" in patch && primary !== patch.id) {
+      gaps = [...new Set([...gaps, ...openCapture(ownedArea(() => captureDirectory(area, primary!))).manifest.gaps])]
+      fs.rmSync(captureDirectory(area, patch.id), { recursive: true })
+    }
+    if (staged && !fs.existsSync(join(area.root, "captures", staged.slice(-32), "manifest.json"))) gaps.push("The staged capture is unavailable: capture-unavailable.")
     gaps = gaps.filter(gap => gap !== MERGE_BASE_UNAVAILABLE_GAP && gap !== MERGE_BASE_UNVERIFIED_GAP)
     if (identity.merge_base === null) gaps.push(MERGE_BASE_UNAVAILABLE_GAP)
     else if (isMergeBaseUniquenessUnverified(identity)) gaps.push(MERGE_BASE_UNVERIFIED_GAP)
@@ -234,11 +311,24 @@ export async function captureEvidence(input: CaptureInput, options: EvidenceOpti
       } catch { gaps.push("Frozen PR context unavailable: context-unavailable.") }
     }
     for (const id of [...(primary !== null ? [primary] : []), ...(staged ? [staged] : [])]) {
+      if (id === staged && !fs.existsSync(join(area.root, "captures", id.slice(-32), "manifest.json"))) continue
       const directory = ownedArea(() => captureDirectory(area, id))
       try {
         const manifest = openCapture(directory).manifest
         if (canonicalEvidenceJson(manifest.gaps) !== canonicalEvidenceJson(gaps)) fs.writeFileSync(join(directory, "manifest.json"), JSON.stringify({ ...manifest, gaps }), { mode: 0o600 })
       } catch { throw new OperationFailure("capture-unavailable", "repository-unavailable") }
+    }
+    if (staged) {
+      try { publishCaptureViews(area, identity, staged, stagedManifest && { ...stagedManifest, gaps }, stagedUnavailable) } catch (error) {
+        if (error instanceof Error && error.message === "capture-view-invalid") throw new OperationFailure("capture-unavailable", "repository-unavailable")
+        gaps.push("The staged capture is unavailable: capture-view-metadata-unavailable.")
+        const original = stagedManifest ?? openCapture(captureDirectory(area, staged)).manifest
+        publishCaptureViews(area, identity, staged, { ...original, files: [], gaps }, "capture-view-metadata-unavailable")
+        if (primary) {
+          const directory = captureDirectory(area, primary), manifest = openCapture(directory).manifest
+          fs.writeFileSync(join(directory, "manifest.json"), JSON.stringify({ ...manifest, gaps }), { mode: 0o600 })
+        }
+      }
     }
     try { writeIdentityRecord(area, identity) } catch { throw new OperationFailure("identity-record-unavailable", "repository-unavailable") }
     remembered.set(key(stateDirectory, identity.evidence_id), area.root)
@@ -332,10 +422,11 @@ function* captureLines(view: ReturnType<typeof openCapture>, span: EvidenceSpan,
 export const EVIDENCE_LAYOUT_MAX_BYTES = 128 * 1024 * 1024
 export const EVIDENCE_LAYOUT_MAX_REQUESTS = 128
 export const EVIDENCE_LAYOUT_CACHE_BYTES = 16 * 1024 * 1024
+export const EVIDENCE_LAYOUT_DISK_MAX_BYTES = 256 * 1024 * 1024
 type LayoutIssue = { coordinate: string; path?: string; hunk?: number; unavailable?: string; error?: string }
-type Layout = { starts: Position[]; issues: LayoutIssue[]; pages: number; directory: string }
+type Layout = { starts: Position[]; issues: LayoutIssue[]; pages: number; directory: string; file: string; spans: { offset: number; length: number; sha256: string }[]; data?: EvidenceSuccess[] }
 type Row = { item: Item } | { error: CoordinateIssue }
-const layouts = new Map<string, { stamp: string; layout: Layout; bytes: number }>()
+const layouts = new Map<string, { stamp: string; layout: Layout; bytes: number; touched: number }>()
 const manifestDigests = new WeakMap<CaptureManifest, string>()
 let layoutCacheBytes = 0
 
@@ -345,14 +436,19 @@ export function readEvidence(input: EvidenceInput, options: EvidenceOptions): Ev
     if (input.page !== undefined && input.cursor !== undefined) return { ok: false, reason: "invalid-arguments" }
     if (input.page !== undefined && (!Number.isSafeInteger(input.page) || input.page < 1)) return { ok: false, reason: "invalid-input:page" }
     if (input.unit !== undefined && !validUnit(input.unit)) return { ok: false, reason: "invalid-input:unit" }
-    const layout = evidenceLayout(input, options)
+    let layout = evidenceLayout(input, options)
     if ("ok" in layout) return layout
     const request = digest({ coordinates: input.coordinates, resolve_only: input.resolve_only === true })
     const start = position(input, request)
     const page = input.cursor === undefined ? input.page ?? 1 : start && layout.starts.findIndex(value => canonicalEvidenceJson(value) === canonicalEvidenceJson(start)) + 1
     if (!page) return { ok: false, reason: "invalid-cursor" }
     if (page > layout.pages) return { ok: false, reason: "page-out-of-range", pages: layout.pages }
-    const result = JSON.parse(fs.readFileSync(join(layout.directory, `${page}.json`), "utf8")) as EvidenceSuccess
+    let result: EvidenceSuccess
+    try { result = layout.data ? structuredClone(layout.data[page - 1]) : layoutPage(layout, page) } catch {
+      layout = loadEvidenceLayout(input, options, true)
+      if ("ok" in layout) return layout
+      result = structuredClone(layout.data![page - 1])
+    }
     if (!input.resolve_only) {
       const delivery = recordDelivery(input, page, layout.pages, options)
       if ("ok" in delivery) return delivery
@@ -362,26 +458,32 @@ export function readEvidence(input: EvidenceInput, options: EvidenceOptions): Ev
   } catch { return { ok: false, reason: "capture-unavailable" } }
 }
 
-/** One linear bounded layout is persisted per exact request; later indexed and cursor reads load one page, never rebuild hunk events. */
+/** Layouts are evictable derivatives; immutable descriptors pin page reads, and misses recompute the same bounded layout. */
 export function evidenceLayout(input: EvidenceInput, options: EvidenceOptions): Layout | ReadFailure {
+  return loadEvidenceLayout(input, options, false)
+}
+
+function loadEvidenceLayout(input: EvidenceInput, options: EvidenceOptions, rebuild: boolean): Layout | ReadFailure {
   const opened = captured(options.stateDirectory, input.capture)
   if ("ok" in opened) return opened
   const view = opened
   const location = locateCapture(options.stateDirectory!, input.capture)
   if (!location.ok) return { ok: false, reason: `capture-${location.reason}` }
   const request = digest({ coordinates: input.coordinates, resolve_only: input.resolve_only === true })
-  const root = join(location.directory, "layouts"), directory = join(root, request)
+  const root = join(location.area.root, "layouts"), file = join(root, `${digest({ capture: input.capture, request })}.bin`), directory = root
   let stamp = manifestDigests.get(view.manifest)
   if (stamp === undefined) { stamp = digest({ ...view.manifest, gaps: [] }); manifestDigests.set(view.manifest, stamp) }
-  const cached = layouts.get(directory)
-  if (cached?.stamp === stamp) return cached.layout
+  const cached = layouts.get(file)
+  if (!input.resolve_only && !rebuild && cached?.stamp === stamp && fs.existsSync(file)) {
+    layouts.delete(file); cached.touched = layoutTick(); layouts.set(file, cached); return cached.layout
+  }
   try {
-    if (fs.existsSync(join(directory, "layout.json"))) {
-      const saved = JSON.parse(fs.readFileSync(join(directory, "layout.json"), "utf8")) as Layout & { stamp: string }
-      if (saved.stamp === stamp) { rememberLayout(directory, stamp, saved); return saved }
+    if (!input.resolve_only && !rebuild && fs.existsSync(file)) {
+      try {
+        const saved = diskLayout(file, stamp)
+        rememberLayout(file, stamp, saved); touchLayout(file); return saved
+      } catch { discardLayout(file) }
     }
-    fs.mkdirSync(root, { recursive: true, mode: 0o700 })
-    if (!fs.existsSync(directory) && fs.readdirSync(root).filter(name => /^[a-f0-9]{64}$/.test(name)).length >= EVIDENCE_LAYOUT_MAX_REQUESTS) return { ok: false, reason: "evidence-layout-limit" }
     const issues: LayoutIssue[] = []
     const envelope = { ok: true, capture: input.capture, complete: false, next: cursor(input.capture, request, { index: Number.MAX_SAFE_INTEGER, offset: 0, part: 0 }), items: [], errors: [], bytes: Number.MAX_SAFE_INTEGER, page: Number.MAX_SAFE_INTEGER, pages: Number.MAX_SAFE_INTEGER, receipt: "0".repeat(24), api_calls: 0 }
     const rowBudget = EVIDENCE_RESPONSE_MAX_BYTES - size(envelope) - 1
@@ -442,35 +544,123 @@ export function evidenceLayout(input: EvidenceInput, options: EvidenceOptions): 
     let byteCount = 0
     function* boundedRows() { for (const row of rows()) { byteCount += size(row); if (byteCount > EVIDENCE_LAYOUT_MAX_BYTES) throw new Error("evidence-layout-limit"); yield row } }
     const pages = indexedPages(boundedRows(), size(envelope)), starts = pages.map((_, index) => ({ index, offset: 0, part: 0 }))
-    const layout: Layout = { starts, issues: [...new Map(issues.map(issue => [JSON.stringify(issue), issue])).values()], pages: pages.length, directory }
-    const staging = join(root, `pending-${randomUUID()}`)
-    fs.mkdirSync(staging, { mode: 0o700 })
-    try {
+    const data: EvidenceSuccess[] = [], encoded: Buffer[] = [], spans: Layout["spans"] = []
+    let offset = 0
       for (const [index, rows] of pages.entries()) {
         const items = rows.flatMap(row => "item" in row ? [row.item] : []), errors = rows.flatMap(row => "error" in row ? [row.error] : [])
         const complete = index + 1 === pages.length
         const result: EvidenceSuccess = { ok: true, capture: input.capture, complete, ...(!complete ? { next: cursor(input.capture, request, starts[index + 1]) } : {}), items, errors,
           bytes: items.reduce((count, item) => count + Buffer.byteLength(item.text ?? ""), 0), page: index + 1, pages: pages.length }
-        fs.writeFileSync(join(staging, `${index + 1}.json`), JSON.stringify(result), { mode: 0o600 })
+        const bytes = Buffer.from(JSON.stringify(result))
+        spans.push({ offset, length: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }); offset += bytes.length
+        data.push(result); encoded.push(bytes)
       }
-      fs.writeFileSync(join(staging, "layout.json"), JSON.stringify({ ...layout, stamp }), { mode: 0o600 })
-      try { fs.renameSync(staging, directory) } catch (error) {
-        if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error
-        const saved = JSON.parse(fs.readFileSync(join(directory, "layout.json"), "utf8")) as Layout & { stamp: string }
-        if (saved.stamp !== stamp) return { ok: false, reason: "capture-unavailable" }
-      }
-    } finally { fs.rmSync(staging, { recursive: true, force: true }) }
-    rememberLayout(directory, stamp, layout)
-    return layout
+    const layout: Layout = { starts, issues: [...new Map(issues.map(issue => [JSON.stringify(issue), issue])).values()], pages: pages.length, directory, file, spans }
+    const metadata = Buffer.from(JSON.stringify({ ...layout, stamp })), total = offset + metadata.length + 8
+    if (total > EVIDENCE_LAYOUT_MAX_BYTES) return { ok: false, reason: "evidence-layout-limit" }
+    if (!input.resolve_only) {
+      try {
+        fs.mkdirSync(root, { recursive: true, mode: 0o700 })
+        for (const suffix of fs.readdirSync(join(location.area.root, "captures"))) {
+          if (!/^[a-f0-9]{32}$/.test(suffix)) continue
+          const legacy = join(location.area.root, "captures", suffix, "layouts")
+          if (fs.existsSync(legacy)) fs.rmSync(legacy, { recursive: true })
+        }
+        if (rebuild) discardLayout(file)
+        trimLayouts(root, total)
+        const staging = join(root, `pending-${randomUUID()}`), fd = fs.openSync(staging, "wx", 0o600)
+        try {
+          try {
+            for (const bytes of encoded) writeAll(fd, bytes)
+            writeAll(fd, metadata)
+            const footer = Buffer.alloc(8); footer.writeBigUInt64BE(BigInt(metadata.length)); writeAll(fd, footer)
+          } finally { fs.closeSync(fd) }
+          try { fs.linkSync(staging, file) } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error }
+        } finally { fs.rmSync(staging, { force: true }) }
+        touchLayout(file)
+        trimLayouts(root, 0, file)
+        rememberLayout(file, stamp, { ...layout, data })
+      } catch {}
+    }
+    return { ...layout, data }
   } catch (error) { return { ok: false, reason: error instanceof Error && error.message === "evidence-layout-limit" ? "evidence-layout-limit" : "capture-unavailable" } }
+}
+
+function exactRead(fd: number, offset: number, length: number): Buffer {
+  const bytes = Buffer.alloc(length)
+  let read = 0
+  while (read < length) { const next = fs.readSync(fd, bytes, read, length - read, offset + read); if (!next) throw new Error("layout-unavailable"); read += next }
+  return bytes
+}
+
+function writeAll(fd: number, bytes: Buffer): void {
+  let offset = 0
+  while (offset < bytes.length) { const written = fs.writeSync(fd, bytes, offset, bytes.length - offset); if (!written) throw new Error("layout-unavailable"); offset += written }
+}
+
+function diskLayout(file: string, stamp: string): Layout {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || stat.size < 8 || stat.size > EVIDENCE_LAYOUT_MAX_BYTES) throw new Error("layout-unavailable")
+    const length = Number(exactRead(fd, stat.size - 8, 8).readBigUInt64BE())
+    if (!Number.isSafeInteger(length) || length < 1 || length > stat.size - 8) throw new Error("layout-unavailable")
+    const saved = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(exactRead(fd, stat.size - 8 - length, length))) as Layout & { stamp: string }
+    if (saved.stamp !== stamp || !Array.isArray(saved.spans) || !Array.isArray(saved.starts) || saved.spans.length !== saved.pages || saved.starts.length !== saved.pages
+      || saved.spans.some(span => !Number.isSafeInteger(span.offset) || !Number.isSafeInteger(span.length) || span.offset < 0 || span.length < 0 || span.length > EVIDENCE_RESPONSE_MAX_BYTES || span.offset + span.length > stat.size - length - 8)) throw new Error("layout-unavailable")
+    return { ...saved, file }
+  } finally { fs.closeSync(fd) }
+}
+
+function layoutPage(layout: Layout, page: number): EvidenceSuccess {
+  const fd = fs.openSync(layout.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    const span = layout.spans[page - 1], bytes = exactRead(fd, span.offset, span.length)
+    if (createHash("sha256").update(bytes).digest("hex") !== span.sha256) throw new Error("layout-unavailable")
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as EvidenceSuccess
+  } finally { fs.closeSync(fd) }
+}
+
+let lastLayoutTouch = 0
+function layoutTick(): number {
+  lastLayoutTouch = Math.max(Date.now(), lastLayoutTouch + 0.01)
+  return lastLayoutTouch
+}
+function touchLayout(file: string, touched = layoutTick()): void {
+  try { const now = Math.max(touched, fs.lstatSync(file).mtimeMs); lastLayoutTouch = Math.max(lastLayoutTouch, now); fs.utimesSync(file, now / 1000, now / 1000) } catch {}
+}
+
+function discardLayout(file: string): void {
+  const cached = layouts.get(file)
+  if (cached) { layoutCacheBytes -= cached.bytes; layouts.delete(file) }
+  const temporary = `${file}.evicted-${randomUUID()}`
+  try { fs.renameSync(file, temporary); fs.unlinkSync(temporary) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+}
+
+function trimLayouts(root: string, incoming: number, keep?: string): void {
+  const entries = fs.readdirSync(root).filter(name => /^[a-f0-9]{64}\.bin$/.test(name)).flatMap(name => {
+    const file = join(root, name)
+    try { const stat = fs.lstatSync(file); return [{ file, size: stat.size, touched: Math.max(stat.mtimeMs, layouts.get(file)?.touched ?? 0) }] } catch { return [] }
+  }).sort((a, b) => a.touched - b.touched || a.file.localeCompare(b.file))
+  let bytes = entries.reduce((total, entry) => total + entry.size, 0), count = entries.length
+  for (const entry of entries) {
+    if (count + (incoming ? 1 : 0) <= EVIDENCE_LAYOUT_MAX_REQUESTS && bytes + incoming <= EVIDENCE_LAYOUT_DISK_MAX_BYTES) break
+    if (entry.file !== keep) {
+      discardLayout(entry.file); count--; bytes -= entry.size
+      }
+  }
 }
 
 function rememberLayout(key: string, stamp: string, layout: Layout): void {
   if (layouts.has(key)) { layoutCacheBytes -= layouts.get(key)!.bytes; layouts.delete(key) }
-  const bytes = size(layout)
+  let bytes = size(layout)
+  if (bytes > EVIDENCE_LAYOUT_CACHE_BYTES && layout.data) { const { data, ...metadata } = layout; layout = metadata; bytes = size(layout) }
   while (layouts.size && (layoutCacheBytes + bytes > EVIDENCE_LAYOUT_CACHE_BYTES || layouts.size >= 64)) {
     const oldest = layouts.keys().next().value!
+    touchLayout(oldest, layouts.get(oldest)!.touched)
     layoutCacheBytes -= layouts.get(oldest)!.bytes; layouts.delete(oldest)
   }
-  if (bytes <= EVIDENCE_LAYOUT_CACHE_BYTES) { layouts.set(key, { stamp, layout, bytes }); layoutCacheBytes += bytes }
+  if (bytes <= EVIDENCE_LAYOUT_CACHE_BYTES) { layouts.set(key, { stamp, layout, bytes, touched: layoutTick() }); layoutCacheBytes += bytes }
 }

@@ -103,6 +103,16 @@ function regularBytes(path: string, optional = false, checkTime?: () => void): B
   return value.bytes
 }
 
+function ignoreFileBytes(path: string, checkTime: () => void): Buffer | null {
+  const value = frozen(path, checkTime)
+  if (value.kind === "absent") return null
+  if (value.kind === "file") return value.bytes
+  if (value.kind !== "symlink") throw new SnapshotFailure("local-state-unsupported", "unsupported-administration-file")
+  let target: string
+  try { target = fs.realpathSync(path) } catch { throw new SnapshotFailure("local-state-unsupported", "unsupported-administration-file") }
+  return regularBytes(target, false, checkTime)
+}
+
 function directories(root: string, checkTime?: () => void): { admin: string; common: string } {
   const dotGit = join(root, ".git"), stat = fs.lstatSync(dotGit)
   let admin: string
@@ -227,13 +237,13 @@ function submoduleHead(root: string, checkTime: () => void): string | null {
   return null
 }
 
-function exactPath(root: string, path: string): "case-or-normalization-mismatch" | "symlinked-parent" | null {
+function exactPath(root: string, path: string, list: (directory: string) => ReadonlySet<string>): "case-or-normalization-mismatch" | "symlinked-parent" | null {
   let parent = root
   for (const component of path.split("/")) {
-    let names: string[]
-    try { names = fs.readdirSync(parent) } catch (error) { if (missing(error)) return null; throw error }
-    if (!names.includes(component)) {
-      if (names.some(name => name.normalize("NFC").toLowerCase() === component.normalize("NFC").toLowerCase())) return "case-or-normalization-mismatch"
+    let names: ReadonlySet<string>
+    try { names = list(parent) } catch (error) { if (missing(error)) return null; throw error }
+    if (!names.has(component)) {
+      if ([...names].some(name => name.normalize("NFC").toLowerCase() === component.normalize("NFC").toLowerCase())) return "case-or-normalization-mismatch"
       return null
     }
     parent = join(parent, component)
@@ -244,11 +254,23 @@ function exactPath(root: string, path: string): "case-or-normalization-mismatch"
 
 /** Index classification and lstat/open identity precede reads; 1 MiB chunks check the deadline and spool at most 64 MiB per file.
  * Larger files are hash-verified against the index or disclosed as unverified; races fail after three attempts, without bypass.
- * Private scratch and indexes are always removed; bounded disclosures make unverified disk state dirty. */
+ * Directory identities gate capture-local listing reuse; drift refuses capture, unverified content stays dirty and scratch is removed. */
 export async function captureLocalSnapshot(input: { repoRoot: string; base?: string; area: RunArea; runner: GitRunner; store?: EvidenceStore }): Promise<LocalCaptureResult> {
   const { area, runner } = input
   const listingTime = () => { if (runner.remainingMs() <= 0) throw new SnapshotFailure("local-state-unsupported", "listing-deadline") }
   const regular = (path: string, optional = false) => regularBytes(path, optional, listingTime)
+  const listings = new Map<string, { key: string; names: Set<string> }>()
+  const list = (path: string): ReadonlySet<string> => {
+    listingTime()
+    const stat = fs.lstatSync(path, { bigint: true }), key = statKey(stat), previous = listings.get(path)
+    const changed = () => { throw new SnapshotFailure("local-state-unsupported", "concurrent-modification", [relative(root, path) || "."]) }
+    if (!stat.isDirectory()) changed()
+    if (previous) { if (previous.key !== key) changed(); return previous.names }
+    const names = new Set(fs.readdirSync(path))
+    if (statKey(fs.lstatSync(path, { bigint: true })) !== key) changed()
+    listings.set(path, { key, names })
+    return names
+  }
   let root = input.repoRoot, scratch: string | undefined
   try {
     root = fs.realpathSync(root)
@@ -342,7 +364,7 @@ export async function captureLocalSnapshot(input: { repoRoot: string; base?: str
     const home = process.env.HOME && isAbsolute(process.env.HOME) ? process.env.HOME : homedir()
     const globalIgnore = await effectiveConfig(runner, source, "core.excludesfile", "path")
       ?? join(process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME) ? process.env.XDG_CONFIG_HOME : join(home, ".config"), "git", "ignore")
-    const ignoreBytes = regular(resolve(root, globalIgnore), true), ignoreCopy = join(scratch, "global-ignore")
+    const ignoreBytes = ignoreFileBytes(resolve(root, globalIgnore), listingTime), ignoreCopy = join(scratch, "global-ignore")
     fs.writeFileSync(ignoreCopy, ignoreBytes ?? Buffer.alloc(0), { mode: 0o600 }); config.push(["core.excludesFile", ignoreCopy])
     const diskRead: GitProfile = { ...store.read, cwd: mirror, workTree: mirror, indexFile: fullIndex, config: [...store.read.config ?? [], ...config] }
     const diskWrite: GitProfile = { ...store.write, cwd: mirror, workTree: mirror, indexFile: fullIndex, config: [...store.write.config ?? [], ...config] }
@@ -351,7 +373,7 @@ export async function captureLocalSnapshot(input: { repoRoot: string; base?: str
     for (const path of tracked.keys()) for (let parent = dirname(path); parent !== "."; parent = dirname(parent)) trackedDirectories.add(parent)
     async function inventory(directory: string, prefix = ""): Promise<void> {
       listingTime()
-      const children = fs.readdirSync(directory).flatMap(name => {
+      const children = [...list(directory)].flatMap(name => {
         listingTime()
         const path = prefix + name
         return name.toLowerCase() === ".git" || isReviewStatePath(path) ? [] : [{ name, path, absolute: join(directory, name), stat: fs.lstatSync(join(directory, name)) }]
@@ -370,10 +392,12 @@ export async function captureLocalSnapshot(input: { repoRoot: string; base?: str
         const target = join(mirror, child.path)
         fs.mkdirSync(dirname(target), { recursive: true, mode: 0o700 }); fs.writeFileSync(target, bytes, { mode: 0o600 })
       }
-      const candidates = children.filter(child => child.stat.isDirectory() && !trackedDirectories.has(child.path) && !tracked.has(child.path))
+      // Attribute metadata affects captured content even when its path is ignored.
+      const candidates = children.filter(child => !trackedDirectories.has(child.path) && !tracked.has(child.path)
+        && (child.stat.isDirectory() || child.name !== ".gitattributes" && !child.stat.isFile() && !child.stat.isSymbolicLink()))
       const ignored = new Set<string>()
       if (candidates.length) {
-        const result = await runner.run(diskRead, ["check-ignore", "--no-index", "-z", "--stdin"], { input: Buffer.from(candidates.map(child => `${child.path}/\0`).join("")) })
+        const result = await runner.run(diskRead, ["check-ignore", "--no-index", "-z", "--stdin"], { input: Buffer.from(candidates.map(child => `${child.path}${child.stat.isDirectory() ? "/" : ""}\0`).join("")) })
         listingTime()
         if (result.code !== 0 && result.code !== 1) throw new SnapshotFailure("local-state-unsupported", "ignore-rules-unavailable")
         for (const path of result.stdout.toString("utf8").split("\0").filter(Boolean)) ignored.add(path.replace(/\/$/, ""))
@@ -418,7 +442,7 @@ export async function captureLocalSnapshot(input: { repoRoot: string; base?: str
       const entry = tracked.get(path), absolute = join(root, path)
       if (entry?.intentToAdd) disclose("intent-to-add", path)
       if (entry?.assumeValid) disclose("assume-unchanged", path)
-      const mismatch = exactPath(root, path)
+      const mismatch = exactPath(root, path, list)
       if (mismatch) {
         disclose(mismatch, path)
         if (entry && !entry.intentToAdd) disk.push(entry)
@@ -492,4 +516,63 @@ export async function localSnapshotCommit(input: { runner: GitRunner; store: Evi
   const commit = `tree ${tree}\nparent ${head}\nauthor ${env.GIT_AUTHOR_NAME} <${env.GIT_AUTHOR_EMAIL}> ${env.GIT_AUTHOR_DATE.slice(1)}\ncommitter ${env.GIT_COMMITTER_NAME} <${env.GIT_COMMITTER_EMAIL}> ${env.GIT_COMMITTER_DATE.slice(1)}\n\nCorvus local snapshot\n`
   const profile = { ...input.store.write, env: { ...input.store.write.env, ...env }, config: [...input.store.write.config ?? [], ["commit.gpgSign", "false"] as const] }
   return sha(await input.runner.read(profile, ["hash-object", "-w", "--no-filters", "-t", "commit", "--stdin"], { input: Buffer.from(commit) }))
+}
+
+/** Bounded index copies and configuration reads precede live worktree reads against a private Git directory; failures return no profile.
+ * A positive old index timestamp forces racy stat matches to be rehashed; diff refreshes only that private copy.
+ * The runner deadline applies throughout; copied attributes disable content filters, without a bypass. */
+export async function localLiveProfile(input: { repoRoot: string; head: string; area: RunArea; runner: GitRunner }): Promise<{ profile: GitProfile; configuredFilters: boolean }> {
+  const { runner, area, repoRoot: root } = input
+  const checkTime = () => { if (!runner.remainingMs()) throw new SnapshotFailure("local-state-unsupported", "listing-deadline") }
+  const read = (path: string, optional = false) => regularBytes(path, optional, checkTime)
+  const { admin, common } = directories(root, checkTime)
+  const index = read(join(admin, "index"), true), info = index === null ? null : parseIndex(index)
+  const store = await initEvidenceStore(area, runner, { commonDir: common })
+  fs.mkdirSync(join(store.gitDir, "info"), { recursive: true, mode: 0o700 })
+  fs.writeFileSync(join(store.gitDir, "HEAD"), `${sha(input.head)}\n`, { mode: 0o600 })
+  if (index !== null) {
+    fs.writeFileSync(join(store.gitDir, "index"), index, { mode: 0o600 })
+    fs.utimesSync(join(store.gitDir, "index"), 1, 1)
+  }
+  if (info?.split && info.split.sharedIndexOid !== "0".repeat(40)) {
+    const name = `sharedindex.${info.split.sharedIndexOid}`
+    fs.writeFileSync(join(store.gitDir, name), read(join(admin, name))!, { mode: 0o600 })
+    fs.utimesSync(join(store.gitDir, name), 1, 1)
+  }
+  for (const name of ["shallow", "info/exclude", "info/attributes"]) {
+    const bytes = read(join(common, name), true)
+    if (bytes !== null) fs.writeFileSync(join(store.gitDir, name), bytes, { mode: 0o600 })
+  }
+  fs.appendFileSync(join(store.gitDir, "info", "attributes"), "\n* -filter\n", { mode: 0o600 })
+  const source: GitProfile = { cwd: root, gitDir: admin, indexFile: join(store.gitDir, "unused-index"), config: [["core.fsmonitor", ""]] }
+  const config: [string, string][] = [["core.bare", "false"], ["core.fsmonitor", ""], ["diff.autoRefreshIndex", "true"]]
+  for (const key of ["core.autocrlf", "core.eol", "core.filemode", "core.symlinks", "core.ignorecase", "core.precomposeunicode"]) {
+    const value = await effectiveConfig(runner, source, key, ["core.autocrlf", "core.eol"].includes(key) ? undefined : "bool")
+    if (value !== null) config.push([key, value])
+  }
+  const home = process.env.HOME && isAbsolute(process.env.HOME) ? process.env.HOME : homedir()
+  const xdg = process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME) ? process.env.XDG_CONFIG_HOME : join(home, ".config")
+  let configuredFilters = false
+  for (const path of [join(xdg, "git", "config"), join(home, ".gitconfig"), null]) {
+    if (path !== null) {
+      try { if (!fs.statSync(path).isFile()) continue } catch (error) { if (missing(error)) continue; throw error }
+    }
+    const preferences = await runner.run(source, ["config", "--includes", ...(path === null ? [] : ["--file", path]), "--null", "--get-regexp", "^(diff\\.|core\\.(abbrev|quotepath)$)"], { maxBytes: 1024 * 1024 })
+    if (preferences.code !== 0 && preferences.code !== 1) throw new SnapshotFailure("local-state-unsupported", "configuration-unavailable")
+    for (const record of preferences.stdout.toString("utf8").split("\0").filter(Boolean)) {
+      const separator = record.indexOf("\n"), key = separator < 0 ? record : record.slice(0, separator)
+      if (key === "diff.external" || /\.(command|textconv|cachetextconv)$/.test(key)) continue
+      config.push([key, separator < 0 ? "true" : record.slice(separator + 1)])
+    }
+    const filters = await runner.run(source, ["config", "--includes", ...(path === null ? [] : ["--file", path]), "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"], { maxBytes: 1024 * 1024 })
+    if (filters.code !== 0 && filters.code !== 1) throw new SnapshotFailure("local-state-unsupported", "configuration-unavailable")
+    configuredFilters ||= filters.stdout.length > 0
+  }
+  const ignore = await effectiveConfig(runner, source, "core.excludesfile", "path")
+    ?? join(process.env.XDG_CONFIG_HOME && isAbsolute(process.env.XDG_CONFIG_HOME) ? process.env.XDG_CONFIG_HOME : join(home, ".config"), "git", "ignore")
+  const ignoreCopy = join(store.gitDir, "info", "global-ignore")
+  fs.writeFileSync(ignoreCopy, ignoreFileBytes(resolve(root, ignore), checkTime) ?? Buffer.alloc(0), { mode: 0o600 })
+  config.push(["core.excludesFile", ignoreCopy])
+  checkTime()
+  return { profile: { ...store.read, cwd: root, workTree: root, indexFile: join(store.gitDir, "index"), config: [...store.read.config ?? [], ...config] }, configuredFilters }
 }

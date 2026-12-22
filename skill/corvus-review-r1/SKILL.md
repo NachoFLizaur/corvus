@@ -26,7 +26,7 @@ Resolve coordinates with resolve_only:true, reading hunk pages where needed.
 Build File Triage and Module Map under your workflow and the shared dual-pass
 reference; every file-map entry and unit carries {capture, coordinates: [...]} groups,
 not pasted hunks. Use workspace.path for surrounding reads or content on head/base;
-kind none permits no local reading. For api-bracketed or unavailable patches,
+kind none permits no local reading. For api-bracketed or an unavailable primary patch,
 map captured hunks only and retain the limitation as a coverage gap.
 Use history/blame/lineage for context and prior-review provenance. Return sourced
 prior_review findings/dispositions, empty arrays without prior findings, and explicit

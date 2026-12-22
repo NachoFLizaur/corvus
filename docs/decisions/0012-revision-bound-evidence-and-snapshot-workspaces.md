@@ -129,9 +129,9 @@ environment (`src/review-git.ts:19-59`, `src/review-shell-profiles.ts:81-108`).
   shell Git cannot enforce that environment. Spawn PATH-resolved `git` while
   retaining non-Git environment variables, because host guards and tracing must
   observe tool processes. Context reads do not establish hunk coverage; indexed
-  evidence pages carry a unit label and a tool-owned delivery ledger, because
+  evidence pages use a tool-owned ledger for labelled non-resolve detector reads, because
   assignments alone do not prove retrieval. Retrieve page 1 then remaining pages
-  in parallel. The `coverage` operation settles one-session unit delivery and
+  in parallel. The `coverage` operation settles supplied-detector-session delivery and
   per-capture hunk/side coverage into an immutable record; detector reports describe
   analysis limitations without authoring receipts. Recover host-spilled pages by
   complete reads before relying on them, because generated output may be truncated.
@@ -186,7 +186,7 @@ The limit is explicit: delivered is not read — the coverage record proves that
 page reached one detector session's context, not that the model considered every hunk.
 
 **Bad**: captures and snapshots cost cache space and object reads. Git 2.29.0 is
-the shared floor; full LOCAL snapshots (disk, staged and untracked content) and in-place workspace verification require 2.36.0, while Git 2.29.0–2.35.x supports an explicit committed-range LOCAL review with omitted staged, unstaged and untracked work disclosed.
+the shared floor; full LOCAL snapshots (disk, staged and untracked content) and in-place workspace verification require 2.36.0, while Git 2.29.0–2.35.x supports an explicit committed-range LOCAL review with omitted staged, unstaged and untracked work disclosed. Light LOCAL retains a bounded live tracked-file diff on these versions, without frozen snapshot guarantees or untracked-file patches.
 Opted-in state sync currently refuses. The [known limits](../../README.md#full-review-known-limits)
 include later plugin/shell-hook changes, unrestricted non-shell host tools and
 researcher, device/FIFO reads, ignored global LOCAL attributes, force-pushed object

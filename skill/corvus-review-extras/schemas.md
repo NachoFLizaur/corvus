@@ -56,7 +56,7 @@ R0 takes the array from `corvus_review_pr` op `reviews`: projected thread metada
 | git_history | `{last_modified, recent_authors, change_frequency: high|medium|low}`; unavailable values explicit |
 | evidence; workspace | Trusted intake `{evidence_id, capture, staged_capture?, source, code_head, observed_head, merge_base, merge_base_source, gaps}` plus capture's `context` summary or null; `{kind: in-place\|snapshot\|none, path, reason, notice, drift}` under [Workspace Lifecycle](state.md#workspace-lifecycle) |
 | inventory; coverage_gaps | Per-capture `{capture, totals, exclusions, gaps, complete}` accounting; explicit capture/view/context limitations with verbatim unavailable reasons |
-| coverage | R2 appends every immutable settlement as `review_context.coverage: [{scope, coverage_id, totals}]`; read the tool record while the run is live, never infer coverage from findings |
+| coverage | R2 appends every immutable settlement as `review_context.coverage: [{scope, coverage_id, totals}]`, with scope `run` and fields from `run.coverage_id`/`run.totals`; read the tool record while the run is live, never infer coverage from findings |
 | delta | Optional `{available, reviewed_head_sha, changed_files, changed_line_ranges}`; false/absent means full review |
 | prior_review | Always `{findings: [<prior finding with source>], dispositions: [<PriorReviewDisposition>]}`; gatherer-verified copy of R0 evidence, both arrays [] without prior findings; unresolved remains unresolved |
 | dependency_graph | Path map of `{depends_on: [], depended_by: []}` |
@@ -76,7 +76,7 @@ Under [Namespace and Lock](state.md#namespace-and-lock), R2 persists one closed 
 |-------|-------|
 | schema, mode, repo, pr_number, pr_url | Literal review-input/1; pr or local; repository string 1–140 characters without controls; positive safe PR integer or LOCAL null; optional URL string ≤300 characters or null |
 | evidence | Writer supplies {evidence_id: <64-hex>} or {unavailable: <identity-level reason>}; sink resolves full identity from the live run-area record |
-| description | Writer: {source: pr-body}; persisted: {source: pr-body, context: <evidence_id>, bytes, sha256, truncated}, or {source: unavailable, reason}; LOCAL: {source: local, text?: <local description>} |
+| description | Writer: {source: pr-body} with frozen context, otherwise {source: unavailable}; persisted: {source: pr-body, context: <evidence_id>, bytes, sha256, truncated}, or {source: unavailable, reason?}; LOCAL: {source: local, text?: <local description>} |
 | ci_status, ci_checks, flags | pass/fail/pending/none; ≤200 {name, state, link?} string records; ≤32 boolean snake_case flags |
 | elevated_security_paths, open_questions, gaps | String arrays, ≤2,000 entries each; verified security path matches, unresolved questions, verbatim limitations; input reductions after a ceiling hit record `input-ceiling-reached` here and in review coverage gaps |
 | linked_issues_detail | Writer omits or supplies {context: <evidence_id>}; sink persists [{context, number, url, title, bytes, sha256, truncated} or {context, number, url, unavailable: <reason>}], never issue text |

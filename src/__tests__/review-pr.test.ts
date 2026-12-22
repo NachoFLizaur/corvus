@@ -939,7 +939,8 @@ describe("review local changes", () => {
       expect(calls.find(args => args.includes("merge-base"))?.slice(-4)).toEqual(["merge-base", "--all", initial, code])
       for (const args of calls.filter(args => args.includes("diff"))) {
         expect(args).not.toContain("HEAD"); expect(args).not.toContain("--cached")
-        expect(args.slice(-3, -1).every(value => /^[a-f0-9]{40}$/.test(value))).toBe(true)
+        const separator = args.indexOf("--")
+        expect(args.slice(separator - 2, separator).every(value => /^[a-f0-9]{40}$/.test(value))).toBe(true)
       }
     }) } finally { shim.cleanup() }
   }))
@@ -975,6 +976,43 @@ describe("review local changes", () => {
 
   test("refuses unmerged indexes with the fixed reason", () => withState("unmerged", async ({ repo }) => {
     expect(await local({ cwd: repo.root })).toEqual({ ok: false, reason: "unmerged-index", api_calls: 0 })
+  }))
+
+  test.each([".corvus/reviews/pr1/state.txt", ".corvus/tasks/topic/PLAN.md"])("large excluded %s content does not consume the code patch budget", path => withState("clean", async ({ repo, env }) => {
+    const fs = await import("node:fs"), { dirname, join } = await import("node:path")
+    const { commitFiles, fingerprintRepository, diffFingerprints } = await import("./fixtures/review-repo-preservation")
+    const { withLocalEnvironment } = await import("./fixtures/review-local-states")
+    commitFiles(repo, { [path]: "before\n" })
+    fs.writeFileSync(join(repo.root, path), "state data line\n".repeat(220000))
+    fs.writeFileSync(join(repo.root, "file.txt"), "small code change\n")
+    const bin = join(dirname(repo.root), "old-git"), git = Bun.which("git")!
+    fs.mkdirSync(bin)
+    fs.writeFileSync(join(bin, "git"), `#!/bin/sh\nfor arg in "$@"; do\n if [ "$arg" = --version ]; then printf 'git version 2.29.9\\n'; exit 0; fi\ndone\nexec '${git.replaceAll("'", "'\"'\"'")}' "$@"\n`, { mode: 0o700 })
+    for (const PATH of [env.PATH, `${bin}:${env.PATH}`]) await withLocalEnvironment({ ...env, PATH }, async () => {
+      const before = fingerprintRepository(repo.root), result = await local({ cwd: repo.root })
+      expect(result).toMatchObject({ ok: true, oversized: false, dirty: true })
+      if (!result.ok) throw new Error("Expected code changes")
+      expect(result.diff).toContain("+small code change")
+      expect(result.diff).not.toContain(".corvus/")
+      expect(result.changed_files).toContain("file.txt")
+      expect(diffFingerprints(before, fingerprintRepository(repo.root))).toEqual([])
+    })
+  }))
+
+  test.each(["incoming", "outgoing"] as const)("exclusion keeps the %s code side of a planning-path rename", direction => withState("clean", async ({ repo }) => {
+    const fs = await import("node:fs"), { dirname, join } = await import("node:path")
+    const { commitFiles } = await import("./fixtures/review-repo-preservation")
+    const planning = ".corvus/tasks/topic/moved.txt", code = direction === "incoming" ? "src/moved.ts" : "file.txt"
+    if (direction === "incoming") commitFiles(repo, { [planning]: "moved context\n" })
+    fs.mkdirSync(dirname(join(repo.root, direction === "incoming" ? code : planning)), { recursive: true })
+    repo.git(["mv", direction === "incoming" ? planning : code, direction === "incoming" ? code : planning])
+    const result = await local({ cwd: repo.root })
+    expect(result).toMatchObject({ ok: true, oversized: false })
+    if (!result.ok) throw new Error("Expected code changes")
+    expect(result.changed_files).toContain(code)
+    expect(result.diff).toContain(`diff --git a/${code} b/${code}`)
+    expect(result.diff).toContain(direction === "incoming" ? "+moved context" : "-A")
+    expect(result.diff).not.toContain(".corvus/")
   }))
 
   test("reports an unavailable default branch without fetching", () => withState("clean", async ({ repo }) => {
@@ -1075,12 +1113,17 @@ describe("committed review state PR reads", () => {
     expect(await diff(locator, { exec })).toEqual({ ok: true, text: product + state[2], oversized: false, excluded_corvus: 2, api_calls: 1 })
   })
 
-  test("fails closed on unavailable exact objects or a mismatched commit response", async () => {
-    for (const response of [{ ...forbidden, stdout: commits.stdout }, success(JSON.stringify([{ sha: BASE_SHA, parents: [], commit: { message: "Earlier product" }, files: [] }]))]) {
+  test("keeps ordinary headers available while refusing incomplete state paths and mismatched commits", async () => {
+    const state = JSON.stringify([{ sha: HEAD_SHA, parents: [{ sha: BASE_SHA }], commit: { message: "corvus(review-state): saved review" }, files: [{ filename: ".corvus/reviews/pr42/review.json" }] }])
+    for (const { response, expected } of [
+      { response: { ...forbidden, stdout: commits.stdout }, expected: { ok: true, head_sha: HEAD_SHA, code_head: HEAD_SHA, base_sha: BASE_SHA, api_calls: 3 } },
+      { response: { ...forbidden, stdout: state }, expected: { ok: false, reason: "code-head-unverified", http_status: 403, api_calls: 3 } },
+      { response: success(JSON.stringify([{ sha: BASE_SHA, parents: [], commit: { message: "Earlier product" }, files: [] }])), expected: { ok: false, reason: "code-head-unverified", api_calls: 2 } },
+    ]) {
       const { exec, calls } = recordingExec(success(JSON.stringify({ head: { sha: HEAD_SHA }, base: { sha: BASE_SHA } })), response)
       const result = await head(locator, { exec })
-      expect(result).toMatchObject({ ok: false, reason: "code-head-unverified", ...(response.code === 0 ? {} : { http_status: 403 }) })
-      expect(result).not.toHaveProperty("code_head")
+      expect(result).toMatchObject(expected)
+      if (!expected.ok) expect(result).not.toHaveProperty("code_head")
       expect(calls[1]).toEqual(commitsArgv)
     }
   })

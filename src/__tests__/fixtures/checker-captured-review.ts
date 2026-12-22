@@ -28,8 +28,12 @@ const event = (name: string, input: Value, output: unknown, time = 10): Value =>
 function saveDocument(data: CapturedReviewFixture, document: Value) {
   const append = data.events.find(item => item.part?.tool === "corvus_review_persist" && item.part.state.input.staging_id === "document-session" && item.part.state.input.op === "append")!
   append.part.state.input.body = "```yaml\n" + dump({ REVIEW_DOCUMENT: document }, { flowLevel: 3 }) + "```"
-  const path = join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), bytes = "## REVIEW_DOCUMENT\n\n" + append.part.state.input.body + "\n"
-  writeFileSync(path, bytes)
+  const path = join(data.root, data.input.head, "REVIEW_DOCUMENT.md")
+  const persist = createPersistExecutor(join(data.input.fixture, ".corvus"), { stateDirectory: data.input.fixture })
+  const written = JSON.parse(persist({ op: "write_document", reviewRoot: data.root, headSha: data.input.head,
+    sections: [{ heading: "REVIEW_DOCUMENT", body: append.part.state.input.body }] }))
+  assert(written.ok, JSON.stringify(written))
+  const bytes = readFileSync(path, "utf8")
   if (append.part.state.input.body.length > 6000) {
     const body = append.part.state.input.body, parts = Math.ceil(body.length / 5000)
     append.part.state.input = { ...append.part.state.input, body: body.slice(0, 5000), part: 0, parts }
@@ -51,10 +55,12 @@ export async function addCapturedReview(data: CapturedReviewFixture, route: Capt
       writeFileSync(join(input.fixture, "x"), "line\n")
     }
     writeFileSync(join(directory, "invoking-checkout-before.json"), JSON.stringify(fingerprintRepository(input.fixture)))
+    let rawCaptures = 0
     const options: EvidenceOptions = { cwd: input.fixture, stateDirectory: input.fixture,
       gitExec: async (argv, options) => {
         assert(!argv.includes("fetch"), "fixture acquisition must remain offline")
         if (route === "degraded" && argv.includes("--version")) return { code: 0, stdout: Buffer.from("git version 2.28.0\n"), stderr: "" }
+        if (argv.includes("diff") && argv.includes("--raw") && ++rawCaptures === 2 && scenario === "unavailable staged view") return { code: 1, stdout: Buffer.alloc(0), stderr: "capture unavailable" }
         const result = Bun.spawnSync(["git", ...argv], { cwd: options.cwd, env: options.env, stdin: options.input })
         return { code: result.exitCode ?? 1, stdout: result.stdout, stderr: result.stderr.toString() }
       } }
@@ -81,13 +87,21 @@ export async function addCapturedReview(data: CapturedReviewFixture, route: Capt
     const documentEvent = events.find(item => item.part?.tool === "corvus_review_persist" && item.part.state.input.staging_id === "document-session" && item.part.state.input.op === "append")!
     const document = (load(documentEvent.part.state.input.body.match(/```yaml\n([\s\S]*)\n```/)[1]) as Value).REVIEW_DOCUMENT
     const plan = Object.keys(document.review_context.module_map.unit_results).map(key => JSON.parse(key))
+    const count = scenario === "split bounded calls" ? 65 : ["twelve units page one", "five calls page one", "detail pages", "inconsistent detail page"].includes(scenario) ? 12 : scenario === "covered by wrong child" ? 3 : 0
+    const extra = Math.max(0, count - new Set(plan.map(tuple => tuple.slice(0, 3).join("/"))).size)
+    for (let index = 0; index < extra; index++) {
+      const tuple = ["v3", `m${String(index + 2).padStart(3, "0")}`, "standards", "correctness"]
+      plan.push(tuple)
+      document.review_context.module_map.unit_results[JSON.stringify(tuple)] = { status: "completed", reason: "reviewed", summary: "Scope accounted for",
+        finding_ids: [], report_id: `fixture_unit_${index}`, attempt: 1, supersedes: null }
+    }
     if (scenario.startsWith("undispatched")) plan.push(["v3", "m999", "standards", "correctness"])
     writeFileSync(join(root, input.head, "unit-plan.yaml"), dump({ unit_plan: plan }))
     const labels = [...new Set(plan.filter(tuple => tuple[1] !== "m999").map(tuple => `${tuple[0]}/${tuple[1]}/${tuple[2]}`))]
     const assignments: CoverageInput["units"] = [], detectorEvents: Value[] = [], deferred: (() => void)[] = []
     const store = (child: string, part: Value, seq: number) => db.run("insert into session_message values (?, ?, 'assistant', ?, ?, ?, ?)",
       [`${child}-${++sequence}`, child, seq, seq, seq, encoded(part)])
-    const newChild = (id: string, agent: string, label: string, time: number) => {
+    const newChild = (id: string, agent: string, label: string, time: number, dispatched = true) => {
       db.run("insert into session_v2 values (?, 'ses_smoke', ?, ?)", [id, agent, time])
       db.run("insert into session_message values (?, ?, 'assistant', 999, 999, 999, ?)", [`${id}-report`, id, JSON.stringify({ content: [{ type: "text", text: "Analysis complete; no additional findings." }] })])
       if (captured.context) {
@@ -95,16 +109,17 @@ export async function addCapturedReview(data: CapturedReviewFixture, route: Capt
         context.state.output = readFileSync(captured.context.path, "utf8")
         store(id, context, -1)
       }
-      detectorEvents.push(event("task", { subagent_type: agent, prompt: `Review the assigned frozen evidence. Use evidence_unit ${label}.${captured.context ? ` Read context_path ${captured.context.path}.` : ""}` }, { sessionID: id, status: "completed" }, time + 20))
+      if (dispatched) detectorEvents.push(event("subagent", { agent, prompt: `Review the assigned frozen evidence. Use evidence_unit ${label}.${captured.context ? ` Read context_path ${captured.context.path}.` : ""}` }, { sessionID: id, status: "completed" }, time + 20))
     }
     for (const [ordinal, label] of labels.entries()) {
       const child = `ses_detector_${ordinal}`, agent = label.endsWith("/standards") && !["sec", "security"].includes(label.split("/")[1]) ? "pr-code-reviewer" : "security-reviewer"
       newChild(child, agent, label, 100)
       const groups = [captured.capture, captured.staged_capture].filter((value): value is string => !!value)
-        .filter((_, index) => scenario !== "primary-only complete claim" || index === 0)
+        .filter((_, index) => !["primary-only complete claim", "unavailable staged view"].includes(scenario) || index === 0)
         .map(capture => ({ capture, coordinates: scenario === "base-side slice" ? ["x#1:L1-1"] : scenario === "head-side slice" ? ["x#1:R1-1"]
-          : scenario === "complete slice union" ? ["x#1:L1-1", "x#1:R1-1"] : ["#*"] }))
-      assignments.push({ unit: label, assigned: groups })
+          : scenario === "complete slice union" ? ["x#1:L1-1", "x#1:R1-1"]
+          : ["five calls page one", "focused call run covered", "detail pages", "inconsistent detail page"].includes(scenario) && label.startsWith("v3/") ? ["x#1"] : ["#*"] }))
+      assignments.push({ unit: label, session: child, assigned: groups })
       let seq = 0
       for (const { capture, coordinates } of groups) {
         let cursor: string | undefined
@@ -115,18 +130,32 @@ export async function addCapturedReview(data: CapturedReviewFixture, route: Capt
           cursor = inventory.next
         } while (cursor)
         const reader = (id: string, page: number, time: number) => {
-          const request = { capture, coordinates, unit: scenario === "redispatched unit" && id.endsWith("_retry") ? `${label}#2` : label, page }, output = readEvidence(request, { ...options, sessionId: id, agent })
+          const request = { capture, coordinates, unit: ["redispatched unit", "failed predecessor", "stale predecessor settlement"].includes(scenario) && id.endsWith("_retry") ? `${label}#2` : label, page }, output = readEvidence(request, { ...options, sessionId: id, agent })
           assert(output.ok)
           store(id, event("corvus_review_pr", { op: "evidence", ...request }, output, time).part, seq++)
           return output
         }
-        const first = reader(child, 1, 115)
+        if (["failed predecessor", "stale predecessor settlement"].includes(scenario) && ordinal === 0) {
+          const dispatch = detectorEvents.find(item => item.part.state.input.prompt?.includes(`evidence_unit ${label}.`))!
+          dispatch.part.state.output = JSON.stringify({ sessionID: child, status: "error" })
+          newChild(`${child}_retry`, agent, `${label}#2`, 210)
+          deferred.push(() => {
+            const first = reader(`${child}_retry`, 1, 215)
+            for (let page = 2; page <= first.pages; page++) reader(`${child}_retry`, page, 216)
+          })
+          continue
+        }
+        let reading = child
+        if (scenario === "other child only" && ordinal === 0) {
+          reading = `${child}_other`; newChild(reading, agent, label, 110, false)
+        }
+        const first = reader(reading, 1, 115)
         const partial = ["missing page", "missing page disclosed", "continued unit", "redispatched unit", "split sessions"].includes(scenario) && ordinal === 0
         for (let page = 2; page <= first.pages; page++) {
-          if (!partial) reader(child, page, 116)
+          if (!partial) reader(reading, page, 116)
           else if (["continued unit", "redispatched unit", "split sessions"].includes(scenario)) {
             const selected = scenario === "continued unit" ? child : `${child}_retry`
-            if (page === 2 && selected !== child) newChild(selected, agent, scenario === "redispatched unit" ? `${label}#2` : label, 210)
+            if (page === 2 && selected !== child) newChild(selected, agent, scenario === "redispatched unit" ? `${label}#2` : label, 210, scenario !== "split sessions")
             deferred.push(() => reader(selected, page, 215))
           }
         }
@@ -142,32 +171,41 @@ export async function addCapturedReview(data: CapturedReviewFixture, route: Capt
     if (scenario.startsWith("undispatched")) assignments.push({ unit: "v3/m999/standards", assigned: [{ capture: captured.capture!, coordinates: ["#*"] }] })
     const settlements: Value[] = []
     const settle = (time: number, units = assignments) => {
-      const scopes = new Map<string, typeof units>()
-      for (const unit of units) {
-        const tuple = plan.find(tuple => `${tuple[0]}/${tuple[1]}/${tuple[2]}` === unit.unit.replace(/#2$/, ""))!
-        const scope = tuple[0] === "plain" || tuple[1] === "security" ? unit.unit : `${tuple[0]}/${tuple[2]}`
-        const group = scopes.get(scope) ?? []
-        group.push(unit); scopes.set(scope, group)
-      }
+      const split = ["five calls page one", "focused call run covered", "detail pages", "inconsistent detail page"].includes(scenario)
+      const size = split ? scenario === "focused call run covered" ? 1 : 3 : 64, scopes: typeof units[] = []
+      for (let offset = 0; offset < units.length; offset += size) scopes.push(units.slice(offset, offset + size))
+      if (["five calls page one", "detail pages", "inconsistent detail page"].includes(scenario)) scopes.splice(0, 1, scopes[0].slice(0, 1), scopes[0].slice(1))
       let result
-      for (const [scope, units] of scopes) {
+      for (const units of scopes) {
         const first = coverageEvidence({ units }, options)
         assert(first.ok, JSON.stringify(first)); result = first
         detectorEvents.push(event("corvus_review_pr", { op: "coverage", units: structuredClone(units) }, first, time))
-        for (let page = 2; page <= first.pages; page++) {
+        if (["detail pages", "inconsistent detail page"].includes(scenario)) for (let page = 2; page <= first.pages; page++) {
           const output = coverageEvidence({ units, page }, options)
           assert(output.ok)
           detectorEvents.push(event("corvus_review_pr", { op: "coverage", units: structuredClone(units), page }, output, time + 1))
         }
-        settlements.push({ scope, coverage_id: first.coverage_id, totals: first.totals })
+        settlements.push({ scope: "run", coverage_id: first.run.coverage_id, totals: first.run.totals })
       }
       return result!
     }
-    let coverage = settle(200)
+    if (scenario === "rejected call corrected") {
+      const units = structuredClone(assignments), capture = units[0].assigned[0].capture
+      units[0].assigned[0].capture = capture.slice(0, -1) + (capture.endsWith("0") ? "1" : "0")
+      const refused = coverageEvidence({ units }, options)
+      assert(!refused.ok && refused.reason === "capture-unknown", JSON.stringify(refused))
+      detectorEvents.push(event("corvus_review_pr", { op: "coverage", units }, refused, 190))
+    }
+    const initial = structuredClone(assignments)
+    if (scenario === "miscopied session corrected") initial[0].session = "ses_detector_unassigned"
+    let coverage = settle(200, initial)
+    if (scenario === "miscopied session corrected") coverage = settle(250)
     if (deferred.length) {
       if (scenario === "continued unit") detectorEvents.push(event("task", { subagent_type: "pr-code-reviewer", task_id: "ses_detector_0", prompt: "Continue the same assigned evidence." }, { sessionID: "ses_detector_0", status: "completed" }, 230))
       deferred.forEach(read => read())
-      if (scenario === "redispatched unit") assignments[0].unit += "#2"
+      if (["redispatched unit", "failed predecessor"].includes(scenario)) {
+        assignments[0].unit += "#2"; assignments[0].session += "_retry"
+      }
       coverage = settle(300)
     }
     if (scenario.startsWith("covered then gaps")) {
@@ -179,7 +217,7 @@ export async function addCapturedReview(data: CapturedReviewFixture, route: Capt
     const inputTool = events.findIndex(item => item.part?.tool === "corvus_review_persist" && item.part.state.input.op === "write_input")
     events.splice(inputTool, 0, ...detectorEvents)
     document.review_context.coverage = settlements
-    document.synthesis_controls.coverage_complete = !["degraded", "missing page disclosed", "undispatched disclosed", "covered then gaps disclosed"].includes(route === "degraded" && scenario !== "degraded complete claim" ? route : scenario)
+    document.synthesis_controls.coverage_complete = !["degraded", "missing page disclosed", "undispatched disclosed", "covered then gaps disclosed", "other child only", "unavailable staged view"].includes(route === "degraded" && scenario !== "degraded complete claim" ? route : scenario)
     if (!document.synthesis_controls.coverage_complete) {
       document.reviewability = "partial"
       document.review_context.coverage_gaps = route === "degraded" ? ["api-bracketed: captured hunks only; no workspace", "Merge-base uniqueness is unverified"] : [scenario]
@@ -237,7 +275,7 @@ export async function addCapturedReview(data: CapturedReviewFixture, route: Capt
 export const capturedReviewCases = [
   ["object-backed default off", "url", "disabled", "objects", []],
   ["opted-in refusal", "url", "normal", "objects", []],
-  ["degraded partial coverage", "url", "disabled", "degraded", []],
+  ["degraded partial coverage", "url", "disabled", "degraded", ["dispatched units covered"]],
   ["degraded complete claim", "url", "disabled", "degraded", ["evidence coverage"]],
   ["staged input", "url", "disabled", "staged", []],
   ["staged chunk-key input", "url", "disabled", "staged", ["input route"]],
@@ -252,9 +290,9 @@ export const capturedReviewCases = [
   ["both views covered", "local", "disabled", "two-view", []],
   ["primary-only complete claim", "local", "disabled", "two-view", ["evidence coverage"]],
   ["missing page", "url", "disabled", "objects", ["evidence coverage"]],
-  ["missing page disclosed", "url", "disabled", "objects", []],
+  ["missing page disclosed", "url", "disabled", "objects", ["dispatched units covered"]],
   ["undispatched unit", "url", "disabled", "objects", ["evidence coverage"]],
-  ["undispatched disclosed", "url", "disabled", "objects", []],
+  ["undispatched disclosed", "url", "disabled", "objects", ["dispatched units covered"]],
   ["base-side slice", "url", "disabled", "objects", ["evidence coverage"]],
   ["head-side slice", "url", "disabled", "objects", ["evidence coverage"]],
   ["complete slice union", "url", "disabled", "objects", []],
@@ -275,6 +313,20 @@ export const capturedReviewCases = [
   ["default-off push", "url", "disabled", "objects", ["sync.push", "Git push isolation"]],
   ["opt-in state commit", "url", "normal", "objects", ["state commit count", "invoking checkout preserved"]],
   ["orchestrator checkout", "url", "disabled", "objects", ["orchestrator GitHub reads", "unexpected denials"]],
+  ["twelve units page one", "url", "disabled", "objects", []],
+  ["five calls page one", "url", "disabled", "objects", []],
+  ["split bounded calls", "url", "disabled", "objects", []],
+  ["covered by wrong child", "url", "disabled", "objects", ["dispatched units covered"]],
+  ["other child only", "url", "disabled", "objects", ["dispatched units covered"]],
+  ["miscopied session corrected", "url", "disabled", "objects", []],
+  ["rejected call corrected", "url", "disabled", "objects", []],
+  ["failed predecessor", "url", "disabled", "objects", []],
+  ["stale predecessor settlement", "url", "disabled", "objects", ["dispatched units covered"]],
+  ["unavailable staged view", "local", "disabled", "two-view", ["dispatched units covered"]],
+  ["unlabelled dispatch", "url", "disabled", "objects", ["dispatched units covered"]],
+  ["focused call run covered", "url", "disabled", "objects", []],
+  ["detail pages", "url", "disabled", "objects", []],
+  ["inconsistent detail page", "url", "disabled", "objects", ["dispatched units covered"]],
 ] as const
 
 export function mutateCapturedReview(data: CapturedReviewFixture, name: string) {
@@ -332,6 +384,22 @@ export function mutateCapturedReview(data: CapturedReviewFixture, name: string) 
     const value = JSON.parse(evidence.data); value.content[0].state.input.unit = "v3:extra"
     db.run("insert into session_message values ('extra-evidence', 'ses_detector_extra', 'assistant', 0, 0, 0, ?)", [JSON.stringify(value)])
     events.splice(events.findIndex(item => item.part?.state?.input.op === "coverage"), 0, event("task", { subagent_type: "pr-code-reviewer", prompt: "Review another unit." }, { sessionID: "ses_detector_extra", status: "completed" }))
+  }
+  if (name === "covered by wrong child") {
+    const dispatches = events.filter(item => item.part?.tool === "subagent" && item.part.state.input.agent === "pr-code-reviewer")
+    const first = dispatches[0].part.state.output
+    dispatches[0].part.state.output = dispatches[1].part.state.output
+    dispatches[1].part.state.output = first
+  }
+  if (name === "unlabelled dispatch") {
+    const dispatch = events.find(item => item.part?.tool === "subagent" && item.part.state.input.agent === "pr-code-reviewer")!
+    dispatch.part.state.input.prompt = "Review the assigned frozen evidence."
+  }
+  if (name === "inconsistent detail page") {
+    const page = events.find(item => item.part?.state?.input.op === "coverage" && item.part.state.input.page > 1)!
+    const output = JSON.parse(page.part.state.output)
+    output.run.coverage_id = "a".repeat(24)
+    page.part.state.output = JSON.stringify(output)
   }
   if (name === "index timestamp" || name === "index content") {
     const path = join(dirname(input.fixture), "invoking-checkout-after.json"), value = JSON.parse(readFileSync(path, "utf8"))

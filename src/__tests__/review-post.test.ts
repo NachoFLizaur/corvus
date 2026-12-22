@@ -372,9 +372,11 @@ test("post rejects unverified commit identity without issuing POST", () => withF
   for (const stdout of ["", "[[", "null", "[]", "[[]]", JSON.stringify([{ sha: HEAD_SHA, commit: {} }]),
     JSON.stringify([commit, { error: "invalid page" }]), JSON.stringify([commit, { ...commit, files: [{}] }]),
     JSON.stringify([{ ...commit, files: undefined }]), JSON.stringify([{ ...commit, sha: OTHER_SHA }])]) {
-    const { exec, calls } = recordingExec(headResponse, { code: 0, stdout, stderr: "" })
-    expect(await post(input, { ...opts, exec }), stdout).toEqual({ outcome: "rejected", reason: "code-head-unverified", tool_api_calls: 2 })
-    expect(calls).toHaveLength(2)
+    const headerOnly = ["", "[[", "null", "[]"].includes(stdout), expectedCalls = headerOnly ? 3 : 2
+    const { exec, calls } = recordingExec(headResponse, { code: 0, stdout, stderr: "" }, { code: 0, stdout, stderr: "" })
+    expect(await post(input, { ...opts, exec }), stdout).toEqual({ outcome: "rejected", reason: "code-head-unverified", tool_api_calls: expectedCalls })
+    expect(calls).toHaveLength(expectedCalls)
+    if (headerOnly) expect(calls[2]).toEqual(["gh", "api", "--method", "GET", `repos/example/project/commits/${HEAD_SHA}`, "-H", "Accept: application/vnd.github+json"])
     expect(calls[0][3]).toBe("GET")
     expect(calls.some(argv => argv.includes("POST"))).toBe(false)
   }
