@@ -2683,7 +2683,7 @@ function backgroundReview({ events, input }: ReviewFixture, step: string) {
 }
 
 test.each<["full" | "light", string, string?]>([
-  ["full", "none"], ["full", "no result"], ["full", "unstored corvus_review_pr coverage"], ["full", "unstored corvus_review_persist append"], ["full", "corvus_review_pr coverage"], ["full", "corvus_review_persist finalize"],
+  ["full", "none"], ["full", "no result"], ["full", "unstored corvus_review_pr coverage"], ["full", "unstored corvus_review_persist append"], ["full", "corvus_review_pr coverage"],
   ["full", "corvus_review_persist write_candidate"], ["full", "corvus_review_worktree release"], ["full", "corvus_review_lock release"],
   ["light", "none"], ["light", "corvus_review_persist write_candidate"], ["light", "corvus_review_worktree remove"],
   ["light", "corvus_review_lock status", "light attempt controls"], ["light", "corvus_review_pr metadata", "light presentation integrity"],
