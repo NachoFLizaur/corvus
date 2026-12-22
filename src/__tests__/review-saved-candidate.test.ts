@@ -553,3 +553,15 @@ describe("saved candidate parts and seeded revisions", () => {
     expect(readAll(f, saved).get("comments[0].path")).toBe("relocated.ts")
   }))
 })
+
+test("a seeded anchor edit replaces the whole multi-line anchor", () => using(async f => {
+  f.candidate.comments[0] = { path: "source.ts", start_line: 7, start_side: "RIGHT", line: 10, side: "RIGHT", body: finding(ids[1]) }
+  stage(f); const first = await seal(f)
+  for (const line of [12, 6]) {
+    const staging_id = seed(f, first)
+    appendString(f, staging_id, "path", "source.ts", 0, { line, side: "RIGHT" })
+    expect(f.call({ op: "finalize", staging_id, expected_comments: 2 })).toMatchObject({ ok: true })
+    expect(JSON.parse(fs.readFileSync(join(f.root, "candidate.json"), "utf8")).comments)
+      .toEqual([{ path: "source.ts", line, side: "RIGHT", body: finding(ids[1]) }, f.candidate.comments[1]])
+  }
+}))

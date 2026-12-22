@@ -190,11 +190,12 @@ describe("round delivery records", () => {
     expect(fs.readdirSync(entry(input, saved, opts)).some(name => name.endsWith(".tmp") || name.endsWith(".previous"))).toBe(false)
   }))
 
-  test("a revision leaves the older delivery record unused", () => withFixture(({ input, opts }) => {
+  test("a revision reports the older delivery record as superseded", () => withFixture(({ input, opts }) => {
     const saved = published(input, opts)
-    expect(writeDeliveryRecord({ ...query(input, saved), delivery: delivery() }, opts)).toMatchObject({ ok: true, exists: true })
+    const written = writeDeliveryRecord({ ...query(input, saved), delivery: delivery() }, opts)
+    if (!written.ok || !written.exists) throw new Error("Expected record")
     const revised = published(revision(input, saved), opts)
-    expect(readDeliveryRecord(query(input, revised), opts)).toEqual({ ok: false, reason: "invalid-delivery" })
+    expect(readDeliveryRecord(query(input, revised), opts)).toEqual({ ok: true, exists: false, superseded_delivery: written.delivery })
   }))
   test("LOCAL records can retain local-only outcomes but cannot claim posting", () => withFixture(({ input, opts }) => {
     const local: PublishGenerationInput = { ...input, reviewRoot: "reviews/local-main", authenticatedAuthor: null,

@@ -363,3 +363,10 @@ describe("delivery persistence operations", () => {
     expect(classifyReviewPath(`${f.query.reviewRoot}/${HEAD}/round-1-${saved.allocationId}/delivery.json`).kind).toBe("delivery-record")
   }))
 })
+
+test("a sealed candidate with CRLF line ends freezes as sealed", () => withFixture(f => {
+  f.candidate.body = `${f.marker}\r\nReview summary\r\n`
+  f.input.members["candidate.json"] = Buffer.from(canonicalize(f.candidate)); fs.writeFileSync(f.candidatePath, f.input.members["candidate.json"])
+  f.seal()
+  expect(JSON.parse(f.payload.payload({ op: "freeze", candidatePath: f.candidatePath, artifactPath: f.artifactPath }))).toMatchObject({ ok: true, sealed: "sealed" })
+}))

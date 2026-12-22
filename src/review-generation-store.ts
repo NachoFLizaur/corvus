@@ -319,7 +319,7 @@ export function selectGeneration(input: GenerationQuery & { codeHead: string; ro
     }
     let names: string[] = []
     try { names = fs.readdirSync(containedHead(root, input.codeHead, opts, false)) }
-    catch (error) { if (unexpectedReviewIo(error) || !missing(error) && reviewIoCode(error) !== "ENOENT") throw error }
+    catch (error) { if (reviewIoCode(error) !== "ENOENT") throw error }
     const disk = names.flatMap(name => { const parsed = parseRoundEntryName(name); return parsed ? [parsed] : [] })
     const rounds = input.round === undefined
       ? [...new Set([...groups.values()].map(group => group[0].round).concat(disk.map(row => row.round)))].sort((a, b) => b - a)
@@ -498,9 +498,10 @@ export function readDeliveryRecord(input: CurrentGenerationQuery, opts: Generati
     try { bytes = regularBytes(path, fs) } catch (error) { if (missing(error)) return { ok: true, exists: false }; throw error }
     const record: unknown = JSON.parse(bytes.toString("utf8"))
     if (!Buffer.from(bytes.toString("utf8")).equals(bytes) || !validateDeliveryRecord(record, input.identity)
-      || record.code_head !== current.manifest.code_head || record.round !== current.round || record.allocation_id !== current.allocationId
-      || record.generation_id !== current.generationId || record.manifest_digest !== current.manifestDigest) throw new Error("invalid-delivery")
-    return { ok: true, exists: true, delivery: record }
+      || record.code_head !== current.manifest.code_head || record.round !== current.round || record.allocation_id !== current.allocationId) throw new Error("invalid-delivery")
+    if (record.generation_id === current.generationId && record.manifest_digest === current.manifestDigest) return { ok: true, exists: true, delivery: record }
+    if (!current.manifest.ancestry.some(row => row.generation_id === record.generation_id && row.manifest_digest === record.manifest_digest)) throw new Error("invalid-delivery")
+    return { ok: true, exists: false, superseded_delivery: record }
   } catch (error) { return deliveryFailure(error) }
 }
 

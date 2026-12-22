@@ -108,7 +108,7 @@ export function roundArguments(input: unknown): RoundComputeInput | HistoryCompu
   return value as unknown as RoundComputeInput
 }
 
-type AttemptState = { schema: "review-attempts/1"; runs: Array<{ run_key: string; pending: string; issued: string[] }> }
+type AttemptState = { schema: "review-attempts/1"; runs: Array<{ run_key: string; pending: string; issued: string[]; round?: number }> }
 function attemptsLocation(reviewRoot: string, opts: GenerationOptions, create: boolean): string {
   return resolve(resolveReviewDirectory(reviewRoot, opts.reviewStateRoot, opts.fs ?? nodeFs, create).path, REVIEW_ATTEMPTS_FILE)
 }
@@ -116,7 +116,8 @@ function readAttempts(reviewRoot: string, opts: GenerationOptions): AttemptState
   try {
     const value: unknown = JSON.parse(regularFileBytes(attemptsLocation(reviewRoot, opts, false), opts.fs ?? nodeFs).toString("utf8"))
     if (!record(value) || Object.keys(value).sort().join(",") !== "runs,schema" || value.schema !== "review-attempts/1" || !Array.isArray(value.runs)
-      || value.runs.some(row => !record(row) || Object.keys(row).sort().join(",") !== "issued,pending,run_key" || !sha(row.run_key, 64)
+      || value.runs.some(row => !record(row) || !["issued,pending,run_key", "issued,pending,round,run_key"].includes(Object.keys(row).sort().join(","))
+        || Object.hasOwn(row, "round") && !integer(row.round, 1) || !sha(row.run_key, 64)
         || !uuid(row.pending) || !Array.isArray(row.issued) || !row.issued.every(uuid) || !row.issued.includes(row.pending)
         || new Set(row.issued).size !== row.issued.length) || new Set(value.runs.map(row => row.run_key)).size !== value.runs.length) return fail("invalid-attempt-state")
     return value as AttemptState
@@ -125,15 +126,19 @@ function readAttempts(reviewRoot: string, opts: GenerationOptions): AttemptState
     throw error
   }
 }
-function issueAttempt(reviewRoot: string, runId: string, opts: GenerationOptions): string {
+function nextRound(inventory: GenerationInventory, view: HistoryView, issued = 1): number {
+  return Math.max(issued - 1, ...inventory.observedRoundNumbers, ...view.known_rounds.map(row => row.round)) + 1
+}
+function issueAttempt(reviewRoot: string, runId: string, opts: GenerationOptions, next: number, floor: boolean): { attempt_id: string; round: number } {
   requireGenerationLock(reviewRoot, runId, opts)
   const state = readAttempts(reviewRoot, opts), run_key = digest(runId), attempt = randomUUID(), row = state.runs.find(row => row.run_key === run_key)
-  if (row) { row.pending = attempt; row.issued.push(attempt) }
-  else state.runs.push({ run_key, pending: attempt, issued: [attempt] })
+  const round = floor ? Math.max(next, row?.round ?? 1) : next
+  if (row) { row.pending = attempt; row.issued.push(attempt); row.round = round }
+  else state.runs.push({ run_key, pending: attempt, issued: [attempt], round })
   const path = attemptsLocation(reviewRoot, opts, true), temporary = `${path}.${randomUUID()}.tmp`, fs = opts.fs ?? nodeFs
   try { writeFlushed(temporary, canonical(state), fs); renameFlushed(temporary, path, fs) }
   finally { try { fs.unlinkSync(temporary) } catch (error) { if (reviewIoCode(error) !== "ENOENT") throw error } }
-  return attempt
+  return { attempt_id: attempt, round }
 }
 export async function computeHistory(input: unknown, opts: RoundComputeOptions) {
   const args = roundArguments(input)
@@ -142,10 +147,10 @@ export async function computeHistory(input: unknown, opts: RoundComputeOptions) 
   const identity = validateHistoryIdentity(args, args as unknown as Record<string, unknown>, opts), location = historyLocation(args, identity, opts)
   const inventory = inspectHistory(args, location.identity, location.path, opts)
   const view = await (opts.historyProvider ?? createHistoryProvider())({ input: args, identity, receiptIdentity: location.identity, inventory, previousView: null, options: opts })
-  const round = Math.max(0, ...inventory.observedRoundNumbers, ...view.known_rounds.map(row => row.round)) + 1
-  if (!integer(round, 1)) return fail("invalid-history")
-  const attempt_id = args.runId ? issueAttempt(args.reviewRoot, args.runId, opts) : undefined
-  return { ok: true, intent: "history", round, ...(attempt_id ? { attempt_id } : {}), ...evaluateHistoryAdmission(view, round, args.forceDelta), history_view: view,
+  const next = nextRound(inventory, view)
+  if (!integer(next, 1)) return fail("invalid-history")
+  const issued = args.runId ? issueAttempt(args.reviewRoot, args.runId, opts, next, view.history_source === "unavailable") : undefined, round = issued?.round ?? next
+  return { ok: true, intent: "history", round, ...(issued ? { attempt_id: issued.attempt_id } : {}), ...evaluateHistoryAdmission(view, round, args.forceDelta), history_view: view,
     recorded_observations: view.recorded_observations, acknowledgements: view.acknowledgements, receipt_directory: inventory.receiptDirectory,
     warnings: inventory.allocations.flatMap(row => row.ok ? row.diagnostics : row.code ? [`${row.reason}:${row.code}`] : []) }
 }
@@ -231,12 +236,14 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     requireGenerationLock(args.reviewRoot, args.runId, opts)
     const inventory = recoverGenerations({ ...query, runId: args.runId }, opts)
     if (!inventory.ok) return { ok: false, reason: inventory.reason, receipt_directory: inventory.receiptDirectory, ...reviewIoDiagnostic(inventory) }
+    let issuedRound: number | undefined
     if (args.intent === "fresh") {
       const run = readAttempts(args.reviewRoot, opts).runs.find(row => row.run_key === digest(args.runId))
       if (!run) return fail("attempt-required")
       args.attempt_id = parsed.attempt_id ?? run.pending
       if (!run.issued.includes(args.attempt_id) || args.attempt_id !== run.pending
         && !inventory.receipts.some(row => row.attempt_id === args.attempt_id && row.state === "published")) return fail("invalid-attempt")
+      issuedRound = run.round
     }
     let base: CurrentGeneration | undefined
     if (args.intent === "revision") {
@@ -244,7 +251,14 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       if (!receipt) return fail("stale-generation")
       const selected = readCurrentGeneration({ ...query, codeHead: args.code_head, round: args.round!, allocationId: receipt.allocation_id, generationId: args.base_generation }, opts)
       if (!selected.ok && selected.reason.endsWith("-read-error")) return { ok: false, reason: selected.reason, ...reviewIoDiagnostic(selected) }
-      if (!selected.ok || !isTrustedGeneration(selected, inventory.receipts)) return fail("stale-generation")
+      if (!selected.ok || !isTrustedGeneration(selected, inventory.receipts)) {
+        const latest = inventory.allocations.find(row => row.allocationId === receipt.allocation_id)
+        let staged: Buffer | undefined; try { staged = regularBytes(resolve(location.path, "candidate.json"), opts) } catch (error) { if (reviewIoCode(error) !== "ENOENT") throw error }
+        if (!latest || !isTrustedGeneration(latest, inventory.receipts) || latest.manifest.base_generation?.generation_id !== args.base_generation || !staged?.equals(latest.members["candidate.json"])) return fail("stale-generation")
+        const { max_nits, max_minors } = JSON.parse(Buffer.from(latest.members["controls.json"]).toString("utf8")).analysis
+        if ((args.config.max_nits ?? max_nits) !== max_nits || (args.config.max_minors ?? max_minors) !== max_minors) return fail("stale-generation")
+        return resultOf(savedVerdict(latest), args, { ...latest, state: "recovered", durability: "flushed" })
+      }
       base = selected
       args.attempt_id = base.manifest.attempt_id
     } else {
@@ -255,7 +269,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     const candidateBytes = regularBytes(resolve(location.path, "candidate.json"), opts), candidate = candidateFrom(candidateBytes)
     let controls: ReviewControls, controlsBytes: Buffer, plan: UnitTuple[] | undefined, planBytes: Uint8Array | undefined, evidence: ReferenceEvidence
     let priorVerdict: RoundVerdict | undefined
-    let freshHistory: HistoryView | undefined
+    let freshHistory: HistoryView | undefined, round = args.round!
     if (base) priorVerdict = savedVerdict(base)
     if (args.intent === "revision") {
       const inherited = validateControls(JSON.parse(Buffer.from(base!.members["controls.json"]).toString("utf8")))
@@ -289,9 +303,9 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       }
       const view = base ? priorVerdict!.history_view : await (opts.historyProvider ?? createHistoryProvider())({ input: args, identity, receiptIdentity,
         inventory, previousView: null, options: opts })
-      const next = Math.max(0, ...inventory.observedRoundNumbers, ...view.known_rounds.map(row => row.round)) + 1
-      const admission = evaluateHistoryAdmission(view, base?.round ?? next, args.forceDelta)
-      const previous = previousCompleteRound(view, base?.round ?? next)
+      round = base?.round ?? nextRound(inventory, view, issuedRound)
+      const admission = evaluateHistoryAdmission(view, round, args.forceDelta)
+      const previous = previousCompleteRound(view, round)
       const reviewedHead = args.scope === "delta" ? args.delta_base : previous?.code_head
       let deltaAvailable = !admission.refuse_delta && evidence.ok && reviewedHead === evidence.identity.code_head
       if (!admission.refuse_delta && reviewedHead && evidence.ok && reviewedHead !== evidence.identity.code_head && "id" in evidence.identity.patch) {
@@ -303,7 +317,6 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         delta: { available: deltaAvailable, reviewed_head_sha: deltaAvailable ? reviewedHead ?? null : null },
         config: args.config, autonomous: opts.caller === "corvus-review-auto", stateDirectory: opts.stateDirectory ?? "", runId: args.runId,
         coverageSource: opts.coverageSource })
-      priorVerdict = base ? priorVerdict : undefined
       freshHistory = view
     }
     if (controls.attempt_id !== args.attempt_id) return fail("invalid-attempt")
@@ -311,8 +324,6 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     let history = args.intent === "fresh" ? freshHistory!
       : await (opts.historyProvider ?? createHistoryProvider())({ input: args, identity, receiptIdentity, inventory,
         ...(base ? { excludedAllocationId: base.allocationId } : {}), previousView: priorVerdict?.history_view ?? null, options: opts })
-    const nextRound = Math.max(0, ...inventory.observedRoundNumbers, ...history.known_rounds.map(row => row.round)) + 1
-    const round = args.intent === "revision" ? args.round! : base?.round ?? nextRound
     if (!integer(round, 1)) return fail("invalid-history")
     const marker = parseReviewMarker(candidate.body)
     if (candidate.commit_id !== args.code_head || marker?.head !== args.code_head || marker.round !== round || marker.path !== `.corvus/${namespace}`) {
@@ -347,7 +358,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       return resultOf(priorVerdict, args, { state: "reused", durability: "flushed", generationId: base!.generationId,
         manifestDigest: base!.manifestDigest, receiptDirectory: base!.receiptDirectory, diagnostics: base!.diagnostics })
     }
-    const revision = args.intent === "fresh" ? base?.manifest.revision ?? 1
+    const revision = args.intent === "fresh" ? 1
       : Math.max(...inventory.receipts.filter(row => row.allocation_id === base!.allocationId).map(row => row.revision)) + 1
     const presentation_agreement = { ok: controls.presentation.converged_opening === decision.converged
       && (controls.presentation.verdict_claim === "converged") === decision.converged, ...controls.presentation, computed_converged: decision.converged }

@@ -633,7 +633,15 @@ describe("sealing candidate-backed rounds", () => {
     expect(current.members["evidence.json"]).toEqual(original.members["evidence.json"])
     expect(edited.recorded_observations).toEqual(first.recorded_observations)
     expect(edited.presentation_agreement).toMatchObject({ ok: true, verdict_claim: "not_converged", computed_converged: false })
-    expect(await computeRound(revision(f, first), f.opts)).toEqual({ ok: false, reason: "stale-generation" })
+    await registered(f, async call => {
+      const retry = { op: "compute", ...revision(f, first) }
+      expect(await call("corvus_review_verdict", retry)).toEqual({ ...edited, state: "recovered" })
+      expect(await call("corvus_review_verdict", { ...retry, config: { max_nits: 4 } })).toEqual({ ok: false, reason: "stale-generation" })
+      fs.writeFileSync(join(f.root, "candidate.json"), canonicalize({ ...f.candidate, body: f.candidate.body + "\nOther" }))
+      expect(await call("corvus_review_verdict", retry)).toEqual({ ok: false, reason: "stale-generation" })
+      fs.unlinkSync(join(f.root, "candidate.json"))
+      expect(await call("corvus_review_verdict", retry)).toEqual({ ok: false, reason: "stale-generation" })
+    })
     f.candidate.body += "\n" + finding("logic-standards-plain-std-002"); f.restageCandidate()
     expect(await computeRound(revision(f, edited), f.opts)).toEqual({ ok: false, reason: "revision-gains-identities", ids: ["logic-standards-plain-std-002"] })
   }))
@@ -1294,5 +1302,37 @@ test("a revision that removes an unmapped finding keeps the inherited not-full r
     f.candidate.body = f.candidate.body.replace(unmapped, ""); f.restageCandidate()
     expect(await call("corvus_review_verdict", { op: "compute", ...revision(f, first) })).toMatchObject({ ok: true, revision: 2, full: false,
       complete: false, coverage: [reason], delivery_summary: "Degraded:1 unmapped-finding=1; details in saved coverage." })
+  })
+}))
+
+test("a history outage after round issue never lowers the issued round", () => withFixture(async f => {
+  const reviews = [1, 2, 3].map(round => ({ id: round, user: "reviewer", state: "COMMENTED", commit_id: HEAD, submitted_at: NOW,
+    html_url: `https://github.com/example/project/pull/42#pullrequestreview-${round}`, body: `<!-- corvus-review v2 path=.corvus/reviews/pr42 head=${HEAD} round=${round} -->` }))
+  const outage = createHistoryProvider({ ok: false, reason: "server-error", http_status: 503, api_calls: 1 })
+  f.opts.historyProvider = createHistoryProvider({ ok: true, author: "reviewer", reviews, api_calls: 3 })
+  await registered(f, async call => {
+    const issued = await call("corvus_review_verdict", { op: "compute", ...historyInput(f, true) })
+    expect(issued.round).toBe(4)
+    f.args.attempt_id = issued.attempt_id; f.opts.historyProvider = outage
+    expect(await call("corvus_review_verdict", { op: "compute", ...f.args })).toEqual({ ok: false, reason: "marker-round-mismatch", round: 4 })
+    const again = await call("corvus_review_verdict", { op: "compute", ...historyInput(f, true) })
+    expect(again).toMatchObject({ round: 4, history_source: "unavailable" })
+    f.args.attempt_id = again.attempt_id; f.writeCandidate(4)
+    expect(await call("corvus_review_verdict", { op: "compute", ...f.args })).toMatchObject({ ok: true, round: 4, history_source: "unavailable",
+      refuse_delta: true, converged: false })
+  })
+}))
+
+test("a complete delta whose full round became unreadable is no predecessor until a new full round", () => withFixture(async f => {
+  ancestorLineage(f)
+  await registered(f, async call => {
+    const seal = () => call("corvus_review_verdict", { op: "compute", ...f.args }), first = selected(f, await seal())
+    await beginDetection(f, call, 2, "d".repeat(40), HEAD)
+    expect(await seal()).toMatchObject({ complete: true, converged: true })
+    fs.rmSync(join(f.root, HEAD, roundEntryName(1, first.allocationId)), { recursive: true })
+    expect(await beginDetection(f, call, 3, "e".repeat(40))).toMatchObject({ delta_base: null, refuse_delta: true, converged: false })
+    expect(await seal()).toMatchObject({ full: true, converged: false })
+    expect(await beginDetection(f, call, 4, "f".repeat(40), "e".repeat(40))).toMatchObject({ delta_base: "e".repeat(40), refuse_delta: false })
+    expect(await seal()).toMatchObject({ complete: true, converged: true })
   })
 }))

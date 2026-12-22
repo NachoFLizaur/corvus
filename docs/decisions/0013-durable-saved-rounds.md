@@ -63,7 +63,7 @@ their existing owners because changing storage does not change those decisions.
 A saved review must bind its presentation, coverage claims and verdict without
 overwriting the previous usable review because delivery and later delta admission
 depend on different evidence. The sealing compute assembles candidate, controls,
-plan, evidence and verdict members together (`src/review-round-compute.ts:359`).
+plan, evidence and verdict members together (`src/review-round-compute.ts:370`).
 The delivery record is separate (`src/review-generation-contract.ts:55`) because
 posting truth can change after the analysis has been sealed.
 
@@ -125,12 +125,12 @@ pre-fit candidate, compact controls, optional unit plan, evidence identity and
 verdict through member digests and a canonical manifest. The manifest includes
 ordered ancestry references to earlier published revisions because descent should
 remain checkable without their bodies (`src/review-generation-store.ts:33`,
-`src/review-generation-store.ts:229`, `src/review-generation-store.ts:601`).
+`src/review-generation-store.ts:229`, `src/review-generation-store.ts:602`).
 
 Publication requests member/directory flushes, writes a pending receipt before
 installation and a published receipt afterward, because a rename sequence alone
 does not witness publication. Fresh entries install whole; revisions install a
-generation then replace the pointer (`src/review-generation-store.ts:655`).
+generation then replace the pointer (`src/review-generation-store.ts:656`).
 Readers select once from a receipt snapshot and validate the selected manifest,
 members and ancestry because the highest published receipt revision, not the
 pointer, chooses currentness (`src/review-generation-store.ts:238`,
@@ -146,7 +146,7 @@ no valid entry remains a publication-outcome-unknown gap and consumes its number
 failure before a durable receipt consumes no number. A visible publication is
 never rolled back and reports indeterminate durability when necessary because a
 reported error cannot prove that readers never saw it
-(`src/review-generation-store.ts:641`, `src/review-generation-store.ts:668`).
+(`src/review-generation-store.ts:642`, `src/review-generation-store.ts:669`).
 
 ### Local Publication Receipts and Stable Identity
 
@@ -173,7 +173,7 @@ Each manifest is written once as canonical bytes containing seal-time fields onl
 and its SHA-256 is the single stable manifest digest because posting data must not
 change a generation's identity. Compute returns it; publication receipts, generation
 reads and delivery records carry it (`src/review-generation-store.ts:165`,
-`src/review-round-compute.ts:214`, `src/review-saved-candidate.ts:111`,
+`src/review-round-compute.ts:219`, `src/review-saved-candidate.ts:111`,
 `src/review-generation-contract.ts:107`). This makes a later binding to a review
 posted by the authenticated account possible without a saved-format change.
 No additional hidden line is emitted and the round marker is unchanged because
@@ -215,29 +215,29 @@ because their contracts cannot establish current completeness (`src/review-histo
 Revisions inherit analysis, plan, evidence
 and strict `full`, but re-derive `complete` against current history because a new
 gap can invalidate delta continuation without changing saved analysis
-(`src/review-round-compute.ts:334`).
+(`src/review-round-compute.ts:345`).
 
 Full coverage requires the sealing run's tool-issued `coverage/1` record from
 `readRunCoverage`, reconciled with every capture, including zero-hunk records and
 both LOCAL views when staged content differs, because delivery must be proved
 from the run's settled tool record, not model-authored receipts
-(`src/review-evidence-coverage.ts:435`, `src/review-coverage.ts:128`). Labels are
+(`src/review-evidence-coverage.ts:435`, `src/review-coverage.ts:124`). Labels are
 `<pass_style>/<unit_id>`, without an axis, plus `#<n>` on new-session re-dispatch.
 Each planned tuple maps to its pair's highest settled label. Its unit must be
 `covered`, and its settled session must be covered under the responsible detector:
 `security-reviewer` for `plain/sec`, `v3/security` and every `v3/q…`, otherwise
 `pr-code-reviewer`. The seal checks this identity because the delivery layer accepts
 either protected detector identity regardless of pair routing
-(`src/review-evidence-coverage.ts:42`, `src/review-coverage.ts:40`). An absent planned
+(`src/review-evidence-coverage.ts:42`, `src/review-coverage.ts:39`). An absent planned
 pair gives `unit-not-covered:<pair>:not-in-record` because the coverage tool makes
 no completeness claim against the plan. Any incomplete dimension withholds every
 tuple of the pair. Unplanned/superseded covered labels never complete a planned
 tuple; `unplanned-coverage` and `superseded-coverage` remain conservative certification
-refusals, not alternate completion paths (`src/review-coverage.ts:77`,
+refusals, not alternate completion paths (`src/review-coverage.ts:76`,
 `src/review-controls.ts:230`). Every capture must have
 Git-object source, proven sealing-run ownership and no uncovered hunks or records
 because a primary-only or unverified union cannot certify the run
-(`src/review-coverage.ts:103`). Delivery of evidence
+(`src/review-coverage.ts:102`). Delivery of evidence
 is proven by the tool; completion of analysis is reported by the orchestrator.
 The record proves that a page reached a detector session, not that every hunk was
 considered, because transport is not analysis; this preserves
@@ -246,7 +246,7 @@ The stable sealed projection contains `coverage_id`; per planned label, its
 settled label, status and gap counts; per view, its view, patch digest, reviewable
 file count, total/covered/uncovered hunk counts and uncovered record count. It
 omits sessions, capture IDs and coordinate lists because saved provenance must
-survive the run (`src/review-coverage.ts:20`, `src/review-coverage.ts:130`). A full round
+survive the run (`src/review-coverage.ts:19`, `src/review-coverage.ts:126`). A full round
 also requires a valid nonempty plan, every unit completed, no unplanned units or
 unmapped identities, no gaps/sampling/reduced scope, full scope and complete
 Git-object-backed evidence because successful saving alone proves none of those
@@ -256,7 +256,7 @@ A full round needs the sealing run's tool-issued coverage record to certify ever
 
 A valid countable candidate within presentation caps and with a matching marker
 still seals when coverage inputs are missing or invalid because partial evidence
-must not erase a saved presentation (`src/review-round-compute.ts:332`). That is a
+must not erase a saved presentation (`src/review-round-compute.ts:343`). That is a
 saved, receipted incomplete round (`complete: false`): numbering continues, presentation recovery remains
 available, the next review is full (`incomplete-previous-round`, unless another
 history gap/unavailability takes precedence), and it never counts toward convergence.
@@ -329,14 +329,14 @@ admission, new detection and presentation editing have different mutation rules.
 History with the run's `runId` and owned lock issues a tool-kept pending attempt
 in root `attempts.json`; history without `runId`, including light reads, writes
 nothing because observation alone must not start a detection attempt
-(`src/review-round-compute.ts:128`, `src/review-round-compute.ts:138`). Fresh compute
+(`src/review-round-compute.ts:132`, `src/review-round-compute.ts:143`). Fresh compute
 may omit `attempt_id` and use the pending attempt; without one it returns
 `attempt-required`, never silently minting a new detection. Retries use identical
 arguments without another history call and recover that attempt's published result
 because a lost response must not count one detection twice. Changed inputs for a sealed
 attempt refuse with `attempt-already-published`; only eligible presentation-only
 changes use revision intent, not another fresh publication (`src/review-round-compute.ts:86`,
-`src/review-round-compute.ts:321`, [Persist at R3](../../skill/corvus-review-extras/state.md#persist-at-r3)).
+`src/review-round-compute.ts:332`, [Persist at R3](../../skill/corvus-review-extras/state.md#persist-at-r3)).
 A fresh review of the same commit is a new round and selects full scope; only presentation-only changes
 to saved finding identities (text/anchors, comment removal/reordering and
 label/wording edits), with the same action/event and no added identities, are
@@ -346,8 +346,8 @@ or clear a gap; a newly discovered gap makes a delta revision incomplete because
 completeness is re-derived against current history, not inherited.
 Identical revision inputs/history may reuse its result. Allocation skips every
 known or observed round number, including deleted or untrusted entries, because
-numbers must never be reused (`src/review-round-compute.ts:314`,
-`src/review-round-compute.ts:350`).
+numbers must never be reused (`src/review-round-compute.ts:129`,
+`src/review-round-compute.ts:361`).
 
 History uses one last-gap rule over authenticated-account markers and receipted
 allocations because foreign markers and unbacked state cannot grant coverage.
@@ -368,7 +368,7 @@ and never counts toward convergence. Two consecutive clean complete rounds after
 the last gap establish convergence, with clean meaning no blocker, critical or major.
 The round-five polish stop follows that convergence; trusted override cannot prove
 base, ancestry, scope continuity or predecessor completeness because refusal and
-proof are distinct (`src/review-history.ts:253`).
+proof are distinct (`src/review-history.ts:259`).
 
 Old-format head/legacy-root records and unreceipted entries are detected and
 identified opaquely, never parsed as review evidence, because there is no trusted
@@ -445,7 +445,7 @@ because at most 70 plus 170 characters fits the 240-character reason ceiling.
 `posted_at` accepts UTC `Z` with seconds or milliseconds and stores millisecond
 form because shell/GitHub timestamps can omit fractional seconds
 (`src/review-state-io.ts:16`, `src/review-generation-contract.ts:105`). Writes require fresh lock ownership
-(`src/review-generation-store.ts:509`). LOCAL saves the same candidate-backed
+(`src/review-generation-store.ts:510`). LOCAL saves the same candidate-backed
 rounds and delivery records, may measure, and never freezes, previews or posts
 because it has no PR delivery target (`src/review-payload.ts:262`, `src/review-post.ts:103`).
 

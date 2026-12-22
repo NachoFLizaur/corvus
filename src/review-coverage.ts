@@ -1,7 +1,6 @@
 import { isUnitPlan, type UnitTuple } from "./review-document-shape"
 import { readRunCoverage, type CoverageRecord } from "./review-evidence-coverage"
 import { captured } from "./review-evidence-ops"
-import { patchSummary } from "./review-evidence-capture"
 import { captureRunOwnership, stableEvidenceIdentity } from "./review-evidence-binding"
 import type { EvidenceIdentity } from "./review-evidence-identity"
 import { isReviewDigest } from "./review-state-io"
@@ -113,10 +112,7 @@ export function interpretCoverage(record: CoverageRecord, plan: UnitTuple[], evi
     } else if (ownership.ok) {
       const staged = captured(context.stateDirectory, capture.capture)
       if ("ok" in staged) gaps.push("capture-unavailable")
-      else {
-        const patch = stableEvidenceIdentity({ ...evidence, patch: patchSummary(staged.manifest) }).patch
-        if (patch.available) patch_sha256 = patch.sha256
-      }
+      else patch_sha256 = staged.manifest.sha256
     }
     if (capture.source !== "git-objects") gaps.push("capture-degraded")
     if (capture.uncovered_hunks) gaps.push(`hunks-uncovered:${capture.uncovered_hunks}`)

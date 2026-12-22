@@ -243,11 +243,17 @@ export function acknowledgeHistory(view: HistoryView, current: { round: number; 
 const unacknowledgedHistory = (view: HistoryView) => view.warnings?.includes(truncatedScan) === true
   || view.recorded_observations.some(row => !view.acknowledgements.some(ack => key(ack) === key(row)))
 
+// A complete delta counts only while a backed full round after the last gap still anchors its chain.
+function chained(view: HistoryView, row: HistoryRound | undefined): row is Extract<HistoryRound, { status: "backed" }> {
+  const gap = view.last_gap_round ?? 0
+  return row?.status === "backed" && row.complete && row.round > gap
+    && view.known_rounds.some(seed => seed.status === "backed" && seed.full && seed.round > gap && seed.round <= row.round)
+}
+
 /** The pre-publication view controls eligibility; missing or incomplete predecessors withhold a base, and forceDelta cannot supply one. */
 export function previousCompleteRound(view: HistoryView, round: number): Extract<HistoryRound, { status: "backed" }> | null {
   const previous = view.known_rounds.find(row => row.round === round - 1)
-  return view.history_source !== "unavailable" && !unacknowledgedHistory(view) && (view.last_gap_round ?? 0) < round - 1
-    && previous?.status === "backed" && previous.complete ? previous : null
+  return view.history_source !== "unavailable" && !unacknowledgedHistory(view) && chained(view, previous) ? previous : null
 }
 
 export function evaluateRoundHistory(view: HistoryView, current: { round: number; full: boolean; complete: boolean; counts: RoundCounts }, forceDelta = false) {
@@ -255,8 +261,8 @@ export function evaluateRoundHistory(view: HistoryView, current: { round: number
   const unacknowledged = unacknowledgedHistory(view)
   const afterGap = (view.last_gap_round ?? 0) < current.round - 1
   const missing_history = unavailable || unacknowledged || current.round > 1 && (!previous || previous.status === "gap")
-  const completePrevious = previous?.status === "backed" && previous.complete && afterGap
-  const converged = !unavailable && !unacknowledged && !!completePrevious && previous.clean && current.complete && roundCountsClean(current.counts)
+  const completePrevious = chained(view, previous)
+  const converged = !unavailable && !unacknowledged && completePrevious && previous.clean && current.complete && roundCountsClean(current.counts)
   const reason = unavailable ? "history-unavailable" : missing_history || !afterGap && view.last_gap_round !== null ? "history-gap"
     : current.round > 1 && !completePrevious ? "incomplete-previous-round" : current.round >= 5 && converged ? "polish-stop" : undefined
   const refuse_delta = !forceDelta && reason !== undefined
@@ -271,13 +277,12 @@ export function evaluateHistoryAdmission(view: HistoryView, round: number, force
   const zero = { blocker: 0, critical: 0, major: 0, minor: 0, nitpick: 0, praise: 0, thought: 0, note: 0 }
   const decision = evaluateRoundHistory(view, { round, full: false, complete: false, counts: { standards: zero, spec: zero, total: zero, actionable_total: 0,
     by_dimension: { architecture: zero, correctness: zero, conventions: zero, security: zero }, origin_available: false, by_origin: null } }, forceDelta)
-  const converged = latest?.status === "backed" && earlier?.status === "backed" && latest.complete && earlier.complete && latest.clean && earlier.clean
-    && (view.last_gap_round ?? 0) < earlier.round && !decision.missing_history
+  const converged = chained(view, latest) && chained(view, earlier) && latest.clean && earlier.clean && !decision.missing_history
   const predecessor = previousCompleteRound(view, round), stop = round >= 5 && converged
   const { convergence_reason: _reason, ...admission } = decision
-  return { ...admission, delta_base: predecessor?.code_head ?? null, converged: !!converged,
+  return { ...admission, delta_base: predecessor?.code_head ?? null, converged,
     ...(!converged ? { convergence_reason: decision.missing_history ? decision.convergence_reason
       : !earlier ? "no-previous-round" : latest?.status !== "backed" || earlier.status !== "backed" ? "history-gap"
-        : !latest.complete || !earlier.complete ? "incomplete-coverage" : "major-or-higher-findings" } : {}),
+        : !chained(view, latest) || !chained(view, earlier) ? "incomplete-coverage" : "major-or-higher-findings" } : {}),
     ...(!forceDelta && stop ? { refuse_delta: true, refuse_reason: "polish-stop" } : {}) }
 }

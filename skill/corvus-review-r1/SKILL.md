@@ -43,7 +43,7 @@ coverage_gaps: explicit capture/view/context limitations, including unavailable 
 dependency_graph: path-keyed {depends_on: [], depended_by: []}.
 conventions: naming, file_structure, error_handling, test_patterns, import_order with citations or unavailable notes.
 test_coverage: {files_with_tests, files_without_tests, framework}.
-delta: optional {available, reviewed_head_sha, changed_files, changed_line_ranges}.
+delta: optional {available, reviewed_head_sha, changed_files, changed_line_ranges}; the history result supplies delta_base: <40-hex or null>. Compute delta from it, not from the latest API review SHA; keep prior_corvus_review.reviewed_head_sha for origin attribution.
 prior_review: {findings: [sourced prior findings], dispositions: [{finding_id, thread_url, state: fixed|declined|open|unknown, evidence, axis?, dimension?}]}; preserve source IDs/tags and use [] for both arrays without prior findings.
 ```
 

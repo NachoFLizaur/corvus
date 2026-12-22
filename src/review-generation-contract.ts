@@ -61,7 +61,7 @@ export type DeliveryRecord = DeliveryFields & {
   manifest_digest: string
   updated_at: string
 }
-export type DeliveryResult = { ok: false; reason: string; code?: string } | { ok: true; exists: false }
+export type DeliveryResult = { ok: false; reason: string; code?: string } | { ok: true; exists: false; superseded_delivery?: DeliveryRecord }
   | { ok: true; exists: true; delivery: DeliveryRecord }
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
 const keys = (value: Record<string, unknown>, names: string[]) => Object.keys(value).sort().join(",") === names.sort().join(",")

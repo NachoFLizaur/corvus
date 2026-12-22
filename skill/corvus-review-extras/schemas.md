@@ -57,7 +57,7 @@ R0 takes the array from `corvus_review_pr` op `reviews`: projected thread metada
 | evidence; workspace | Trusted intake `{evidence_id, capture, staged_capture?, source, code_head, observed_head, merge_base, merge_base_source, gaps}` plus capture's `context` summary or null; `{kind: in-place\|snapshot\|none, path, reason, notice, drift}` under [Workspace Lifecycle](state.md#workspace-lifecycle) |
 | inventory; coverage_gaps | Per-capture `{capture, totals, exclusions, gaps, complete}` accounting; explicit capture/view/context limitations with verbatim unavailable reasons |
 | coverage | R2 appends every immutable settlement as `review_context.coverage: [{scope, coverage_id, totals}]`, with scope `run` and fields from `run.coverage_id`/`run.totals`; read the tool record while the run is live, never infer coverage from findings |
-| delta | Optional `{available, reviewed_head_sha, changed_files, changed_line_ranges}`; false/absent means full review |
+| delta | Optional `{available, reviewed_head_sha, changed_files, changed_line_ranges}`; applies only when delta scope is selected; false/absent means full review |
 | prior_review | Always `{findings: [<prior finding with source>], dispositions: [<PriorReviewDisposition>]}`; gatherer-verified copy of R0 evidence, both arrays [] without prior findings; unresolved remains unresolved |
 | dependency_graph | Path map of `{depends_on: [], depended_by: []}` |
 | conventions | naming, file_structure, error_handling, test_patterns, import_order with citations or explicit unavailable evidence |

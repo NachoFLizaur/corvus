@@ -36,7 +36,7 @@ export function inspectDeliverySeal(candidatePath: string, candidate: CandidateR
   opts: { reviewStateRoot: string; fs?: ReviewPayloadFs; receipts?: ReceiptOptions }): DeliverySeal {
   try {
     const reviewRoot = dirname(candidatePath), generationOptions = opts as GenerationOptions
-    const marker = parseReviewMarker(candidate.body.split("\n")[0])
+    const marker = parseReviewMarker(candidate.body)
     if (!marker?.round || marker.head !== candidate.commit_id) return { sealed: "unknown", sealed_reason: "candidate-marker-unavailable" }
     const controls = controlsLocator(reviewRoot, candidate.commit_id, marker.round, generationOptions)
     if (!controls) return { sealed: "unknown", sealed_reason: "controls-unavailable" }

@@ -206,7 +206,7 @@ export function assembleSeededCandidate(seed: CandidateSeed, bytes: Uint8Array, 
   const base = candidateFrom(bytes), order = seededCommentOrder(seed, count, mapping)
   if (base.comments.length !== seed.comments) return fail("seed-digest-mismatch")
   const candidate = { ...base, body: replacements.get("body") ?? base.body, comments: order.map((source, index) => ({
-    ...base.comments[source], ...(anchors.get(index) ?? {}), path: replacements.get(`comments[${index}].path`) ?? base.comments[source].path,
+    ...(anchors.get(index) ?? anchorOf(base.comments[source])), path: replacements.get(`comments[${index}].path`) ?? base.comments[source].path,
     body: replacements.get(`comments[${index}].body`) ?? base.comments[source].body,
   })) }
   const old = candidateFindingIdentities(base), next = candidateFindingIdentities(fullReviewPresentation(candidate) as CandidateRequest)
