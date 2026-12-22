@@ -2400,7 +2400,7 @@ export function reviewRoutes(input: Inputs, tools: Tool[], stored: Tool[], allTo
 const EVIDENCE_FILE_MAX_BYTES = 16_777_216
 const EVIDENCE_WORK_MAX = 1_000_000
 const insidePath = (root: string, path: string) => path === root || path.startsWith(root + "/")
-const evidenceBudget = (files = 1) => ({ nodes: 250_000, characters: EVIDENCE_FILE_MAX_BYTES * files })
+const evidenceBudget = (files = 1) => ({ nodes: 250_000 * files, characters: EVIDENCE_FILE_MAX_BYTES * files })
 
 /** Every evidence value spends one node, depth and text budget; a cycle exhausts the depth. */
 function evidenceValueLimit(value: unknown, budget = evidenceBudget()): void {
@@ -2806,8 +2806,11 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
   const detectors = descendants.filter(child => detectorAgent(child.agent)), inventories = new Map<string, RecordValue[]>()
   if (!detectors.length) errors.push("zero executed detector units")
   const outputs = childEvidenceOutputs(input, descendants), requests = deliveredEvidence(detectors, outputs)
-  const inventoryCalls = detectors.flatMap(child => [...Map.groupBy(child.tools.filter(tool => prCall(tool, "inventory")), tool => text(tool.input.capture))]
-    .map(([id, calls]) => ({ child, id, calls })))
+  const inventoryCalls = detectors.flatMap(child => {
+    const all = child.tools.filter(tool => prCall(tool, "inventory")), calls = all.filter(tool => tool.output.ok !== false || tool.output.reason !== "invalid-arguments")
+    const ids = new Set([...(calls.length ? calls : all).map(tool => text(tool.input.capture)), ...requests.filter(request => request.child === child).map(request => request.capture)])
+    return [...ids].map(id => ({ child, id, calls: calls.filter(tool => text(tool.input.capture) === id) }))
+  })
   for (const { child, id, calls } of inventoryCalls) {
     const key = `${child.id}:${id}`, selected = requests.filter(request => request.child.id === child.id && request.capture === id)
     const assigned = [...new Set(selected.flatMap(request => request.coordinates))]

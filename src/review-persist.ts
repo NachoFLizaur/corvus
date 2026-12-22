@@ -223,7 +223,7 @@ function checkUnitPlan(reviewRoot: string, headSha: string, meta: unknown, opts:
   if (!evidence || plan.count > UNIT_PLAN_MAX_TUPLES) return plan
   const { plan: checked, report } = checkPlan(evidence, { ...meta as PlanRequest, unit_plan: plan.unit_plan })
   if (!checked) throw new PersistFailure({ ok: false, reason: "plan-incomplete", ...report,
-    expected: "Correct the groups once and send final: true. A group of several files holds at most 800 changed code lines and 3,200 in total. Writes are not merged, so each one carries all rows and all groups." })
+    expected: "Correct the groups once and send final: true. A group of several files holds at most 800 changed code lines and 3,200 in total; a requirement group at most 3,200, so name the files its requirements concern. Writes are not merged, so each one carries all rows and all groups." })
   if (checked.unit_plan.length <= UNIT_PLAN_MAX_TUPLES && !evidence.accept(checked)) fail("write-error")
   return { unit_plan: checked.unit_plan, count: checked.unit_plan.length, report }
 }

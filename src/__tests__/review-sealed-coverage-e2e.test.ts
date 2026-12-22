@@ -26,7 +26,7 @@ async function scenario(kind: Scenario) {
     const base = repo.git(["rev-parse", "HEAD"]).toString().trim()
     fs.chmodSync(join(repo.root, "mode.txt"), 0o755)
     const extra = kind === "large" ? Object.fromEntries(Array.from({ length: 119 }, (_, n) => [`extra-${n}.txt`, `extra ${n}\n`]))
-      : kind === "planned" ? { "code.ts": `first\n${"line\n".repeat(40)}last\n`, "code.test.ts": "test\n", "docs/guide.md": "guide\n" } : {}
+      : kind === "planned" ? { "code.ts": `first\n${"line\n".repeat(40)}last\n`, "code.test.ts": "test\n", "docs/guide.md": "guide\n" } : kind === "delta-chain" ? { "code.ts": "code\n" } : {}
     let head = commitFiles(repo, { "file.txt": "after\n", "mode.txt": "unchanged\n", "large.txt": "evidence line\n".repeat(3500), ...extra })
     repo.git(["remote", "add", "origin", "https://github.com/example/project.git"])
     const local = ["staged", "staged-unassigned", "staged-failed"].includes(kind)
@@ -73,7 +73,7 @@ async function scenario(kind: Scenario) {
         for (const dimension of dimensions) plan.push(["v3", "q001", "spec", dimension])
         if (kind === "large") for (let n = 2; n <= 17; n++) for (const dimension of dimensions) plan.push(["v3", `q${String(n).padStart(3, "0")}`, "spec", dimension])
         const planned = kind === "planned", files = ["file.txt", "mode.txt", ...(planned ? [] : ["large.txt", ...Object.keys(extra)])].map(path => `${path}#*`)
-        const groups = Object.fromEntries(plan.map(([, id]) => [id, id.startsWith("m") ? planned ? [...files, "code.ts#1"] : files : ["#*"]]))
+        const groups = Object.fromEntries(plan.map(([, id]) => [id, id.startsWith("m") ? planned ? [...files, "code.ts#1"] : files : ["file.txt#*"]]))
         const explicit = ["staged-unassigned", "staged-failed", "metadata-omitted", "unchecked"].includes(kind)
         const writePlan = (meta: object) => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: head, name: "unit-plan.yaml", meta: { unit_plan: plan, ...meta } })
         const checked = { evidence_id: captured.evidence_id, groups, final: true, ...(kind === "narrowed" ? { delta_base: base } : {}) }
@@ -96,7 +96,7 @@ async function scenario(kind: Scenario) {
           }
         }
         const latest = labels.filter(label => kind !== "missing-unit" || label !== "plain/sec")
-          .map(label => kind === "retry" && label === labels[0] ? `${label}#2` : label)
+          .flatMap(label => ["retry", "planned"].includes(kind) && label === labels[0] ? [...(planned ? [label] : []), `${label}#2`] : [label])
         const units = latest.map(unit => ({ unit, ...(explicit ? { assigned } : {}), ...(kind === "no-delivery" && unit === "plain/sec" ? {} : { session: `detector-${unit}` }) }))
         let settlement: Value | undefined
         if (kind !== "no-settlement") {
@@ -130,6 +130,7 @@ async function scenario(kind: Scenario) {
           expect(runRecord.record.units).toEqual([])
           expect(runRecord.record.captures.every(capture => capture.covered_hunks === 0 && capture.uncovered_hunks === capture.hunks)).toBe(true)
         }
+        if (planned) expect(runRecord.record.units.slice(0, 3).map(unit => unit.assigned[0].coordinates)).toEqual([["code.ts#*"], ["code.ts#*"], ["code.ts#*"]])
         if (kind === "wrong-identity") expect(runRecord.record.units.find(unit => unit.unit === "plain/sec"))
           .toMatchObject({ status: "covered", settled_session: "detector-plain/sec", sessions: [{ agent: "pr-code-reviewer", status: "covered" }] })
         if (local) { expect(captured.staged_capture).toBeString(); if (runRecord.ok) expect(runRecord.record.captures).toHaveLength(2) }
@@ -201,14 +202,17 @@ async function scenario(kind: Scenario) {
         await call("corvus_review_lock", { op: "release", reviewRoot, runId, mode: "delete" })
         if (kind === "delta-chain") for (const round of [2, 3]) {
           const delta_base = head, runId = `delta-round-${round}`
-          head = commitFiles(repo, { "file.txt": `round ${round}\n` })
+          // Round 3 rewrites what round 2 renamed: the capture then shows a deletion that the lineage does not name.
+          head = commitFiles(repo, { "file.txt": `round ${round}\n`, ...(round === 2 ? { "mode.txt": null, "moved.txt": "unchanged\n" } : { "moved.txt": "rewritten\n" }) })
           expect(await call("corvus_review_lock", { op: "acquire", reviewRoot, runId })).toMatchObject({ ok: true })
           const next = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "history", runId })
           expect(next).toMatchObject({ round, delta_base, refuse_delta: false, converged: round === 3 })
           const capture = await call("corvus_review_pr", { op: "capture", runId, owner: "example", name: "project", pr: 1, head_sha: head, base_sha: base })
           expect(capture).toMatchObject({ ok: true, source: "git-objects" })
           expect(await call("corvus_review_pr", { op: "lineage", capture: capture.capture, reviewed_head: delta_base })).toMatchObject({ relation: "ancestor" })
-          expect(await writePlan({ evidence_id: capture.evidence_id, groups: { ...groups, m002: ["file.txt#*"] }, delta_base })).toMatchObject({ ok: true, delta_base, items: [] })
+          const narrow = (...names: string[]) => writePlan({ evidence_id: capture.evidence_id, groups: { ...groups, m002: ["file.txt#*", "moved.txt#*", ...names] }, delta_base, final: names.length > 1 })
+          expect(await narrow("large.txt#*")).toMatchObject({ whole_scope: "code", items: [{ kind: "oversized" }, ...(round === 3 ? [{ kind: "missing", coordinate: "mode.txt#*" }] : [])] })
+          expect(await narrow("large.txt#*", round === 3 ? "mode.txt#*" : "file.txt#*")).toMatchObject({ ok: true, delta_base, items: [{ kind: "oversized", unit: "m002" }] })
           const units = labels.map(unit => ({ unit, session: `child-${round}-${unit}` }))
           for (const unit of units) {
             const agent = unit.unit === "plain/sec" || unit.unit === "v3/security" || unit.unit.startsWith("v3/q") ? "security-reviewer" : "pr-code-reviewer"

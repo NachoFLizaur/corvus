@@ -3,25 +3,28 @@ import { join } from "node:path"
 import type { UnitTuple } from "./review-document-shape"
 import type { CaptureFile } from "./review-evidence-capture"
 import { resolveCoordinate, type CaptureHunk } from "./review-evidence-coordinates"
-import { aggregateCaptures, COVERAGE_MAX_SETTLEMENTS, COVERAGE_RESULT_MAX_BYTES, entries, identityCaptures, indexedPages, publish, readJson } from "./review-evidence-coverage"
+import { aggregateCaptures, COVERAGE_MAX_SETTLEMENTS, COVERAGE_RESULT_MAX_BYTES, DELIVERY_MAX_REQUEST_BYTES, entries, identityCaptures, indexedPages, publish, readJson } from "./review-evidence-coverage"
 import { captured, resolveEvidenceRecord, size } from "./review-evidence-ops"
 import { cacheRoot, locateCaptureArea, locateIdentityArea, repositoryKey } from "./review-run-area"
 
 const GROUP_MAX_CODE_LINES = 800, GROUP_MAX_LINES = 3_200, GROUP_FULL_CODE_LINES = 600, GROUP_FULL_LINES = 2_000
+const WHOLE_SCOPE = ["std", "sec", "security"]
 const TEST_PATH = /(^|\/)(__tests__|tests?|spec|fixtures|test-utils)\/|[._-](test|spec)\.[^/]+$/i
 const DATA_PATH = /(^|\/)docs\/|\.(mdx?|txt|rst|lock|snap|csv|svg|example)$|lock\.(json|ya?ml)$/i
 export type PlanRequest = { unit_plan: UnitTuple[]; groups?: Record<string, string[]>; final?: boolean; delta_base?: string }
-export type PlanReport = { delta_base: string | null; items: Record<string, unknown>[]; total_items: number; groups: number; suggested: number }
+export type PlanReport = { delta_base: string | null; items: Record<string, unknown>[]; total_items: number; groups: number; suggested: number; whole_scope?: "code" }
 type CheckedPlan = { evidence_id: string; captures: string[]; unit_plan: UnitTuple[]; delta_base: string | null; assigned: Record<string, { capture: string; coordinates: string[] }[]> }
 type Part = { capture: string; coordinate: string; path: string; lines: number }
 
 const kindOf = (path: string) => TEST_PATH.test(path) ? "t" : DATA_PATH.test(path) ? "x" : "m"
-const pathOf = (selector: string) => selector.slice(0, selector.lastIndexOf("#"))
+export const pathOf = (selector: string) => selector.slice(0, selector.lastIndexOf("#"))
 const version = (file?: CaptureFile) => JSON.stringify([file?.old_path, file?.new_mode, file?.new_oid])
 const weight = (hunks: readonly CaptureHunk[]) => hunks.reduce((lines, hunk) => lines + hunk.old_count + hunk.new_count, 0)
 const byCapture = (parts: Part[]) => [...Map.groupBy(parts, part => part.capture)].map(([capture, rows]) => ({ capture, coordinates: [...new Set(rows.map(row => row.coordinate))] }))
+const codeOf = (parts: Part[]) => parts.filter(part => kindOf(part.path) === "m")
+const canNarrow = (code: Part[], parts: Part[]) => code.length > 0 && code.length < parts.length && size(byCapture(code)) <= DELIVERY_MAX_REQUEST_BYTES
 function sizeOf(parts: Part[]) {
-  const files = new Set(parts.map(part => part.path)).size, code = parts.filter(part => kindOf(part.path) === "m")
+  const files = new Set(parts.map(part => part.path)).size, code = codeOf(parts)
   const [code_lines, lines] = [code, parts].map(rows => rows.reduce((lines, part) => lines + part.lines, 0))
   return { files, code_lines, lines, oversized: files > 1 && (code_lines > GROUP_MAX_CODE_LINES || lines > GROUP_MAX_LINES) }
 }
@@ -63,20 +66,24 @@ export function checkPlan({ identity, root, scopes }: NonNullable<ReturnType<typ
     const { file, hunks } = found.files[0], lines = (file.additions ?? 0) + (file.deletions ?? 0) || 1
     return { capture, coordinate, path: file.path, lines: Math.ceil(lines * (weight(hunks) || 1) / (weight(file.hunks) || 1)) }
   }
+  const inView = new Map([...scopes].flatMap(([capture, { view }]) => view.manifest.files.filter(file => !file.excluded && !file.unavailable
+    && (view === primary.view || version(file) !== version(primary.view.get(file.path)))).map(file => [capture + file.path, partOf(capture, `${file.path}#*`)!] as const)))
+  // A reviewer given more than GROUP_MAX_LINES loses evidence to compaction. On a larger change the whole-scope units read the code, unless that list is too long to record; every other file then needs a detailed group, also in a delta round.
+  const every = [...inView.values()], code = codeOf(every), large = sizeOf(every).lines > GROUP_MAX_LINES, reduced = large && checks.length > 0 && canNarrow(code, every)
   for (const [capture, scope] of scopes) {
     scopes.set(capture, { ...scope, view: { ...scope.view, manifest: { ...scope.view.manifest, source: "git-objects" } } })
     for (const row of selectors) if (row.selector === "#*" && row.known && !scope.unavailableReason) assigned.get(row.unit)?.push({ capture, coordinate: "#*", path: "", lines: 0 })
     for (const file of scope.view.manifest.files) {
       const matches = selectors.filter(row => assigned.has(row.unit) && (row.folder ? file.path.startsWith(row.path) : row.path === file.path))
-      const inView = !file.excluded && !file.unavailable && (scope === primary || version(file) !== version(primary.view.get(file.path)))
-      const required = inView && checks.length > 0 && (!changed || changed.includes(file.path) || changed.includes(file.old_path ?? file.path))
+      const shown = inView.has(capture + file.path), unreadElsewhere = reduced && kindOf(file.path) !== "m"
+      const required = shown && checks.length > 0 && (!changed || unreadElsewhere || changed.includes(file.path) || changed.includes(file.old_path ?? file.path))
       if (required) needed.set(capture + file.path, file)
       // The narrowest detailed selector wins, so a folder takes only the required files no other detailed group names.
       const narrowest = Math.max(...matches.map(row => !detailed.has(row.unit) ? 0 : row.folder ? row.path.length : Infinity))
       for (const row of matches) {
         const part = partOf(capture, row.folder ? `${file.path}#*` : row.selector)
         row.known ||= row.folder || !!part || !!file.excluded || !!file.unavailable
-        if (part && inView && !(row.folder && detailed.has(row.unit) && (!required || row.path.length < narrowest))) assigned.get(row.unit)!.push(part)
+        if (part && shown && !(row.folder && detailed.has(row.unit) && (!required || row.path.length < narrowest))) assigned.get(row.unit)!.push(part)
       }
     }
   }
@@ -97,17 +104,22 @@ export function checkPlan({ identity, root, scopes }: NonNullable<ReturnType<typ
     }
     assigned.set(open[kind], [...assigned.get(open[kind]) ?? [], ...parts])
   }
+  for (const unit of WHOLE_SCOPE) if (reduced && assigned.has(unit)) assigned.set(unit, code)
   const items: PlanReport["items"] = selectors.filter(row => !row.known).map(({ unit, selector }) => ({ kind: "unresolved", unit, selector }))
   for (const [unit, parts] of assigned) {
-    const { oversized, ...size } = sizeOf(parts)
+    const requirement = !detailed.has(unit) && !WHOLE_SCOPE.includes(unit), selected = requirement && parts.some(part => !part.path) ? every : parts
+    const { oversized, ...size } = sizeOf(selected), kept = codeOf(selected)
+    const tooLarge = detailed.has(unit) ? oversized : requirement && large && size.files > 1 && size.lines > GROUP_MAX_LINES
+    const narrow = requirement && tooLarge && request.final && canNarrow(kept, selected)
     if (!request.unit_plan.some(row => row[1] === unit)) items.push({ kind: "added", row: ["v3", unit, "standards", ...checks], ...size })
     else if (!parts.length) items.push({ kind: "empty", unit })
-    else if (detailed.has(unit) && oversized) items.push({ kind: "oversized", unit, ...size })
+    else if (tooLarge) items.push({ kind: "oversized", unit, ...size, ...(narrow ? { kept: "code" } : {}) })
+    if (narrow) assigned.set(unit, kept)
   }
   const left: PlanReport["items"] = missing().map(({ capture, coordinate, lines }) => ({ kind: "missing", view: scopes.get(capture)!.binding.view, coordinate, lines }))
   if (detailed.size && !checks.length) left.push({ kind: "no-enabled-check", expected: "plain/std rows for the Standards checks that the detailed rows use" })
   const { code_lines, lines } = sizeOf([...needed].flatMap(([key, file]) => partOf(key.slice(0, -file.path.length), `${file.path}#*`) ?? [])), suggested = Math.ceil(Math.max(code_lines / GROUP_FULL_CODE_LINES, lines / GROUP_FULL_LINES))
-  const delta_base = narrowed ? request.delta_base! : null, report = { delta_base, items: indexedPages([...items, ...left], 4_096)[0], total_items: items.length + left.length, groups: detailed.size, suggested }
+  const delta_base = narrowed ? request.delta_base! : null, report = { delta_base, items: indexedPages([...items, ...left], 4_096)[0], total_items: items.length + left.length, groups: detailed.size, suggested, ...(reduced ? { whole_scope: "code" as const } : {}) }
   if (left.length || items.length && !(request.final && request.groups)) return { report }
   return { report, plan: { evidence_id: identity.evidence_id, captures: [...scopes.keys()], unit_plan: planned.filter(row => assigned.get(row[1])!.length), delta_base, assigned: Object.fromEntries([...assigned].map(([unit, parts]) => [unit, byCapture(parts)])) } }
 }

@@ -1,7 +1,7 @@
 import { isUnitPlan, type UnitTuple } from "./review-document-shape"
 import { readRunCoverage, type CoverageRecord } from "./review-evidence-coverage"
 import { captured } from "./review-evidence-ops"
-import { acceptedPlan } from "./review-unit-plan"
+import { acceptedPlan, pathOf } from "./review-unit-plan"
 import { captureRunOwnership, stableEvidenceIdentity } from "./review-evidence-binding"
 import type { EvidenceIdentity } from "./review-evidence-identity"
 import { isReviewDigest } from "./review-state-io"
@@ -79,6 +79,8 @@ export function interpretCoverage(record: CoverageRecord, plan: UnitTuple[], evi
   const selected = new Map<string, { attempt: number; unit: CoverageRecord["units"][number] }>(), gaps: CoverageCertificationGap[] = [], reasons: string[] = []
   const planned = [...new Set(plan.map(tuple => unitLabel(tuple)))], covered = new Set<string>(), used = new Set<CoverageRecord["units"][number]>()
   const currentPlan = acceptedPlan(context.stateDirectory, evidence.evidence_id)
+  const filesChecked = currentPlan?.unit_plan.some(tuple => tuple[1] === "std" && tuple[2] === "standards")
+  const named = new Set(Object.values(currentPlan?.assigned ?? {}).flat().flatMap(group => group.coordinates.map(coordinate => group.capture + pathOf(coordinate))))
   for (const unit of record.units) {
     const pair = parseUnitLabel(unit.unit)
     if (pair && (selected.get(pair.label)?.attempt ?? 0) < pair.attempt) selected.set(pair.label, { attempt: pair.attempt, unit })
@@ -98,7 +100,7 @@ export function interpretCoverage(record: CoverageRecord, plan: UnitTuple[], evi
   })
   const plannedWholeScope = record.captures.every(capture => [...used].some(unit =>
     unit.assigned.some(group => group.capture === capture.capture && group.coordinates.includes("#*"))))
-  if (covered.size === planned.length && !plannedWholeScope) for (const unit of record.units) if (unit.status === "covered" && !used.has(unit)) {
+  if (covered.size === planned.length && !plannedWholeScope && !filesChecked) for (const unit of record.units) if (unit.status === "covered" && !used.has(unit)) {
     const pair = parseUnitLabel(unit.unit), latest = pair && selected.get(pair.label)
     gaps.push(latest && latest.unit !== unit ? "superseded-coverage" : "unplanned-coverage")
   }
@@ -118,9 +120,11 @@ export function interpretCoverage(record: CoverageRecord, plan: UnitTuple[], evi
       else patch_sha256 = staged.manifest.sha256
     }
     if (capture.source !== "git-objects") gaps.push("capture-degraded")
-    if (capture.uncovered_hunks) gaps.push(`hunks-uncovered:${capture.uncovered_hunks}`)
-    if (capture.uncovered_records) gaps.push(`records-uncovered:${capture.uncovered_records}`)
-    if (capture.uncovered_hunks || capture.uncovered_records) gaps.push(`view-uncovered:${capture.view}`)
+    // The plan check names every staged file that differs from disk, so an unnamed one was read in the primary view.
+    const readOnDisk = filesChecked && capture.view === "staged" && capture.uncovered.every(row => row.reason === "not-covered" && ![pathOf(row.coordinate), ""].some(path => named.has(capture.capture + path)))
+    if (capture.uncovered_hunks && !readOnDisk) gaps.push(`hunks-uncovered:${capture.uncovered_hunks}`)
+    if (capture.uncovered_records && !readOnDisk) gaps.push(`records-uncovered:${capture.uncovered_records}`)
+    if ((capture.uncovered_hunks || capture.uncovered_records) && !readOnDisk) gaps.push(`view-uncovered:${capture.view}`)
     return { view: capture.view, patch_sha256, reviewable_files: capture.reviewable_files, hunks: capture.hunks,
       covered_hunks: capture.covered_hunks, uncovered_hunks: capture.uncovered_hunks, uncovered_records: capture.uncovered_records }
   })
