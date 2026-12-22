@@ -1,215 +1,36 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { chmodSync, existsSync, mkdirSync, rmSync } from "node:fs"
+import { dirname, join, relative } from "node:path"
+import { pathToFileURL } from "node:url"
 import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs"
-import { tmpdir } from "node:os"
-import { dirname, join, relative, resolve, sep } from "node:path"
+  CLI, ENTRY, COMMAND, RUN_MODES, EVERY_FLOW, cleanupSandboxes, createSandbox, run, runAfterPrompt, runKilledAtCall, stateOf,
+  configFile, seed, readRaw, readData, snapshot, writeFixture, stageInstaller,
+  type Sandbox, type Result,
+} from "./fixtures/installer-sandbox"
 
-/**
- * Installer subprocesses replace the environment and cwd with a fresh sandbox; PATH exposes only node.
- */
-
-const ROOT = resolve(import.meta.dir, "../..")
-const CLI = resolve(ROOT, "bin", "cli.mjs")
-
-const packageJson = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf-8")) as { version: string }
-
-// The installer pins its own version rather than a moving dist-tag.
-const ENTRY = `corvus-ai@${packageJson.version}`
-
-// Exclude the neighbouring comma, which may move when the plugins key is removed.
 const LEGACY_KEY = '"plugin": ["corvus-ai@latest"]'
+const savedLine = `[ok]    Saved "${ENTRY}" in "opencode.json".`
+const noPackages = '[info]  No package is inspected or deleted; uninstall only edits "plugins" in the global config files.'
+const listHeading = "[warn]  Other Corvus entries, left as written:"
+const installAdvice = '[warn]  These entries may load instead of, or duplicate, the pin. Remove the ones you do not want by hand; the installer does not edit them.'
+const uninstallAdvice = `[warn]  These entries stay configured and may still load Corvus (a project file's entries in that project). Remove the ones you do not want by hand; the installer never edits the "plugin" key or a project file.`
+const notice = (target: string): string => [
+  `[info]  This installer writes the OpenCode 2 "plugins" key into ${JSON.stringify(target)}.`,
+  '[warn]  OpenCode 1 users: 1.18.15 and older reject a config containing "plugins"; later 1.x ignore it.',
+  '[warn]  Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1; remove the "plugins" key if the installer added it.',
+].join("\n")
 
-const NODE = Bun.which("node") ?? process.execPath
-const RUN_MODES: readonly { readonly args: readonly string[] }[] = [{ args: [] }, { args: ["--dry-run"] }]
-
-interface Sandbox {
-  readonly root: string
-  readonly cwd: string
-  readonly configDir: string
-  readonly env: Record<string, string>
-}
-
-const roots: string[] = []
-
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
-})
-
-function createSandbox(options: { readonly xdg: boolean }): Sandbox {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "corvus-cli-v2-")))
-  roots.push(root)
-
-  const home = join(root, "home")
-  const cwd = join(root, "work")
-  const xdgConfig = join(root, "xdg-config")
-  const configDir = options.xdg ? join(xdgConfig, "opencode") : join(home, ".config", "opencode")
-  const bin = join(root, "bin")
-  const temp = join(root, "tmp")
-
-  mkdirSync(cwd, { recursive: true })
-  mkdirSync(configDir, { recursive: true })
-  mkdirSync(bin)
-  mkdirSync(temp)
-  symlinkSync(NODE, join(bin, "node"))
-
-  return {
-    root,
-    cwd,
-    configDir,
-    env: {
-      HOME: home,
-      PATH: bin,
-      TMPDIR: temp,
-      XDG_CACHE_HOME: join(root, "cache"),
-      ...(options.xdg ? { XDG_CONFIG_HOME: xdgConfig } : {}),
-    },
-  }
-}
-
-interface Result {
-  readonly status: number | null
-  readonly output: string
-}
-
-/**
- * Always check ancestor config existence before each spawn; throw to refuse external discovery.
- */
-function assertIsolatedAncestors(sandbox: Sandbox): void {
-  let current = dirname(sandbox.root)
-  while (true) {
-    for (const name of ["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"]) {
-      const candidate = join(current, name)
-      if (existsSync(candidate)) throw new Error(`Config outside installer sandbox: ${candidate}`)
-    }
-    const parent = dirname(current)
-    if (parent === current) return
-    current = parent
-  }
-}
-
-function run(sandbox: Sandbox, args: readonly string[], cli = CLI): Result {
-  assertIsolatedAncestors(sandbox)
-  const result = spawnSync(NODE, [cli, ...args], {
-    cwd: sandbox.cwd,
-    env: sandbox.env,
-    encoding: "utf-8",
-    stdio: ["ignore", "pipe", "pipe"],
-  })
-
-  if (result.error !== undefined) throw result.error
-
-  return { status: result.status, output: `${result.stdout}${result.stderr}` }
-}
-
-const configFile = (sandbox: Sandbox, name = "opencode.json"): string => join(sandbox.configDir, name)
-
-const seed = (sandbox: Sandbox, contents: string, name = "opencode.json"): string => {
-  const file = configFile(sandbox, name)
-  writeFileSync(file, contents)
-  return file
-}
-
-const readRaw = (file: string): string => readFileSync(file, "utf-8")
-
-const readData = (file: string): Record<string, unknown> => JSON.parse(readRaw(file)) as Record<string, unknown>
-
-function snapshot(sandbox: Sandbox): Record<string, string> {
-  const contents: Record<string, string> = {}
-  const visit = (relative: string): void => {
-    for (const entry of readdirSync(join(sandbox.root, relative), { withFileTypes: true })) {
-      const name = join(relative, entry.name)
-      const file = join(sandbox.root, name)
-      if (entry.isDirectory()) {
-        contents[name] = "directory"
-        visit(name)
-      } else if (entry.isSymbolicLink()) {
-        contents[name] = `symlink:${readlinkSync(file)}`
-      } else {
-        contents[name] = `file:${readFileSync(file).toString("base64")}`
-      }
-    }
-  }
-  visit("")
-  return contents
-}
-
-function writeFixture(file: string, contents: string): void {
-  mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, contents)
-}
-
-function seedManualItems(sandbox: Sandbox): string[] {
-  const files = ["agent/corvus.md", "command/summary.md", "AGENTS.md", "skill/corvus-phase-0/SKILL.md"]
-  for (const file of files) writeFixture(join(sandbox.configDir, file), "Corvus manual installation\n")
-  writeFixture(join(sandbox.configDir, "skill/corvus-phase-0/references/notes.md"), "Corvus reference\n")
-  return ["agent/corvus.md", "command/summary.md", "AGENTS.md", "skill/corvus-phase-0"]
-}
-
-function seedUnrelatedFiles(sandbox: Sandbox): Record<string, string> {
-  const files = {
-    "agent/other.md": "Other agent\n",
-    "command/other.md": "Other command\n",
-    "skill/other/SKILL.md": "Other skill\n",
-    "notes.txt": "Keep this file.\n",
-  }
-  for (const [file, contents] of Object.entries(files)) writeFixture(join(sandbox.configDir, file), contents)
-  return files
-}
-
-function seedManagedPackages(sandbox: Sandbox): string[] {
-  const dirs = [sandbox.configDir, join(sandbox.env.XDG_CACHE_HOME, "opencode"), join(sandbox.cwd, ".opencode")]
-  for (const dir of dirs) {
-    writeFixture(join(dir, "package.json"), `${JSON.stringify({
-      private: true,
-      dependencies: { "corvus-ai": "0.0.1", "other-package": "1.2.3" },
-      devDependencies: { "dev-package": "4.5.6" },
-    }, null, 2)}\n`)
-    writeFixture(join(dir, "node_modules/corvus-ai/index.js"), "corvus package\n")
-    writeFixture(join(dir, "node_modules/other-package/index.js"), "other package\n")
-    writeFixture(join(dir, "keep.txt"), "Keep this file.\n")
-  }
-  return dirs
-}
+afterEach(cleanupSandboxes)
 
 function expectCompatibilityNoticeBefore(result: Result, target: string, report: string): void {
-  const notice = [
-    `[info]  This installer writes the OpenCode 2 "plugins" key into ${target}.`,
-    '[warn]  OpenCode 1 users: 1.18.15 and older reject a config containing "plugins"; later 1.x ignore it.',
-    '[warn]  Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1; remove the "plugins" key if the installer added it.',
-  ].join("\n")
-  expect(result.output).toContain(notice)
-  expect(result.output.split(notice)).toHaveLength(2)
-  expect(result.output.indexOf(report)).toBeGreaterThan(result.output.indexOf(notice) + notice.length)
+  expect(result.output.split(notice(target))).toHaveLength(2)
+  expect(result.output.indexOf(report)).toBeGreaterThan(result.output.indexOf(notice(target)) + notice(target).length)
 }
 
-function expectLegacyWarning(result: Result, target: string, entry = "corvus-ai@latest"): void {
-  expect(result.output).toContain(`${target} also lists "${entry}" under the legacy "plugin" key. The installer never edits that key.`)
-  if (entry === ENTRY) {
-    expect(result.output).toContain(`OpenCode 2 loads "${entry}" once; identical specs in both keys are deduplicated.`)
-    expect(result.output).toContain('You can remove it from "plugin" to keep one source.')
-    expect(result.output).not.toContain("Duplicate plugin ID: corvus")
-  } else {
-    expect(result.output).toContain(`On OpenCode 2, "${entry}" loads instead of "${ENTRY}", even when the legacy entry is older; the "plugins" entry is marked failed ("Duplicate plugin ID: corvus").`)
-    expect(result.output).toContain('For OpenCode 2, remove it from "plugin" yourself, then restart opencode.')
-  }
-}
-
-function expectLegacyUninstallWarning(result: Result, target: string, entry = "corvus-ai@latest"): void {
-  expect(result.output).toContain(`${target} still lists "${entry}" under the legacy "plugin" key. The installer never edits that key.`)
-  expect(result.output).toContain('On OpenCode 2, that entry still loads Corvus; remove it to finish uninstalling. OpenCode 1 users can leave it only as the exact pin corvus-ai@0.11.2.')
-  expect(result.output).not.toContain("Duplicate plugin ID: corvus")
-  expect(result.output).not.toContain("This installer writes the OpenCode 2")
+function expectOnly(sandbox: Sandbox, before: Record<string, string>, edits: Record<string, string>): void {
+  const expected = { ...before }
+  for (const [file, text] of Object.entries(edits)) expected[relative(sandbox.root, file)] = `file:${Buffer.from(text).toString("base64")}`
+  expect(snapshot(sandbox)).toEqual(expected)
 }
 
 describe("cli install", () => {
@@ -221,593 +42,371 @@ describe("cli install", () => {
 
     expect(result.status).toBe(0)
     expect(readData(target)).toEqual({ plugins: [ENTRY] })
-    expect(result.output).toContain(target)
-    expect(result.output).toContain("Corvus AI — Plugin Installer (OpenCode 2)")
-    expect(result.output).toContain(`Target: ${target} (global)`)
-    expect(result.output).toContain("Plugin installed for OpenCode 2!")
-    expectCompatibilityNoticeBefore(result, target, "Plugin installed for OpenCode 2!")
-    expect(result.output).toContain("  1. Restart opencode to load the plugin.\n  2. Start with @corvus for multi-agent orchestration.")
-    expect(result.output).not.toContain("now available")
-    expect(result.output).not.toContain("Run OpenCode with a custom XDG_CONFIG_HOME?")
-    for (const name of ["opencode.json", "opencode.jsonc", ".opencode"]) {
-      expect(existsSync(join(sandbox.cwd, name))).toBe(false)
-    }
+    expect(result.output).toContain("Corvus AI - Plugin Installer (OpenCode 2)")
+    expect(result.output).toContain(`Config directory: ${JSON.stringify(sandbox.configDir)} (global, from XDG_CONFIG_HOME)`)
+    expectCompatibilityNoticeBefore(result, target, savedLine)
+    expect(result.output).toContain(`\n${savedLine}\n\n  Next steps:\n  1. Restart opencode; it reads its config when it starts.\n  2. Start with @corvus for multi-agent orchestration.\n  Docs: https://github.com/NachoFLizaur/corvus\n`)
+    expect(result.output).not.toContain("XDG_CONFIG_HOME=<dir>")
+    for (const name of ["opencode.json", "opencode.jsonc", ".opencode"]) expect(existsSync(join(sandbox.cwd, name))).toBe(false)
   })
 
-  test("--v2 prints one deprecation note and installs the same entry as flagless install", () => {
-    const bare = createSandbox({ xdg: true })
-    const deprecated = createSandbox({ xdg: true })
-    const note = "--v2 is deprecated and no longer needed; OpenCode 2 is the only supported host (no-op)."
-
-    const bareResult = run(bare, [])
-    const deprecatedResult = run(deprecated, ["--v2"])
-
-    expect([bareResult.status, deprecatedResult.status]).toEqual([0, 0])
-    expect(readData(configFile(deprecated))).toEqual({ plugins: [ENTRY] })
-    expect(readRaw(configFile(deprecated))).toBe(readRaw(configFile(bare)))
-    expect(deprecatedResult.output.split("\n").filter((line) => line.includes(note))).toEqual([`[info]  ${note}`])
-    expect(bareResult.output).not.toContain(note)
-  })
-
-  test("keeps other entries and collapses every corvus entry into one current one", () => {
+  test.each([
+    ["--v2", "[info]  --v2 is deprecated and no longer needed; OpenCode 2 is the only supported host (no-op)."],
+    ["--global", "[info]  The installer always targets the global OpenCode 2 config, so --global is implied (no-op)."],
+    ["--force", undefined],
+  ])("%s changes nothing about what install writes", (flag, note) => {
     const sandbox = createSandbox({ xdg: true })
-    const target = seed(
-      sandbox,
-      `${JSON.stringify({ plugins: ["other-plugin@1.0.0", "corvus-ai", "corvus-ai@0.0.1"], model: "acme/model" }, null, 2)}\n`,
-    )
-
-    const result = run(sandbox, [])
-
+    const result = run(sandbox, [flag])
     expect(result.status).toBe(0)
-    expect(readData(target)).toEqual({ plugins: ["other-plugin@1.0.0", ENTRY], model: "acme/model" })
+    if (note) expect(result.output.split(note)).toHaveLength(2)
+    expect(result.output).toContain(savedLine)
+    expect(readRaw(configFile(sandbox))).toBe(`{\n  "plugins": ["${ENTRY}"]\n}\n`)
   })
 
-  test("preserves comments and unrelated settings byte-for-byte outside the plugins array", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const prefix = '{\n  // Keep this comment.\n  "theme" : "custom",\n  "plugins": '
-    const suffix = ',\n  /* Keep this comment too. */\n  "model" : "acme/model",\n  "agents": { "helper": { "disabled": false } }\n}\n'
-    const target = seed(sandbox, `${prefix}["before", "corvus-ai@0.0.1", "between", "corvus-ai", "after"]${suffix}`, "opencode.jsonc")
-
-    const result = run(sandbox, [])
-
-    expect(result.status).toBe(0)
-    expect(readRaw(target)).toBe(`${prefix}[\n    "before",\n    "${ENTRY}",\n    "between",\n    "after"\n  ]${suffix}`)
-  })
-
-  test.each(["corvus-ai@0.0.1", "corvus-ai@0.11.2", "corvus-ai@latest"])("keeps legacy %s byte-identical and explains how to activate the saved pin", (entry) => {
-    const sandbox = createSandbox({ xdg: true })
-    const legacy = `"plugin": ["${entry}"]`
-    const target = seed(sandbox, `{\n  ${legacy},\n  "model": "acme/model"\n}\n`)
-
-    const result = run(sandbox, [])
-
-    expect(result.status).toBe(0)
-    expect(readRaw(target)).toBe(`{\n  "plugins": [\n    "${ENTRY}"\n  ],\n  ${legacy},\n  "model": "acme/model"\n}\n`)
-    expectLegacyWarning(result, target, entry)
-    expect(result.output).toContain("Plugin entry saved; legacy entry still loads on OpenCode 2.")
-    expect(result.output).toContain(`  1. Remove "${entry}" from the legacy "plugin" key in ${target} for OpenCode 2.\n  2. Restart opencode to load "${ENTRY}".`)
-    expect(result.output).not.toContain("Plugin installed for OpenCode 2!")
-    expect(result.output).not.toContain("now available")
-  })
-
-  test("identical legacy and pinned specs load once and can be reduced to one source", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const legacy = `"plugin": ["${ENTRY}"]`
-    const target = seed(sandbox, `{\n  ${legacy}\n}\n`)
-
-    const result = run(sandbox, [])
-
-    expect(result.status).toBe(0)
-    expectLegacyWarning(result, target, ENTRY)
-    expect(readRaw(target)).toContain(legacy)
-    expect(readData(target)).toEqual({ plugin: [ENTRY], plugins: [ENTRY] })
-    expect(result.output).toContain("Plugin installed for OpenCode 2!")
-    expect(result.output).toContain("1. Restart opencode to load the plugin.")
-  })
-
-  test("a legacy key without Corvus gets one informational line and remains byte-identical", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const legacy = '"plugin" : [ "other-plugin" ]'
-    const target = seed(sandbox, `{\n  ${legacy}\n}\n`)
-
-    const result = run(sandbox, [])
-
-    expect(result.status).toBe(0)
-    expect(readRaw(target)).toContain(legacy)
-    expect(result.output.split("\n").filter((line) => line.includes('legacy "plugin" key'))).toEqual([
-      `[info]  ${target} has a legacy "plugin" key — left untouched. The installer never edits that key.`,
-    ])
-    expect(result.output).not.toContain("Duplicate plugin ID: corvus")
-    expect(result.output).toContain("Plugin installed for OpenCode 2!")
-  })
-
-  test("uses ~/.config/opencode and a host-neutral custom-directory tip when XDG_CONFIG_HOME is unset", () => {
+  test("uses ~/.config/opencode and a custom-directory tip pinned to this version when XDG_CONFIG_HOME is unset", () => {
     const sandbox = createSandbox({ xdg: false })
-    const target = seed(sandbox, "{}\n")
 
     const result = run(sandbox, [])
 
     expect(result.status).toBe(0)
-    expect(target).toBe(join(sandbox.env.HOME, ".config", "opencode", "opencode.json"))
-    expect(readData(target)).toEqual({ plugins: [ENTRY] })
-    expect(result.output).not.toContain("Config dir from")
-    expect(result.output).toContain("Run OpenCode with a custom XDG_CONFIG_HOME? Re-run with the same value:\n    XDG_CONFIG_HOME=<dir> npx corvus-ai")
-    expect(result.output).not.toContain("oc2")
-    expect(result.output).not.toContain("opencode2")
+    expect(readData(configFile(sandbox))).toEqual({ plugins: [ENTRY] })
+    expect(result.output).toContain(`Config directory: ${JSON.stringify(sandbox.configDir)} (global, default under HOME)`)
+    expect(result.output).toContain(`  Does OpenCode run with a different XDG_CONFIG_HOME or OPENCODE_CONFIG_DIR? Re-run with the same value, e.g.:\n    XDG_CONFIG_HOME=<dir> ${COMMAND}\n`)
   })
 
-  test("--global prints its no-op message and installs the same entry as flagless install", () => {
-    const bare = createSandbox({ xdg: true })
-    const implied = createSandbox({ xdg: true })
-
-    const bareResult = run(bare, [])
-    const impliedResult = run(implied, ["--global"])
-
-    expect([bareResult.status, impliedResult.status]).toEqual([0, 0])
-    expect(readData(configFile(implied))).toEqual({ plugins: [ENTRY] })
-    expect(readRaw(configFile(implied))).toBe(readRaw(configFile(bare)))
-
-    const note = "The installer always targets the global OpenCode 2 config, so --global is implied (no-op)."
-    expect(impliedResult.output).toContain(note)
-    expect(bareResult.output).not.toContain(note)
-  })
-
-  test.each(RUN_MODES.flatMap(({ args }) => [null, ENTRY, "corvus-ai@latest"].map((entry) => ({ args, entry }))))("current install distinguishes legacy action from nothing to do without a notice or writes: %j", ({ args, entry }) => {
+  test.each(RUN_MODES)("refuses to edit a non-array plugins key and leaves the file untouched: %j", ({ args }) => {
     const sandbox = createSandbox({ xdg: true })
-    const target = seed(
-      sandbox,
-      `${JSON.stringify({ ...(entry === null ? {} : { plugin: [entry] }), plugins: ["other-plugin@1.0.0", ENTRY] }, null, 2)}\n`,
-    )
+    const target = seed(sandbox, '{\n  "plugins": "corvus-ai@0.0.1"\n}\n')
     const before = snapshot(sandbox)
 
     const result = run(sandbox, args)
 
-    expect(result.status).toBe(0)
-    expect(snapshot(sandbox)).toEqual(before)
-
-    expect(result.output).toContain(`Current "plugins": "other-plugin@1.0.0", "${ENTRY}"`)
-    if (entry !== null) {
-      expectLegacyWarning(result, target, entry)
-      expect(result.output.indexOf(`${target} also lists`)).toBeLessThan(result.output.indexOf(`"${ENTRY}" is already in the plugins array.`))
-    }
-    if (entry !== null && entry !== ENTRY) {
-      expect(result.output).toContain("Nothing to write; remove the legacy entry above for OpenCode 2.")
-      expect(result.output).not.toContain("Nothing to do.")
-    } else {
-      expect(result.output).toContain("Nothing to do.")
-      expect(result.output).not.toContain("Nothing to write;")
-    }
-    expect(result.output).not.toContain("This installer writes the OpenCode 2")
-  })
-
-  test("refuses to edit a non-array plugins key and leaves the file untouched", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, `${JSON.stringify({ plugins: "corvus-ai" }, null, 2)}\n`)
-    const before = snapshot(sandbox)
-
-    const result = run(sandbox, [])
-
     expect(result.status).toBe(1)
-    expect(snapshot(sandbox)).toEqual(before)
-    expect(result.output).toContain(`"plugins" in ${target} is not an array.`)
-    expect(result.output).toContain('OpenCode 2 expects "plugins": ["corvus-ai@1.2.3"]. Fix the key manually, then re-run.')
-  })
-
-  test("refuses an edit that would produce invalid JSON and writes nothing", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, '{"plugins":["other]plugin"], "theme":"unchanged"}\n', "opencode.jsonc")
-    const before = snapshot(sandbox)
-
-    const result = run(sandbox, [])
-
-    expect(result.status).toBe(1)
-    expect(result.output).toContain(`Refusing to edit ${target}: the change would produce invalid JSON (`)
+    expect(result.output).toContain(`[error] "plugins" in ${JSON.stringify(target)} is not an array at line 2, column 14.\n[error] OpenCode 2 expects "plugins": ["corvus-ai@1.2.3"]. Fix the key manually, then re-run.\n[error] Install refused. No files were changed. Fix the "plugins" key manually, then run '${COMMAND}' again.\n`)
     expect(snapshot(sandbox)).toEqual(before)
   })
 
-  test("refuses an unparsable existing config and writes nothing", () => {
+  test.each(["absent", "existing"])("install dry-run warns before previewing an %s config and writes nothing", state => {
     const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, '{"plugins": [\n', "opencode.jsonc")
-    const before = snapshot(sandbox)
-
-    const result = run(sandbox, [])
-
-    expect(result.status).toBe(1)
-    expect(result.output).toContain(`Failed to parse ${target}:`)
-    expect(snapshot(sandbox)).toEqual(before)
-  })
-
-  test.each(["absent", "existing"])("install dry-run warns before previewing an %s config and writes nothing", (state) => {
-    const sandbox = createSandbox({ xdg: true })
-    if (state === "existing") seed(sandbox, '{"plugins":["other", "corvus-ai@0.0.1"], "theme":"custom"}\n')
+    const target = configFile(sandbox)
+    if (state === "existing") seed(sandbox, '{"theme": "dark"}\n')
     const before = snapshot(sandbox)
 
     const result = run(sandbox, ["--dry-run"])
 
     expect(result.status).toBe(0)
-    expect(result.output).toContain("Dry run complete. No files were changed.")
-    expectCompatibilityNoticeBefore(result, configFile(sandbox), state === "existing" ? "Will replace" : "Will add")
+    const planned = `[info]  Would save "${ENTRY}" in "opencode.json".`
+    expectCompatibilityNoticeBefore(result, target, planned)
+    expect(result.output).toContain(`\n${planned}\n  Docs: https://github.com/NachoFLizaur/corvus\n[info]  Dry run complete. No files were changed.\n`)
+    expect(result.output).not.toMatch(/Next steps|\[ok\]/)
     expect(snapshot(sandbox)).toEqual(before)
   })
 })
 
 describe("cli uninstall", () => {
-  test.each(["corvus-ai@latest", "corvus-ai@0.11.2"])("drops a corvus-only plugins key but reports legacy %s still loads on OpenCode 2", (entry) => {
+  test.each(EVERY_FLOW.filter(({ args }) => args.includes("--uninstall")))("legacy-only config: nothing to remove, the entry is listed and no byte changes: %j", ({ args }) => {
     const sandbox = createSandbox({ xdg: true })
-    const legacy = `"plugin": ["${entry}"]`
-    const target = seed(sandbox, `{\n  ${legacy},\n  "plugins": ["corvus-ai@0.0.1"]\n}\n`)
-
-    const result = run(sandbox, ["--uninstall", "--force"])
-
-    expect(result.status).toBe(0)
-
-    expect(readData(target)).toEqual({ plugin: [entry] })
-    expect(readRaw(target)).toContain(legacy)
-    expect(result.output).toContain(`Removed "corvus-ai@0.0.1" from ${target}`)
-    expectLegacyUninstallWarning(result, target, entry)
-    expect(result.output).toContain('Corvus removed from "plugins"; a legacy "plugin" entry still loads it on OpenCode 2 (see above).')
-    expect(result.output).not.toContain("Plugin removed!")
-    expect(result.output).not.toContain("Identical corvus specs")
-    expect(result.output).not.toContain("This installer writes the OpenCode 2")
-  })
-
-  test("removes only corvus entries and preserves comments, settings and plugin order", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const prefix = `{\n  // Keep this comment.\n  ${LEGACY_KEY},\n  "plugins": `
-    const suffix = ',\n  "model" : "acme/model"\n}\n'
-    const targets = [
-      configFile(sandbox, "opencode.jsonc"),
-      join(sandbox.cwd, "opencode.json"),
-      join(sandbox.cwd, ".opencode/opencode.jsonc"),
-      join(sandbox.root, "opencode.json"),
-    ]
-    for (const target of targets) {
-      writeFixture(target, `${prefix}["before", "corvus-ai", "middle", "corvus-ai@0.0.1", "corvus-ai-helper", "after"]${suffix}`)
-    }
-
-    const result = run(sandbox, ["--uninstall", "--force"])
-
-    expect(result.status).toBe(0)
-    for (const target of targets) {
-      expect(readRaw(target)).toBe(`${prefix}[\n    "before",\n    "middle",\n    "corvus-ai-helper",\n    "after"\n  ]${suffix}`)
-    }
-    expect(result.output).not.toContain("Duplicate plugin ID: corvus")
-  })
-
-  test.each(["corvus-ai@latest", "corvus-ai@0.11.2"])("legacy-only %s gets host-specific guidance and nothing-to-remove without writes", (entry) => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = join(sandbox.cwd, "opencode.json")
-    const contents = `{\n  "plugin": ["${entry}"],\n  "model": "acme/model"\n}\n`
-    writeFixture(target, contents)
+    seed(sandbox, `{\n  ${LEGACY_KEY}\n}\n`)
     const before = snapshot(sandbox)
-
-    const result = run(sandbox, ["--uninstall", "--force"])
-
-    expect(result.status).toBe(0)
-    expectLegacyUninstallWarning(result, target, entry)
-    expect(result.output).toContain('Nothing to remove from "plugins" or managed packages.')
-    expect(result.output).not.toContain("Plugin removed!")
-    expect(snapshot(sandbox)).toEqual(before)
-  })
-
-  test("reports successful removal and cleans managed packages while keeping unrelated dependencies and files", () => {
-    const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, `${JSON.stringify({ plugins: [ENTRY] })}\n`)
-    const dirs = seedManagedPackages(sandbox)
-
-    const result = run(sandbox, ["--uninstall", "--force"])
-
-    expect(result.status).toBe(0)
-    expect(result.output).toContain("Corvus AI — Plugin Uninstaller (OpenCode 2)")
-    expect(result.output).toContain("Plugin removed!")
-    expect(readData(configFile(sandbox))).toEqual({})
-    for (const dir of dirs) {
-      expect(readData(join(dir, "package.json"))).toEqual({
-        private: true,
-        dependencies: { "other-package": "1.2.3" },
-        devDependencies: { "dev-package": "4.5.6" },
-      })
-      expect(existsSync(join(dir, "node_modules/corvus-ai"))).toBe(false)
-      expect(readRaw(join(dir, "node_modules/other-package/index.js"))).toBe("other package\n")
-      expect(readRaw(join(dir, "keep.txt"))).toBe("Keep this file.\n")
-    }
-  })
-
-  test("reports nothing to remove instead of success when no entries or managed packages exist", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const before = snapshot(sandbox)
-
-    const result = run(sandbox, ["--uninstall", "--force"])
-
-    expect(result.status).toBe(0)
-    expect(result.output).toContain('corvus-ai was not found in any "plugins" array.')
-    expect(result.output).toContain('Nothing to remove from "plugins" or managed packages.')
-    expect(result.output).not.toContain("Plugin removed!")
-    expect(snapshot(sandbox)).toEqual(before)
-  })
-
-  test("managed-only cleanup reports that a legacy entry still loads Corvus", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, `{\n  ${LEGACY_KEY}\n}\n`)
-    seedManagedPackages(sandbox)
-
-    const result = run(sandbox, ["--uninstall", "--force"])
-
-    expect(result.status).toBe(0)
-    expect(readRaw(target)).toBe(`{\n  ${LEGACY_KEY}\n}\n`)
-    expectLegacyUninstallWarning(result, target)
-    expect(result.output).toContain('Managed packages cleaned; a legacy "plugin" entry still loads Corvus on OpenCode 2 (see above).')
-    expect(result.output).not.toContain("Plugin removed!")
-  })
-
-  test("warns about an unmanaged ancestor package without deleting it", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const stale = join(sandbox.root, "node_modules/corvus-ai")
-    writeFixture(join(stale, "index.js"), "unmanaged package\n")
-    const before = snapshot(sandbox)
-
-    const result = run(sandbox, ["--uninstall", "--force"])
-
-    expect(result.status).toBe(0)
-    expect(result.output).toContain(stale)
-    expect(result.output).toContain("These are outside OpenCode's managed directories.")
-    expect(snapshot(sandbox)).toEqual(before)
-  })
-
-  test("uninstall dry-run writes nothing to configs or managed and unmanaged packages", () => {
-    const sandbox = createSandbox({ xdg: true })
-    seed(sandbox, `{\n  ${LEGACY_KEY},\n  "plugins": ["other", "${ENTRY}"]\n}\n`)
-    writeFixture(join(sandbox.cwd, "opencode.json"), `${JSON.stringify({ plugins: [ENTRY], theme: "custom" })}\n`)
-    seedManagedPackages(sandbox)
-    writeFixture(join(sandbox.root, "node_modules/corvus-ai/index.js"), "unmanaged package\n")
-    const before = snapshot(sandbox)
-
-    const result = run(sandbox, ["--uninstall", "--dry-run", "--force"])
-
-    expect(result.status).toBe(0)
-    expect(result.output).toContain("Dry run complete. No files were changed.")
-    expect(result.output).not.toContain("This installer writes the OpenCode 2")
-    expect(snapshot(sandbox)).toEqual(before)
-  })
-})
-
-describe("cli migrate", () => {
-  test.each([
-    ["an unparsable config", '{"plugins": [\n', "Failed to parse"],
-    ["a non-array plugins value", '{"plugins": "corvus-ai"}\n', 'is not an array.'],
-  ])("migration refuses %s before cleanup with install-equivalent diagnostics", (_label, contents, diagnostic) => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, contents)
-    const manualItems = seedManualItems(sandbox)
-    seedUnrelatedFiles(sandbox)
-    const before = snapshot(sandbox)
-    const installSandbox = createSandbox({ xdg: true })
-    const installTarget = seed(installSandbox, contents)
-    const installBefore = snapshot(installSandbox)
-
-    const result = run(sandbox, ["--migrate", "--force"])
-    const installResult = run(installSandbox, [])
-
-    expect([result.status, installResult.status]).toEqual([1, 1])
-    expect(result.output).toContain(diagnostic)
-    expect(result.output.split("\n").filter((line) => line.startsWith("[error]"))).toEqual(
-      installResult.output.split(installTarget).join(target).split("\n").filter((line) => line.startsWith("[error]")),
-    )
-    expect(snapshot(sandbox)).toEqual(before)
-    expect(snapshot(installSandbox)).toEqual(installBefore)
-    for (const item of manualItems) expect(existsSync(join(sandbox.configDir, item))).toBe(true)
-  })
-
-  test("migration leaves config bytes intact but removes manual items before an invalid-result refusal", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const contents = '{"plugins":["other]plugin"], "theme":"unchanged"}\n'
-    const target = seed(sandbox, contents, "opencode.jsonc")
-    const manualItems = seedManualItems(sandbox)
-    seedUnrelatedFiles(sandbox)
-    const before = snapshot(sandbox)
-    const removedPaths = manualItems.map((item) => relative(sandbox.root, join(sandbox.configDir, item)))
-    const expected = Object.fromEntries(Object.entries(before).filter(([file]) =>
-      !removedPaths.some((removed) => file === removed || file.startsWith(`${removed}${sep}`)),
-    ))
-    const installSandbox = createSandbox({ xdg: true })
-    const installTarget = seed(installSandbox, contents, "opencode.jsonc")
-    const installBefore = snapshot(installSandbox)
-
-    const result = run(sandbox, ["--migrate", "--force"])
-    const installResult = run(installSandbox, [])
-
-    expect([result.status, installResult.status]).toEqual([1, 1])
-    expect(result.output).toContain(`Refusing to edit ${target}: the change would produce invalid JSON (`)
-    expect(result.output.split("\n").filter((line) => line.startsWith("[error]"))).toEqual(
-      installResult.output.split(installTarget).join(target).split("\n").filter((line) => line.startsWith("[error]")),
-    )
-    expect(result.output.indexOf("[ok]    Removed:")).toBeLessThan(result.output.indexOf("[error] Refusing to edit"))
-    expect(readRaw(target)).toBe(contents)
-    expect(snapshot(sandbox)).toEqual(expected)
-    expect(snapshot(installSandbox)).toEqual(installBefore)
-    for (const item of manualItems) expect(existsSync(join(sandbox.configDir, item))).toBe(false)
-  })
-
-  test("warns before removing enumerated manual items and pins plugins while preserving unrelated files and settings", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const manualItems = seedManualItems(sandbox)
-    const unrelated = seedUnrelatedFiles(sandbox)
-    const prefix = `{\n  // Keep this comment.\n  ${LEGACY_KEY},\n  "plugins": `
-    const suffix = ',\n  "theme" : "custom",\n  /* Keep this too. */\n  "model": "acme/model"\n}\n'
-    const target = seed(sandbox, `${prefix}["before", "corvus-ai@0.0.1", "between", "corvus-ai", "after"]${suffix}`, "opencode.jsonc")
-
-    const result = run(sandbox, ["--migrate", "--force"])
-
-    expect(result.status).toBe(0)
-    expect(result.output).toContain("Corvus AI — Migration Tool (OpenCode 2)")
-    expect(result.output).toContain(`Plugin target: ${target} (global)`)
-    expect(result.output).toContain("Migration complete; legacy entry still loads on OpenCode 2.")
-    expect(result.output).toContain(`1. Remove "corvus-ai@latest" from the legacy "plugin" key in ${target} for OpenCode 2.\n  2. Restart opencode to load "${ENTRY}".`)
-    expect(result.output).not.toContain("are now loaded")
-    expectCompatibilityNoticeBefore(result, target, "[ok]    Removed:")
-    for (const item of manualItems) expect(existsSync(join(sandbox.configDir, item))).toBe(false)
-    for (const [file, contents] of Object.entries(unrelated)) expect(readRaw(join(sandbox.configDir, file))).toBe(contents)
-    expect(readRaw(target)).toBe(`${prefix}[\n    "before",\n    "${ENTRY}",\n    "between",\n    "after"\n  ]${suffix}`)
-    expectLegacyWarning(result, target)
-  })
-
-  test("warns before installing the pinned entry when migration finds no manual items", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const unrelated = seedUnrelatedFiles(sandbox)
-    writeFixture(join(sandbox.configDir, "AGENTS.md"), "# Other project instructions\n")
-
-    const result = run(sandbox, ["--migrate", "--force"])
-
-    expect(result.status).toBe(0)
-    expect(result.output).toContain(`No manual corvus files found in ${sandbox.configDir}`)
-    expect(result.output).toContain("Migration complete!")
-    expect(result.output).toContain("1. Restart opencode to load the plugin.")
-    expectCompatibilityNoticeBefore(result, configFile(sandbox), `[ok]    Added "${ENTRY}"`)
-    expect(readData(configFile(sandbox))).toEqual({ plugins: [ENTRY] })
-    for (const [file, contents] of Object.entries(unrelated)) expect(readRaw(join(sandbox.configDir, file))).toBe(contents)
-    expect(readRaw(join(sandbox.configDir, "AGENTS.md"))).toBe("# Other project instructions\n")
-  })
-
-  test.each([
-    ["with removable inventory and no config", true, false],
-    ["without removable inventory or a config", false, false],
-    ["with removable inventory and an existing config", true, true],
-    ["without removable inventory and with an existing config", false, true],
-  ] as const)("migration dry-run warns before previewing changes and writes nothing %s", (_label, hasInventory, hasConfig) => {
-    const sandbox = createSandbox({ xdg: true })
-    if (hasInventory) seedManualItems(sandbox)
-    seedUnrelatedFiles(sandbox)
-    if (hasConfig) seed(sandbox, `{\n  ${LEGACY_KEY},\n  "plugins": ["other", "corvus-ai@0.0.1"],\n  "theme": "custom"\n}\n`)
-    const before = snapshot(sandbox)
-
-    const result = run(sandbox, ["--migrate", "--dry-run", "--force"])
-
-    expect(result.status).toBe(0)
-    expect(result.output).toContain("Dry run complete. No files were changed.")
-    expectCompatibilityNoticeBefore(result, configFile(sandbox), hasConfig ? "Would replace" : "Would add")
-    expect(snapshot(sandbox)).toEqual(before)
-  })
-
-  test.each(RUN_MODES.flatMap(({ args }) => [null, ENTRY, "corvus-ai@latest"].map((entry) => ({ args, entry }))))("current migration distinguishes legacy action from nothing to do without a notice or writes: %j", ({ args, entry }) => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, `${JSON.stringify({ ...(entry === null ? {} : { plugin: [entry] }), plugins: [ENTRY], model: "acme/model" })}\n`)
-    const before = snapshot(sandbox)
-
-    const result = run(sandbox, ["--migrate", "--force", ...args])
-
-    expect(result.status).toBe(0)
-    expect(result.output).toContain("is already in the plugins array")
-    if (entry !== null) expectLegacyWarning(result, target, entry)
-    if (entry !== null && entry !== ENTRY) {
-      expect(result.output).toContain("Nothing to write; remove the legacy entry above for OpenCode 2.")
-      expect(result.output).not.toContain("Nothing to do.")
-    } else {
-      expect(result.output).toContain("Nothing to do.")
-      expect(result.output).not.toContain("Nothing to write;")
-    }
-    expect(result.output).not.toContain("This installer writes the OpenCode 2")
-    expect(snapshot(sandbox)).toEqual(before)
-  })
-
-  test("warns before migration cleanup even when the plugin entry is current", () => {
-    const sandbox = createSandbox({ xdg: true })
-    const manualItems = seedManualItems(sandbox)
-    const contents = `${JSON.stringify({ plugins: [ENTRY] })}\n`
-    const target = seed(sandbox, contents)
-
-    const result = run(sandbox, ["--migrate", "--force"])
-
-    expect(result.status).toBe(0)
-    expectCompatibilityNoticeBefore(result, target, "[ok]    Removed:")
-    for (const item of manualItems) expect(existsSync(join(sandbox.configDir, item))).toBe(false)
-    expect(readRaw(target)).toBe(contents)
-    expect(result.output).toContain(`Removed ${manualItems.length} corvus item(s) from ${sandbox.configDir}`)
-    expect(result.output).toContain(`Manual files removed: ${manualItems.length}`)
-    expect(result.output).not.toContain("Nothing to do.")
-  })
-})
-
-describe("cli output order", () => {
-  test.each([
-    { migrate: false, dryRun: false },
-    { migrate: false, dryRun: true },
-    { migrate: true, dryRun: false },
-    { migrate: true, dryRun: true },
-  ])("notice and recovery guidance precede legacy instructions and the plan: %j", ({ migrate, dryRun }) => {
-    const sandbox = createSandbox({ xdg: true })
-    const target = seed(sandbox, `{\n  ${LEGACY_KEY}\n}\n`)
-    if (migrate) seedManualItems(sandbox)
-    const before = snapshot(sandbox)
-    const args = [...(migrate ? ["--migrate", "--force"] : []), ...(dryRun ? ["--dry-run"] : [])]
 
     const result = run(sandbox, args)
 
     expect(result.status).toBe(0)
-    const legacyStart = `${target} also lists "corvus-ai@latest"`
-    const legacyEnd = 'For OpenCode 2, remove it from "plugin" yourself, then restart opencode.'
-    expectCompatibilityNoticeBefore(result, target, legacyStart)
-    expectLegacyWarning(result, target)
-    expect(result.output.indexOf(legacyEnd)).toBeLessThan(result.output.indexOf(migrate ? "Would add" : "Will add"))
-    if (dryRun) expect(snapshot(sandbox)).toEqual(before)
-    else expect(readRaw(target)).toContain(LEGACY_KEY)
+    expect(result.output).toContain(`[warn]    "plugin" in "opencode.json", line 2: "corvus-ai@latest"\n${uninstallAdvice}\n`)
+    expect(result.output).toContain('\n[warn]  No Corvus entry found in "plugins" in the global config files; nothing to remove. Other Corvus entries are listed above.\n')
+    expect(result.output).not.toContain("[y/N]")
+    expect(snapshot(sandbox)).toEqual(before)
+  })
+
+  test("reports nothing to remove at ok level when no entry exists anywhere", () => {
+    const sandbox = createSandbox({ xdg: true })
+    const before = snapshot(sandbox)
+
+    const result = run(sandbox, ["--uninstall"])
+
+    expect(result.status).toBe(0)
+    expect(result.output).toContain(`${noPackages}\n\n[ok]    No Corvus entry found in "plugins" in the global config files; nothing to remove.\n`)
+    expect(snapshot(sandbox)).toEqual(before)
+  })
+
+  test("uninstall dry-run names the removal and writes nothing", () => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, `{\n  ${LEGACY_KEY},\n  "plugins": ["${ENTRY}", "other"]\n}\n`)
+    const before = snapshot(sandbox)
+
+    const result = run(sandbox, ["--uninstall", "--dry-run"])
+
+    expect(result.status).toBe(0)
+    expect(result.output).toContain('\n[warn]  Would remove 1 Corvus entry from "opencode.json". Other Corvus entries are listed above.\n  Docs: https://github.com/NachoFLizaur/corvus\n[info]  Dry run complete. No files were changed.\n')
+    expect(result.output).not.toContain("[y/N]")
+    expect(snapshot(sandbox)).toEqual(before)
+  })
+})
+
+describe("cli terminal output", () => {
+  const controls = "\x1b[2J\x1b]0;title\x07\x85\x7f\u202e\u2028\u2029"
+  const escaped = (value: string): string => JSON.stringify(value).replace(/[^\x20-\x7e]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)
+
+  test.each(EVERY_FLOW)("escapes hostile entry specs in the list of other entries: %j", ({ args }) => {
+    const sandbox = createSandbox({ xdg: true })
+    const entry = `corvus-ai@${controls}`
+    seed(sandbox, `${JSON.stringify({ plugin: [entry, [entry, {}]], plugins: ["corvus-ai@0.0.1", { package: entry, options: null }] })}\n`)
+    writeFixture(join(sandbox.cwd, "opencode.json"), JSON.stringify({ plugins: [entry] }))
+    const before = snapshot(sandbox)
+
+    const result = run(sandbox, args)
+
+    expect(result.status).toBe(0)
+    expect(result.output).toMatch(/^[\x20-\x7e\n]*$/)
+    expect(result.output.split(escaped(entry))).toHaveLength(4)
+    if (args.includes("--dry-run")) expect(snapshot(sandbox)).toEqual(before)
+  })
+
+  test.each(EVERY_FLOW)("escapes filesystem path controls from HOME and from XDG_CONFIG_HOME: %j", ({ args }) => {
+    for (const xdg of [false, true]) {
+      const base = createSandbox({ xdg })
+      const moved = join(base.root, `moved-${controls}-dir`)
+      const sandbox = { ...base, configDir: join(moved, xdg ? "opencode" : ".config/opencode"), env: { ...base.env, ...(xdg ? { XDG_CONFIG_HOME: moved } : { HOME: moved }) } }
+      mkdirSync(sandbox.configDir, { recursive: true })
+      const target = seed(sandbox, `${JSON.stringify({ plugins: ["corvus-ai@0.0.1"] })}\n`)
+      const before = snapshot(sandbox)
+
+      const result = run(sandbox, args)
+
+      expect(result.status).toBe(0)
+      expect(result.output).toMatch(/^[\x20-\x7e\n]*$/)
+      expect(result.output).toContain(`Config directory: ${escaped(sandbox.configDir)}`)
+      if (!args.includes("--uninstall")) expect(result.output).toContain(escaped(target))
+      if (args.includes("--dry-run")) expect(snapshot(sandbox)).toEqual(before)
+      else expectOnly(sandbox, before, { [target]: args.includes("--uninstall") ? "{}\n" : `${JSON.stringify({ plugins: [ENTRY] })}\n` })
+    }
+  })
+
+  test.each(EVERY_FLOW)("escapes unknown argument controls: %j", ({ args }) => {
+    const sandbox = createSandbox({ xdg: true })
+    const arg = `--unknown-${controls}`
+    const before = snapshot(sandbox)
+
+    const result = run(sandbox, [...args, arg])
+
+    expect(result.status).toBe(1)
+    expect(result.output).toBe(`[error] Unknown option: ${escaped(arg)}\n[error] Run '${COMMAND} --help' for usage.\n`)
+    expect(snapshot(sandbox)).toEqual(before)
+  })
+
+  test.each(EVERY_FLOW)("reports malformed config positions without contents: %j", ({ args }) => {
+    const sandbox = createSandbox({ xdg: true })
+    const badLine = '  "apiKey": "PRIVATE_SENTINEL", !'
+    const target = seed(sandbox, `{\r\n  /* private comment */\r\n${badLine}\r\n}\n`, "opencode.jsonc")
+    const before = snapshot(sandbox)
+
+    const result = run(sandbox, args)
+
+    expect(result.status).toBe(1)
+    expect(result.output.split("\n").filter((line) => line.startsWith("[error]"))).toEqual([
+      `[error] Failed to parse ${escaped(target)} at line 3, column ${badLine.indexOf("!") + 1}.`,
+      `[error] ${args.includes("--uninstall") ? "Uninstall" : "Install"} refused. No files were changed. Fix the JSON syntax at that position, then run '${COMMAND}${args.includes("--uninstall") ? " --uninstall" : ""}' again.`,
+    ])
+    expect(result.output).not.toMatch(/PRIVATE|SENTINEL|apiKey/)
+    expect(snapshot(sandbox)).toEqual(before)
+  })
+
+  test("escapes filesystem failures without an uncaught stack or writes", () => {
+    const base = createSandbox({ xdg: true })
+    const xdg = join(base.root, `failure-${controls}-dir`)
+    const sandbox = { ...base, configDir: join(xdg, "opencode"), env: { ...base.env, XDG_CONFIG_HOME: xdg } }
+    mkdirSync(configFile(sandbox), { recursive: true })
+    const before = snapshot(sandbox)
+
+    const result = run(sandbox, [])
+
+    expect(result.status).toBe(1)
+    expect(result.output).toMatch(/^[\x20-\x7e\n]*$/)
+    expect(result.output).toContain(`[error] Cannot inspect ${escaped(configFile(sandbox))}: it is not a regular file.`)
+    expect(result.output).not.toContain("node:fs")
+    expect(snapshot(sandbox)).toEqual(before)
+  })
+
+  test("omits config contents from diagnostics of an unexpected root", () => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, '"PRIVATE_SENTINEL"\n')
+    const before = snapshot(sandbox)
+
+    const result = run(sandbox, [])
+
+    expect(result.status).toBe(1)
+    expect(result.output).not.toMatch(/PRIVATE_SENTINEL|TypeError:/)
+    expect(snapshot(sandbox)).toEqual(before)
+  })
+
+  test.each(EVERY_FLOW)("the screens state the write and list entries without saying what OpenCode loads: %j", ({ args }) => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, `{"plugin":["corvus-ai@0.11.2"],"plugins":["corvus-ai@0.0.1","-corvus",{"package":"corvus-ai","options":null}]}`)
+    writeFixture(join(sandbox.cwd, ".opencode/opencode.json"), '{"plugins":["corvus-ai@0.10.0","-corvus"]}')
+    for (const result of [run(sandbox, args), run(sandbox, args)]) {
+      expect(result.status).toBe(0)
+      expect(result.output).not.toMatch(/\bloads\b|\bloaded\b|will load|expected to|predict|deduplicated|disabled|\bactive\b|\bignores\b|duplicate plugin id|cannot be determined/i)
+    }
   })
 })
 
 describe("cli options", () => {
-  test("help explains the OpenCode 1 hazard, exact pin and recovery without writing anything", () => {
+  test("help names the pin, every option and the OpenCode 1 hazard without writing anything", () => {
     const sandbox = createSandbox({ xdg: true })
     const before = snapshot(sandbox)
 
     const result = run(sandbox, ["--help"])
 
     expect(result.status).toBe(0)
-    expect(result.output).toContain([
-      'This installer writes the OpenCode 2 "plugins" key into the global config.',
-      'OpenCode 1 users: 1.18.15 and older reject a config containing "plugins"; later 1.x ignore it.',
-      'Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1; remove the "plugins" key if the installer added it.',
-    ].join("\n"))
-    expect(result.output).not.toContain('OpenCode 1 users: keep corvus-ai@0.11.2 in your "plugin" array; this installer writes the OpenCode 2 "plugins" key.')
+    for (const phrase of [
+      `Usage: ${COMMAND} [options]`, `save ${ENTRY} in "plugins"`, "none is removed.", '"plugin" key are listed, never edited. No package is deleted.',
+      "--dry-run      Show what would change; change nothing.", "--force        Answer yes to the uninstall confirmation.", "--help, -h", "--v2, --global",
+      "an unqualified npx corvus-ai can run an older copy installed in the current project.",
+      '1.18.15 and older reject a config containing "plugins"', 'Keep corvus-ai@0.11.2 in "plugin" for OpenCode 1',
+    ]) expect(result.output).toContain(phrase)
+    expect(result.output).not.toMatch(/migrat/i)
+    expect(run(sandbox, ["-h"]).output).toBe(result.output)
     expect(snapshot(sandbox)).toEqual(before)
+  })
+
+  test("the removed --migrate option prints one line, exits non-zero, and reads and changes nothing, even beside --uninstall --force", () => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, '{"plugins": ["corvus-ai@0.0.1"]}\n')
+    const before = stateOf(sandbox)
+    const result = runKilledAtCall(sandbox, ["--uninstall", "--force", "--migrate"])
+    expect(result.output).toMatch(/^\[error\] --migrate was removed in \d+\.\d+\.\d+\. Remove manual-install files by hand; see "Manual Install" in the README: https:\/\/github\.com\/NachoFLizaur\/corvus\n$/)
+    expect(result.status).toBe(1)
+    expect([result.calls, result.accessed]).toEqual([[], []])
+    expect(stateOf(sandbox)).toEqual(before)
+  })
+
+  test.each<{ name: string; args: string[]; env: Record<string, string>; status: number; last: string }>([
+    { name: "the removed --migrate option", args: ["--migrate"], env: {}, status: 1, last: "https://github.com/NachoFLizaur/corvus" },
+    { name: "an empty OPENCODE_CONFIG_DIR", args: ["--uninstall"], env: { OPENCODE_CONFIG_DIR: "" }, status: 1, last: `then run '${COMMAND} --uninstall' again.` },
+    { name: "an unknown option", args: ["--unknown"], env: {}, status: 1, last: `Run '${COMMAND} --help' for usage.` },
+    { name: "help", args: ["--help"], env: {}, status: 0, last: "if the installer added it." },
+  ])("$name still prints its whole text when the output streams hold writes back until a later turn", ({ args, env, status, last }) => {
+    const base = createSandbox({ xdg: true })
+    const sandbox = { ...base, env: { ...base.env, ...env } }
+    const delayed = join(sandbox.root, "delayed.mjs")
+    writeFixture(delayed, `for (const stream of [process.stdout, process.stderr]) {
+      const write = stream.write.bind(stream);
+      stream.write = text => { setImmediate(() => write(text)); return false; };
+    }
+    await import(${JSON.stringify(pathToFileURL(CLI).href)});\n`)
+    const result = run(sandbox, args, delayed)
+    expect(result.status).toBe(status)
+    expect(result.output.trimEnd().endsWith(last)).toBe(true)
+    expect(result.output).toBe(run(sandbox, args).output)
   })
 
   test.each(RUN_MODES)("an unreadable own version warns about the moving tag and uses latest only as fallback: %j", ({ args }) => {
     const sandbox = createSandbox({ xdg: true })
-    const cli = join(sandbox.root, "installer/bin/cli.mjs")
-    writeFixture(cli, readRaw(CLI))
-    expect(existsSync(join(sandbox.root, "installer/package.json"))).toBe(false)
+    const cli = stageInstaller(sandbox)
+    rmSync(join(dirname(dirname(cli)), "package.json"))
     const before = snapshot(sandbox)
 
     const result = run(sandbox, args, cli)
 
     expect(result.status).toBe(0)
     expect(result.output).toContain('Could not read this package\'s version; using "corvus-ai@latest". A moving tag can change the installed version on a later resolution; pin an explicit version in "plugins" to keep it fixed.')
-    expect(result.output).not.toContain('Pin an explicit version in "plugins" if v2 support is missing.')
-    if (args.includes("--dry-run")) {
-      expect(snapshot(sandbox)).toEqual(before)
-    } else {
-      expect(readData(configFile(sandbox))).toEqual({ plugins: ["corvus-ai@latest"] })
+    expect(result.output.split("an unqualified npx corvus-ai can run an older copy installed in the current project.")).toHaveLength(2)
+    if (args.includes("--dry-run")) expect(snapshot(sandbox)).toEqual(before)
+    else expect(readData(configFile(sandbox))).toEqual({ plugins: ["corvus-ai@latest"] })
+  })
+
+  test.each([null, "9.8.7"])("help and rerun hints use only the installer's own available version: %j", version => {
+    const sandbox = createSandbox({ xdg: false })
+    const cli = stageInstaller(sandbox)
+    const metadata = join(dirname(dirname(cli)), "package.json")
+    if (version === null) rmSync(metadata)
+    else writeFixture(metadata, JSON.stringify({ name: "corvus-ai", version }))
+    const command = `npx corvus-ai${version === null ? "" : `@${version}`}`
+    const before = snapshot(sandbox)
+    const help = run(sandbox, ["--help"], cli)
+    expect(help.status).toBe(0)
+    expect(help.output).toContain(`Usage: ${command} [options]`)
+    const examples = help.output.split("\n").filter(line => line.trimStart().startsWith("npx "))
+    expect(examples).toHaveLength(3)
+    for (const line of examples) expect(line.trimStart().startsWith(`${command} `)).toBe(true)
+    const invalid = run(sandbox, ["--unknown"], cli)
+    expect(invalid.status).toBe(1)
+    expect(invalid.output).toBe(`${version === null ? "[warn]  Use an explicit installer version: an unqualified npx corvus-ai can run an older copy installed in the current project.\n" : ""}[error] Unknown option: "--unknown"\n[error] Run '${command} --help' for usage.\n`)
+    expect(snapshot(sandbox)).toEqual(before)
+    const installed = run(sandbox, [], cli)
+    expect(installed.status).toBe(0)
+    expect(installed.output).toContain(`XDG_CONFIG_HOME=<dir> ${command}\n`)
+    expect(readData(configFile(sandbox))).toEqual({ plugins: [`corvus-ai@${version ?? "latest"}`] })
+    seed(sandbox, "{broken")
+    expect(run(sandbox, ["--uninstall"], cli).output).toContain(`then run '${command} --uninstall' again.`)
+  })
+})
+
+describe("installer warning boundaries", () => {
+  test.each(["an existing config rewritten in place", "a config created by the run"])("the OpenCode 1 notice and the list of legacy entries are on screen when the installer opens %s for writing, with its bytes still as found", kind => {
+    const sandbox = createSandbox({ xdg: true })
+    const created = kind.startsWith("a config created")
+    const original = '{"plugin": ["corvus-ai@0.11.2"]}\n'
+    const target = created ? configFile(sandbox) : seed(sandbox, original)
+    const cli = stageInstaller(sandbox)
+    const facade = join(dirname(cli), "fs-facade.mjs")
+    const observed = join(sandbox.root, "observed.json")
+    writeFixture(facade, readRaw(facade) + `\nconst open = fsFacade.openSync; fsFacade.openSync = (path, flags, ...rest) => {
+      if (path === ${JSON.stringify(target)} && flags !== 'r') {
+        const root = ${JSON.stringify(sandbox.env.TMPDIR)};
+        const capture = fs.readdirSync(root).find(name => name.startsWith('corvus-cli-output-'));
+        fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ flags, output: fs.readFileSync(root + '/' + capture + '/output', 'utf8'), bytes: fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : null }));
+      }
+      return open(path, flags, ...rest);
+    };\n`)
+
+    const result = run(sandbox, [], cli)
+
+    expect(result.status).toBe(0)
+    const seen = JSON.parse(readRaw(observed)) as { flags: string; output: string; bytes: string | null }
+    expect([seen.flags, seen.bytes]).toEqual(created ? ["wx", null] : ["r+", original])
+    expect(seen.output).toContain(notice(target))
+    if (!created) expect(seen.output).toContain(`${listHeading}\n[warn]    "plugin" in "opencode.json", line 1: "corvus-ai@0.11.2"\n${installAdvice}\n`)
+    expect(seen.output).not.toMatch(/Saved|Next steps/)
+    expect(readRaw(target)).toBe(created ? `{\n  "plugins": ["${ENTRY}"]\n}\n` : `{"plugin": ["corvus-ai@0.11.2"], "plugins": ["${ENTRY}"]}\n`)
+  })
+
+  test("the OpenCode 1 notice is printed only when a write is planned", () => {
+    const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, `{"plugins": ["${ENTRY}"]}\n`)
+    for (const args of [[], ["--dry-run"], ["--uninstall", "--force"], ["--uninstall", "--dry-run"]]) {
+      expect(run(sandbox, args).output).not.toMatch(/OpenCode 1 users|This installer writes/)
     }
   })
 
-  test("rejects an unknown flag without writing anything", () => {
+  test("shows the list of other entries while uninstall waits for consent with every byte still intact", async () => {
     const sandbox = createSandbox({ xdg: true })
+    seed(sandbox, `{\n  ${LEGACY_KEY},\n  "plugins": ["${ENTRY}"]\n}\n`)
     const before = snapshot(sandbox)
-
-    const result = run(sandbox, ["--unknown"])
-
-    expect(result.status).toBe(1)
-    expect(result.output).toContain("Unknown option: --unknown")
+    let observed = false
+    const result = await runAfterPrompt(sandbox, ["--uninstall"], output => {
+      observed = true
+      expect(output).toContain(`${uninstallAdvice}\n${noPackages}\n  Remove 1 Corvus entry from "opencode.json"? [y/N] `)
+      expect(snapshot(sandbox)).toEqual(before)
+    }, "n\n")
+    expect(observed).toBe(true)
+    expect(result.status).toBe(0)
+    expect(result.output).toContain(`[info]  Uninstall cancelled. No files were changed. Nothing needs fixing; run '${COMMAND} --uninstall' again when ready.`)
     expect(snapshot(sandbox)).toEqual(before)
   })
 
-  test("rejects combining uninstall and migrate without writing anything", () => {
+  test("prints the compatibility notice before a permission-denied config write and preserves original bytes", () => {
     const sandbox = createSandbox({ xdg: true })
+    const target = seed(sandbox, "{}\n")
     const before = snapshot(sandbox)
-
-    const result = run(sandbox, ["--uninstall", "--migrate", "--force"])
-
-    expect(result.status).toBe(1)
-    expect(result.output).toContain("--uninstall and --migrate cannot be used together.")
-    expect(snapshot(sandbox)).toEqual(before)
+    chmodSync(sandbox.configDir, 0o500)
+    try {
+      const result = run(sandbox, [])
+      expect(result.status).toBe(1)
+      expect(result.output).toContain(`[error] Could not save ${JSON.stringify(target)} while making its backup (permission denied ("EACCES")).`)
+      expectCompatibilityNoticeBefore(result, target, "Could not save")
+      expect(snapshot(sandbox)).toEqual(before)
+    } finally { chmodSync(sandbox.configDir, 0o755) }
   })
 })
