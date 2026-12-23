@@ -19,10 +19,10 @@ Emit an intermediate edit decision with the non-empty edit list; route every can
 ## Dimension-Scoped Rerun
 <!-- Rerun oracle: the user's choice and the live run's accepted plan precede new reviewers. A resumed presentation has no live run, so it gets a fresh review. The tool bounds sessions per unit. -->
 After resume, refuse a rerun or re-merge and offer a fresh review (new round) under [Resume at R0](state.md#resume-at-r0). In the detecting session use the given scope or offer question(); without a selection keep the review and return to the preview.
-| Option | rerun_scope | Units |
+| Option | rerun_scope | Units, among those `state` lists |
 |--------|-------------|-------|
-| Full Review | architecture, correctness, conventions, security | Both pass styles across all units |
-| Architecture, Correctness or Conventions Dimension | that dimension | Every unit with a plan row for it, on either axis |
+| Full Review | architecture, correctness, conventions, security | All |
+| Architecture, Correctness or Conventions Dimension | that dimension | All except `v3/security` |
 | Security Child | security | `plain/sec`, `v3/security` and the requirement units |
 
-A rerun repeats whole units. A unit can have three sessions in total; on `retry-limit` offer a fresh review. Emit decision rerun with the selected list, empty edits and a reason. Begin with the history call of [Verdict History](state.md#verdict-history), because a rerun is a new round. Then call `state` with `retry: [<units>]`, start the lines it returns, and follow [R2](../corvus-review-r2/SKILL.md#follow-the-state) until every new reviewer has returned. A unit that was completed stays completed meanwhile. Run R3 and R4 again on all findings, old and new; keep edits whose findings are still presented. Done when the result reaches a fresh preview.
+A rerun repeats whole units. A unit can be started three times in total; on `retry-limit` offer a fresh review. Emit decision rerun with the selected list, empty edits and a reason. Begin with the history call of [Verdict History](state.md#verdict-history), because a rerun is a new round. Then call `state` with `retry: [<units>]`, start the lines it returns, and follow [R2](../corvus-review-r2/SKILL.md#follow-the-state) until every new reviewer has returned. A unit that was completed stays completed meanwhile. Run R3 and R4 again on the findings `state` then lists; keep edits whose findings are still presented. Done when the result reaches a fresh preview.

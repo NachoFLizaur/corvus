@@ -29,8 +29,6 @@ describe("full-review documentation matches prompt contracts", () => {
     const entry = releaseEntry("0.11.2")
     expect(entry).toContain("### Fixed")
     for (const phrase of ["`bNNN`", "`xNNN`", "`iNNN`", "`invalid-field`", "retries once", "`none-attempted`", "main working tree", "LOCAL evidence", "light keeps its located-repo storage"]) expect(entry).toContain(phrase)
-    const rows = normalize(read("skill/corvus-review-extras/dual-pass.md"))
-    expect(rows).toContain("Unit-plan rows use unit IDs, not R1 record IDs")
     expect(normalize(read("skill/corvus-review-extras/state.md"))).toContain("Full-review relative state paths resolve against returned state_directory")
     expect(normalize(read("skill/corvus-review-r0/SKILL.md"))).toContain("never redirect pull/push to the main checkout")
   })

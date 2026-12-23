@@ -71,7 +71,7 @@ Under [Namespace and Lock](state.md#namespace-and-lock), R2 persists one closed 
 | Field | Shape |
 |-------|-------|
 | schema, mode, repo, pr_number, pr_url | Literal review-input/1; pr or local; repository string 1–140 characters without controls; positive safe PR integer or LOCAL null; optional URL string ≤300 characters or null |
-| evidence | Writer supplies {evidence_id: <64-hex>} or {unavailable: <identity-level reason>}; sink resolves full identity from the live run-area record |
+| evidence | Writer supplies {evidence_id: <64-hex>}; sink resolves full identity. The file belongs to one evidence_id at a time |
 | description | Writer: {source: pr-body} with frozen context, otherwise {source: unavailable}; persisted: {source: pr-body, context: <evidence_id>, bytes, sha256, truncated}, or {source: unavailable, reason?}; LOCAL: {source: local, text?: <local description>} |
 | ci_status, ci_checks, flags | pass/fail/pending/none; ≤200 {name, state, link?} string records; ≤32 boolean snake_case flags |
 | elevated_security_paths, open_questions, gaps | String arrays, ≤2,000 entries each; verified security path matches, unresolved questions, verbatim limitations; input reductions after a ceiling hit record `input-ceiling-reached` here |

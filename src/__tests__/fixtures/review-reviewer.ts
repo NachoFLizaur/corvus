@@ -9,9 +9,8 @@ import { commitFiles, createFixtureRepository, withTemporaryDirectory } from "./
 
 export type Value = Record<string, any>
 type Run = (tool: string, args: object, agent: string, session: string, call: string) => Promise<string>
-export const checks = ["architecture", "correctness", "conventions"], done = { summary: "Reviewed.", limitations: ["Runtime not executed."], probes: [], unfinished: [] as Value[] }
+export const done = { summary: "Reviewed.", limitations: ["Runtime not executed."], probes: [], unfinished: [] as Value[] }
 export const finding = { axis: "standards", dimension: "correctness", label: "major", origin: "pr-code", file: "a.ts", line_start: 1, title: "Keep the value", body: "The value is lost.", confidence: 0.9 }
-export const rows = [["plain", "std", "standards", ...checks], ["plain", "sec", "spec", ...checks, "security"], ["plain", "sec", "standards", "security"], ["v3", "m001", "standards", ...checks], ["v3", "q001", "spec", ...checks]]
 let calls = 0
 
 /** Plays one reviewer session: every turn starts with the model request that shows its earlier results, as on the host. */
@@ -59,7 +58,9 @@ async function open(repo: ReturnType<typeof createFixtureRepository>, staged: bo
   const call = async (name: string, args: object): Promise<Value> => JSON.parse(await run(name, args, "corvus-review", "main", `call-${calls++}`)), pr = (args: object) => call("corvus_review_pr", args)
   assert((await call("corvus_review_lock", { op: "acquire", reviewRoot, runId })).ok)
   const captured = await pr({ op: "capture", mode: "local", name: "project", runId, base }), { evidence_id } = captured
-  const plan = (extra: Value = {}) => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: head, name: "unit-plan.yaml", meta: { unit_plan: rows, evidence_id, final: true,
+  const input = (evidence: string) => call("corvus_review_persist", { op: "write_input", reviewRoot, input: { schema: "review-input/1", mode: "local", repo: "project", pr_number: null, evidence: { evidence_id: evidence }, description: { source: "local" } } })
+  assert((await input(evidence_id)).ok)
+  const plan = (extra: Value = {}) => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: head, name: "unit-plan.yaml", meta: { evidence_id, final: true,
     groups: { m001: ["a.ts#*", "b.ts#*"], q001: ["a.ts#*"] }, focus: { q001: "R1: the value must be kept." }, ...extra } })
   const candidate = (round: number, text: string) => call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: { commit_id: head, event: "COMMENT", comments: [], body: `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${head} round=${round} -->\n\n${text}` } })
   const revise = async ({ round, generation_id }: Value, text: string) => {
@@ -73,6 +74,6 @@ async function open(repo: ReturnType<typeof createFixtureRepository>, staged: bo
     return { ...await call("corvus_review_verdict", args), again: (change: Value = {}) => call("corvus_review_verdict", { ...args, ...change }) } as Value
   }
   const state = (args: Value = {}) => pr({ op: "state", ...args }), unit = async (name: string, args?: Value) => (await state(args)).rows.find((row: Value) => row.unit === name && row.status) as Value
-  return { repo, captured, evidence_id, runId, call, pr, plan, seal, revise, state, unit, reviewer: createReviewer(fake, run, evidence_id), cleanups,
+  return { repo, captured, evidence_id, runId, reviewRoot, call, pr, input, plan, seal, revise, state, unit, reviewer: createReviewer(fake, run, evidence_id), cleanups,
     workspace: (op: string, mode?: string) => call("corvus_review_worktree", { op, runId, ...(op === "acquire" ? { evidence_id, mode } : {}) }) }
 }

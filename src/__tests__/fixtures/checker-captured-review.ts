@@ -8,7 +8,9 @@ import { captureEvidence, type CaptureApi, type EvidenceOptions } from "../../re
 import { createPersistExecutor } from "../../review-persist"
 import { runWorkspace } from "../../review-workspace"
 import { fingerprintRepository } from "./review-repo-preservation"
-import { CHECKER_PLAN, installSavedRound, releaseEvidence, reviewUnits } from "./checker-saved-round"
+import { acquire as acquireLock, release as releaseLock } from "../../review-lock"
+import { savedRoundOptions } from "../../../scripts/review-round-audit"
+import { installSavedRound, releaseEvidence, reviewUnits } from "./checker-saved-round"
 
 type Value = Record<string, any>
 export type CapturedReviewFixture = { input: Inputs; root: string; events: Value[] }
@@ -73,10 +75,6 @@ export async function addCapturedReview({ input, root, events }: CapturedReviewF
     if (!local) writeFileSync(join(directory, "base-sha"), base + "\n")
     const persist = createPersistExecutor(join(input.fixture, ".corvus"), { stateDirectory: input.fixture }), reviewRoot = relative(input.fixture, root)
     const call = (request: Value) => { const output = JSON.parse(persist(request)); return { output, event: event("corvus_review_persist", request, output) } }
-    const planned = call({ op: "write_meta", reviewRoot, headSha: input.head, name: "unit-plan.yaml", meta: { unit_plan: CHECKER_PLAN, evidence_id: captured.evidence_id, groups: {}, final: true } })
-    assert(planned.output.ok, JSON.stringify(planned.output))
-    if (saved.planned) writeFileSync(planned.output.path, dump({ unit_plan: [...(load(readFileSync(planned.output.path, "utf8")) as { unit_plan: string[][] }).unit_plan, ...saved.planned] }))
-    const detectorEvents = await reviewUnits(db, options, captured, planned.output.dispatch)
     const value = { schema: "review-input/1", mode: local ? "local" : "pr", repo: input.repo, pr_number: local ? null : Number(input.pr),
       evidence: { evidence_id: captured.evidence_id }, description: { source: local ? "local" : "pr-body" }, open_questions: ["Review question"] }
     const writes = [call({ op: "write_input", reviewRoot, input: value })]
@@ -89,7 +87,14 @@ export async function addCapturedReview({ input, root, events }: CapturedReviewF
       writes.push(call({ op: "finalize", reviewRoot, staging_id, expected_keys: Object.keys(value) }))
     }
     assert(writes.every((write, index) => write.output.ok === !(index === 1 && ["staged-rejected", "staged-path"].includes(route))), JSON.stringify(writes.map(write => write.output)))
-    events.splice(position(events, "corvus_review_persist", "write_input"), 1, planned.event, ...detectorEvents, ...writes.map(write => write.event))
+    // A plan needs its run's lock; the seal below takes the lock itself.
+    assert(acquireLock({ reviewRoot: root, runId }, savedRoundOptions(input)).ok)
+    const planned = call({ op: "write_meta", reviewRoot, headSha: input.head, name: "unit-plan.yaml", meta: { evidence_id: captured.evidence_id, groups: {}, final: true } })
+    assert(releaseLock({ reviewRoot: root, runId, mode: "delete" }, savedRoundOptions(input)).ok)
+    assert(planned.output.ok, JSON.stringify(planned.output))
+    if (saved.planned) writeFileSync(planned.output.path, dump({ unit_plan: [...(load(readFileSync(planned.output.path, "utf8")) as { unit_plan: string[][] }).unit_plan, ...saved.planned] }))
+    const detectorEvents = await reviewUnits(db, options, captured, planned.output.dispatch)
+    events.splice(position(events, "corvus_review_persist", "write_input"), 1, ...writes.map(write => write.event), planned.event, ...detectorEvents)
     if (!saved.oldFormat) await installSavedRound({ input, root, events }, { keepLock: true })
     if (!saved.resealed) await releaseEvidence({ input, root, events }, runId)
     fingerprint("after")
@@ -167,6 +172,7 @@ export const capturedReviewCases: CapturedReviewCase[] = [
   { name: "spilled page never read", fail: delivery, detail: "child's own", change: spill(false) },
   { name: "oversized spill", fail: delivery, detail: "evidence file exceeds", change: spill(false, "x".repeat(16_777_217)) },
   { name: "missing page", fail: delivery, detail: "child's own", change: evidence((_, output) => { output.pages = 2; output.complete = false }) },
+  { name: "page without one assigned file", fail: delivery, detail: "child's own", change: evidence((_, output) => { output.items = [] }) },
   { name: "page and accepted done in one turn", fail: delivery, detail: "earlier turn", change: data => withDb(data, db => {
     const [page, last] = ["evidence", "report"].map(op => db.query("select id, data from session_message where session_id = 'ses_detector_0' and json_extract(data, '$.content[0].state.input.op') = ?").get(op) as { id: string; data: string })
     db.run("update session_message set data = ? where id = ?", [JSON.stringify({ content: [page, last].flatMap(({ data }) => JSON.parse(data).content) }), page.id])
@@ -184,6 +190,7 @@ export const capturedReviewCases: CapturedReviewCase[] = [
   { name: "agent differs from the dispatch line", fail: covered, detail: "another agent than its dispatch line", change: plan(output => { output.dispatch[0].agent = "security-reviewer" }) },
   { name: "non-detector dispatch", fail: covered, detail: "none briefed", change: ({ events }) => { events.find(item => item.part?.state?.input?.prompt?.startsWith("Review unit plain/std"))!.part.state.input.agent = "explore" } },
   { name: "session read for another unit", fail: covered, detail: "worked for another unit", change: evidence(state => { state.input.unit = "plain/sec" }) },
+  { name: "newest finished session counts, also with an unfinished row", fail: "evidence coverage", detail: "unfinished standards/correctness", change: data => { retried(["brief", "evidence", "report"])(data); report(state => { state.input.done.unfinished = [{ axis: "standards", dimension: "correctness", reason: "No time." }] })(data) } },
   { name: "retried unit counts by its completed session", change: retried(["brief", "evidence"]) },
   { name: "misleading dispatch prompt", change: ({ events }) => { for (const item of events) if (item.part?.state?.input.prompt) item.part.state.input.prompt = "Use evidence_unit v3/other." } },
   { name: "no accepted plan write", fail: covered, detail: "no dispatch line", change: plan(output => { delete output.dispatch }) },

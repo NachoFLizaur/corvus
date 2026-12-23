@@ -14,7 +14,7 @@ For `pr-code-reviewer` and `security-reviewer`: your agent file and this page ar
    | `security_baseline` | True: also do the independent security work |
    | `captures` | The evidence to read; view `staged` is the staged version in a LOCAL review |
    | `context_path` | Frozen PR description and linked issues; its header explains the format. Read it before requirement work. Null: there is none |
-   | `review_input` | File with shared facts: conventions, custom rules, earlier findings, and callers, tests and line origins per file. Read all of it; join the parts of a split string without separators. `unavailable` names why it is missing |
+   | `review_input` | File with shared facts: conventions, custom rules, earlier findings, and callers, tests and line origins per file. Read all of it; join the parts of a split string without separators. |
    | `workspace` | Checked-out code for context, with a notice to respect; null: none |
    | `delta_base` | Set: search only the ranges in the review input's `delta`; other code is context |
    | `whole_scope: "code"` | You get code, contracts and configuration only; that is intended |

@@ -30,7 +30,7 @@ import { captureDirectory, createRunArea, newCaptureId, releaseRunArea, writeIde
 import { resolveEvidenceRecord } from "../review-evidence-ops"
 import { classifyReviewPath, UNIT_PLAN_REJECTION_FILE, GENERATION_MANIFEST_FILE, GENERATION_POINTER_FILE, generationDirectoryName, roundEntryName, parseRoundEntryName } from "../review-storage-class"
 import yaml from "js-yaml"
-import type { UnitTuple } from "../review-document-shape"
+import { unitRows, type UnitTuple } from "../review-document-shape"
 
 const HEAD = "a".repeat(40)
 const NOW = new Date().toISOString()
@@ -39,7 +39,8 @@ const finding = (id = ID, label = "minor") => `**${label}** (standards/correctne
 const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex")
 type Success = Extract<RoundComputeResult, { ok: true }>
 type Fixture = Awaited<ReturnType<typeof fixture>>
-const STANDARDS_ROWS: UnitTuple[] = [["plain", "std", "standards", "architecture"], ["plain", "std", "standards", "correctness"], ["plain", "std", "standards", "conventions"], ["plain", "sec", "standards", "security"]]
+const STANDARDS_ROWS: UnitTuple[] = [["plain", "std", "standards", "architecture"], ["plain", "std", "standards", "correctness"], ["plain", "std", "standards", "conventions"], ["plain", "sec", "standards", "security"], ["v3", "security", "standards", "security"]]
+const detailed = (id: string) => (["architecture", "correctness", "conventions"] as const).map(check => ({ tuple: ["v3", id, "standards", check] as UnitTuple, status: "completed" as const }))
 async function fixture(local = false) {
   const directory = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "corvus-rounds-"))), reviewStateRoot = join(directory, "repository/.corvus")
   const reviewRoot = local ? "reviews/local-topic" : "reviews/pr42", root = join(reviewStateRoot, reviewRoot)
@@ -257,7 +258,7 @@ describe("complete delta round continuity", () => {
           ...(kind === "diverged" ? { relation: "diverged" as const } : { unavailable: "objects-unavailable" }) })
         if (kind === "retargeted") { f.identity.merge_base = "f".repeat(40); f.writeEvidence() }
         if (kind === "expanded") {
-          f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" }); f.writePlan()
+          f.controls.analysis.unit_results.push(...unitRows([], {}, true).filter(row => row[2] === "spec").map(tuple => ({ tuple, status: "completed" as const }))); f.writePlan()
         }
         if (kind === "capture-gap") adjustCoverage(f, record => {
           record.captures[0].covered_hunks = 0; record.captures[0].uncovered_hunks = 1
@@ -315,14 +316,14 @@ describe("complete delta round continuity", () => {
 
   test("a revised predecessor remains a valid base and scope contraction uses sealed members", () => withFixture(async f => {
     ancestorLineage(f)
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" }); f.writePlan()
+    f.controls.analysis.unit_results.push(...detailed("m001")); f.writePlan()
     await registered(f, async call => {
       const first = await call("corvus_review_verdict", { op: "compute", ...f.args })
       f.candidate.body += "\nEdited."; f.restageCandidate()
       const revised = await call("corvus_review_verdict", { op: "compute", ...revision(f, first) })
       expect(revised).toMatchObject({ revision: 2, complete: true })
       fs.writeFileSync(join(f.root, HEAD, "unit-plan.yaml"), "invalid: [")
-      f.controls.analysis.unit_results.pop()
+      f.controls.analysis.unit_results.splice(-3)
       const history = await beginDetection(f, call, 2, "d".repeat(40), HEAD)
       expect(history).toMatchObject({ delta_base: HEAD, history_view: { known_rounds: [{ generation_id: revised.generation_id }] } })
       expect(await call("corvus_review_verdict", { op: "compute", ...f.args })).toMatchObject({ full: false, complete: true, coverage: ["delta-scope"] })
@@ -715,7 +716,7 @@ describe("round history decisions", () => {
     if (!local) f.opts.historyProvider = createHistoryProvider({ ok: true, author: "reviewer", reviews: [], api_calls: 3 })
     const first = await saved(f), firstPlan = selected(f, first).members["unit-plan.json"]
     expect(first).toMatchObject({ round: 1, full: true, gaps: [], recorded_observations: [], acknowledgements: [], converged: false })
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" })
+    f.controls.analysis.unit_results.push(...detailed("m001"))
     await freshAt(f, 2, "d".repeat(40))
     const second = await saved(f)
     expect(second).toMatchObject({ round: 2, full: true, refuse_delta: false, missing_history: false, gaps: [], last_gap_round: null,
@@ -728,14 +729,14 @@ describe("round history decisions", () => {
   test.each([false, true])("an incomplete delta round forces full recovery before convergence (%s)", async local => withFixture(async f => {
     if (!local) f.opts.historyProvider = createHistoryProvider({ ok: true, author: "reviewer", reviews: [], api_calls: 3 })
     await saved(f)
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" })
+    f.controls.analysis.unit_results.push(...detailed("m001"))
     f.controls.analysis.scope = "delta"; f.controls.analysis.delta = { available: true, reviewed_head_sha: HEAD }
     await freshAt(f, 2, "d".repeat(40))
     const delta = await saved(f)
     expect(delta).toMatchObject({ round: 2, full: false, refuse_delta: false, converged: false, convergence_reason: "incomplete-coverage",
       gaps: [], recorded_observations: [], acknowledgements: [] })
     f.controls.analysis.scope = "full"; f.controls.analysis.delta = { available: false, reviewed_head_sha: null }
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "conventions"], status: "completed" })
+    f.controls.analysis.unit_results.push(...detailed("m002"))
     await freshAt(f, 3, "e".repeat(40))
     const third = await saved(f)
     expect(third).toMatchObject({ round: 3, full: true, refuse_delta: true, refuse_reason: "incomplete-previous-round", converged: false,
@@ -750,7 +751,7 @@ describe("round history decisions", () => {
     const first = await saved(f)
     expect(first.recorded_observations).toHaveLength(1)
     expect(first).toMatchObject({ last_gap_round: 0.5, acknowledgements: [{ kind: "legacy-head-record", path: HEAD, round: 1 }] })
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" })
+    f.controls.analysis.unit_results.push(...detailed("m001"))
     f.writePlan()
     for (const name of ["decision.yaml", "completion.yaml", "authorization.yaml", "review-action.yaml"]) fs.writeFileSync(join(f.root, HEAD, name), "auxiliary")
     await fresh(f, 2)
@@ -967,9 +968,7 @@ describe("registered tool-derived sealing", () => {
 
   test("one compact call seals all planned tuples and ten findings after candidate staging", () => withFixture(async f => {
     presentation(f, 10)
-    const dimensions: UnitTuple[3][] = ["architecture", "correctness", "conventions", "security"]
-    const plan: UnitTuple[] = Array.from({ length: 17 }, (_, index) => dimensions.map(dimension =>
-      ["v3", index === 0 ? "m022" : `q${String(index).padStart(3, "0")}`, "standards", dimension] as UnitTuple)).flat()
+    const plan = unitRows(["m022", ...Array.from({ length: 14 }, (_, index) => `q${String(index + 1).padStart(3, "0")}`)], {}, true)
     expect(plan).toHaveLength(DISPATCH_TUPLE_COUNT)
     f.controls.analysis.unit_results = plan.map(tuple => ({ tuple, status: "completed" })); f.writeControls()
     f.args.aliases = Array.from({ length: 4 }, (_, n) => [realId(101 + n), realId(n + 1)])
@@ -1141,11 +1140,11 @@ const planWrite = (f: Fixture, rows: string[][], head = HEAD) => ({ op: "write_m
 const ceilingTuples = (count: number): UnitTuple[] => Array.from({ length: count }, (_, index) =>
   ["v3", `q${String(index).padStart(3, "0")}`, "standards", "correctness"])
 function groupedPlan(count: number): string[][] {
-  const rows = [["plain", "std", "standards", ...PLAN_DIMENSIONS.slice(0, 3)], ["plain", "sec", "spec", "security"],
-    ["v3", "security", "spec", "security"]]
+  const rows = [["plain", "std", "standards", ...PLAN_DIMENSIONS.slice(0, 3)], ["plain", "sec", "spec", ...PLAN_DIMENSIONS],
+    ["plain", "sec", "standards", "security"], ["v3", "security", "standards", "security"]]
   let remaining = count - expandRows(rows).length
   for (let index = 0; remaining > 0; index++) {
-    const dimensions = PLAN_DIMENSIONS.slice(0, Math.min(remaining, PLAN_DIMENSIONS.length))
+    const dimensions = PLAN_DIMENSIONS.slice(0, Math.min(remaining, index === 0 ? 3 : PLAN_DIMENSIONS.length))
     rows.push(["v3", index === 0 ? "m022" : `q${String(index).padStart(3, "0")}`, index === 0 ? "standards" : "spec", ...dimensions])
     remaining -= dimensions.length
   }
@@ -1157,7 +1156,7 @@ describe("registered unit-plan normalization and ceilings", () => {
     const grouped = groupedPlan(300), expanded = expandRows(grouped)
     f.controls.analysis.unit_results = expanded.map(tuple => ({ tuple, status: "completed" })); f.writeControls()
     const capacity = (grouped: boolean) => {
-      let count = 5
+      let count = 12
       while (JSON.stringify(planWrite(f, grouped ? groupedPlan(count + 4) : expandRows(groupedPlan(count + 4)))).length <= PLAN_CALL_GUIDELINE) count += 4
       return count
     }

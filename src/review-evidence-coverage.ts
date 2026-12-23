@@ -156,6 +156,10 @@ export function watchRequest(request: { sessionID: string; agent: string; messag
       .flatMap(part => part?.type === "tool-result" && typeof part.result?.value === "string" ? [[part.id, hash(part.result.value)] as const] : [])))
   } catch { shown.delete(request.sessionID) }
 }
+/** A released run needs no request of its sessions any more. */
+export function forgetRequests(root: string): void {
+  for (const name of entries(join(root, "sessions"))) shown.delete(readJson<SessionRecord>(join(root, "sessions", name), 4096).session)
+}
 /** Every page read, with its place: handed in by a report, in the latest request, too new for one, or lost to a compaction. */
 function pagesOf(root: string) {
   const handed = new Set(entries(join(root, "handed-in")))

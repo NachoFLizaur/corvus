@@ -31,7 +31,6 @@ const event = (name: string, input: Value, output: unknown): Value => ({ type: "
 const args = (item: Value): Value => item.part?.state?.input ?? {}
 const output = (item: Value): Value => JSON.parse(item.part.state.output)
 
-export const CHECKER_PLAN = [["plain", "std", "standards", "architecture", "correctness", "conventions"], ["plain", "sec", "spec", "correctness"], ["plain", "sec", "standards", "security"]]
 /** Every planned unit is reviewed by its own stored child session through the real brief, evidence and report operations. `first` changes the first unit's `done`. */
 export async function reviewUnits(db: Database, options: EvidenceOptions, captured: { evidence_id: string; capture: string | null; staged_capture?: string | null }, dispatch: Value[], first: Value = {}): Promise<Value[]> {
   const fake = createFakeContext(options.cwd!), issued: Value[] = []
@@ -89,7 +88,7 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
     pr_number: local ? null : Number(input.pr), evidence: { evidence_id: captured.evidence_id }, description: { source: local ? "local" : "pr-body" } } }
   const inputResult = JSON.parse(persist(inputArgs)); assert(inputResult.ok)
   const planArgs = { op: "write_meta", reviewRoot: root, headSha: input.head, name: "unit-plan.yaml",
-    meta: { unit_plan: CHECKER_PLAN, evidence_id: captured.evidence_id, groups: {}, final: true } }
+    meta: { evidence_id: captured.evidence_id, groups: {}, final: true } }
   const planResult = JSON.parse(persist(planArgs)); assert(planResult.ok)
   issued.push(event("corvus_review_persist", inputArgs, inputResult), event("corvus_review_persist", planArgs, planResult))
   const db = new Database(input.db!)

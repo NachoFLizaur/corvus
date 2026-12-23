@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util"
 import type { Buffer } from "node:buffer"
 import { documentSnapshot, unitPlanIssue, type UnitTuple } from "./review-document-shape"
 import { interpretCoverage, readCoverageForSeal, unitLabel, validSealedCoverage,
@@ -8,7 +9,7 @@ import type { ReferenceEvidence } from "./review-evidence-binding"
 import type { CandidateRequest } from "./review-payload"
 import type { HistoryView } from "./review-round-compute"
 import { completedRow } from "./review-detection"
-import { DIMENSIONS } from "./review-document-shape"
+import { unitRows } from "./review-document-shape"
 import { parseFindingId } from "./review-finding-id"
 import { acceptedPlan, planEvidence, type PlanExclusion } from "./review-unit-plan"
 import { canonicalJsonBytes, isReviewHead as sha, isReviewUuid as uuid, isReviewDigest, STATE_FILE_MAX_BYTES } from "./review-state-io"
@@ -199,10 +200,10 @@ export function savedAliases(d: FreshDecisions): { aliases: ReviewControls["anal
   return { aliases: invalid ? [] : aliases, omitted: Math.max(0, all.length - ALIASES_MAX) + (d.aliases_omitted ?? 0), invalid }
 }
 
-/** A Standards dimension without any plan row, or an exclusion no path rule of the config covers, narrows the review. */
-function reducedScope(plan: UnitTuple[], exclusions: PlanExclusion[], config: Record<string, unknown>): boolean {
+/** A row that the config's checks ask for and the plan lacks, or an exclusion no path rule of the config covers, narrows the review. */
+function reducedScope(plan: UnitTuple[], exclusions: PlanExclusion[], config: Record<string, unknown>, spec: boolean): boolean {
   const rules = Array.isArray(config.path_rules) ? config.path_rules as { pattern?: unknown; skip_passes?: unknown }[] : []
-  return DIMENSIONS.some(dimension => !plan.some(row => row[2] === "standards" && row[3] === dimension))
+  return unitRows(plan.map(row => row[1]), config.passes, spec || plan.some(row => row[2] === "spec")).some(needed => !plan.some(row => isDeepStrictEqual(row, needed)))
     || exclusions.some(({ pattern, dimensions }) => !rules.some(rule => rule?.pattern === pattern && Array.isArray(rule.skip_passes) && dimensions.every(value => (rule.skip_passes as unknown[]).includes(value))))
 }
 
@@ -244,7 +245,7 @@ export function assembleControls(input: { decisions: FreshDecisions; attempt: st
       action: input.candidate.event === "COMMENT" ? "COMMENT_ONLY" : input.candidate.event, event: input.candidate.event,
       reviewability: complete ? "complete" : "partial", autonomous: input.autonomous, delta: input.delta, delta_base: d.delta_base ?? null, scope: d.scope ?? "full",
       coverage_gaps: [], unit_results,
-      coverage_complete: complete, sampled: false, reduced_scope: !!input.plan && reducedScope(input.plan, checked?.exclusions ?? [], input.config), coverage_warning: null,
+      coverage_complete: complete, sampled: false, reduced_scope: !!input.plan && reducedScope(input.plan, checked?.exclusions ?? [], input.config, !!required && required.spec), coverage_warning: null,
       ledger_condensed: false, ledger_limitation: null,
       history: { source: input.history.history_source, complete: input.history.history_source !== "unavailable",
         disclosures: input.history.history_diagnostic ? [input.history.history_diagnostic.reason] : [] }, aliases },

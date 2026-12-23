@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { compileRules } from "../../evaluate-rules"
 import { isReviewCallerAllowed } from "../../review-callers"
-import type { UnitTuple } from "../../review-document-shape"
 import { readRunCoverage } from "../../review-detection"
 import { auditPersistedReviewInput } from "../../review-input-schema"
 import { createLockExecutor } from "../../review-lock"
@@ -80,34 +79,6 @@ export async function scriptedDetection(root: string, storage: string, captureIn
     { op: "lineage", reviewed_head: captured.evidence.code_head },
   ]) assert((await call(gatherer, "corvus_review_pr", { ...input, capture: contextCapture })).ok)
   const units = ["plain/std", "plain/sec", "v3/security", ...Array.from({ length: 9 }, (_, index) => `v3/${index < 5 ? "m" : "q"}00${index + 1}`)].map(unit => ({ unit, agent: /sec|q/.test(unit) ? "security-reviewer" : "pr-code-reviewer" }))
-  const unitPlan: UnitTuple[] = [], dimensions: UnitTuple[3][] = ["architecture", "correctness", "conventions", "security"]
-  for (const { unit, agent } of units) {
-    if (unit === "plain/std") for (const dimension of dimensions.slice(0, 3)) unitPlan.push(["plain", "std", "standards", dimension])
-    else if (unit === "plain/sec") {
-      for (const dimension of dimensions) unitPlan.push(["plain", "sec", "spec", dimension])
-      unitPlan.push(["plain", "sec", "standards", "security"])
-    } else unitPlan.push(["v3", unit.split("/")[1], unit === "v3/security" || agent === "pr-code-reviewer" ? "standards" : "spec", unit === "v3/security" ? "security" : "correctness"])
-  }
-  const evidence_id: string = captured.evidence_id
-  const write = (final: boolean) => call(primary, "corvus_review_persist", { op: "write_meta", reviewRoot, headSha: captured.evidence.code_head, name: "unit-plan.yaml",
-    meta: { unit_plan: unitPlan, evidence_id, groups: Object.fromEntries(units.slice(3).map(({ unit }) => [unit.slice(3), ["inside/a.txt#*"]])),
-      focus: Object.fromEntries(units.filter(({ unit }) => unit.startsWith("v3/q")).map(({ unit }) => [unit.slice(3), "Keep the value."])), final } })
-  assert.deepEqual((await write(false)).items, [{ kind: "missing", view: "staged", coordinate: "file.txt#*", lines: 2 }])
-  const { items: [{ row }], dispatch } = await write(true)
-  unitPlan.push(row); units.push({ unit: row.slice(0, 2).join("/"), agent: "pr-code-reviewer" })
-  assert.deepEqual(dispatch.map(({ unit, agent }: Value) => ({ unit, agent })), units)
-  const texts: { capture: string; text: string }[] = [], reviewer = tools.reviewer(evidence_id)
-  for (const { unit, agent } of units) {
-    const { read, report } = reviewer(unit, detectorSession(agent, unit), agent)
-    for (const evidence of (await read()).read) {
-      assert(evidence.ok)
-      assert.deepEqual(evidence.errors, [])
-      texts.push({ capture: evidence.capture, text: evidence.items.map((item: Value) => item.text ?? "").join("") })
-    }
-    assert((await report({ done })).ok)
-  }
-  const state = await call(primary, "corvus_review_pr", { op: "state" }), run = readRunCoverage(root, evidence_id)
-  assert(run.ok)
   const input = { schema: "review-input/1", mode: "local", repo: "project", pr_number: null,
     evidence: { evidence_id: captured.evidence_id }, description: { source: "local", text: "Quoted `code`" } }
   const direct = await call(primary, "corvus_review_persist", { op: "write_input", reviewRoot, input })
@@ -121,6 +92,26 @@ export async function scriptedDetection(root: string, storage: string, captureIn
   const staged = await call(primary, "corvus_review_persist", { op: "finalize", reviewRoot, staging_id: started.staging_id, expected_keys: Object.keys(input) }, "code-mode")
   assert(staged.ok)
   assert.deepEqual(readFileSync(staged.path), bytes)
+  const evidence_id: string = captured.evidence_id
+  const write = (final: boolean) => call(primary, "corvus_review_persist", { op: "write_meta", reviewRoot, headSha: captured.evidence.code_head, name: "unit-plan.yaml",
+    meta: { evidence_id, groups: Object.fromEntries(units.slice(3).map(({ unit }) => [unit.slice(3), ["inside/a.txt#*"]])),
+      focus: Object.fromEntries(units.filter(({ unit }) => unit.startsWith("v3/q")).map(({ unit }) => [unit.slice(3), "Keep the value."])), final } })
+  assert.deepEqual((await write(false)).items, [{ kind: "missing", view: "staged", coordinate: "file.txt#*", lines: 2 }])
+  const { items: [{ row }], dispatch } = await write(true)
+  units.push({ unit: row.slice(0, 2).join("/"), agent: "pr-code-reviewer" })
+  assert.deepEqual(dispatch.map(({ unit, agent }: Value) => ({ unit, agent })), units)
+  const texts: { capture: string; text: string }[] = [], reviewer = tools.reviewer(evidence_id)
+  for (const { unit, agent } of units) {
+    const { read, report } = reviewer(unit, detectorSession(agent, unit), agent)
+    for (const evidence of (await read()).read) {
+      assert(evidence.ok)
+      assert.deepEqual(evidence.errors, [])
+      texts.push({ capture: evidence.capture, text: evidence.items.map((item: Value) => item.text ?? "").join("") })
+    }
+    assert((await report({ done })).ok)
+  }
+  const state = await call(primary, "corvus_review_pr", { op: "state" }), run = readRunCoverage(root, evidence_id)
+  assert(run.ok)
   assert((await call(primary, "corvus_review_worktree", { op: "release", runId })).ok)
   const releasedRun = readRunCoverage(root, captured.evidence_id)
   assert(!releasedRun.ok && releasedRun.reason === "coverage-released")

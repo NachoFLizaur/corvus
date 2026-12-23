@@ -69,24 +69,21 @@ async function scenario(kind: Scenario) {
         const reviewRoot = local ? "reviews/local-main" : "reviews/pr1", identity = local ? { name: "project", pr: null, branch: "main" }
           : { owner: "example", name: "project", pr: 1 }
         expect(await call("corvus_review_lock", { op: "acquire", reviewRoot, runId })).toMatchObject({ ok: true })
-        const plan: UnitTuple[] = [["plain", "std", "standards", "architecture"], ["plain", "std", "standards", "correctness"],
-          ["plain", "std", "standards", "conventions"], ["plain", "sec", "spec", "security"]]
-        plan.push(["plain", "sec", "standards", "security"], ["v3", "security", "standards", "security"])
-        for (const dimension of dimensions.slice(0, 3)) plan.push(["plain", "sec", "spec", dimension], ["v3", "m002", "standards", dimension])
-        for (const dimension of dimensions) plan.push(["v3", "q001", "spec", dimension])
-        if (kind === "large") for (let n = 2; n <= 17; n++) for (const dimension of dimensions) plan.push(["v3", `q${String(n).padStart(3, "0")}`, "spec", dimension])
+        const ids = ["m002", "q001", ...(kind === "large" ? Array.from({ length: 16 }, (_, n) => `q${String(n + 2).padStart(3, "0")}`) : [])]
         const planned = kind === "planned", files = ["file.txt", "mode.txt", ...(planned ? [] : ["large.txt", ...Object.keys(extra)])].map(path => `${path}#*`)
-        const groups = Object.fromEntries(plan.map(([, id]) => [id, id.startsWith("m") ? planned ? [...files, "code.ts#1"] : files : ["file.txt#*"]]))
-        const focus = Object.fromEntries(plan.filter(row => row[1].startsWith("q")).map(row => [row[1], "Keep the requirement."]))
-        const writePlan = (meta: object) => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: head, name: "unit-plan.yaml", meta: { unit_plan: plan, ...meta } })
+        const groups = Object.fromEntries(ids.map(id => [id, id.startsWith("m") ? planned ? [...files, "code.ts#1"] : files : ["file.txt#*"]]))
+        const focus = Object.fromEntries(ids.filter(id => id.startsWith("q")).map(id => [id, "Keep the requirement."]))
+        const writePlan = (meta: object) => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: head, name: "unit-plan.yaml", meta })
+        const writeInput = (evidence_id: string) => call("corvus_review_persist", { op: "write_input", reviewRoot, input: { schema: "review-input/1", mode: local ? "local" : "pr", repo: "project", pr_number: local ? null : 1,
+          evidence: { evidence_id }, description: { source: local ? "local" : "pr-body" } } })
+        expect(await writeInput(captured.evidence_id)).toMatchObject({ ok: true })
         const checked = { evidence_id: captured.evidence_id, groups, focus, final: true, ...(kind === "narrowed" ? { delta_base: base } : {}) }
         if (kind === "narrowed") expect(await call("corvus_review_pr", { op: "lineage", capture: captured.capture, reviewed_head: base })).toMatchObject({ relation: "ancestor" })
         if (planned) expect(await writePlan({ ...checked, final: false })).toMatchObject({ reason: "plan-incomplete", items: ["code.test.ts#*", "code.ts#2", "docs/guide.md#*", "large.txt#*"].map(coordinate => ({ kind: "missing", coordinate })) })
         if (kind === "unchecked") await call("corvus_review_lock", { op: "release", reviewRoot, runId, mode: "delete" })
-        const filled = await writePlan(kind === "unchecked" ? { evidence_id: null } : checked)
+        const filled = await writePlan(kind === "unchecked" ? { evidence_id: null, unit_plan: [["plain", "sec", "spec", ...dimensions], ["plain", "sec", "standards", "security"]] } : checked)
         if (kind === "unchecked") await call("corvus_review_lock", { op: "acquire", reviewRoot, runId })
-        if (planned) for (const { row: [pass, unit, axis, ...checks] } of filled.items) for (const check of checks) plan.push([pass, unit, axis, check])
-        const labels = [...new Set(plan.map(row => row.slice(0, 2).join("/")))]
+        const labels: string[] = (filled.dispatch ?? []).map((line: Value) => line.unit)
         if (kind === "staged-failed") {
           const located = locateCapture(repo.root, captured.staged_capture)
           if (!located.ok) throw new Error(located.reason)
@@ -94,7 +91,7 @@ async function scenario(kind: Scenario) {
         }
         let pageCount = 0
         const reviewer = createReviewer(fake, run, captured.evidence_id)
-        for (const unit of kind === "unchecked" ? [] : labels) if (kind !== "missing-unit" || unit !== "plain/sec") {
+        for (const unit of labels) if (kind !== "missing-unit" || unit !== "plain/sec") {
           const { read, report } = reviewer(unit)
           pageCount += (await read()).read.length
           expect(await report({ done })).toMatchObject({ ok: true })
@@ -146,7 +143,7 @@ async function scenario(kind: Scenario) {
           if (local && full) expect(projection.views.every((view: Value) => /^[a-f0-9]{64}$/.test(view.patch_sha256))).toBe(true)
         }
         if (kind === "large") {
-          expect(plan).toHaveLength(80); expect(projection.views[0].reviewable_files).toBe(122)
+          expect(analysis.unit_results).toHaveLength(80); expect(projection.views[0].reviewable_files).toBe(122)
           console.log(`122-file-projection-bytes=${Buffer.byteLength(JSON.stringify(projection))}, controls-bytes=${Buffer.byteLength(controls)}`)
           expect(Buffer.byteLength(JSON.stringify(projection))).toBeLessThan(8192)
         }
@@ -164,6 +161,7 @@ async function scenario(kind: Scenario) {
           const capture = await call("corvus_review_pr", { op: "capture", runId, owner: "example", name: "project", pr: 1, head_sha: head, base_sha: base })
           expect(capture).toMatchObject({ ok: true, source: "git-objects" })
           expect(await call("corvus_review_pr", { op: "lineage", capture: capture.capture, reviewed_head: delta_base })).toMatchObject({ relation: "ancestor" })
+          expect(await writeInput(capture.evidence_id)).toMatchObject({ ok: true })
           const narrow = (...names: string[]) => writePlan({ evidence_id: capture.evidence_id, groups: { ...groups, m002: ["file.txt#*", "moved.txt#*", ...names] }, focus, delta_base, final: names.length > 1 })
           expect(await narrow("large.txt#*")).toMatchObject({ whole_scope: "code", items: [{ kind: "oversized" }, ...(round === 3 ? [{ kind: "missing", coordinate: "mode.txt#*" }] : [])] })
           expect(await narrow("large.txt#*", round === 3 ? "mode.txt#*" : "file.txt#*")).toMatchObject({ ok: true, delta_base, items: [{ kind: "oversized", unit: "m002" }] })

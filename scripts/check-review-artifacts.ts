@@ -2582,14 +2582,14 @@ function savedCoveragePlan(input: Inputs, root?: string): UnitTuple[] | undefine
 }
 
 /** What one reviewer session shows for its unit: its last accepted `done` before the seal, and whether every capture of its brief was
- * completely visible to it in an earlier turn. An untimed call counts as earlier than the seal, whose rows must then agree. */
+ * completely visible to it in an earlier turn, with as many files as the brief names. An untimed call counts as earlier than the seal, whose rows must then agree. */
 function reviewerAttempt(child: ChildSession, requests: DeliveredRequest[], sealed: number) {
   const done = unitCalls(child, "report").findLast(tool => tool.input.done !== undefined && !((callTime(tool, true) ?? 0) > sealed))
   if (!done) return
-  const brief = unitCalls(child, "brief").findLast(tool => tool.index < done.index), captures = Array.isArray(brief?.output.captures) ? brief.output.captures.map(item => record(item).capture) : []
-  const own = requests.filter(request => request.child === child && request.planned && request.shown.every(tool => tool.index < done.index && (!tool.turn || tool.turn !== done.turn))).map(request => request.capture)
+  const brief = unitCalls(child, "brief").findLast(tool => tool.index < done.index), captures = Array.isArray(brief?.output.captures) ? brief.output.captures.map(item => `${record(item).capture}:${record(item).files}`) : []
+  const own = requests.filter(request => request.child === child && request.planned && request.shown.every(tool => tool.index < done.index && (!tool.turn || tool.turn !== done.turn))).map(request => `${request.capture}:${new Set(request.outputs.flatMap(output => Array.isArray(output.items) ? output.items.map(item => record(item).path) : [])).size}`)
   const { unfinished } = record(done.input.done)
-  return { child, captures: own, complete: captures.length > 0 && captures.every(capture => own.includes(text(capture))),
+  return { child, captures: own, complete: captures.length > 0 && captures.every(capture => own.includes(capture)),
     unfinished: Array.isArray(unfinished) ? unfinished.map(row => `${record(row).axis}/${record(row).dimension}`) : [] }
 }
 
@@ -2617,7 +2617,7 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
   }
   for (const unit of units) {
     const done = (briefed.get(unit) ?? []).flatMap(child => reviewerAttempt(child, controls.requests, seal && callTime(seal, false) || Infinity) ?? [])
-    const best = done.findLast(attempt => attempt.complete && !attempt.unfinished.length) ?? done.findLast(attempt => attempt.complete)
+    const best = done.findLast(attempt => attempt.complete)
     const uncovered = reasons.find(reason => reason.startsWith(`unit-not-covered:${unit}:`))
     if (!lines.has(unit) && !uncovered) errors.push(`${unit}: no dispatch line from an accepted plan write`)
     if (best && uncovered && /:(?:not-retrieved|no-delivery|not-in-record)$/.test(uncovered)) errors.push(`${uncovered}: sealed as unread, but a reviewer session read it all`)
@@ -2625,7 +2625,7 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
     else if (!best) errors.push(`${unit}: done was accepted without one child's own complete pages in an earlier turn; incomplete, invisible or late pages`)
     else if (best.unfinished.length) gaps.push(`${unit}: unfinished ${best.unfinished.join(", ")}`)
     else coveredUnits++
-    for (const capture of best?.captures ?? []) received.add(capture)
+    for (const capture of best?.captures ?? []) received.add(capture.split(":")[0])
     for (const tuple of seal && !uncovered && plan ? plan.filter(tuple => unitOf(tuple) === unit) : []) {
       const open = !best || best.unfinished.includes(`${tuple[2]}/${tuple[3]}`)
       if (reasons.includes(`unit-not-completed:${JSON.stringify(tuple)}`) !== open) errors.push(`${JSON.stringify(tuple)}: ${open ? "open" : "completed"} in the reviewer sessions, but not in the seal`)

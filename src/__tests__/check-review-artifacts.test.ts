@@ -1062,7 +1062,7 @@ async function identityModelFixture(scenario: string) {
   const data = await modelFixture("requested parent and child models match")
   data.input.agentModels!["security-reviewer"] = "provider/selected"
   const connection = new Database(data.input.db!)
-  const selected = connection.query("select id, data from session_message where session_id = 'ses_detector_1'").all() as { id: string; data: string }[]
+  const selected = connection.query("select id, data from session_message where session_id in (select id from session_v2 where agent = 'security-reviewer')").all() as { id: string; data: string }[]
   for (const row of selected) {
     const value = JSON.parse(row.data)
     value.model = { providerID: "provider", id: "selected" }
@@ -2478,7 +2478,7 @@ test.each<["full" | "light", string, string?]>([
   }
   const failed = (await checkReviewArtifacts(data.input)).rows.filter(row => !row.ok)
   if (step === "none") expect(failed).toEqual([])
-  else expect(failed.find(row => row.check === check)?.detail).toContain(check !== "background-dispatch" ? "" : step === "no result" ? "4 running" : step.replace("unstored ", ""))
+  else expect(failed.find(row => row.check === check)?.detail).toContain(check !== "background-dispatch" ? "" : step === "no result" ? "5 running" : step.replace("unstored ", ""))
 })
 
 test.each(["url", "branch", "local"] as const)("%s sync gate rejects missing, reordered, forged and unsafe evidence", async intake => {

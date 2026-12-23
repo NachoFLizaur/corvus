@@ -1,18 +1,20 @@
 import { expect, test } from "bun:test"
 import * as fs from "node:fs"
 import { join } from "node:path"
+import { acquire } from "../review-lock"
+import { createPersistExecutor } from "../review-persist"
 import { cacheRoot, repositoryKey } from "../review-run-area"
-import { done, finding, rows, withReview, type Value } from "./fixtures/review-reviewer"
+import { done, finding, withReview, type Value } from "./fixtures/review-reviewer"
 
 test("a review of two LOCAL views seals full from briefs, reads and reports alone", () => withReview(async review => {
   expect(await review.state()).toMatchObject({ phase: "planning", run_id: review.runId, evidence_id: review.evidence_id, rows: [] })
   const exclusions = [{ pattern: "docs/**", dimensions: ["security"] }], config = { path_rules: [{ pattern: "docs/**", skip_passes: ["security", "conventions"] }] }
   const { dispatch } = await review.plan({ exclusions })
-  expect(dispatch.map((line: Value) => [line.unit, line.agent])).toEqual([["plain/std", "pr-code-reviewer"], ["plain/sec", "security-reviewer"], ["v3/m001", "pr-code-reviewer"], ["v3/q001", "security-reviewer"]])
+  expect(dispatch.map((line: Value) => [line.unit, line.agent])).toEqual([["plain/std", "pr-code-reviewer"], ["plain/sec", "security-reviewer"], ["v3/security", "security-reviewer"], ["v3/m001", "pr-code-reviewer"], ["v3/q001", "security-reviewer"]])
   expect(await review.unit("plain/std")).toMatchObject({ status: "not-started", dispatch: dispatch[0] })
   for (const { unit } of dispatch) {
     const { read, report } = review.reviewer(unit), brief = await read()
-    expect(brief).toMatchObject({ focus: unit === "v3/q001" ? "R1: the value must be kept." : null, exclusions, context_path: null, review_input: { unavailable: "missing" } })
+    expect(brief).toMatchObject({ focus: unit === "v3/q001" ? "R1: the value must be kept." : null, exclusions, context_path: null, review_input: expect.stringContaining("review-input.json") })
     expect(brief.captures.map((capture: Value) => capture.view)).toEqual(["primary", "staged"])
     expect(await report({ done })).toMatchObject({ ok: true, ids: [] })
   }
@@ -24,9 +26,48 @@ test("a review of two LOCAL views seals full from briefs, reads and reports alon
   await review.reviewer("plain/std").report({ findings: [finding] })
   expect(await full.again()).toMatchObject({ state: "recovered", generation_id: full.generation_id })
   await review.reviewer("v3/m001").report({ done: { ...done, unfinished: [{ axis: "standards", dimension: "conventions", reason: "No rules found." }] } })
-  expect((await review.unit("v3/m001")).unfinished).toEqual([{ axis: "standards", dimension: "conventions", reason: "No rules found." }])
+  expect(await review.unit("v3/m001")).toMatchObject({ status: "open", unfinished: [{ axis: "standards", dimension: "conventions", reason: "No rules found." }] })
   expect((await review.seal({ config })).coverage).toContain('unit-not-completed:["v3","m001","standards","conventions"]')
 }, true), 30_000)
+
+test("the units' rows follow from their ids and the enabled checks, and the seal asks for the same ones", () => withReview(async review => {
+  // Security rows for the general checks would hand them to a reviewer that never does them.
+  const { dispatch } = await review.plan({ unit_plan: [["plain", "sec", "standards", "architecture", "correctness", "conventions"]], passes: { security: false }, groups: { m001: ["a.ts#*", "b.ts#*"] }, focus: {} })
+  expect(dispatch.map((line: Value) => line.unit)).toEqual(["plain/std", "v3/m001"])
+  for (const { unit } of dispatch) {
+    const { read, report } = review.reviewer(unit)
+    expect((await read()).dimensions).toEqual({ standards: ["architecture", "correctness", "conventions"], spec: [] })
+    await report({ done })
+  }
+  expect(await review.seal({ config: { passes: { security: false } } })).toMatchObject({ full: true, coverage: [] })
+  expect(await review.seal()).toMatchObject({ full: false, coverage: ["reduced-scope"] })
+}))
+
+test("a plan needs its own run's lock and the shared input, keeps every requirement and holds only once written", () => withReview(async review => {
+  const { path } = await review.plan(), focus = { q001: "Another requirement." }, input = join(review.repo.root, ".corvus", review.reviewRoot, "review-input.json"), lock = (op: string, runId: string) => review.call("corvus_review_lock", { op, reviewRoot: review.reviewRoot, runId, ...(op === "release" ? { mode: "delete" } : {}) })
+  await lock("release", review.runId); await lock("acquire", "stranger")
+  expect(await review.plan({ focus })).toMatchObject({ ok: false, reason: "not-lock-owner" })
+  expect([(await review.state()).phase, fs.existsSync(path)]).toEqual(["reviewing", true])
+  await lock("release", "stranger"); await lock("acquire", review.runId)
+  // Another run takes the lock by force while the plan file is being installed.
+  const persist = createPersistExecutor(join(review.repo.root, ".corvus"), { stateDirectory: review.repo.root, fs: { ...fs, renameSync: (from, to) => { fs.renameSync(from, to); acquire({ reviewRoot: review.reviewRoot, runId: "stranger", force: true }, { reviewStateRoot: join(review.repo.root, ".corvus") }) } } })
+  expect(JSON.parse(persist({ op: "write_meta", reviewRoot: review.reviewRoot, headSha: review.captured.evidence.code_head, name: "unit-plan.yaml", meta: { evidence_id: review.evidence_id, groups: {}, final: true } }, "corvus-review"))).toMatchObject({ ok: false, reason: "not-lock-owner" })
+  expect((await review.state()).phase).toBe("planning")
+  await lock("release", "stranger"); await lock("acquire", review.runId)
+  for (const selectors of [[], ["gone.ts#*"]]) expect(await review.plan({ groups: { q001: selectors } })).toMatchObject({ ok: false, reason: "plan-incomplete", items: expect.arrayContaining([expect.objectContaining({ kind: "empty", unit: "q001" })]) })
+  fs.chmodSync(join(path, ".."), 0o555)
+  try { expect([(await review.plan()).ok, (await review.state()).phase]).toEqual([false, "planning"]) } finally { fs.chmodSync(join(path, ".."), 0o755) }
+  await review.plan()
+  fs.rmSync(input)
+  expect((await review.reviewer("plain/std", "early").brief()).reason).toBe("review-input-missing")
+  expect((await review.plan()).reason).toBe("review-input-missing")
+  await review.input(review.evidence_id); await review.plan()
+  expect((await review.reviewer("plain/std", "later").brief()).ok).toBe(true)
+  // Reviewers that return without a brief use up the same three starts.
+  expect([(await review.unit("plain/sec", { retry: ["plain/sec"] })).status, (await review.state({ retry: ["plain/sec"] })).ok, (await review.state({ retry: ["plain/sec"] })).reason]).toEqual(["not-started", true, "retry-limit"])
+  expect(await review.unit("plain/sec")).toMatchObject({ status: "open", session: null })
+  expect((await review.reviewer("plain/sec").brief()).reason).toBe("unit-has-reviewer")
+}))
 
 test("briefs, reports, plans and compute refuse what is not theirs", () => withReview(async review => {
   expect(await review.plan({ focus: { m001: "Look here." } })).toMatchObject({ ok: false, reason: "plan-incomplete", items: expect.arrayContaining([expect.objectContaining({ kind: "no-focus", unit: "q001" })]) })
@@ -47,7 +88,7 @@ test("briefs, reports, plans and compute refuse what is not theirs", () => withR
   for (const key of ["incomplete_units", "incomplete_units_omitted", "sampled", "reduced_scope", "coverage_gaps", "ledger_limitation"]) expect((await review.seal({ [key]: [] })).reason).toBe("invalid-arguments")
 }))
 
-test("an interrupted reviewer keeps its findings, a retry replaces it, and a new plan voids or removes units", () => withReview(async review => {
+test("an interrupted reviewer keeps its findings, the newest finished one counts, and a new plan voids or removes units", () => withReview(async review => {
   await review.plan()
   const [first, second, third] = ["first", "second", "third"].map(session => review.reviewer("plain/std", session)), id = "logic-standards-plain-std-001"
   await first.read(); await first.report({ findings: [finding] })
@@ -58,16 +99,18 @@ test("an interrupted reviewer keeps its findings, a retry replaces it, and a new
   await review.state({ retry: ["plain/std"] }); await third.read()
   expect(await review.unit("plain/std")).toMatchObject({ status: "completed", session: "second", retrying: "third" })
   await third.report({ done: { ...done, unfinished: [{ axis: "standards", dimension: "conventions", reason: "No time." }] } })
-  expect(await review.unit("plain/std")).toMatchObject({ status: "completed", session: "second", unfinished: [] })
+  expect(await review.unit("plain/std")).toMatchObject({ status: "open", session: "third", unfinished: [{ dimension: "conventions" }], findings: 1 })
+  expect((await review.state()).rows.filter((row: Value) => row.id).map((row: Value) => row.session)).toEqual(["first"])
+  expect(await review.state({ id: "logic-standards-plain-std-002" })).toMatchObject({ ok: true, session: "second" })
   expect((await review.state({ retry: ["plain/std"] })).reason).toBe("retry-limit")
-  await review.plan({ unit_plan: rows.map(row => row[1] === "std" ? [...row, "security"] : row) })
-  await second.report({ done })
-  expect((await review.unit("plain/std")).status).toBe("open")
-  await second.brief(); await second.report({ done })
+  await review.plan({ passes: { conventions: false } })
+  await third.report({ done })
+  expect(await review.unit("plain/std")).toMatchObject({ status: "open", findings: 1 })
+  await third.brief(); await third.report({ done })
   expect((await review.unit("plain/std")).status).toBe("completed")
   const extra = review.reviewer("v3/m001")
   await extra.brief(); await extra.report({ findings: [finding] })
-  await review.plan({ unit_plan: rows.filter(row => row[1] !== "m001"), groups: { q001: ["a.ts#*"] } })
+  await review.plan({ groups: { q001: ["a.ts#*"] } })
   expect((await review.state()).rows.at(-1)).toMatchObject({ id: "logic-standards-v3-m001-001", unit: "v3/m001", unit_removed: true })
   expect(await review.state({ id: "logic-standards-v3-m001-001" })).toMatchObject({ ok: true, finding })
 }))
@@ -94,11 +137,12 @@ test("state survives a round saved as not full, pages its findings and returns o
   await review.workspace("acquire")
   const { brief, read, report } = review.reviewer("plain/std")
   expect((await read()).workspace).toMatchObject({ kind: "in-place", path: review.repo.root })
-  for (let index = 0; index < 120; index++) await report({ findings: [{ ...finding, line_start: index + 1, title: "x".repeat(200) }] })
+  for (let index = 0; index < 200; index++) await report({ findings: [{ ...finding, line_start: index + 1, title: "x".repeat(200) }] })
+  expect((await report({ findings: [finding] })).reason).toBe("too-many-findings")
   await report({ done })
   const { pages } = await review.state(), last = (await review.state({ page: pages })).rows.at(-1)
-  expect([pages > 1, last.id]).toEqual([true, "logic-standards-plain-std-120"])
-  expect(await review.state({ id: last.id })).toMatchObject({ severity: 3, finding: { body: finding.body, line_start: 120 } })
+  expect([pages > 1, last.id]).toEqual([true, "logic-standards-plain-std-200"])
+  expect(await review.state({ id: last.id })).toMatchObject({ severity: 3, finding: { body: finding.body, line_start: 200 } })
   expect(await review.state({ id: "plain/std" })).toMatchObject({ reports: [{ done }] })
   const partial = await review.seal()
   expect(partial.coverage).toContain("unit-not-covered:plain/sec:no-delivery")
@@ -116,6 +160,9 @@ test("state survives a round saved as not full, pages its findings and returns o
   expect((await review.state()).phase).toBe("reviewing")
   fs.writeFileSync(join(review.repo.root, "a.ts"), "drift\n")
   expect((await brief()).workspace).toBeNull()
+  const next = review.reviewer("plain/std", "next")
+  await next.brief()
+  expect(await next.report({ findings: [finding] })).toMatchObject({ ok: true, ids: ["logic-standards-plain-std-201"] })
 }), 30_000)
 
 test("reports go first: with a release, with a failed release and with a later capture", () => withReview(async review => {
@@ -127,6 +174,10 @@ test("reports go first: with a release, with a failed release and with a later c
   fs.writeFileSync(owner, JSON.stringify({ ...JSON.parse(fs.readFileSync(owner, "utf8")), runKey: "e".repeat(64), created: "2020-01-01T00:00:00.000Z" }))
   await review.pr({ op: "capture", mode: "local", name: "project", runId: review.runId })
   expect([fs.existsSync(old), fs.existsSync(join(root, "reports"))]).toEqual([false, true])
+  fs.mkdirSync(join(root, "reports-closed"))
+  expect([(await review.workspace("release")).ok, fs.existsSync(join(root, "reports"))]).toEqual([false, false])
+  fs.rmdirSync(join(root, "reports-closed"))
+  await brief(); await report({ findings: [finding] })
   fs.mkdirSync(join(root, "snapshots", "stray"), { recursive: true, mode: 0o700 })
   expect((await review.workspace("release")).ok).toBe(false)
   expect([(await report({ findings: [finding] })).reason, fs.existsSync(join(root, "reports"))]).toEqual(["run-closed", false])

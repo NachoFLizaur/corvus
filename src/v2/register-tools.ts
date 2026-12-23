@@ -110,7 +110,7 @@ export const registerTools: Registrar = async (ctx) => {
         "begin(target: input|candidate), append(staging_id; input:key/value; candidate:field/text,comment?/anchor?; part/parts), finalize(staging_id,ordered expected_keys/expected_comments), abort(staging_id), status(staging_id).",
         "Seed: base:{round,generation_id},identity,code_head or commit_id; inherits commit_id/event. Saved controls remain readable for aliases.",
         "base_comments maps output comments to distinct base indexes (drop/reorder only).",
-        "Checked plan: unit_plan,evidence_id,groups ({} if none),focus:{q001:text<=400},exclusions?:[{pattern,dimensions}],final?,delta_base?; rows [pass,unit,axis,...dims]; returns dispatch; plan-incomplete; plan-too-large needs lock.",
+        "Checked plan: evidence_id,groups:{<unit>:[path#*]} ({} if none),passes?:{security:false},focus:{q001:text<=400},exclusions?:[{pattern,dimensions}],final?,delta_base?; needs the lock and review-input.json; returns dispatch.",
         "Abort/status: target,appended_parts,missing; status adds received.",
         "I/O: seed-read-error,generation-read-error,history-read-error; code?. Gaps: record-read-error,record-over-limit,record-scan-truncated.",
       ].join(" "),

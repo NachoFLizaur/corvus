@@ -264,11 +264,15 @@ function auditCoverageSource(input: Inputs, controls: ReviewControls, evidence: 
     }
     const interpreted = interpretCoverage(live.record, plan ?? [], evidence.identity, { stateDirectory: input.fixture, runId: string(compute.input.runId) })
     const sealed = controls.analysis.coverage_record, later = Boolean(sealed && sealed.coverage_id !== live.record.coverage_id)
-    const patches = (views?: NonNullable<typeof sealed>["views"]) => views?.map(({ view, patch_sha256, hunks }) => ({ view, patch_sha256, hunks }))
-    return row("saved coverage source", (later ? isDeepStrictEqual(patches(interpreted.projection.views), patches(sealed?.views))
+    // Later activity only adds coverage, so a seal that claims more than the record holds is wrong, whatever its id.
+    const grown = interpreted.projection.views.length === sealed?.views.length && interpreted.projection.views.every(({ view, patch_sha256, hunks, covered_hunks }, index) => {
+      const before = sealed!.views[index]
+      return view === before.view && patch_sha256 === before.patch_sha256 && hunks === before.hunks && covered_hunks >= before.covered_hunks
+    })
+    return row("saved coverage source", (later ? grown
       : isDeepStrictEqual(interpreted.projection, sealed) && interpreted.reasons.every(reason => reasons.includes(reason)))
       && controls.analysis.unit_results.every(unit => unit.status !== "completed" || interpreted.covered.has(`${unit.tuple[0]}/${unit.tuple[1]}`)),
-      later ? "reviewer activity after the seal: the same patches and every pair completed in the seal must still be covered"
+      later ? "reviewer activity after the seal: the same patches, at least the sealed hunks and every pair completed in the seal must be covered"
         : "readable real coverage record matches sealed projection, completed pairs and named not-full reasons")
   } finally { if (previous === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = previous }
 }

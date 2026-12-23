@@ -78,6 +78,14 @@ export function unitKind(pass: string, id: string): string | undefined {
     : { security: "security" }
   return kinds[id] ?? (pass === "v3" ? ({ m: "module", q: "requirement", c: "contract_diff", k: "contract_consumers", b: "boundary", t: "test_area", x: "config_docs", i: "inventory" } as Record<string, string>)[/^([mqckbtxi])[0-9]{3,}$/.exec(id)?.[1] ?? ""] : undefined)
 }
+/** The rows of a plan follow from its unit ids, the enabled checks and whether there is a Spec source; the whole-scope units always belong to it. The plan write makes them and the seal asks for the same ones. */
+export function unitRows(ids: string[], passes: unknown, spec: boolean): UnitTuple[] {
+  const named = [...new Set(ids)].filter(id => id !== "security" && unitKind("v3", id)), on = DIMENSIONS.filter(check => (passes as RecordValue | null | undefined)?.[check] !== false)
+  const general = on.filter(check => check !== "security"), security = on.filter(check => check === "security")
+  const rows = (pass: PassStyle, id: string, axis: Axis, checks: Dimension[]) => checks.map((check): UnitTuple => [pass, id, axis, check])
+  return [...rows("plain", "std", "standards", general), ...rows("plain", "sec", "spec", spec || named.some(id => id.startsWith("q")) ? on : []), ...rows("plain", "sec", "standards", security),
+    ...rows("v3", "security", "standards", security), ...named.flatMap(id => id.startsWith("q") ? rows("v3", id, "spec", on) : rows("v3", id, "standards", general))]
+}
 export type UnitPlanIssue = { index: number; field: string; value: unknown; expected: string }
 /** Snapshotted tuples are checked in order before metadata writes; the first malformed/duplicate row rejects.
  * Shape errors use meta and index -1 when no row exists; cells use zero-based indexes. No option bypasses validation. */
