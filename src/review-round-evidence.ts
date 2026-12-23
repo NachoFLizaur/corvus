@@ -18,7 +18,6 @@ export type RoundEvidence = {
   ok: true
   identities: ReturnType<typeof candidateFindingIdentities>["identities"]
   counts: RoundCounts
-  caps_applied: { max_nits: number; max_minors: number; totals: { minor: number; nitpick: number } }
   full: boolean
   coverage: string[]
 }
@@ -44,11 +43,6 @@ export function deriveRoundEvidence(input: {
     counts.total[identity.label]++
     counts.by_dimension[identity.dimension][identity.label]++
     if (["blocker", "critical", "major", "minor"].includes(identity.label)) counts.actionable_total++
-  }
-  const caps_applied = { max_nits: a.scope === "delta" && round >= 2 ? 0 : a.max_nits, max_minors: a.max_minors,
-    totals: { minor: counts.total.minor, nitpick: counts.total.nitpick } }
-  if (counts.total.minor > caps_applied.max_minors || counts.total.nitpick > caps_applied.max_nits) {
-    return { ok: false, reason: "presentation-caps-exceeded" }
   }
   const coverage: string[] = [...a.degradation, ...(input.priorCoverage ?? []).filter(reason => !DELTA_INCOMPLETE_REASONS.some(value => value === reason))]
   const validPlan = plan !== undefined && isUnitPlan(plan)
@@ -77,7 +71,7 @@ export function deriveRoundEvidence(input: {
       coverage.push(`unmapped-finding:${identity.finding_id}${key && !planned.has(key) ? `:missing-tuple:${key}` : ""}`)
     }
   }
-   return { ok: true, identities: scanned.identities, counts, caps_applied, full: coverage.length === 0, coverage: [...new Set(coverage)] }
+   return { ok: true, identities: scanned.identities, counts, full: coverage.length === 0, coverage: [...new Set(coverage)] }
  }
 
 export const DELIVERY_SUMMARY_MAX_LENGTH = 170

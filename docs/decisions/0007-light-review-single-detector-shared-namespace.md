@@ -160,7 +160,7 @@ context/treeEntries/populate/worktree).
   statuses finish locally as `no-new-findings`, because another identical review adds no new
   information; unknown history/statuses cannot establish that predicate. Fixed-status and
   skip history require authenticated author login AND a valid Corvus marker, because copied
-  marker text from another reviewer cannot establish Corvus lineage. Cleanup remains mandatory.
+  marker text from another reviewer cannot establish Corvus lineage. For feedback only, a part key by that author counts as the marker ([ADR-0018](0018-split-large-reviews-into-posts.md)). Cleanup remains mandatory.
 - Light defaults to denying all tools with authored exceptions for required review tools,
   skill/reference reads, restricted shell and the two children, because direct Code Mode,
   web or mutation tools otherwise bypass the orchestration boundary. OpenCode 2 keeps the
@@ -276,7 +276,7 @@ context/treeEntries/populate/worktree).
   complete coverage. Complete inventories, diagnostics and evidence fields stay in the local
   ledger, because actual coverage must remain auditable without bloating the post (light skill,
   steps 6/9/10). Every retained minor is fully detailed inline or body-only, because count-only
-  overflow hides actionable findings; light ignores max_minors and nitpicks remain excluded.
+  overflow hides actionable findings; nitpicks remain excluded.
 - Review state stays local: light candidates, staging and frozen artifacts live in a
   located repo's `.corvus` via absolute-path adapter routing (full-review routing unchanged), because
   a containing workspace's own Git repository is not the reviewed repository. Without a

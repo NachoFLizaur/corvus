@@ -47,7 +47,7 @@ export type HistoryView = {
 }
 export type RoundComputeInput = {
   reviewRoot: string; code_head: string; owner?: string; name?: string; pr?: number | null; branch?: string; legacy_root?: string
-  config: { max_nits?: number; max_minors?: number; [key: string]: unknown }; forceDelta?: boolean; priorReviews?: unknown
+  config: Record<string, unknown>; forceDelta?: boolean; priorReviews?: unknown
   intent: "fresh" | "revision"; runId: string; attempt_id?: string; round?: number; base_generation?: string
 } & FreshDecisions
 export type HistoryComputeInput = Omit<RoundComputeInput, "code_head" | "runId" | "attempt_id" | "round" | "base_generation" | "intent" | keyof FreshDecisions>
@@ -62,7 +62,7 @@ export type RoundComputeOptions = GenerationOptions & { stateDirectory?: string;
 export type RoundInputs = { candidate: string; controls: string; plan: string | null; evidence: string }
 export type RoundVerdict = {
   schema: typeof ROUND_VERDICT_SCHEMA; ok: true; round: number; revision: number; attempt_id: string; inputs: RoundInputs
-  counts: RoundCounts; caps_applied: { max_nits: number; max_minors: number; totals: { minor: number; nitpick: number } }
+  counts: RoundCounts
   full: boolean; complete: boolean; clean: boolean; coverage: string[]; origin_available: false
   history_view: HistoryView; history_view_digest: string
   refuse_delta: boolean; refuse_reason?: string; missing_history: boolean; history_source: HistoryView["history_source"]
@@ -91,7 +91,6 @@ export function roundArguments(input: unknown): RoundComputeInput | HistoryCompu
       || (Object.hasOwn(value, "forceDelta") && typeof value.forceDelta !== "boolean")
       || (Object.hasOwn(value, "legacy_root") && typeof value.legacy_root !== "string")
       || (Object.hasOwn(value, "runId") && (typeof value.runId !== "string" || !value.runId.trim()))) return fail("invalid-arguments")
-    if (!integer(value.config.max_nits ?? 3) || !integer(value.config.max_minors ?? 6, 1)) return fail("invalid-config")
     return value as unknown as HistoryComputeInput
   }
   if (!record(value) || Object.keys(value).some(key => !["reviewRoot", "code_head", "owner", "name", "pr", "branch", "legacy_root", "config",
@@ -104,7 +103,6 @@ export function roundArguments(input: unknown): RoundComputeInput | HistoryCompu
     || (value.intent === "revision" ? !integer(value.round, 1) || !uuid(value.base_generation)
       || Object.hasOwn(value, "attempt_id") || FRESH_DECISION_KEYS.some(key => Object.hasOwn(value, key))
       : Object.hasOwn(value, "round") || Object.hasOwn(value, "base_generation"))) return fail("invalid-arguments")
-  if (!integer(value.config.max_nits ?? 3) || !integer(value.config.max_minors ?? 6, 1)) return fail("invalid-config")
   return value as unknown as RoundComputeInput
 }
 
@@ -255,8 +253,6 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         const latest = inventory.allocations.find(row => row.allocationId === receipt.allocation_id)
         let staged: Buffer | undefined; try { staged = regularBytes(resolve(location.path, "candidate.json"), opts) } catch (error) { if (reviewIoCode(error) !== "ENOENT") throw error }
         if (!latest || !isTrustedGeneration(latest, inventory.receipts) || latest.manifest.base_generation?.generation_id !== args.base_generation || !staged?.equals(latest.members["candidate.json"])) return fail("stale-generation")
-        const { max_nits, max_minors } = JSON.parse(Buffer.from(latest.members["controls.json"]).toString("utf8")).analysis
-        if ((args.config.max_nits ?? max_nits) !== max_nits || (args.config.max_minors ?? max_minors) !== max_minors) return fail("stale-generation")
         return resultOf(savedVerdict(latest), args, { ...latest, state: "recovered", durability: "flushed" })
       }
       base = selected
@@ -276,8 +272,6 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       if (!inherited.ok) return fail("invalid-generation-controls")
       controls = inherited.controls
       if (controls.attempt_id !== args.attempt_id) return fail("invalid-attempt")
-      if (args.config.max_nits !== undefined && args.config.max_nits !== controls.analysis.max_nits
-        || args.config.max_minors !== undefined && args.config.max_minors !== controls.analysis.max_minors) return fail("revision-analysis-mismatch")
       planBytes = base!.members["unit-plan.json"]
       if (planBytes) {
         const stored: unknown = JSON.parse(Buffer.from(planBytes).toString("utf8"))
@@ -363,7 +357,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     const presentation_agreement = { ok: controls.presentation.converged_opening === decision.converged
       && (controls.presentation.verdict_claim === "converged") === decision.converged, ...controls.presentation, computed_converged: decision.converged }
     const verdict: RoundVerdict = { schema: ROUND_VERDICT_SCHEMA, ok: true, round, revision, attempt_id: args.attempt_id, inputs,
-      counts: derived.counts, caps_applied: derived.caps_applied, full, complete: completion.complete, clean: roundCountsClean(derived.counts),
+      counts: derived.counts, full, complete: completion.complete, clean: roundCountsClean(derived.counts),
       coverage: completion.coverage, origin_available: false,
       history_view: history, history_view_digest: historyDigest, ...decision, recorded_observations: history.recorded_observations,
       acknowledgements: history.acknowledgements, presentation_agreement }

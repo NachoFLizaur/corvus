@@ -21,7 +21,6 @@ test.each([false, true])("long frozen body reaches the shim-blocked post unchang
   const frozen = freeze(candidatePath, artifactPath, { reviewStateRoot })
   if (!frozen.ok) throw new Error(JSON.stringify(frozen))
   expect(body.length).toBeGreaterThan(3000)
-  expect(frozen.fitted).toBe(false)
   expect(preview(artifactPath, frozen.sha256, { reviewStateRoot })).toMatchObject({ ok: true, body, comments: candidate.comments })
   const bytes = readFileSync(artifactPath)
   expect(bytes.toString().split("\n").some(line => line.length > 2000)).toBe(true)

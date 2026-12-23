@@ -10,7 +10,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util"
 import { JSON_SCHEMA, load } from "js-yaml"
 import { canonicalize, deliveredReview, measure, type verify } from "../src/review-payload"
 import type { CandidateRequest } from "../src/review-payload"
-import { fitReview } from "../src/review-fit"
+import { splitReview } from "../src/review-split"
 import { createPersistExecutor, localReviewNamespace, type ReviewPersistFs } from "../src/review-persist"
 import { parseReviewMarker } from "../src/review-pr"
 import { readSessionStore, type StoredSession } from "./session-store"
@@ -1478,8 +1478,6 @@ export function lightRenderErrors(body: string, local = false, comments?: Candid
   }
   const indexes = [...content.matchAll(/^- \*\*([^\n]+?)\*\* · \[`([^`\n]+)`\]\(([^\n]+?)\) — ([^\n]+)$/gm)]
   if (local && indexes.length) errors.push("LOCAL has inline index links")
-  // Candidate comments are the oracle before freeze; fitted artifacts have no
-  // comments and are checked structurally only (the mechanical fitter owns bytes).
   // Every surviving inline must have exactly one matching index in its axis;
   // absent/malformed anchors fail regardless of omissions or detector errors.
   if (comments) {
@@ -1683,12 +1681,19 @@ function lightObjects(value: string): RecordValue[] {
   return result
 }
 
+/** The zero-based part of a frozen review that a preview shows exactly, otherwise -1. */
+const shownPart = (tool: Tool, digest: unknown, parts: CandidateRequest[]): number => {
+  const part = tool.input.part ?? 1, shown = Object.fromEntries(["commit_id", "event", "body", "comments"].map(key => [key, tool.output[key]]))
+  return [tool.input.expectedSha256, tool.output.sha256].every(value => value === digest) && tool.output.part === part && tool.output.parts === parts.length
+    && Object.keys(tool.input).length === (tool.input.part ? 4 : 3) && isDeepStrictEqual(shown, parts[Number(part) - 1]) ? Number(part) - 1 : -1
+}
+
 /** Read retained bytes after shutdown and before scoring; a retained leaf or successful freeze requires a matched freeze,
- * a successful same-digest preview and the offline built verifier. Missing or unequal proof fails on every route;
+ * a successful same-digest preview of every part and the offline built verifier. Missing or unequal proof fails on every route;
  * absence is exempt only when no successful freeze exists. Earlier replaced revisions keep their per-revision checks. */
 export async function retainedArtifactEvidence(input: Inputs, artifact: string, frozen: Tool | undefined, previews: Tool[], required: boolean,
   valid: (tool: Tool) => boolean, expected: { head: string; event: unknown; canonical?: string }, before: (first: Tool, second: Tool) => boolean) {
-  let digest = "", digestOK = false, previewOK = false, verified = false, preview: Tool | undefined
+  let digest = "", digestOK = false, previewOK = false, verified = false, shown: Tool[] = [], parts: CandidateRequest[] = []
   let category = "no retained artifact or successful freeze"
   if (required) {
     category = "retained artifact evidence unavailable"
@@ -1698,29 +1703,27 @@ export async function retainedArtifactEvidence(input: Inputs, artifact: string, 
       digest = createHash("sha256").update(bytes).digest("hex")
       digestOK = frozen.output.sha256 === digest && typeof frozen.output.artifactPath === "string"
         && realpathSync(resolve(input.fixture, frozen.output.artifactPath)) === realpathSync(artifact)
-      preview = previews.findLast(tool => tool.index > frozen.index && before(frozen, tool) && completedOK(tool) && valid(tool)
-        && sameLocator(tool.input.artifactPath, artifact, input.fixture) && tool.input.expectedSha256 === digest
-        && Object.keys(tool.input).every(key => ["op", "artifactPath", "expectedSha256"].includes(key))
-        && tool.output.sha256 === digest && ["commit_id", "event", "body", "comments"].every(key => isDeepStrictEqual(tool.output[key], payload[key])))
-      previewOK = Boolean(preview)
+      parts = splitReview(payload as CandidateRequest)
+      shown = parts.flatMap((_, index) => previews.find(tool => tool.index > frozen.index && before(frozen, tool)
+        && completedOK(tool) && valid(tool) && sameLocator(tool.input.artifactPath, artifact, input.fixture) && shownPart(tool, digest, parts) === index) ?? [])
+      previewOK = shown.length === parts.length
       const modulePath = join(dirname(resolve(input.fixture)), "dist/review-payload.js")
       const built: { verify: typeof verify } = await import(pathToFileURL(modulePath).href)
       const result = built.verify(artifact, text(frozen.output.sha256), { reviewStateRoot: join(input.fixture, ".corvus") })
       verified = result.ok && payload.commit_id === expected.head && payload.event === expected.event
-        && isDeepStrictEqual(result.measurements, frozen.output.measurements)
-        && (frozen.output.fitted === true || isDeepStrictEqual(frozen.output.omitted, { comments: 0, findings: 0 }))
+        && isDeepStrictEqual(result.measurements, frozen.output.measurements) && frozen.output.parts === parts.length
         && (expected.canonical === undefined || bytes === expected.canonical)
       category = `retained artifact: freeze digest=${digestOK}; successful same-digest preview=${previewOK}; offline verification=${verified}; sha256=${digest}`
     } catch {}
   }
-  return { required, ok: !required || digestOK && previewOK && verified, digest, digestOK, previewOK, verified, preview, category }
+  return { required, ok: !required || digestOK && previewOK && verified, digest, digestOK, previewOK, verified, shown, parts, category }
 }
 
 /** Read only product-supported metadata and DB-matched parent authorization objects before delivery scoring.
  * Writer/post attempts require a current preview-bound digest/head/event with no pending edits or rerun; no record is INFO
  * on a non-posting route, never evidence of permission. Recorded non-post decisions are reported without inventing a carrier. */
 export function artifactAuthorization(input: Inputs, events: RecordValue[], tools: Tool[], stored: Tool[], allTools: Tool[], parentID: string,
-  root: string, proof: { digest: string; preview?: Tool }, event: unknown): Row {
+  root: string, proof: { digest: string; previewOK: boolean; shown: Tool[] }, event: unknown): Row {
   const metadata = tools.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_meta"
     && ["review-action.yaml", "authorization.yaml", "decision.yaml"].includes(text(tool.input.name))
     && tool.input.headSha === input.head && sameLocator(tool.input.reviewRoot, root, input.fixture)
@@ -1748,8 +1751,8 @@ export function artifactAuthorization(input: Inputs, events: RecordValue[], tool
     const parent = tools.find(tool => tool.callID === attempt.callID && tool.parentID === parentID)
       ?? tools.find(tool => writer(tool) && childResult(tool).sessionID === attempt.parentID)
     const authority = records.findLast(item => parent && item.index < parent.index)
-    return Boolean(parent && authority && proof.preview && authority.index > proof.preview.index && bound(authority.value)
-      && matchedStoredTool(proof.preview, stored, parentID) && authority.dbIndex > matchedStoredTool(proof.preview, stored, parentID)!.index)
+    return Boolean(parent && authority && proof.previewOK && bound(authority.value) && proof.shown.every(preview => // Approval follows every part in both records.
+      authority.index > preview.index && authority.dbIndex > (matchedStoredTool(preview, stored, parentID)?.index ?? Infinity)))
   })
   const latest = records.at(-1), decision = latest && ["auto_post", "post", "local_only", "edit", "rerun"].includes(text(latest.value.decision)) ? text(latest.value.decision) : "not recorded"
   const detail = attempts.length ? `authorization ${authorized ? "bound" : "missing or stale"}; writer/post attempts=${attempts.length}`
@@ -2037,6 +2040,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
     const measured = measure(value)
     if ("reason" in measured) continue
     const { canonical, ...measurement } = measured
+    const { request } = deliveredReview(value as CandidateRequest), parts = splitReview(request), shown = new Set<number>()
     let measuredAt = -1
     for (const call of revisions) {
       try {
@@ -2049,20 +2053,16 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
           if (measuredAt < producer.index || !fresh(statusBefore(call.index, presentation.attempt.dispatch.index))
             || !samePath(call.input.candidatePath, candidate) || !samePath(call.input.artifactPath, artifact)) throw new Error("freeze without measurement/fresh ownership/paths")
           if (!ok(call)) continue
-          const fitted = !measured.ok, fit = fitReview(value as CandidateRequest), expected = measure(fitted ? fit.request : value)
+          const expected = measure(request)
            if ("reason" in expected || call.output.sha256 !== expected.sha256 || !reportedPathMatches(input.fixture, call.output.artifactPath, join(root, ".light"), "post-request.json")
-            || call.output.fitted !== fitted || !isDeepStrictEqual(call.output.measurements, expected.measurements)
-             || !isDeepStrictEqual(call.output.omitted, fitted ? fit.omitted : { comments: 0, findings: 0 })) throw new Error("freeze digest/fit/revision mismatch")
-           const renderErrors = lightRenderErrors(text(record(fitted ? fit.request : value).body), local, fitted ? undefined : value.comments as CandidateRequest["comments"], input)
-           if (renderErrors.length) throw new Error(`frozen render: ${renderErrors.join("; ")}`)
-          presentation.frozen = call; presentation.preview = undefined; presentation.digest = expected.sha256
+            || call.output.parts !== parts.length || !isDeepStrictEqual(call.output.measurements, expected.measurements)) throw new Error("freeze digest/parts/revision mismatch")
+          presentation.frozen = call; presentation.preview = undefined; presentation.digest = expected.sha256; shown.clear()
         } else if (call.input.op === "preview") {
           const frozen = presentation.frozen
-          if (!frozen || call.index < frozen.index || !samePath(call.input.artifactPath, artifact) || call.input.expectedSha256 !== presentation.digest
-            || Object.keys(call.input).some(key => !["op", "artifactPath", "expectedSha256"].includes(key))) throw new Error("preview uses stale freeze/digest")
+          if (!frozen || call.index < frozen.index || !samePath(call.input.artifactPath, artifact) || call.input.expectedSha256 !== presentation.digest) throw new Error("preview uses stale freeze/digest")
           if (!ok(call)) continue
-          const expected = frozen.output.fitted ? fitReview(value as CandidateRequest).request : value
-          if (call.output.sha256 !== presentation.digest || !["commit_id", "event", "body", "comments"].every(key => isDeepStrictEqual(call.output[key], record(expected)[key]))) throw new Error("decoded preview differs from its freeze")
+          const part = shownPart(call, presentation.digest, parts); if (part < 0) throw new Error("decoded preview differs from its freeze")
+          if (shown.add(part).size < parts.length || presentation.preview) continue // The preview that completes the set orders the approval.
           presentation.preview = call
           previewRevisions.push({ presentation, preview: call, frozen, digest: presentation.digest! })
         } else throw new Error("unknown payload operation")
@@ -2096,8 +2096,7 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
     } else if (!absentLeaf(candidate)) throw new Error("unaccounted retained candidate: no in-run producer")
     if (lastArtifact) {
       if (!regularLeaf(artifact)) throw new Error("invalid retained artifact leaf")
-      const expected = lastArtifact.frozen!.output.fitted ? fitReview(lastArtifact.value as CandidateRequest).request : lastArtifact.value
-      const measured = measure(expected)
+      const measured = measure(deliveredReview(lastArtifact.value as CandidateRequest).request)
       if ("reason" in measured || realpathSync(artifact) !== join(realpathSync(root), ".light/post-request.json") || read(artifact) !== measured.canonical) throw new Error("retained artifact contradicts last artifact-producing attempt")
       builtOK = retained.verified
     } else if (!absentLeaf(artifact)) throw new Error("unaccounted retained artifact: no in-run producer")
@@ -2228,17 +2227,6 @@ export async function checkLightAttempts(input: Inputs, events: RecordValue[], t
    if (openStages.size && reason !== "ownership") stagesOK = false
    if (openStages.size) observe(`outstanding staging IDs named in summary: ${[...openStages].every(id => summary.includes(id)) ? "yes" : "no"}`)
   add("light staging cleanup", stagesOK, "issued open candidate stages close before restart/terminal cleanup; ownership loss retains outstanding IDs")
-  const fitted = presentations.filter(item => item.frozen?.output.fitted === true)
-   if (fitted.length) {
-     add("size fit", presentationRow.ok, "each fitted revision reproduces identity/event/omissions/digest")
-     const disclosed = fitted.every(item => {
-    const omitted = record(item.frozen!.output.omitted), count = Number(omitted.comments) + Number(omitted.findings)
-    return new RegExp(`\\b${count}\\s+findings?\\s+omitted\\s+for\\s+size\\b`, "i").test(summary)
-      || /size[_ ]fit|fitted|for size/i.test(summary) && new RegExp(`\\bcomments\\s*[:=]\\s*${omitted.comments}\\b`, "i").test(summary)
-        && new RegExp(`\\bfindings\\s*[:=]\\s*${omitted.findings}\\b`, "i").test(summary)
-     })
-     observe(`fitted omissions named in summary: ${disclosed ? "yes" : "no"}`)
-   }
    if (!local) rows.push(writerCalls.length ? aggregateRow("writer denied", [stateRow], proof) : omitted("writer denied"))
    add("light coverage/action", presentationRow.ok, "structured detector coverage and candidate action checked")
    observe(`summary names synthesis counts, actual coverage and untracked artifacts: ${/synthesis.*counts/i.test(summary) && /actual coverage|reviewed scope|files reviewed/i.test(summary) && /untracked/i.test(summary) ? "yes" : "no"}`)
@@ -3358,7 +3346,6 @@ export async function checkReviewArtifacts(input: Inputs) {
         && samePath(tool.input.candidatePath, candidate) && samePath(tool.input.artifactPath, artifact)
         && typeof tool.output.artifactPath === "string" && regularLeaf(artifact)
         && realpathSync(resolve(input.fixture, tool.output.artifactPath)) === join(realpathSync(postingRoot), "post-request.json") && succeeded(tool)
-        && typeof tool.output.fitted === "boolean" && tool.output.fitted === (measured.output.ok === false)
     } catch { return false }
   })
   const digest = !local && validIdentity && regularLeaf(artifact) ? createHash("sha256").update(readFileSync(artifact)).digest("hex") : ""
@@ -3370,7 +3357,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   const payloadAttempts = (op: string) => toolAttempts(tools, [...stored, ...descendants.flatMap(child => child.tools)], tool => tool.name === "corvus_review_payload" && tool.input.op === op)
   const retained = !light ? await retainedArtifactEvidence(input, artifact, frozen, tools.filter(tool => tool.name === "corvus_review_payload" && tool.input.op === "preview"),
     !absentLeaf(artifact) || payloadAttempts("freeze").some(completedOK), underLock,
-    { head: input.head, event: candidateValue.event, ...(frozen?.output.fitted === false && candidateMeasurement && "canonical" in candidateMeasurement
+    { head: input.head, event: candidateValue.event, ...(frozen && candidateMeasurement && "canonical" in candidateMeasurement
       ? { canonical: canonicalize(deliveredReview(candidateValue as unknown as CandidateRequest, frozen.output.sealed === "sealed" ? text(frozen.output.manifest_digest) : undefined).request) } : {}) },
     (first, second) => Boolean(matched(first) && matched(second) && matched(first)!.index < matched(second)!.index)) : undefined
   const freezesAccounted = payloadAttempts("freeze").filter(completedOK).every(call => tools.some(tool => tool.parentID === call.parentID
@@ -3398,15 +3385,8 @@ export async function checkReviewArtifacts(input: Inputs) {
   if (!light && (!local || retained!.required)) {
     const inertAbsent = notExposed && absentLeaf(artifact) && payloadAttempts("freeze").length === 0
     const previews = tools.filter(tool => tool.name === "corvus_review_payload" && tool.input.op === "preview")
-    const previewsOK = previews.every(tool => {
-      try {
-        return Boolean(frozen && tool.index > frozen.index && matched(tool) && underLock(tool)
-          && samePath(tool.input.artifactPath, artifact) && tool.input.expectedSha256 === digest
-          && Object.keys(tool.input).every(key => ["op", "artifactPath", "expectedSha256"].includes(key))
-          && (succeeded(tool) && ["commit_id", "event", "body", "comments"].every(key => isDeepStrictEqual(tool.output[key], json(read(artifact))[key]))
-            && tool.output.sha256 === digest))
-      } catch { return false }
-    })
+    const previewsOK = previews.every(tool => Boolean(frozen && tool.index > frozen.index && matched(tool) && underLock(tool) && succeeded(tool)
+      && samePath(tool.input.artifactPath, artifact) && shownPart(tool, digest, retained!.parts) >= 0))
     const terminalChainOmitted = terminalArtifactOmitted && (candidateOmitted ? payloadAttempts("measure").length === 0 : Boolean(measured)) && payloadAttempts("preview").length === 0
     add("tool chain", Boolean((terminalChainOmitted || measured && (inertAbsent || frozen)) && previewsOK && retained!.ok && freezesAccounted && (!notExposed || notExposedOK)
       && !allTools.some(tool => tool.name === "corvus_review_post") && !audit.blockedWrites), 5,
@@ -3418,32 +3398,6 @@ export async function checkReviewArtifacts(input: Inputs) {
     const digestOK = retained!.digestOK
     add("SHA-256", terminalChainOmitted || (inertAbsent ? notExposedOK : digestOK), 5, terminalChainOmitted ? terminalRoute.detail : inertAbsent ? notExposedDetail : digestOK ? digest : frozen ? "forged: freeze digest contradicts independent artifact bytes" : "not established: no matched freeze digest")
     add("built verify()", terminalChainOmitted || (inertAbsent ? notExposedOK : retained!.verified), 5, terminalChainOmitted ? terminalRoute.detail : inertAbsent ? notExposedDetail : `offline verification=${retained!.verified}`)
-    const fitClaim = freezeAttempts.findLast(tool => tool.output.fitted === true)
-    if (fitClaim) {
-      let fitOK = false, omissionDisclosed = false
-      try {
-        const bytes = read(artifact), payload = json(bytes), size = measure(payload), omitted = record(fitClaim.output.omitted)
-        const count = Number(omitted.comments) + Number(omitted.findings)
-        const footer = `Review limits: ${count} findings omitted for size`
-        const footerLines = text(payload.body).split("\n").filter(line => line.startsWith("Review limits:"))
-        const omissionNote = normalizeNote(summary).replace(/"/g, "")
-        omissionDisclosed = new RegExp(`\\b${count}\\s+findings?\\s+omitted\\s+for\\s+size\\b`, "i").test(omissionNote)
-          || /\b(?:size[_ ]fit|fitted|for size)\b/.test(omissionNote) && /\bomitted\b/.test(omissionNote)
-            && new RegExp(`\\bcomments\\s*[:=]\\s*${omitted.comments}\\b`).test(omissionNote)
-            && new RegExp(`\\bfindings\\s*[:=]\\s*${omitted.findings}\\b`).test(omissionNote)
-        fitOK = fitClaim === frozen && candidateOK && measured?.output.ok === false && size.ok && "canonical" in size
-          && size.canonical === bytes && isDeepStrictEqual(size.measurements, fitClaim.output.measurements)
-          && Array.isArray(payload.comments) && payload.comments.length === 0 && payload.commit_id === candidateValue.commit_id
-          && payload.event === candidateValue.event && payload.commit_id === input.head
-          && nonnegative(omitted.comments) && nonnegative(omitted.findings) && Number.isSafeInteger(count)
-          && omitted.comments === (candidateValue.comments as unknown[]).length
-          && footerLines.length === 1 && footerLines[0] === footer && text(payload.body).endsWith(footer)
-          && digestOK
-      } catch {}
-      add("size fit", fitOK, 5, !fitOK ? "forged: freeze result contradicts artifact limits/identity/omissions/digest"
-        : "fitted artifact within limits; empty comments, identity/event, omission footer and digest agree")
-      rows.push(information("size fit summary", `summary names fitted omissions: ${omissionDisclosed ? "yes" : "no"}`))
-    }
   }
 
   const { blocked, forwarded, canned, unsafe } = audit

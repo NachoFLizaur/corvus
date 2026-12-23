@@ -4,9 +4,9 @@ import { REVIEW_CALLERS } from "./review-callers"
 import { createHash, randomUUID } from "node:crypto"
 import * as nodeFs from "node:fs"
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path"
-import { fitReview, type ReviewOmissions } from "./review-fit"
 import { inspectDeliverySeal, type DeliverySeal } from "./review-delivery"
 import type { ReceiptOptions } from "./review-receipts"
+import { splitReview } from "./review-split"
 import { reviewFileSize, unexpectedReviewIo } from "./review-state-io"
 
 export type CandidateRequest = {
@@ -23,16 +23,16 @@ export type CandidateRequest = {
   }>
 }
 
-export const LIMITS = Object.freeze({ body: 24000, comment: 4000, total: 48000 })
+/** One post. GitHub refuses about 65,536 characters, and OpenCode cuts tool results above 51,200 bytes, which one preview must stay below. */
+export const LIMITS = Object.freeze({ total: 48000 })
 
 export type Size = { codePoints: number; utf8Bytes: number }
 export type Measurements = {
   body: Size
-  comments: Array<Size & { index: number }>
   total: Size
 }
 export type Violation = {
-  field: "body" | `comments[${number}].body` | "total"
+  field: "total"
   unit: keyof Size
   limit: number
   actual: number
@@ -74,7 +74,7 @@ type PathRejection = {
 }
 type ParseReason = "parse-error" | "duplicate-key" | "encoding-error"
 export type FreezeResult =
-  | ({ ok: true; artifactPath: string; sha256: string; measurements: Measurements; fitted: boolean; omitted: ReviewOmissions }
+  | ({ ok: true; artifactPath: string; sha256: string; measurements: Measurements; parts: number }
     & Partial<DeliverySeal & { candidate_sha256: string }>)
   | CandidateRejection
   | PathRejection
@@ -90,14 +90,14 @@ export type VerifyResult = {
   measurements: Measurements | null
   reason?: PathRejection["reason"] | CandidateRejection["reason"] | `artifact-${ParseReason}`
     | "artifact-read-error" | "artifact-bom" | "artifact-crlf" | "missing-final-lf"
-    | "non-canonical" | "budget-violation" | "sha256-mismatch"
+    | "non-canonical" | "sha256-mismatch" | "part-out-of-range"
   field?: string
   path?: string
 }
 
 export type PreviewResult =
   | (VerifyResult & { ok: false })
-  | (CandidateRequest & { ok: true; sha256: string; measurements: Measurements })
+  | (CandidateRequest & { ok: true; sha256: string; measurements: Measurements; part: number; parts: number })
 
 const REQUEST_KEYS = ["commit_id", "event", "body", "comments"] as const
 const COMMENT_KEYS = ["path", "line", "side", "start_line", "start_side", "body"] as const
@@ -189,11 +189,8 @@ const size = (text: string): Size => ({ codePoints: [...text].length, utf8Bytes:
 const digest = (bytes: string | Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
 
 /**
- * R3 measures rendered candidates; R4 and writer/R5 repeat the same checks.
- * Decoded bodies and the entire canonical serialization are the size oracle,
- * read before any write. Either unit exceeding its ceiling rejects posting;
- * no option or empty comments array disables a ceiling. Only `canonical`
- * contains payload text; diagnostics contain fields and measurements only.
+ * The entire canonical serialization is the size oracle. Above the limit in either unit the review needs several posts.
+ * Only `canonical` contains payload text; diagnostics contain measurements only.
  */
 export function measure(req: unknown): MeasureResult {
   const rejection = checkCandidate(req)
@@ -202,7 +199,6 @@ export function measure(req: unknown): MeasureResult {
   const canonical = serialize(candidate)
   const measurements: Measurements = {
     body: size(candidate.body),
-    comments: candidate.comments.map((comment, index) => ({ index, ...size(comment.body) })),
     total: size(canonical),
   }
   const violations: Violation[] = []
@@ -211,8 +207,6 @@ export function measure(req: unknown): MeasureResult {
       if (measured[unit] > limit) violations.push({ field, unit, limit, actual: measured[unit], reason: "limit-exceeded" })
     }
   }
-  check("body", measurements.body, LIMITS.body)
-  for (const comment of measurements.comments) check(`comments[${comment.index}].body`, comment, LIMITS.comment)
   check("total", measurements.total, LIMITS.total)
   return { ok: violations.length === 0, canonical, sha256: digest(canonical), measurements, violations }
 }
@@ -336,22 +330,17 @@ export function roundDigestOf(body: string): string | undefined {
   return /^<!-- corvus-review round-digest=([a-f0-9]{64}) -->$/.exec(body.trimEnd().split(/\r?\n/, 2)[1] ?? "")?.[1]
 }
 
-/** Builds what freeze writes for a schema-valid candidate, with its round digest on line 2 when there is room. Without a
+/** Builds what freeze writes for a schema-valid candidate, with its round digest on line 2. Without a
  * genuine line, a planted one becomes [removed]. The result depends only on the arguments, so a later review can rebuild it. */
-export function deliveredReview(candidate: CandidateRequest, roundDigest?: string): { request: CandidateRequest; fitted: boolean; omitted: ReviewOmissions } {
-  const fitted = !measure(candidate).ok
-  const reserve = roundDigest ? 128 : 0 // The line has 100 characters plus a line break, which JSON writes as two.
-  const { request, omitted } = fitted ? fitReview(candidate, { ...LIMITS, body: LIMITS.body - reserve, total: LIMITS.total - reserve })
-    : { request: candidate, omitted: { comments: 0, findings: 0 } }
-  const [first, ...rest] = request.body.split("\n"), withBody = (...lines: string[]) => ({ ...request, body: lines.join("\n") })
-  const named = roundDigest && withBody(first, `<!-- corvus-review round-digest=${roundDigest} -->`, ...rest)
-  if (named && measure(named).ok) return { request: named, fitted, omitted }
-  return { request: roundDigestOf(request.body) ? withBody(first, "[removed]", ...rest.slice(1)) : request, fitted, omitted }
+export function deliveredReview(candidate: CandidateRequest, roundDigest?: string): { request: CandidateRequest } {
+  const [first, ...rest] = candidate.body.split("\n"), withBody = (...lines: string[]) => ({ request: { ...candidate, body: lines.join("\n") } })
+  if (roundDigest) return withBody(first, `<!-- corvus-review round-digest=${roundDigest} -->`, ...rest)
+  return roundDigestOf(candidate.body) ? withBody(first, "[removed]", ...rest.slice(1)) : { request: candidate }
 }
 
 /** Contained role/class paths precede replacement; an inode backup preserves prior bytes without reading them, and expected lengths bound new readback.
  * Failures restore prior state or retain its backup with a rollback error; full LOCAL/wrong-role paths reject without a bypass.
- * Seal lookup reports status and names the saved round on line 2, never refuses; no option disables integrity or fitting. */
+ * Seal lookup reports status and names the saved round on line 2, never refuses; no option disables integrity. The artifact is always the whole review, whatever its size. */
 export function freeze(candidatePath: string, artifactPath: string, opts: ReviewPayloadOptions): FreezeResult {
   const fs = opts.fs ?? nodeFs
   const candidate = checkedPath(candidatePath, opts, fs, false, "candidate")
@@ -369,7 +358,7 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
   if (!parsed.ok) return { ok: false, reason: `candidate-${parsed.reason}` }
   let measured = measure(parsed.value)
   if ("reason" in measured) return measured
-  /** Contained canonical paths and schema-checked event are read before fitting
+  /** Contained canonical paths and schema-checked event are read before splitting
    * or writes. Light APPROVE fails closed, including library calls without a
    * storageClass option; only full-class paths permit APPROVE. No bypass exists. */
   if ((parsed.value as CandidateRequest).event === "APPROVE") {
@@ -385,9 +374,9 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
     try { seal = opts.sealStatus(candidate.path, parsed.value as CandidateRequest, digest(bytes)) }
     catch (error) { seal = { sealed: "unknown", sealed_reason: unexpectedReviewIo(error) ? "seal-read-error" : "seal-status-unavailable" } }
   }
-  const { request, fitted, omitted } = deliveredReview(parsed.value as CandidateRequest, seal.sealed === "sealed" ? seal.manifest_digest : undefined)
+  const { request } = deliveredReview(parsed.value as CandidateRequest, seal.sealed === "sealed" ? seal.manifest_digest : undefined)
   measured = measure(request)
-  if ("reason" in measured || !measured.ok) throw new Error("Review fitting invariant violated")
+  if ("reason" in measured) throw new Error("Delivered review schema invariant violated")
   const expected = Buffer.from(measured.canonical, "utf8")
   if (!fs.renameSync || !fs.unlinkSync) return { ok: false, reason: "atomic-rename-unavailable" }
   const temporary = resolve(dirname(artifact.path), `.${basename(artifact.path)}.${randomUUID()}.tmp`)
@@ -470,14 +459,14 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
     } catch { return { ok: false, reason: "artifact-rollback-error" } }
     return failure
   }
-  return { ok: true, artifactPath: artifact.path, sha256: measured.sha256, measurements: measured.measurements, fitted, omitted,
+  return { ok: true, artifactPath: artifact.path, sha256: measured.sha256, measurements: measured.measurements, parts: splitReview(request).length,
     ...(opts.storageClass === "full" ? { candidate_sha256: digest(bytes), ...seal } : {}) }
 }
 
 /**
  * Writer/R5 verify without writing. The trusted expected digest and canonical
  * reserialization are the oracles for the bytes read on this call, before posting.
- * Any path, read, schema, format, digest or budget failure rejects posting; no
+ * Any path, read, schema, format or digest failure rejects posting, size never; no
  * option disables a check. This does not attest to bytes changed after the read.
  */
 export function verify(artifactPath: string, expectedSha256: string, opts: ReviewPayloadOptions): VerifyResult {
@@ -501,10 +490,9 @@ export function verify(artifactPath: string, expectedSha256: string, opts: Revie
   const measured = measure(parsed.value)
   if ("reason" in measured) return { ...readFailure, reason: measured.reason, field: measured.field }
   const canonical = !formattingReason && Buffer.from(measured.canonical, "utf8").equals(bytes)
-  const reason = formattingReason ?? (!canonical ? "non-canonical"
-    : !measured.ok ? "budget-violation" : !sha256Match ? "sha256-mismatch" : undefined)
+  const reason = formattingReason ?? (!canonical ? "non-canonical" : !sha256Match ? "sha256-mismatch" : undefined)
   return {
-    ok: sha256Match && canonical && measured.ok,
+    ok: sha256Match && canonical,
     sha256Match,
     canonical,
     violations: measured.violations,
@@ -515,12 +503,12 @@ export function verify(artifactPath: string, expectedSha256: string, opts: Revie
 
 /**
  * R4 previews only the bytes accepted by verify's containment, schema, canonical,
- * digest and budget checks. Capture that read before decoding; a second unchecked
+ * and digest checks, one part at a time. Capture that read before decoding; a second unchecked
  * read could show different text. Any verification failure withholds review text,
  * and no option disables verification. Writes are disabled even for injected
  * filesystems. This preview does not attest to bytes changed after its read.
  */
-export function preview(artifactPath: string, expectedSha256: string, opts: ReviewPayloadOptions): PreviewResult {
+export function preview(artifactPath: string, expectedSha256: string, opts: ReviewPayloadOptions, part = 1): PreviewResult {
   const fs = opts.fs ?? nodeFs
   let bytes: Buffer | undefined
   const checked = verify(artifactPath, expectedSha256, {
@@ -539,8 +527,9 @@ export function preview(artifactPath: string, expectedSha256: string, opts: Revi
   })
   if (!checked.ok) return { ...checked, ok: false }
   if (!bytes || !checked.measurements) return { ...checked, ok: false, reason: "artifact-read-error" }
-  const request = JSON.parse(bytes.toString("utf8")) as CandidateRequest
-  return { ok: true, ...request, sha256: expectedSha256, measurements: checked.measurements }
+  const parts = splitReview(JSON.parse(bytes.toString("utf8"))), request = parts[part - 1]
+  if (!request) return { ...checked, ok: false, reason: "part-out-of-range" }
+  return { ok: true, ...request, sha256: expectedSha256, measurements: checked.measurements, part, parts: parts.length }
 }
 
 /** Measure a contained candidate file without returning its review text or writing it. */
@@ -580,7 +569,8 @@ export function createReviewToolExecutors(directory: string, options: { fs?: Rev
     const keys = input.op === "measure" ? ["op", "candidatePath"]
       : input.op === "freeze" ? ["op", "candidatePath", "artifactPath"]
       : ["op", "artifactPath", "expectedSha256"]
-    return checkKeys(input, keys, keys) ?? keys.map(key => nonempty(input[key]) ? undefined : invalid(key)).find(Boolean)
+    if (input.op === "preview" && input.part !== undefined && !isLine(input.part)) return invalid("part")
+    return checkKeys(input, input.op === "preview" ? [...keys, "part"] : keys, keys) ?? keys.map(key => nonempty(input[key]) ? undefined : invalid(key)).find(Boolean)
   }
   return {
     payload(input: unknown, caller?: string): string {
@@ -589,7 +579,7 @@ export function createReviewToolExecutors(directory: string, options: { fs?: Rev
       if (!opts) return JSON.stringify({ ok: false, reason: "invalid-workspace-directory" })
       const args = input as { op: "measure"; candidatePath: string }
         | { op: "freeze"; candidatePath: string; artifactPath: string }
-        | { op: "preview"; artifactPath: string; expectedSha256: string }
+        | { op: "preview"; artifactPath: string; expectedSha256: string; part?: number }
        const classOptions: ReviewPayloadOptions = { ...opts, fs: options.fs, storageClass: caller === REVIEW_CALLERS.lightOrchestrator ? "light" : "full",
          sealStatus(candidatePath, candidate, sha256) {
            return inspectDeliverySeal(candidatePath, candidate, sha256, { ...opts, ...options })
@@ -597,7 +587,7 @@ export function createReviewToolExecutors(directory: string, options: { fs?: Rev
       return JSON.stringify(args.op === "measure"
         ? measureFile(path(args.candidatePath), classOptions)
         : args.op === "freeze" ? freeze(path(args.candidatePath), path(args.artifactPath), classOptions)
-        : preview(path(args.artifactPath), args.expectedSha256, classOptions))
+        : preview(path(args.artifactPath), args.expectedSha256, classOptions, args.part))
     },
   }
 }

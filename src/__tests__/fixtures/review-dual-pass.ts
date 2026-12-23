@@ -20,7 +20,7 @@ type Result = { status: "completed" | "skipped" | "error"; reason: string; summa
 type Unit = Omit<Result, "findings"> & { finding_ids: string[]; report_id: string; attempt: number; supersedes: null }
 export const tupleKey = (pass: PassStyle, unit: string, axis: Axis, dimension: Dimension) => JSON.stringify([pass, unit, axis, dimension])
 const stats = (values: ReturnType<typeof counts>) => ({ total_findings: Object.values(values).reduce((a, b) => a + b, 0), blockers: values.blocker,
-  criticals: values.critical, majors: values.major, minors: values.minor, nits_shown: values.nitpick, nits_suppressed: 0, praises: values.praise,
+  criticals: values.critical, majors: values.major, minors: values.minor, nitpicks: values.nitpick, praises: values.praise,
   thoughts: values.thought, notes: values.note, actionable: values.blocker + values.critical + values.major + values.minor, suppressed: 0 })
 
 export function dualPassDocument(options: { head: string; root: string; owner?: string; repo?: string; pr?: number | null; branch?: string;

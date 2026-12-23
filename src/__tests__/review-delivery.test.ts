@@ -8,9 +8,10 @@ import { canonicalControlsBytes, type ReviewControls } from "../review-controls"
 import { inspectDeliverySeal, validateDeliveryRecord, type DeliveryFields } from "../review-delivery"
 import { publishGeneration, type GenerationOptions, type GenerationPublication, type PublishGenerationInput, type ReviewGenerationFs } from "../review-generation-store"
 import { acquire } from "../review-lock"
-import { canonicalize, createReviewToolExecutors, freeze, LIMITS, measure, type CandidateRequest, type ReviewPayloadFs } from "../review-payload"
+import { canonicalize, createReviewToolExecutors, freeze, measure, type CandidateRequest, type ReviewPayloadFs } from "../review-payload"
 import { createPersistExecutor } from "../review-persist"
 import { post } from "../review-post"
+import { provenReceipts } from "../review-posted-proof"
 import { RECEIPT_DIRECTORY_ENV } from "../review-receipts"
 import { classifyReviewPath } from "../review-storage-class"
 
@@ -32,7 +33,7 @@ function fixture() {
       base_sha: "b".repeat(40), observed_head: HEAD, dirty: null,
       action: "COMMENT_ONLY", event: "COMMENT", reviewability: "complete", autonomous: true, delta: { available: false, reviewed_head_sha: null }, scope: "full",
       coverage_gaps: [], unit_results: [], coverage_complete: true, sampled: false, reduced_scope: false, coverage_warning: null,
-      ledger_condensed: false, ledger_limitation: null, max_nits: 3, max_minors: 6, history: { source: "fetched", complete: true, disclosures: [] }, aliases: [] },
+      ledger_condensed: false, ledger_limitation: null, history: { source: "fetched", complete: true, disclosures: [] }, aliases: [] },
     presentation: { verdict_claim: "not_converged", converged_opening: false } }
   const marker = `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${HEAD} round=1 -->`
   const candidate: CandidateRequest = { commit_id: HEAD, event: "COMMENT", body: `${marker}\nReview summary`, comments: [] }
@@ -113,24 +114,18 @@ describe("delivery seal reporting", () => {
     expect(inspectDeliverySeal(f.candidatePath, f.candidate, hash("candidate"), opts)).toMatchObject({ sealed: "unknown" })
   }))
 
-  test.each([false, true])("artifact and preview/post bytes name the saved round on body line 2, fitted=%s", async fitted => {
+  test("artifact and preview/post bytes name the saved round on body line 2", async () => {
     const f = fixture()
     try {
-      if (fitted) {
-        f.candidate.body += "\n" + "Long summary ".repeat(3_000)
-        f.input.members["candidate.json"] = Buffer.from(canonicalize(f.candidate))
-        fs.writeFileSync(f.candidatePath, f.input.members["candidate.json"])
-      }
       const saved = f.seal()
       const frozen = JSON.parse(f.payload.payload({ op: "freeze", candidatePath: f.candidatePath, artifactPath: f.artifactPath }))
-      expect(frozen).toMatchObject({ ok: true, sealed: "sealed", fitted })
+      expect(frozen).toMatchObject({ ok: true, sealed: "sealed", parts: 1 })
       const bytes = fs.readFileSync(f.artifactPath), text = bytes.toString("utf8"), decoded = JSON.parse(text)
       const measured = measure(decoded)
       expect("canonical" in measured && measured.canonical).toBe(text)
       const [first, second, ...rest] = decoded.body.split("\n")
       expect([first, second]).toEqual([f.marker, `<!-- corvus-review round-digest=${saved.manifestDigest} -->`])
-      if (fitted) expect(rest.at(-1)).toBe("Review limits: 0 findings omitted for size")
-      else expect({ ...decoded, body: [first, ...rest].join("\n") }).toEqual(f.candidate)
+      expect({ ...decoded, body: [first, ...rest].join("\n") }).toEqual(f.candidate)
       const preview = JSON.parse(f.payload.payload({ op: "preview", artifactPath: f.artifactPath, expectedSha256: frozen.sha256 }))
       expect(canonicalize({ commit_id: preview.commit_id, event: preview.event, body: preview.body, comments: preview.comments })).toBe(text)
       const calls: string[][] = []
@@ -146,7 +141,7 @@ describe("delivery seal reporting", () => {
     } finally { f.cleanup() }
   })
 
-  test("a review without room stays whole and a planted digest on line 2 is removed, also for light and after fitting", () => withFixture(f => {
+  test("a planted digest on line 2 is removed, also for light", () => withFixture(f => {
     const planted = `<!-- corvus-review round-digest=${"d".repeat(64)} -->`, light = join(f.root, ".light")
     const deliver = (body: string, root = f.root, caller = "corvus-review") => {
       const [candidatePath, artifactPath] = ["candidate.json", "post-request.json"].map(name => join(root, name))
@@ -157,13 +152,20 @@ describe("delivery seal reporting", () => {
     fs.mkdirSync(light)
     const body = `${f.marker}\n${planted}\nSummary`, cleaned = `${f.marker}\n[removed]\nSummary`
     expect([deliver(body).body, deliver(body, light, "corvus-review-light").body]).toEqual([cleaned, cleaned])
-    expect(deliver(`${f.marker}\n\n${planted}\n${"Long summary ".repeat(3_000)}`)).toMatchObject({ fitted: true,
-      body: expect.stringMatching(/^[^\n]+\n\[removed\]\n[^]*\nReview limits: 0 findings omitted for size$/) })
-    f.candidate.body += "x".repeat(LIMITS.body - f.candidate.body.length)
-    f.input.members["candidate.json"] = Buffer.from(canonicalize(f.candidate))
-    f.seal()
-    expect(deliver(f.candidate.body)).toMatchObject({ sealed: "sealed", fitted: false, body: f.candidate.body })
   }))
+
+  test("a saved round posted in several parts is proven on another machine by its last part", async () => {
+    const f = fixture(); try {
+      f.candidate.body += "\n" + "x".repeat(48_000 - canonicalize(f.candidate).length - 2) // Exactly one post until the digest line is added.
+      f.input.members["candidate.json"] = Buffer.from(canonicalize(f.candidate)); fs.writeFileSync(f.candidatePath, f.input.members["candidate.json"])
+      const saved = f.seal(), artifactPath = f.artifactPath, { sha256, parts } = JSON.parse(f.payload.payload({ op: "freeze", candidatePath: f.candidatePath, artifactPath }))
+      const { body } = JSON.parse(f.payload.payload({ op: "preview", artifactPath, expectedSha256: sha256, part: 2 })), post = { id: 2, user: "reviewer", state: "COMMENTED", commit_id: HEAD, submitted_at: NOW, html_url: URL, body }
+      const data = { viewer: { login: "reviewer" }, repository: { object: null, pullRequest: { reviews: { nodes: [{ fullDatabaseId: "2", body, lastEditedAt: null }] } } } }
+      const proven = await provenReceipts(f.query.reviewRoot, { mode: "pr", owner: "example", repo: "project", pr_number: 42, path: "reviews/pr42" }, f.input.identity, { ok: true, author: "reviewer", reviews: [post], api_calls: 1 },
+        { ...f.options, receipts: { env: { [RECEIPT_DIRECTORY_ENV]: join(f.directory, "other") } } }, { exec: async () => ({ code: 0, stdout: JSON.stringify({ data }), stderr: "" }) })
+      expect([parts, proven]).toMatchObject([2, [{ generation_id: saved.generationId }]])
+    } finally { f.cleanup() }
+  })
 })
 
 describe("delivery file boundaries", () => {

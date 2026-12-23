@@ -16,7 +16,7 @@ function fixture(): Required<Omit<Parameters<typeof deriveRoundEvidence>[0], "pr
       base_sha: "b".repeat(40), observed_head: HEAD, dirty: null,
       action: "COMMENT_ONLY", event: "COMMENT", reviewability: "complete", autonomous: true, delta: { available: false, reviewed_head_sha: null }, scope: "full",
       coverage_gaps: [], unit_results: [{ tuple: ["plain", "std", "standards", "correctness"], status: "completed" }], coverage_complete: true,
-      sampled: false, reduced_scope: false, coverage_warning: null, ledger_condensed: false, ledger_limitation: null, max_nits: 3, max_minors: 6,
+      sampled: false, reduced_scope: false, coverage_warning: null, ledger_condensed: false, ledger_limitation: null,
       history: { source: "local", complete: true, disclosures: [] }, aliases: [] }, presentation: { verdict_claim: "not_converged", converged_opening: false } }
   const identity = sealEvidenceIdentity({ schema: "evidence/1", mode: "pr", owner: "example", name: "project", pr: 42, observed_head: HEAD, code_head: HEAD,
     requested_base: "b".repeat(40), merge_base: "b".repeat(40), merge_base_source: "local", local_snapshot: null,
@@ -49,16 +49,5 @@ describe("candidate-derived round evidence", () => {
     value.candidate.body = line(id, "major", "standards", "security")
     expect(deriveRoundEvidence(value)).toMatchObject({ ok: true, full: false,
       coverage: [`unmapped-finding:${id}:missing-tuple:["plain","sec","standards","security"]`] })
-  })
-
-  test("minor and nitpick caps count every pre-fit identity and delta rounds force a zero nit cap", () => {
-    const value = fixture()
-    value.controls.analysis.max_minors = 1
-    value.candidate.comments.push({ path: "source.ts", line: 1, side: "RIGHT", body: line("logic-standards-plain-std-002") })
-    expect(deriveRoundEvidence(value)).toEqual({ ok: false, reason: "presentation-caps-exceeded" })
-    value.candidate.comments = []; value.candidate.body = line(ID, "nitpick")
-    expect(deriveRoundEvidence(value)).toMatchObject({ ok: true, caps_applied: { max_nits: 3 }, counts: { actionable_total: 0 } })
-    value.controls.analysis.scope = "delta"
-    expect(deriveRoundEvidence({ ...value, round: 2 })).toEqual({ ok: false, reason: "presentation-caps-exceeded" })
   })
 })

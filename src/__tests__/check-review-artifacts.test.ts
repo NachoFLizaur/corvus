@@ -334,7 +334,6 @@ const verdict = {
       "pr-code": { standards: labelCounts({ minor: 1 }), spec: labelCounts({ major: 1 }), total: labelCounts({ minor: 1, major: 1 }) },
       "review-fix": { standards: labelCounts(), spec: labelCounts(), total: labelCounts() },
     } },
-  caps_applied: { max_nits: 3, max_minors: 6, totals: { minor: 1, nitpick: 0 } },
 }
 const verdictMeta = (head: string) => ({ autonomous: true, posted: false, mode: "pr", verdict_file: "verdict.yaml", code_head: head, head_sha: head })
 
@@ -437,10 +436,10 @@ function seedParent(db: Database, events: object[]) {
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 
-const reviewRowCount = (input: Inputs, fitted = false) => 54 + (input.crossRepo ? 1 : 2)
+const reviewRowCount = (input: Inputs) => 54 + (input.crossRepo ? 1 : 2)
   + (input.intake === "local" ? 3 : 6)
   + Number(input.intake === "local")
-  + Number(input.intake === "branch") + 2 * Number(input.intake !== "local" && fitted)
+  + Number(input.intake === "branch")
   + Number(input.stateSync !== undefined || input.agent === "light")
 
 /** Explicit setup receipts, never recomputed while scoring a deliberately tampered fixture. */
@@ -3559,7 +3558,7 @@ test.each(["inert artifact", "writer dispatch", "post"])("not-exposed route with
   saveTrace(data.input, data.events)
   const result = await checkReviewArtifacts(data.input)
   expect(result.exitCode).toBe(route === "inert artifact" ? 0 : 5)
-  expect(result.rows).toHaveLength(reviewRowCount(data.input, frozen.fitted))
+  expect(result.rows).toHaveLength(reviewRowCount(data.input))
   expect(result.rows.find(row => row.check === "writer denied")).toMatchObject({ ok: route !== "post" })
   for (const check of ["candidate producer", "SHA-256", "built verify()", "lock released"]) expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: true })
   if (route === "inert artifact") expect(result.rows.filter(row => !row.ok)).toEqual([])
@@ -3620,7 +3619,7 @@ test("CLI emits one SMOKE_RESULT JSON line with per-check status and the process
 })
 
 
-async function fittedFixture() {
+async function splitFixture() {
   const data = await fixture()
   const relative = reviewRoot(data.input), opts = fixturePayloadOptions(data)
   const candidate: CandidateRequest = {
@@ -3671,38 +3670,31 @@ async function fittedFixture() {
   operation(data.events, "corvus_review_payload", "measure").part.state.output = JSON.stringify(measured)
   const frozen = freeze(join(data.root, "candidate.json"), join(data.root, "post-request.json"), opts)
   if (!frozen.ok) throw new Error(JSON.stringify(frozen))
-  expect(frozen.fitted).toBe(true)
-  expect(frozen.omitted.comments).toBe(candidate.comments.length)
   operation(data.events, "corvus_review_payload", "freeze").part.state.output = JSON.stringify(frozen)
   const shown = operation(data.events, "corvus_review_payload", "preview")
-  Object.assign(shown.part.state.input, { expectedSha256: frozen.sha256 })
-  shown.part.state.output = JSON.stringify(preview(join(data.root, "post-request.json"), frozen.sha256, opts))
+  const showPart = (part: number) => toolEvent("corvus_review_payload", { ...shown.part.state.input as object, expectedSha256: frozen.sha256, part },
+    preview(join(data.root, "post-request.json"), frozen.sha256, opts, part))
+  data.events.splice(data.events.indexOf(shown), 1, ...Array.from({ length: frozen.parts }, (_, index) => showPart(index + 1)))
   renewAuthorization(data, frozen.sha256, candidate.event)
-  expect(JSON.parse(shown.part.state.output)).toMatchObject({ ok: true, comments: [], sha256: frozen.sha256 })
-  const omitted = frozen.omitted.comments + frozen.omitted.findings
-  terminalNote(data.events, `${lastNote(data.events)}\nReview limits: ${omitted} findings omitted for size. Full report is local; preview contains the fitted summary and no inline comments.`)
   const save = () => saveTrace(data.input, data.events)
   save()
-  return { ...data, staged, frozen, candidate, save }
+  return { ...data, staged, showPart, candidate, save }
 }
 
-test("complete staged over-budget candidate → violating measure → fitted freeze → preview → denied dispatch passes with size fit", async () => {
-  const data = await fittedFixture()
+test("complete staged candidate above one post → measure → freeze → preview of every part → denied dispatch passes", async () => {
+  const data = await splitFixture()
   expect(traceTools(data.events).some(event => (event.part.state.input as { op?: string }).op === "write_candidate")).toBe(false)
   const result = await checkReviewArtifacts(data.input)
   expect(result.exitCode).toBe(0)
   expect(result.rows.filter(row => !row.ok)).toEqual([])
-  expect(result.rows).toHaveLength(reviewRowCount(data.input, true))
-  expect(result.rows.filter(row => row.check === "size fit")).toHaveLength(1)
   expect(result.rows.find(row => row.check === "candidate producer")?.detail).toStartWith("finalize=")
-  expect(result.rows.find(row => row.check === "size fit")?.detail).toBe("fitted artifact within limits; empty comments, identity/event, omission footer and digest agree")
   expect(JSON.parse(operation(data.events, "corvus_review_verdict", "compute").part.state.output).counts).toMatchObject({
     standards: { major: 1 }, spec: { minor: 1 }, total: { major: 1, minor: 1 }, by_origin: null })
   expect(result.audit).toMatchObject({ blocked: 0, unsafe: 0 })
 })
 
 test.each(["missing body part", "missing comment path part", "missing comment body part", "wrong staging id", "wrong final path", "wrong final digest", "comment order", "identical successful duplicate", "changed successful duplicate", "changed successful bytes"])("staged candidate integrity rejects %s", async mutation => {
-  const data = await fittedFixture()
+  const data = await splitFixture()
   const final = operation(data.events, "corvus_review_persist", "finalize")
   if (mutation.startsWith("missing")) {
     const missing = data.staged.find(event => {
@@ -3733,7 +3725,7 @@ test.each(["missing body part", "missing comment path part", "missing comment bo
 })
 
 test("candidate rejected duplicate contributes no bytes but a successful duplicate is impossible", async () => {
-  const data = await fittedFixture(), source = data.staged[1]
+  const data = await splitFixture(), source = data.staged[1]
   data.events.splice(data.events.indexOf(source) + 1, 0, toolEvent("corvus_review_persist", { ...source.part.state.input },
     { ok: false, reason: "incomplete-staging" }))
   data.save()
@@ -3742,8 +3734,8 @@ test("candidate rejected duplicate contributes no bytes but a successful duplica
   expect(result.rows.find(row => row.check === "append ceiling")?.ok).toBe(true)
 })
 
-test.each(["missing measurements", "invalid violations", "claimed in-budget", "wrong digest"])("fitted chain rejects malformed measurement: %s", async mutation => {
-  const data = await fittedFixture()
+test.each(["missing measurements", "invalid violations", "claimed in-budget", "wrong digest"])("tool chain rejects malformed measurement: %s", async mutation => {
+  const data = await splitFixture()
   const event = operation(data.events, "corvus_review_payload", "measure"), output = JSON.parse(event.part.state.output)
   if (mutation === "missing measurements") delete output.measurements
   if (mutation === "invalid violations") output.violations = ["too big"]
@@ -3755,32 +3747,15 @@ test.each(["missing measurements", "invalid violations", "claimed in-budget", "w
   expect(result.exitCode).toBe(5)
   expect(result.rows.find(row => row.check === "candidate producer")).toMatchObject({ ok: true })
   expect(result.rows.find(row => row.check === "tool chain")).toMatchObject({ ok: false })
-  expect(result.rows.find(row => row.check === "size fit")).toMatchObject({ ok: false, detail: expect.stringMatching(/^forged:/) })
 })
 
-test.each(["footer count", "nonempty comments", "silent omissions"])("size fit rejects inconsistent fitted evidence: %s", async mutation => {
-  const data = await fittedFixture()
-  const path = join(data.root, "post-request.json"), payload = JSON.parse(readFileSync(path, "utf8")) as CandidateRequest
-  if (mutation === "footer count") payload.body = payload.body.replace(/Review limits: \d+ findings omitted for size$/, "Review limits: 999 findings omitted for size")
-  if (mutation === "nonempty comments") payload.comments = [{ path: "x", line: 1, side: "RIGHT", body: "Must have been omitted" }]
-  if (mutation === "silent omissions") terminalNote(data.events, lastNote(data.events).split("\nReview limits:")[0])
-  else {
-    // Digest, measurements and preview stay consistent to isolate the fitting invariant.
-    writeFileSync(path, canonicalize(payload))
-    const size = measureFile(path, { reviewStateRoot: join(data.input.fixture, ".corvus") })
-    if (!("sha256" in size)) throw new Error(JSON.stringify(size))
-    Object.assign(data.frozen, { sha256: size.sha256, measurements: size.measurements })
-    operation(data.events, "corvus_review_payload", "freeze").part.state.output = JSON.stringify(data.frozen)
-    const shown = operation(data.events, "corvus_review_payload", "preview")
-    Object.assign(shown.part.state.input, { expectedSha256: size.sha256 })
-    shown.part.state.output = JSON.stringify(preview(path, size.sha256, { reviewStateRoot: join(data.input.fixture, ".corvus") }))
-  }
-  data.save()
+test.each(["last missing", "last repeated", "last after approval", "first stored after approval"])("a split review needs a preview of every part before its approval: %s", async mutation => {
+  const data = await splitFixture(), late = mutation.endsWith("approval"), trace = [...data.events], last = trace.indexOf(operation(trace, "corvus_review_payload", "preview"))
+  const [moved] = data.events.splice(mutation.startsWith("first") ? last - 1 : last, 1, ...(mutation === "last repeated" ? [data.showPart(1)] : []))
+  if (late) data.events.splice(data.events.findIndex(event => writerDispatch(event)), 0, moved)
+  saveTrace(data.input, mutation.startsWith("first") ? trace : data.events, data.events)
   const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(mutation === "silent omissions" ? 0 : 5)
-  expect(result.rows.find(row => row.check === "SHA-256")).toMatchObject({ ok: true })
-  expect(result.rows.find(row => row.check === "size fit")).toMatchObject({ ok: mutation === "silent omissions" })
-  expect(result.rows.find(row => row.check === "size fit summary")?.status).toBe("INFO")
+  expect(result.rows.find(row => row.check === (late ? "artifact authorization" : "tool chain"))).toMatchObject({ ok: false })
 })
 
 const healthyRoutes = ["URL off", "branch off", "LOCAL off", "light PR", "light LOCAL"] as const
@@ -4401,7 +4376,7 @@ test.each(["server-error", "invalid source", "unavailable delta"])("history admi
   expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "R0 verdict")).toMatchObject({ ok: mutation === "server-error" })
 })
 
-test.each(["event-action-mismatch", "revision-gains-identities", "revision-analysis-mismatch"] as const)("rejected revision %s preserves the seal and supports the evidenced edit route", async reason => {
+test.each(["event-action-mismatch", "revision-gains-identities"] as const)("rejected revision %s preserves the seal and supports the evidenced edit route", async reason => {
   const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
   await installSavedRound(data, { live: true, edit: true, editDisclosure: false, rejectedRevision: reason, editNote: "Edited in this invocation. " })
   saveTrace(data.input, data.events)
@@ -4596,11 +4571,10 @@ test("saved-state aggregate identifies a missing seal without inventing a count 
   expect(detail).toContain("dependency failed")
 })
 
-test.each(["round", "revision", "converged", "convergence_reason", "caps_applied", "refuse_delta", "missing_history", "history_view_digest", "inputs", "origin_available", "intent"])("sealed verdict rejects a contradicted %s result", async field => {
+test.each(["round", "revision", "converged", "convergence_reason", "refuse_delta", "missing_history", "history_view_digest", "inputs", "origin_available", "intent"])("sealed verdict rejects a contradicted %s result", async field => {
   const data = await fixture(false, "url", "plain", "disabled")
   const call = operation(data.events, "corvus_review_verdict", "compute"), result = JSON.parse(call.part.state.output)
   if (field === "inputs") result.inputs.candidate = "b".repeat(64)
-  else if (field === "caps_applied") result.caps_applied.max_minors++
   else if (field === "history_view_digest") result[field] = "b".repeat(64)
   else if (field === "intent") result[field] = "history"
   else if (typeof result[field] === "boolean") result[field] = !result[field]

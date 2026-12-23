@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { join, relative } from "node:path"
 import { canonicalize, freeze, type CandidateRequest } from "../review-payload"
 import { createPostExecutor, post, type PostExec, type PostExecResult, type PostInput, type PostOptions } from "../review-post"
+import { splitReview } from "../review-split"
 
 const HEAD_SHA = "a".repeat(40)
 const OTHER_SHA = "b".repeat(40)
@@ -354,6 +355,65 @@ describe("review post transport", () => {
       expect(JSON.stringify(result)).not.toContain(INLINE_BODY)
     }
   }))
+})
+
+describe("a review sent in parts", () => {
+  const timer = globalThis.setTimeout, refusal = (status: number) => ({ code: 1, stdout: "", stderr: `gh: Refused (HTTP ${status})` })
+  beforeAll(() => { spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number) => timer(run, ms <= 2_000 ? 0 : ms)) as typeof setTimeout) })
+  afterAll(() => { mock.restore() })
+  let prNumber = 100
+  /** Three parts on a PR of their own, because the tool remembers sent parts for the whole process. The review list shows only what a test puts there. */
+  function prepare({ opts, input }: Fixture, marker = `<!-- corvus-review v1 head:${HEAD_SHA} -->\n`) {
+    const pr = ++prNumber, bytes = canonicalize({ ...request, event: "REQUEST_CHANGES", body: marker + "text\n\n".repeat(17_000) }), parts = splitReview(JSON.parse(bytes))
+    const gh = { sent: [] as number[], listed: [] as number[], page: "", head: HEAD_SHA, user: "me", answer: async (_part: number): Promise<PostExecResult | void> => {} }
+    const exec: PostExec = async (argv, stdin) => {
+      const target = argv.join(" "), part = parts.findIndex(part => canonicalize(part) === stdin) + 1, answer = part && await gh.answer(part)
+      if (answer) return answer; if (part) gh.sent.push(part)
+      const value = part ? { html_url: REVIEW_URL + part } : target.includes("/comments") ? [] : target.includes("/reviews") ? gh.listed.map(part => ({ id: part, user: { login: "me" },
+        state: part < 3 ? "COMMENTED" : "CHANGES_REQUESTED", commit_id: HEAD_SHA, submitted_at: null, html_url: REVIEW_URL + part, body: parts[part - 1].body }))
+        : target.includes("/commits/") ? [{ sha: gh.head, parents: [], commit: { message: "Product change" }, files: [] }] : { head: { sha: gh.head } }
+      return { code: 0, stdout: argv[2] === "user" ? gh.user : JSON.stringify(value) + (target.includes("/reviews") ? gh.page : ""), stderr: "" }
+    }
+    fs.writeFileSync(input.artifactPath, bytes)
+    return { gh, send: () => post({ ...input, prNumber: pr, event: "REQUEST_CHANGES", expectedSha256: createHash("sha256").update(bytes).digest("hex") }, { ...opts, exec }) }
+  }
+  const posted = { outcome: "posted", review_url: REVIEW_URL + 3 }, stopped = (reason: string) => ({ outcome: "unknown", reason: `partial: ${reason}` }), unverified = { outcome: "unknown", reason: expect.stringMatching(/^parts unverified: /) }
+  test.each([[2, 422, "HTTP 422: Refused"], [3, 422, "HTTP 422: Refused"], [2, 429, "head-moved"]])("a stop at part %i after HTTP %i reports the count and cause, and identical calls send only what is missing", (stop, status, cause) => withFixture(async f => {
+    const { gh, send } = prepare(f)
+    gh.answer = async part => { if (part === stop) { gh.answer = async () => {}; if (status === 429) gh.head = OTHER_SHA; return refusal(status) } }
+    expect(await send()).toMatchObject({ ...stopped(`${stop - 1} of 3 posted; part ${stop}: ${cause}`), inline_comments_posted: 0 })
+    gh.head = HEAD_SHA
+    expect(await send()).toMatchObject({ ...posted, inline_comments_posted: 1 })
+    expect(await send()).toEqual({ ...posted, inline_comments_posted: 0, tool_api_calls: 0 } as object)
+    expect(gh.sent).toEqual([1, 2, 3])
+  }))
+  test("a part without a settled outcome, or still being sent, is not sent again until the list shows it", () => withFixture(async f => {
+    const { gh, send } = prepare(f), other = prepare(f), begun = Promise.withResolvers<void>(), held = Promise.withResolvers<void>()
+    const unlisted = stopped("1 of 3 posted; part 2 unconfirmed: sent earlier, not listed yet")
+    gh.answer = async part => part === 2 ? refusal(503) : undefined
+    expect([await send(), await send()]).toMatchObject([stopped("1 of 3 posted; part 2 unconfirmed: HTTP 503: Refused"), unlisted])
+    gh.listed = [2]
+    expect([await send(), gh.sent]).toMatchObject([posted, [1, 3]])
+    other.gh.answer = async part => { if (part === 2) { begun.resolve(); await held.promise } }
+    const running = other.send(); await begun.promise
+    expect(await other.send()).toMatchObject(unlisted)
+    held.resolve(); expect([await running, other.gh.sent]).toMatchObject([posted, [1, 2, 3]])
+    const lost = prepare(f); lost.gh.answer = async () => refusal(503); await lost.send(); lost.gh.page = "["
+    expect(await lost.send()).toMatchObject(stopped("0 of 3 posted; parts unverified: invalid-response"))
+  }))
+  test("a refusal does not forget a part that another call has meanwhile found in the list", () => withFixture(async f => {
+    const { gh, send } = prepare(f), begun = Promise.withResolvers<void>(), held = Promise.withResolvers<void>()
+    gh.answer = async part => { if (part === 2) { begun.resolve(); await held.promise } if (part > 1) return refusal(422) }
+    const running = send(); await begun.promise; gh.listed = [2]; await send()
+    gh.listed = []; held.resolve(); await running; gh.answer = async () => {}
+    expect([await send(), gh.sent]).toMatchObject([posted, [1, 3]])
+  }))
+  test.each([undefined, ""].flatMap(marker => ([[{ listed: [1, 2] }, [3], posted], [{ listed: [1, 2, 3] }, [], posted], [{ listed: [1, 2, 3], user: "copied-from" }, [1, 2, 3], posted],
+    [{ page: "[" }, [], unverified], [{ listed: [1], user: "" }, [], unverified]] as const).map(row => [marker, ...row] as const)))(
+    "without memory of earlier calls the account's own complete list decides: marker=%p %j", (marker, github, sent, outcome) => withFixture(async f => {
+      const { gh, send } = prepare(f, marker); Object.assign(gh, github)
+      expect([await send(), gh.sent]).toMatchObject([outcome, sent as unknown as number[]])
+    }))
 })
 
 describe("review post executor", () => {

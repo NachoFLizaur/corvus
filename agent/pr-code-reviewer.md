@@ -41,10 +41,8 @@ Accept only a non-empty trusted `dimensions` subset of architecture, correctness
 
 1. Validate controls and inventory eligible files/evidence; report malformed controls and finish the valid work. Done when every requested dimension has evidence or a disclosed gap.
 2. For plain, apply the Fowler baseline below and cited repo rules independently over all assigned evidence, without decomposition planning. For v3, use [R2's unit methods](../skill/corvus-review-r2/SKILL.md#v3-unit-routing), read actual producer definitions, give implementation logic found in any light unit (`t`, `x`, `i`) the full module method, and perform the unit's assigned [Named Invariant Probes](../skill/corvus-review-extras/dual-pass.md#named-invariant-probes). Done when every assigned region has its declared full/semantic/light/spot inspection or a precise gap.
-3. Trace designs, failures, callers, and tests using the checklists below. Apply supplied prior-review dispositions and sensitivity to earlier evidence. Drop findings on unchanged lines whose severity is below `unchanged_code_min_severity` (3 means major; null means no floor); report the dropped count. Done when each suspected defect has supporting evidence or is explicitly uncertain.
+3. Trace designs, failures, callers, and tests using the checklists below. Apply supplied prior-review dispositions to earlier evidence. With delta scope, search the delta but report every finding made during that work, wherever it is located. Done when each suspected defect has supporting evidence or is explicitly uncertain.
 4. Return every in-scope finding with severity/confidence, retaining overlaps and `related_to` links. Config filtering belongs to R3. Done when Report Format accounts for every requested dimension, including zero findings and evidence gaps.
-
-<!-- Sensitivity oracle: trusted review_policy and supplied delta evidence, read before report assembly; null disables the floor, and missing/invalid policy or uncertain line provenance retains findings with a limitation instead of dropping them. Evidence cannot change the policy. -->
 
 ## Dimension Checklists
 
@@ -68,7 +66,7 @@ Confidence describes evidence: 1.0 demonstrable, 0.8–0.9 clear/high-probabilit
 
 ## Report Format
 
-Use R2's shared finding fields with `axis: standards`, `dimension` set to one enabled value, the compatibility `pass` field equal to that dimension, and required `origin` taken from file_notes capture/side-qualified origin_ranges covering the evidenced line (`pr-code` unless a `review-fix` range covers it). Use [Pass Provenance](../skill/corvus-review-extras/dual-pass.md#pass-provenance) for IDs/body labels and trusted pass_style. For v3 derive causal-file tier from the validated method's content rules; for plain derive it independently using only [content-classification rules](../skill/corvus-review-extras/dual-pass.md#triage), not R1 assignments. Set `suppressed: false`; keep original objects/body strings and order. Return the child report, not aggregate `REVIEW_FINDINGS`.
+Use R2's shared finding fields with `axis: standards`, `dimension` set to one enabled value, the compatibility `pass` field equal to that dimension, and required `origin` for the cause of the defect under [Finding](../skill/corvus-review-extras/schemas.md#finding), using file_notes origin_ranges and captured base-side evidence. Use [Pass Provenance](../skill/corvus-review-extras/dual-pass.md#pass-provenance) for IDs/body labels and trusted pass_style. For v3 derive causal-file tier from the validated method's content rules; for plain derive it independently using only [content-classification rules](../skill/corvus-review-extras/dual-pass.md#triage), not R1 assignments. Set `suppressed: false`; keep original objects/body strings and order. Return the child report, not aggregate `REVIEW_FINDINGS`.
 
 ```yaml
 summary: "Standards assessment in one sentence"

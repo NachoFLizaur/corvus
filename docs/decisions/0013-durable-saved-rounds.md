@@ -22,7 +22,7 @@ scope:
   - src/review-persist.ts
   - src/review-payload.ts
   - src/review-post.ts
-  - src/review-fit.ts
+  - src/review-split.ts
   - src/review-presentation.ts
   - src/review-finding-id.ts
   - src/review-callers.ts
@@ -57,6 +57,7 @@ semantics, ADR-0007's verdict-history clause, ADR-0008's persisted-source clause
 ADR-0010's persisted-original/alias clauses. Detection topology, distinct-defect
 presentation, filtering authority and freeze → preview → authorization stay with
 their existing owners because changing storage does not change those decisions.
+Amended by [ADR-0018](0018-split-large-reviews-into-posts.md): nothing is fitted or capped any more, so the pre-fit candidate below is simply the saved candidate, and the clauses on fitting, `presentation-caps-exceeded` and `revision-analysis-mismatch` no longer apply. The delivery `reason` can also start with a note that a review is only partly posted.
 
 ## Context and Problem
 
@@ -70,7 +71,7 @@ posting truth can change after the analysis has been sealed.
 Branch-carried state cannot establish who published a round because a contributor
 can replace both a body and its digests. The independent publication receipt and
 current-revision predicate (`src/review-generation-contract.ts:20`) provide that
-binding here. Posted bodies alone cannot do so because fitting removes inline
+binding here. Posted bodies alone could not do so because fitting, since retired, removed inline
 comments and finding detail; the pre-fit candidate remains the counted evidence
 (`src/review-round-evidence.ts:37`, [ADR-0004](0004-freeze-fits-before-preview.md)).
 
@@ -189,7 +190,7 @@ Unbalanced blocks fail counting closed and duplicate identities reject sealing;
 origin counts are unavailable (`origin_available: false`, `by_origin: null`), not
 zero (`src/review-markdown.ts:95`, `src/review-markdown.ts:147`,
 `src/review-round-evidence.ts:37`). Every retained unsuppressed finding has one
-identity line, including concise reviews, because fitted delivery must not lower
+identity line, including concise reviews, because delivery must not lower
 saved counts ([Stage Candidate](../../skill/corvus-review-extras/state.md#stage-candidate)).
 
 The sealing tool assembles the closed `controls/5` member from the candidate,
@@ -420,7 +421,7 @@ posting authority ([Resume at R0](../../skill/corvus-review-extras/state.md#resu
 
 Delivery uses only the root `candidate.json` and `post-request.json` for the full
 storage class; generation members are not delivery inputs/outputs because immutable
-evidence must not be rewritten by fitting. Freeze replaces the artifact atomically,
+evidence must not be rewritten by delivery. Freeze replaces the artifact atomically,
 reports `candidate_sha256` and `sealed: sealed | unsealed | unknown`, and does not
 enforce sealing because bookkeeping remains best-effort under
 [ADR-0006](0006-best-effort-bookkeeping-audit.md) (`src/review-payload.ts:260`,
@@ -507,7 +508,7 @@ certification),
 `src/__tests__/review-sealed-coverage-e2e.test.ts` (real capture, indexed delivery,
 coverage settlement and sealing, including retries, LOCAL staged views, released
 runs and metadata-only omissions),
-`src/__tests__/review-markdown.test.ts`, `src/__tests__/review-fit.test.ts` and
+`src/__tests__/review-markdown.test.ts` and
 `src/__tests__/review-presentation.test.ts` (shared scanner and fitting),
 `src/__tests__/review-evidence-binding.test.ts` and
 `src/__tests__/review-saved-candidate.test.ts` (stable comparison and

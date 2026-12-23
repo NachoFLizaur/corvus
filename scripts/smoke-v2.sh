@@ -31,7 +31,7 @@
 #                        and `"$CLI" debug` covers only agents/config/paths, so
 #                        the probe drives the BUILT `dist/server.js` setup() with
 #                        the registration tests' host double, then runs over-budget
-#                        measure → fitted freeze → preview → wrong-digest post
+#                        measure → split freeze → preview → wrong-digest post
 #                        rejection without network.
 #   --tarball            npm-specifier resolution EMULATION. Does NOT boot the
 #                        host: for an npm specifier the host runs ITS OWN
@@ -682,7 +682,7 @@ assert_reference_readability() {
 # All eight review tools on v2. No host listing exists for plugin tools (see
 # the --refs note in the header), so the oracle is the loaded install root's own
 # built server bundle driven through the registration tests' host double, plus a
-# functional measure → fitted freeze → preview → wrong-digest post rejection in a
+# functional measure → split freeze → preview → wrong-digest post rejection in a
 # throwaway workspace; the post leg must report zero tool API calls.
 assert_review_tools() {
   local SMOKE_EVIDENCE_KIND='fake/local probe'

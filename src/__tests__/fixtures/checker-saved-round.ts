@@ -107,7 +107,7 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
 
 export async function installSavedRound(data: Fixture, settings: { live?: boolean; degraded?: boolean; recovered?: boolean; revision?: boolean;
   reuse?: boolean; posted?: boolean; edit?: boolean; lightGap?: boolean; seeded?: boolean; candidate?: CandidateRequest;
-  editDisclosure?: boolean; editNote?: string; rejectedRevision?: "event-action-mismatch" | "revision-gains-identities" | "revision-analysis-mismatch"; staleRevision?: boolean;
+  editDisclosure?: boolean; editNote?: string; rejectedRevision?: "event-action-mismatch" | "revision-gains-identities"; staleRevision?: boolean;
   keepLock?: boolean; keepCoverage?: boolean; scope?: "full" | "delta"; deltaBase?: string; coverageGaps?: string[] } = {}) {
   const { input, root, events } = data, local = input.intake === "local", namespace = relative(input.fixture, root), runId = "run-1"
   const options = { ...savedRoundOptions(input), stateDirectory: input.fixture, caller: "corvus-review-auto",
@@ -178,7 +178,7 @@ export async function installSavedRound(data: Fixture, settings: { live?: boolea
       if (settings.editDisclosure !== false) candidate.body += "\nReview limits: saved round reflects the review before this edit"
       sealed.push(call({ op: "write_candidate", candidate }))
       if (settings.rejectedRevision) {
-        const revisionArgs = { reviewRoot: namespace, ...identity, config: settings.rejectedRevision === "revision-analysis-mismatch" ? { max_minors: 7 } : {},
+        const revisionArgs = { reviewRoot: namespace, ...identity, config: {},
           intent: "revision" as const, runId, code_head: input.head, round: final.round, base_generation: final.generation_id }
         const rejected = await computeRound(revisionArgs, options)
         assert(!rejected.ok && rejected.reason === settings.rejectedRevision, JSON.stringify(rejected))

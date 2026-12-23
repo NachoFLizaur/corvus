@@ -23,7 +23,7 @@ R0 calls `corvus_review_pr` op `config` at the verified immutable base SHA; pres
 | safety_rail_threshold | `30` | Non-negative integer; inline volume rail in either mode |
 | confidence_floor | `0.7` | Finite number in [0, 1] |
 
-Defaults are hard totals across both axes: `max_nits: 3` (non-negative integer) and `max_minors: 6` (positive integer), allocated by [R3's budgets](../corvus-review-r3/SKILL.md#budgets-and-ordering-within-each-axis). Validate workspace_mode independently: auto admits exact-clean in-place reads, isolated always requests a snapshot; unavailable checks isolate or report no workspace under [Workspace Lifecycle](state.md#workspace-lifecycle).
+The retired keys `max_nits` and `max_minors` count as unknown keys. Name all unknown keys in one warning per review; they alone do not make a config `invalid`, so a document with nothing else is `loaded` with defaults. Validate workspace_mode independently: auto admits exact-clean in-place reads, isolated always requests a snapshot; unavailable checks isolate or report no workspace under [Workspace Lifecycle](state.md#workspace-lifecycle).
 
 `passes` toggles dimensions, not axis names or agent identities. A disabled dimension disables both its axes. With a spec, the specialist still runs eligible Spec work when security is disabled; without a spec, enabled independent security still runs. R2 owns dispatch/exclusion mapping.
 

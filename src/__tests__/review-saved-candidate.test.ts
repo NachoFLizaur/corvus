@@ -48,7 +48,7 @@ async function fixture(local = false) {
     branch: local ? "topic" : null, base_sha: "b".repeat(40), observed_head: HEAD, dirty: local ? true : null, action: "COMMENT_ONLY", event: "COMMENT",
     reviewability: "complete", autonomous: true, delta: { available: false, reviewed_head_sha: null }, scope: "full", coverage_gaps: [],
     unit_results: [{ tuple: ["plain", "std", "standards", "correctness"], status: "completed" }], coverage_complete: true, sampled: false,
-    reduced_scope: false, coverage_warning: null, ledger_condensed: false, ledger_limitation: null, max_nits: 3, max_minors: 6,
+    reduced_scope: false, coverage_warning: null, ledger_condensed: false, ledger_limitation: null,
     history: { source: local ? "local" : "fetched", complete: true, disclosures: [] },
     aliases: [{ alias_id: "logic-spec-v3-q001-001", presented_id: ids[0], kind: "cross_axis" }] }
   const controls = () => {

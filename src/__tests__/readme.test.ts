@@ -224,7 +224,6 @@ describe("README.md", () => {
     expect(detection).toContain("higher-severity original (ties: R2 order)")
     expect(detection).toContain("Singletons, ambiguous pairs and distinct defects survive; comparisons stay non-transitive")
     expect(detection).toContain("filters and suppressions run per axis before cross-axis sharing")
-    expect(detection).toContain("sharing uses the same defect rule before budgets")
     expect(detection).toContain("(+k shared)")
     expect(detection).toContain("grand total counts distinct defects")
     expect(detection).toContain("docs/decisions/0010-full-review-distinct-defect-presentation.md")
@@ -269,8 +268,6 @@ describe("README.md", () => {
     for (const lever of ["`passes` toggles", "`path_rules.skip_passes`", "model and variant", "`@corvus-review-light`"]) expect(cost).toContain(lever)
     expect(cost).toContain("narrower scope means less coverage")
     expect(cost).toContain("There is no v3 opt-out in full review")
-    expect(cost).toContain("posted volume stays bounded by the existing budgets and filters")
-    expect(cost).toContain("nit/minor allocation and mechanical size fitting")
   })
 
   test("glosses v3 on first mention and distinguishes current IDs from legacy IDs", () => {

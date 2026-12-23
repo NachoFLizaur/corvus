@@ -166,7 +166,7 @@ export function auditSavedRound(input: Inputs, root: string, tools: Tool[], matc
     priorCoverage: base?.ok ? readRoundVerdict(base).coverage : undefined })
   rows.push(row("saved candidate counts", Boolean(derived?.ok && isDeepStrictEqual(derived.counts, verdict.counts)
     && isDeepStrictEqual(verdict.counts, compute!.output.counts) && verdict.counts.by_origin === null && verdict.counts.origin_available === false),
-  "production recount of sealed pre-fit candidate equals saved and tool counts; origin breakdown unavailable"))
+  "production recount of sealed candidate equals saved and tool counts; origin breakdown unavailable"))
   const full = Boolean(derived?.ok && derived.full && controls.analysis.scope === "full")
   let completion: ReturnType<typeof deriveRoundCompletion> | undefined
   let completionError = ""

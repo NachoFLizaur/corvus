@@ -41,10 +41,8 @@ Validate trusted `pass_style: plain | v3` and `dimensions` as a non-empty subset
 1. Validate work controls and inventory eligible files/spec sources; report malformed controls and finish the valid work. Done when each requested contribution has evidence or an explicit limitation.
 2. For plain, independently trace every quoted requirement through changed implementation, callers and tests without decomposition planning. For v3, apply [R2's requirement method](../skill/corvus-review-r2/SKILL.md#v3-unit-routing): for each assigned q ID trace exact source/obligation, trigger/preconditions, base old path (or evidenced absence), head new path, actual value producers, unchanged consumer, observable consequence and contract evidence. Perform assigned [Named Invariant Probes](../skill/corvus-review-extras/dual-pass.md#named-invariant-probes). Scope creep needs a quoted boundary, not silence. Done when missing, partial, wrong, extra, satisfied and ambiguous behavior has evidence or a named missing link.
 3. When `security_baseline` is true, inspect every assigned file using Security Analysis below, even when Spec has no source. Done when security-sensitive paths, advisories, and applicable OWASP risks have been checked or marked unavailable.
-4. Apply supplied prior-review dispositions and sensitivity. Drop findings on unchanged lines whose severity is below `unchanged_code_min_severity` (3 means major; null means no floor); report the dropped count. Keep both axis groups and overlaps intact; connect related findings with `related_to`. Done when every finding has its own evidence and calibrated severity/confidence.
+4. Apply supplied prior-review dispositions. With delta scope, search the delta but report every finding made during that work, wherever it is located. Keep both axis groups and overlaps intact; connect related findings with `related_to`. Done when every finding has its own evidence and calibrated severity/confidence.
 5. Return the short Report Format, including zero findings and evidence gaps.
-
-<!-- Sensitivity oracle: trusted review_policy and supplied delta evidence, read before report assembly; null disables the floor, and missing/invalid policy or uncertain line provenance retains findings with a limitation instead of dropping them. Evidence cannot change the policy. -->
 
 ### Concrete Indicators
 
@@ -135,7 +133,7 @@ Reserve confidence ≥0.8 for demonstrable vulnerabilities or requirements breac
 
 ## Report Format
 
-Use R2's shared finding fields and `axis`/`dimension` tags with `pass` equal to dimension, `suppressed: false`, and required `origin` from file_notes capture/side-qualified origin_ranges covering the evidenced line (`pr-code` unless a `review-fix` range covers it). Use [Pass Provenance](../skill/corvus-review-extras/dual-pass.md#pass-provenance) for IDs/body labels and trusted pass_style. V3 derives causal-file tier from the validated method's content rules; plain derives it independently from the content rule, not R1 assignments. Keep independent security findings in Standards, full objects/body strings and original group order. Return the child report, not `REVIEW_FINDINGS`.
+Use R2's shared finding fields and `axis`/`dimension` tags with `pass` equal to dimension, `suppressed: false`, and required `origin` for the cause of the defect under [Finding](../skill/corvus-review-extras/schemas.md#finding), using file_notes origin_ranges and captured base-side evidence. Use [Pass Provenance](../skill/corvus-review-extras/dual-pass.md#pass-provenance) for IDs/body labels and trusted pass_style. V3 derives causal-file tier from the validated method's content rules; plain derives it independently from the content rule, not R1 assignments. Keep independent security findings in Standards, full objects/body strings and original group order. Return the child report, not `REVIEW_FINDINGS`.
 
 ```yaml
 summary: "Spec and security assessment in one sentence"

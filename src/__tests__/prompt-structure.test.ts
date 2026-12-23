@@ -916,9 +916,9 @@ describe("prompt structure", () => {
           "unverifiable_anchors:", "missing_positions:"],
         [r5, "Reconcile Writer Transport", /Valid POST_RESULT not_posted, reason anchors-unverifiable \| Follow Anchor Relocation, not transport recovery/,
           "Follow Anchor Relocation", "Terminate local_only"],
-        [r5, "Anchor Relocation", /match each unique \{path,line_start,line_end\} in unverifiable_anchors.*frozen artifact's previewed comments and saved candidate records.*read_generation.*index anchors plus generation-bound path\/body parts.*reject unknown positions, never read a saved document.*Relocate ONLY those matching inline comments.*own axis's review body.*preserving each entire comment body, identity and suggestion unchanged/,
+        [r5, "Anchor Relocation", /match each unique \{path,line_start,line_end\} in unverifiable_anchors.*candidate's comments, never to previewed parts, through its saved records.*read_generation.*index anchors plus generation-bound path\/body parts.*reject unknown positions, never read a saved document.*Relocate ONLY those matching inline comments.*own axis's review body.*preserving each entire comment body, identity and suggestion unchanged/,
           "Relocate ONLY those matching inline comments", "Relocate every inline comment"],
-        [r5, "Anchor Relocation", /increment R5's cumulative comments_moved_to_body by the number moved, not the number of unique anchors.*independently of the writer's zero count and freeze's omitted counts/,
+        [r5, "Anchor Relocation", /increment R5's cumulative comments_moved_to_body by the number moved, not the number of unique anchors.*independently of the writer's zero count/,
           "number moved, not the number of unique anchors", "number of unique anchors"],
         [r5, "Anchor Relocation", /renew authorization \(interactive: question on the previewed replacement; autonomous: re-emit auto_post bound to the new digest\)/,
           "question on the previewed replacement", "reuse prior consent"],
@@ -1160,30 +1160,20 @@ describe("prompt structure", () => {
     test("review calibration pins reject removal and pre-calibration policies", () => {
       const corpus = readCorpus(), extras = "skill/corvus-review-extras/"
       const cases: [string, string, RegExp, string, string][] = [
-        [`${extras}config.md`, "Defaults and Validation", /max_nits: 3\b/, "max_nits: 3", "max_nits: 4"],
         [`${extras}schemas.md`, "PR_CONTEXT — R0", /\bmode: pr \\\| local/, "mode:", "removed_mode:"],
         ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /LOCAL mode: save the same candidate-backed round and optionally measure, then hand off to \[R4 Local Summary\].*never freeze, preview or post/, "optionally measure", "skip candidate construction"],
-        [`${extras}config.md`, "Defaults and Validation", /max_minors: 6\b/, "max_minors: 6", "max_minors: 10"],
-        [`${extras}config.md`, "Defaults and Validation", /hard totals across both axes/, "hard totals across both axes", "independent allowances"],
         [`${extras}config.md`, "Defaults and Validation", /post_converged_summary \| false \| Boolean/, "post_converged_summary", "removed_summary"],
         [`${extras}config.md`, "Defaults and Validation", /force_delta \| false \| Boolean, trusted invocation only; ignore base-config values/, "force_delta", "removed_override"],
-        [`${extras}schemas.md`, "Finding", /\borigin: "pr-code \| review-fix"/, "origin:", "removed_origin:"],
         [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /one closed review-input\/1 reference object/, "closed", "open"],
         [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /≤65,536 UTF-8 bytes after tool serialization/, "65,536", "unbounded"],
         [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /Read the entire tool-produced file, concatenating tool-split long strings losslessly/, "losslessly", "approximately"],
         [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true/, 'op: "write_input"', 'op: "write_meta"'],
         ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /concatenate tool-split strings losslessly/, "losslessly", "approximately"],
         ["agent/security-reviewer.md", "Trust and Capability Boundary", /concatenate tool-split strings losslessly/, "losslessly", "approximately"],
-        [r2, "Detection and Report Contract", /\borigin: "<pr-code\|review-fix>"/, "origin:", "removed_origin:"],
         ["agent/pr-context-gatherer.md", "5. Resolve Prior-Review Delta When Present", /prior_corvus_review\.reviewed_head_sha.*op: "blame".*lineage\.commits_after.*Confirmed no prior review → all pr-code/, 'op: "blame"', "infer from reply text"],
-        [r2, "Detection and Report Contract", /limit new findings to delta hunks.*unchanged_code_min_severity/, "limit new findings to delta hunks", "inspect the full PR diff"],
         [r2, "Standards Brief", /skip anything a human reviewer would not block a merge on/, "skip anything a human reviewer would not block a merge on", "report every smell"],
-        ["skill/corvus-review-r3/SKILL.md", "Filter Each Axis", /On review-fix code report only blocker\/critical\/major; silently drop minor\/nitpick/, "silently drop minor/nitpick", "report minor/nitpick"],
-        ["skill/corvus-review-r3/SKILL.md", "Share Across Axes", /After each axis's own filters and suppressions, before budgets/, "before budgets", "after budgets"],
         ["skill/corvus-review-r3/SKILL.md", "Share Across Axes", /Choose the higher-severity original as primary; ties choose Standards/, "ties choose Standards", "ties choose Spec"],
         ["skill/corvus-review-r3/SKILL.md", "Share Across Axes", /Maximum severity, event decision and convergence rules stay unchanged/, "event decision and convergence rules stay unchanged", "event decision and convergence rules change"],
-        ["skill/corvus-review-r3/SKILL.md", "Budgets and Ordering Within Each Axis", /Delta rounds ≥2 use a zero nit cap/, "zero nit cap", "configured nit cap"],
-        ["skill/corvus-review-r3/SKILL.md", "Budgets and Ordering Within Each Axis", /Allocate floor\(L×axis_count\/N\).*largest fractional remainder.*no dimension-protection restoration/, "no dimension-protection restoration", "dimension-protection restoration beyond the cap"],
         [`${extras}SKILL.md`, "Convergence and Continuation", /Verdict is computed by corvus_review_verdict.*converged exactly when two consecutive rounds.*zero retained unsuppressed blocker\/critical\/major.*complete coverage \(full or admitted delta\)/, "computed by `corvus_review_verdict`", "computed by the model"],
         [`${extras}SKILL.md`, "Convergence and Continuation", /Minors, nitpicks, dispositions and posted status do not enter this predicate/, "Minors, nitpicks, dispositions and posted status do not enter this predicate", "Minor findings and unresolved dispositions prevent convergence"],
         [`${extras}SKILL.md`, "Convergence and Continuation", /Converged — no blocking findings in two consecutive rounds; recommend human approval\./, "recommend human approval", "approve automatically"],
@@ -1265,19 +1255,14 @@ describe("prompt structure", () => {
       }
     })
 
-    test("freeze and preview precede authorization, including fitted artifacts", () => {
+    test("freeze and preview precede authorization", () => {
       const corpus = readCorpus(), schema = corpus["skill/corvus-review-extras/schemas.md"]
       const r3 = "skill/corvus-review-r3/SKILL.md", state = "skill/corvus-review-extras/state.md", interactive = "skill/corvus-review-extras/interactive.md"
-      const rendering = requiredSection(corpus[r3], "Size Overflow")
       expect(safetyText(schema)).toMatch(/limits are owned by corvus_review_payload \( LIMITS \), reported with measurements\/violations/)
       expect(schema).toMatch(/code points and UTF-8 bytes/)
       expect(schema).toMatch(/overflow:.*compatibility field, false for new synthesis/)
       expect(schema).toMatch(/overflow_log:.*compatibility field; \[\] for new synthesis/)
-      expect(rendering.trimEnd()).toMatch(/freeze fits mechanically\.$/)
-      expect(rendering).not.toMatch(/^\s*\d+\./m)
-      expect(rendering + "\n1. Re-measure for size.").toMatch(/^\s*\d+\./m)
-      expect(safetyText(rendering)).toContain("expected input to freeze, not a stop")
-      // Current owner sections are the oracle before mutation. Missing preview, fitting,
+      // Current owner sections are the oracle before mutation. Missing preview,
       // digest binding or renewal fails in every mode; no rollout flag disables these pins.
       const guards: [string, string, RegExp, string, string][] = [
         [r3, "Render and Persist", /facts → candidate → seal once.*before measurement.*### Measure Candidate.*op: "measure", candidatePath:/,
@@ -1292,20 +1277,16 @@ describe("prompt structure", () => {
           "→ freeze → `preview` op → authorization", "→ authorization → freeze → `preview` op"],
         [r4, "Preflight", /corvus_review_payload op freeze.*before either mode's authorization/,
           "before either mode's authorization", "after authorization"],
-        [r4, "Preflight", /fitted:true\s*, record size_fit.*omitted\.comments.*omitted\.findings/,
-          "record `size_fit`", "omit size_fit"],
         [r4, "Exit", /authorization bound to its previewed digest; freeze\/preview already occurred in Preflight/,
           "bound to its previewed digest", "bound to the candidate digest"],
         [state, "Freeze at R4", /op: "freeze", candidatePath:.*artifactPath:.*BEFORE preview\/authorization/,
           "BEFORE preview/authorization", "AFTER preview/authorization"],
-        [state, "Freeze at R4", /Require freeze's ok:true\s*, artifactPath, sha256, measurements, fitted and omitted/,
+        [state, "Freeze at R4", /Require freeze's ok:true\s*, artifactPath, sha256, measurements and parts/,
           "Require freeze's `ok:true`", "Accept freeze's `ok:false`"],
-        [state, "Freeze at R4", /artifact's sha256 as expected_sha256.*digest may differ from R3's measured candidate digest after fitting/,
+        [state, "Freeze at R4", /artifact's sha256 as expected_sha256.*digest may differ from R3's measured candidate digest after a line 2 change/,
           "artifact's sha256 as expected_sha256", "candidate's sha256 as expected_sha256"],
         [state, "Freeze at R4", /op: "preview", artifactPath: <artifact_path>, expectedSha256: <expected_sha256>.*before either mode's preview\/authorization/,
           'op: "preview"', 'op: "measure"'],
-        [state, "Freeze at R4", /exactly one Review limits: N findings omitted for size.*omitted\.comments.*omitted\.findings.*N is their sum/,
-          "N is their sum", "N is an estimate"],
         [interactive, "Preview and Choose", /complete decoded body and comments returned by corvus_review_payload op preview.*before asking for authorization/,
           "op `preview`", "op `measure`"],
         [interactive, "Preview and Choose", /before asking for authorization/,

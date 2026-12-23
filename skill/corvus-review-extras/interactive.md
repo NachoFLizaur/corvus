@@ -4,7 +4,7 @@ Load only after R4 selects interactive mode and passes Preflight.
 
 ## Preview and Choose
 
-Show the complete decoded `body` and `comments` returned by `corvus_review_payload` op `preview` for R4's frozen descriptor before asking for authorization. Preview via this op, not host file reads: escaped JSON body lines can be truncated there. Draw primary-axis inline previews only from that posted set, displaying the retained finding ID and axis/dimension with path/range; fitted artifacts have zero inline comments. Label the full local REVIEW_DOCUMENT and its primary-axis totals/shared counts/key concerns as local evidence, not posted content. Show action_reasoning, exact previewed notices and fitted omission counts. Done when the complete proposed post is visible and distinct from the local report.
+Show the complete decoded `body` and `comments` returned by `corvus_review_payload` op `preview` for every part of R4's frozen artifact before asking for authorization. Preview via this op, not host file reads: escaped JSON body lines can be truncated there. Draw primary-axis inline previews only from that posted set, displaying the retained finding ID and axis/dimension with path/range. Label the full local REVIEW_DOCUMENT and its primary-axis totals/shared counts/key concerns as local evidence, not posted content. Show action_reasoning, exact previewed notices and, with several parts, how many posts the review becomes. Done when the complete proposed post is visible and distinct from the local report.
 
 Before a question call, apply [Missing Question](state.md#missing-question) if the host does not advertise the tool; preserve the preview/saved round without authorizing a post.
 

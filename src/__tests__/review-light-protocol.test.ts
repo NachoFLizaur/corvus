@@ -48,41 +48,6 @@ describe("light protocol composition", () => {
     expect(fs.existsSync(join(path, head))).toBe(false)
   }))
 
-  test("AC1/AC8: fitting preserves the marker first without a notice; revision needs a fresh digest", () => withWorkspace(async directory => {
-    const reviewRoot = ".corvus/reviews/pr42", path = join(directory, reviewRoot)
-    const lock = createLockExecutor(join(directory, ".corvus"))
-    expect(JSON.parse(lock({ op: "acquire", reviewRoot, runId: "fit-run" }, light))).toMatchObject({ ok: true })
-    const persist = createPersistExecutor(join(directory, ".corvus")), { payload } = createReviewToolExecutors(directory)
-    const call = (args: object) => JSON.parse(persist({ reviewRoot, ...args }, light))
-    const marker = `<!-- corvus-review v2 path=${reviewRoot} head=${head} round=1 -->`
-    const body = `${marker}\n# Standards\nValidate the request.\n${"Details ".repeat(6000)}`
-    const started = call({ op: "begin", target: "candidate", commit_id: head, event: "COMMENT" })
-    expect(started.ok).toBe(true)
-    const parts = Math.ceil(body.length / 1800)
-    for (let part = 0; part < parts; part++) {
-      const args = { op: "append", staging_id: started.staging_id, field: "body", text: body.slice(part * 1800, (part + 1) * 1800), part, parts }
-      expect(JSON.stringify({ reviewRoot, ...args }).length).toBeLessThanOrEqual(6000)
-      expect(call(args)).toMatchObject({ ok: true })
-    }
-    expect(call({ op: "finalize", staging_id: started.staging_id, expected_comments: 0 })).toMatchObject({ ok: true })
-    const freeze = () => JSON.parse(payload({ op: "freeze", candidatePath: `${reviewRoot}/.light/candidate.json`, artifactPath: `${reviewRoot}/.light/post-request.json` }, light))
-    const frozen = freeze()
-    expect(frozen).toMatchObject({ ok: true, fitted: true })
-    const preview = (digest: string) => JSON.parse(payload({ op: "preview", artifactPath: frozen.artifactPath, expectedSha256: digest }, light))
-    const actual = preview(frozen.sha256)
-    expect(actual).toMatchObject({ ok: true, commit_id: head, event: "COMMENT", sha256: frozen.sha256, comments: [] })
-    expect(actual.body.split("\n")[0]).toBe(marker)
-    expect(actual.body).not.toMatch(/\[!WARNING\]|Reduced-coverage/)
-    expect(call({ op: "write_candidate", candidate: { commit_id: head, event: "REQUEST_CHANGES", body: `${marker}\nRevised placement`, comments: [] } })).toMatchObject({ ok: true })
-    const revised = freeze()
-    expect(revised).toMatchObject({ ok: true, fitted: false })
-    expect(revised.sha256).not.toBe(frozen.sha256)
-    expect(preview(frozen.sha256)).toMatchObject({ ok: false })
-    expect(preview(revised.sha256)).toMatchObject({ ok: true, event: "REQUEST_CHANGES", commit_id: head, sha256: revised.sha256 })
-    expect(JSON.parse(lock({ op: "release", reviewRoot, runId: "fit-run", mode: "delete" }, light))).toMatchObject({ ok: true })
-    expect(fs.readdirSync(path)).toEqual([".light"])
-  }))
-
   test("AC8: restarted head creates its own marker/freeze/preview digest under one held lock", () => withWorkspace(async directory => {
     const reviewRoot = ".corvus/reviews/pr42"
     const lock = createLockExecutor(join(directory, ".corvus"))

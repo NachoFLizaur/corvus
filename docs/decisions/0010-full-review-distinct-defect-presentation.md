@@ -35,7 +35,7 @@ The runtime already distinguishes lossless evidence from presentation: unit refe
 resolve against source axes (`src/review-document-shape.ts:216`), while presented findings
 retain a source ID and axis/dimension/pass/tier/origin provenance (`:236–241`).
 Posted identity grammar and per-axis count parity remain compatibility constraints:
-`src/review-fit.ts:44–49` recognizes only standards/spec identity prefixes,
+`src/review-finding-id.ts` recognizes only standards/spec identity prefixes,
 `src/review-pr.ts:556–558` requires exactly one ID per inline root, and
 [ADR-0013](0013-durable-saved-rounds.md) owns saved-candidate count parity because persisted raw documents are no longer the counting source.
 
@@ -67,9 +67,9 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
   Keep the highest-severity original, then stable R2 order, because severity must survive.
   Preserve its fields except append an `Also at: path:line, …` body line with plain-text
   merged locations and no finding IDs, because authors need locations, not alias noise.
-- After each axis's filters/suppressions and before budgets, share surviving Standards/Spec
+- After each axis's filters/suppressions, share surviving Standards/Spec
   equivalents under that same rule, because suppressed copies must not revive and one
-  defect should consume one slot. Choose higher severity, with Standards winning ties.
+  defect should be reported once. Choose higher severity, with Standards winning ties.
   Render once under that primary axis using `**<label>** (<axis>/<dimension>, <id>)`,
   because the existing identity grammar must remain parseable. Append
   `Also breaks (Spec): <requirement quote>` or, for Spec-primary,
@@ -78,7 +78,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
 - Count once in the primary axis and in the distinct-defect grand total; show
   `(+k shared)` on the other axis's headline, because stats must still match verdict
   per-axis counts. Keep informational shared counts outside stats and derive them from
-  visible representatives after budgets, because local-only overflow is not posted work.
+  visible representatives, because hidden copies are not posted work.
 - Widen the local `cross_pass_merge_log`: replace `axis` with `axes` and add
   `kind: same_axis | cross_axis`, because one audit now covers merging and sharing.
   Resolve earlier-feedback and suppression matches through merge-log aliases/originals in-session; [ADR-0013](0013-durable-saved-rounds.md) persists only alias-to-presented-ID mappings because resume cannot reconstruct originals.
@@ -96,10 +96,10 @@ locations and requirement context remain visible, with complete in-session prove
 still repeat work, and primary-axis trends can move when the higher-severity axis changes.
 
 **Neutral**: detection, unit receipts, raw totals, filtering authority, coverage, event
-selection, convergence, fitting and freeze → preview → authorization remain unchanged.
+selection, convergence and freeze → preview → authorization remain unchanged.
 
 ## Verification
 
 Contract pins cover same-axis identity, cross-dimension and producer/consumer equivalence,
-non-transitivity, representative preservation, filter/share/budget ordering, primary-axis
+non-transitivity, representative preservation, filter/share ordering, primary-axis
 counts, unchanged label grammar and local aliases. [ADR-0013](0013-durable-saved-rounds.md) moves saved verdict coverage to candidate-derived counts and duplicate-ID rejection because persisted originals are no longer available; these checks do not prove model deduplication behavior.
