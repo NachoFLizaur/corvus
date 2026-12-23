@@ -17,8 +17,8 @@ import type { Rule, SetupContext } from "../v2/types"
  * `Plugin.Context` carries more domains than this fake implements.
  * The cast is the ONLY place fidelity is asserted rather than checked, and it is
  * deliberately narrow: everything the registrars actually touch (`location`,
- * `agent.transform`, `command.transform`, `skill.transform`, `mcp.transform`, `tool.transform`,
- * `permission.hook`, `session.hook`, `session.switchAgent`,
+ * `agent.transform`, `command.transform`, `skill.transform`, `tool.transform`,
+ * `websearch`, `permission.hook`, `session.hook`, `session.switchAgent`,
  * `session.switchModel`, `session.prompt`, `shell.hook`) is implemented with
  * types DERIVED from `SetupContext`, so an upstream rename breaks compilation
  * here rather than silently passing.
@@ -31,8 +31,6 @@ import type { Rule, SetupContext } from "../v2/types"
  *     (`core/src/command.ts:57-61`).
  *   - skills: `Map` keyed by id, storing a shallow COPY
  *     (`core/src/skill.ts:99-101`).
- *   - mcp: `Map` keyed by name, storing a `structuredClone`
- *     (`core/src/mcp/index.ts:144`, `:693-696`).
  * An array-backed command or skill recorder would report 8 commands and 36 skills
  * after one replay and call it a pass.
  *
@@ -41,7 +39,7 @@ import type { Rule, SetupContext } from "../v2/types"
  * re-applies every still-registered transform against the CURRENT draft — which
  * is what makes reload idempotency testable at all.
  *
- * Reused by the Phase 4 command/skill/MCP tests; extend the recorders here rather
+ * Reused by the Phase 4 command/skill tests; extend the recorders here rather
  * than reaching into production code.
  */
 
@@ -76,9 +74,8 @@ type SkillDraft = Parameters<Parameters<SetupContext["skill"]["transform"]>[0]>[
  */
 export type SkillDefinition = ReturnType<SkillDraft["list"]>[number]
 
-type McpDraft = Parameters<Parameters<SetupContext["mcp"]["transform"]>[0]>[0]
-/** Likewise the mutable server config `get`/`list` hand back. */
-export type McpServerConfig = NonNullable<ReturnType<McpDraft["get"]>>
+type WebSearchDomain = SetupContext["websearch"]
+type WebSearchDraft = Parameters<Parameters<WebSearchDomain["transform"]>[0]>[0]
 
 type ToolDraft = Parameters<Parameters<SetupContext["tool"]["transform"]>[0]>[0]
 export type ToolDefinition = ReturnType<ToolDraft["list"]>[number]
@@ -226,8 +223,8 @@ export interface FakeContext {
   readonly commands: Map<string, CommandDefinition>
   /** The skill draft, keyed by id, each entry a copy of what was added. */
   readonly skills: Map<string, SkillDefinition>
-  /** Servers written through `mcp.transform`, each a deep clone of what was set. */
-  readonly mcp: Map<string, McpServerConfig>
+  /** The search default, every query text, and what `query` rejects with, if anything. */
+  readonly websearch: { selection: ReturnType<WebSearchDraft["default"]["get"]>; readonly queries: string[]; error?: unknown }
   readonly tools: Map<string, ToolDefinition>
   /** Every `session.switchAgent`/`switchModel`/`prompt` call, in order. */
   readonly sessionCalls: SessionCall[]
@@ -248,7 +245,7 @@ export function createFakeContext(directory = FAKE_DIRECTORY): FakeContext {
   const agents = new Map<string, DraftAgent>()
   const commands = new Map<string, CommandDefinition>()
   const skills = new Map<string, SkillDefinition>()
-  const mcp = new Map<string, McpServerConfig>()
+  const websearch: FakeContext["websearch"] = { selection: undefined, queries: [] }
   const tools = new Map<string, ToolDefinition>()
   const sessionCalls: SessionCall[] = []
   const state: { defaultAgent: string | undefined } = { defaultAgent: undefined }
@@ -279,6 +276,11 @@ export function createFakeContext(directory = FAKE_DIRECTORY): FakeContext {
     transforms.push({ registration, apply })
     apply()
     return handle(registration)
+  }
+
+  const replay = (kind?: string) => {
+    for (const { registration, apply } of transforms)
+      if (!registration.disposed && (kind === undefined || registration.kind === kind)) apply()
   }
 
   const recordHook = async (kind: string, name: unknown, callback: unknown) => {
@@ -346,21 +348,11 @@ export function createFakeContext(directory = FAKE_DIRECTORY): FakeContext {
     },
   }
 
-  const mcpDraft: McpDraft = {
-    list: () => [...mcp.entries()],
-    get: (name) => mcp.get(name),
-    // The host stores `cloneConfig(config)` = `structuredClone`
-    // (`core/src/mcp/index.ts:144`, `:696`), so a registrar cannot keep a handle
-    // on what it contributed and mutate the draft through it later.
-    set: (name, config) => {
-      mcp.set(name, structuredClone(config) as McpServerConfig)
-    },
-    update: (name, update) => {
-      const existing = mcp.get(name)
-      if (existing !== undefined) update(existing)
-    },
-    remove: (name) => {
-      mcp.delete(name)
+  const websearchDraft: WebSearchDraft = {
+    add: () => { throw new Error("Corvus registers no search provider") },
+    default: {
+      get: () => websearch.selection,
+      set: (selection) => { websearch.selection = selection },
     },
   }
 
@@ -392,7 +384,14 @@ export function createFakeContext(directory = FAKE_DIRECTORY): FakeContext {
       transform: (callback: (draft: CommandDraft) => void) => recordTransform("command.transform", commandDraft, callback),
     },
     skill: { transform: (callback: (draft: SkillDraft) => void) => recordTransform("skill.transform", skillDraft, callback) },
-    mcp: { transform: (callback: (draft: McpDraft) => void) => recordTransform("mcp.transform", mcpDraft, callback) },
+    websearch: {
+      transform: (callback: (draft: WebSearchDraft) => void) => recordTransform("websearch.transform", websearchDraft, callback),
+      query: async (input: Parameters<WebSearchDomain["query"]>[0]) => {
+        websearch.queries.push(input.query)
+        if (websearch.error !== undefined) throw websearch.error
+      },
+      reload: async () => replay("websearch.transform"),
+    },
     tool: { transform: (callback: (draft: ToolDraft) => void) => recordTransform("tool.transform", toolDraft, callback),
       hook: (name: unknown, callback: unknown) => recordHook("tool.hook", name, callback) },
     permission: { hook: (name: unknown, callback: unknown) => recordHook("permission.hook", name, callback) },
@@ -416,14 +415,12 @@ export function createFakeContext(directory = FAKE_DIRECTORY): FakeContext {
     agents,
     commands,
     skills,
-    mcp,
+    websearch,
     tools,
     sessionCalls,
     state,
     registrations,
-    replay: () => {
-      for (const entry of transforms) if (!entry.registration.disposed) entry.apply()
-    },
+    replay: () => replay(),
     evaluate: async (input) => {
       const evaluation = {
         sessionID: "ses_fake",

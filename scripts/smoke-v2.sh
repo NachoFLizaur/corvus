@@ -17,9 +17,9 @@
 #   --full               additionally assert the WHOLE packaged corpus reached
 #                        the host: every `agent/*.md` basename via
 #                        `"$CLI" debug agents`, plus every `command/*.md`
-#                        basename, every `skill/*/SKILL.md` directory id, and the
-#                        default MCP server via the host's own HTTP API
-#                        (`"$CLI" api GET /api/{command,skill,mcp}`). Accepted
+#                        basename and every `skill/*/SKILL.md` directory id via
+#                        the host's own HTTP API
+#                        (`"$CLI" api GET /api/{command,skill}`). Accepted
 #                        but INERT with --tarball: every one of those assertions
 #                        requires a host boot, which that mode forbids.
 #   --refs               evaluate sibling reference reads from registered agent
@@ -69,10 +69,6 @@ set -euo pipefail
 readonly USER_SERVICE_PORT=49374
 readonly PACKAGE_NAME="corvus-ai"
 readonly PLUGIN_ID="corvus"
-# The single MCP server corvus contributes by default (`src/v2/register-mcp.ts`
-# `SERVER_NAME`). Held here rather than derived: unlike agents/commands/skills it
-# has no corpus file to enumerate, so it is a constant on both sides.
-readonly MCP_SERVER_NAME="web-research"
 readonly CAP_SECS=60
 readonly REGISTRY_WARMUP_CAP_SECS=300
 # The host writes server-side log lines asynchronously: empirically the
@@ -121,7 +117,7 @@ Usage: bash scripts/smoke-v2.sh [--full] [--refs] [--tarball | --registry <spec>
 
   (no flags)          local-directory load gate under a real OpenCode 2 boot
   --full              also assert the whole packaged corpus is registered
-                      (agents, commands, skills, default MCP server, and refs;
+                      (agents, commands, skills, and refs;
                       accepted but INERT with --tarball)
   --refs              probe sibling reference reads and all eight review tools on
                       v2 (also INERT with --tarball)
@@ -367,7 +363,6 @@ run_boot_mode() {
     assert_full_agent_corpus
     assert_full_command_corpus
     assert_full_skill_corpus
-    assert_full_mcp_registration
   fi
   if ((REFS)); then
     assert_reference_readability
@@ -527,16 +522,14 @@ assert_full_agent_corpus() {
   log "OK: all ${#expected[@]} corpus agents registered"
 }
 
-# Requirement 1's remaining three dimensions (commands, skills, MCP).
+# Requirement 1's remaining two dimensions (commands, skills).
 #
 # WHY THE HTTP API: `"$CLI" debug` exposes only `agents|config|paths` and the
 # CLI has no `command list`/`skill list` subcommand, so agents are the only
 # dimension with a dedicated debug surface. The host's own HTTP API does list the
 # rest non-interactively against the sandboxed service — operation ids
-# `command.list`, `skill.list`, and `mcp.list` in its `/openapi.json`
-# (`"$CLI" mcp list` covers MCP too, but its human-formatted status output is
-# a weaker oracle than the JSON id list). Every expected name is derived from the
-# packaged corpus at runtime, never hardcoded, so adding a command or skill
+# `command.list` and `skill.list` in its `/openapi.json`. Every expected name is
+# derived from the packaged corpus at runtime, never hardcoded, so adding a command or skill
 # tightens these assertions automatically.
 
 # Reads one `/api/*` listing and writes its ids one per line to $2. Requires
@@ -641,10 +634,6 @@ assert_full_skill_corpus() {
     }
   ' >"$WORK/skill-paths.txt" 2>&1 || { smoke_rows <"$WORK/skill-paths.txt"; die 'skill-path assertion failed'; }
   smoke_rows <"$WORK/skill-paths.txt"
-}
-
-assert_full_mcp_registration() {
-  assert_api_corpus "MCP servers" /api/mcp "$MCP_SERVER_NAME"
 }
 
 # The package root whose BUILT bundles the host actually loaded: this repo for the

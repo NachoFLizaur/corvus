@@ -43,36 +43,6 @@ describe("Researcher Agent", () => {
     expect(content).toContain('| Deep Research | Comparative analysis, architectural decisions, multi-faceted topics, or context-dependent best practices | `skill({ name: "deep-research" })` |')
   })
 
-  test("has three-tier fallback section", () => {
-    // Assert - one owner defines ordered fallback and explicit failure reporting
-    expect(content).toContain("## Three-Tier Fallback Chain")
-    expect(content).toContain("Start at Tier 1; advance in order")
-    expect(content).toContain("unavailable, errors, or returns empty or insufficient results")
-    expect(content).toContain("active tier and include each degradation and its coverage impact")
-    expect(content).toContain("If all tiers fail, report research sources unavailable")
-  })
-
-  test("has tier 1 mcp tools", () => {
-    // Assert
-    expect(content).toContain("1. **Tier 1: MCP tools**")
-    expect(content).toContain("search with `web-research_multi_search`")
-    expect(content).toContain("full pages with `web-research_fetch_pages`")
-  })
-
-  test("has tier 2 webfetch", () => {
-    // Assert
-    expect(content).toContain("2. **Tier 2: webfetch**")
-    expect(content).toContain("fetch known URLs one page at a time")
-    expect(content).toContain("capability is unavailable and coverage is limited to known URLs")
-  })
-
-  test("has tier 3 curl", () => {
-    // Assert
-    expect(content).toContain("3. **Tier 3: curl via bash**")
-    expect(content).toContain("retrieve raw page content as a last resort")
-    expect(content).toContain("raw HTML, lack of parsing, and single-page retrieval")
-  })
-
   test("valid yaml frontmatter", () => {
     // Assert - parseFrontmatter would throw if YAML is invalid
     // The fact that we got here means it parsed, but let's verify structure

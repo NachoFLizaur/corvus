@@ -18,7 +18,8 @@ const REGISTRATION_ORDER = [
   "skill.transform",
   "tool.transform",
   "session.hook",
-  "mcp.transform",
+  "websearch.transform",
+  "tool.hook",
 ]
 
 interface Traced {
@@ -59,7 +60,7 @@ function traceRegistrations(fake: FakeContext, failAt: string): Traced {
     agent: { transform: wrap("agent", "transform") },
     command: { transform: wrap("command", "transform") },
     skill: { transform: wrap("skill", "transform") },
-    mcp: { transform: wrap("mcp", "transform") },
+    websearch: { ...(domains.websearch as unknown as Record<string, unknown>), transform: wrap("websearch", "transform") },
     tool: { transform: wrap("tool", "transform"), hook: wrap("tool", "hook") },
     permission: { hook: wrap("permission", "hook") },
     session: { ...(domains.session as unknown as Record<string, unknown>), hook: wrap("session", "hook") },
@@ -77,7 +78,7 @@ const snapshot = (fake: FakeContext) => ({
   agents: structuredClone(Object.fromEntries(fake.agents)),
   commands: [...fake.commands].map(([name, definition]) => ({ name, description: definition.description })),
   skills: structuredClone(Object.fromEntries(fake.skills)),
-  mcp: structuredClone(Object.fromEntries(fake.mcp)),
+  websearch: structuredClone(fake.websearch),
   tools: [...fake.tools.values()].map(({ execute: _execute, ...definition }) => structuredClone(definition)),
 })
 
@@ -147,7 +148,7 @@ describe("plugin.setup", () => {
     expect(fake.agents.size).toBe(18)
     expect([...fake.commands.keys()].sort()).toEqual(COMMANDS)
     expect(fake.skills.size).toBe(19)
-    expect([...fake.mcp.keys()]).toEqual(["web-research"])
+    expect(fake.websearch).toEqual({ selection: undefined, queries: [] })
     expect([...fake.tools.keys()]).toEqual(["corvus_review_payload", "corvus_review_post", "corvus_review_persist", "corvus_review_lock", "corvus_review_pr", "corvus_review_verdict", "corvus_review_sync", "corvus_review_worktree", "corvus_plan_review_models"])
     for (const tool of fake.tools.values()) {
       expect(tool.options).toEqual({ codemode: false })
@@ -284,11 +285,10 @@ describe("plugin.setup", () => {
     expect(fake.agents.size).toBe(18)
     expect(fake.commands.size).toBe(4)
     expect(fake.skills.size).toBe(19)
-    expect(fake.mcp.size).toBe(1)
     expect(fake.tools.size).toBe(9)
   })
 
-  test.each(["tool.transform", "mcp.transform"])("unwinds earlier cleanups in reverse when %s throws", async (failAt) => {
+  test.each(["tool.transform", "websearch.transform"])("unwinds earlier cleanups in reverse when %s throws", async (failAt) => {
     const fake = createFakeContext()
     const traced = traceRegistrations(fake, failAt)
 
@@ -296,7 +296,6 @@ describe("plugin.setup", () => {
 
     expect(traced.disposals).toEqual(REGISTRATION_ORDER.slice(0, REGISTRATION_ORDER.indexOf(failAt)).reverse())
     expect(fake.registrations.every((registration) => registration.disposed)).toBe(true)
-    expect(fake.mcp.size).toBe(0)
 
     // Disposal is what makes the unwind real: a later reload contributes nothing.
     fake.agents.clear()

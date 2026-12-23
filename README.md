@@ -89,7 +89,7 @@ Corvus supports OpenCode 2 only, starting with 0.12.0; OpenCode 1 users stay on 
 
 - **Supported floor:** OpenCode **2.0.20**.
 - **SDK types version:** `@opencode/plugin` **2.0.20**, a development-only dependency. There is no runtime or peer SDK dependency, and the built bundle has no runtime SDK import.
-- **Tested hosts:** OpenCode **2.0.20, 2.0.32 and 2.6.5**, as npm-spec and local-directory installs, passed packaged-plugin load-level registration checks (plugin active; 18 agents, 4 commands, 19 skills, 8 review tools, 1 MCP server) with tool and reference probes. These are load checks, not model-driven sessions; other 2.x versions were not tested.
+- **Tested hosts:** OpenCode **2.0.20, 2.0.32 and 2.6.5**, as npm-spec and local-directory installs, passed packaged-plugin load-level registration checks (plugin active; 18 agents, 4 commands, 19 skills, 8 review tools) with tool and reference probes. These are load checks, not model-driven sessions; other 2.x versions were not tested.
 - **Git for full review:** shared floor **2.29.0**; full LOCAL snapshots and in-place workspace verification require **2.36.0**. Light LOCAL retains a bounded live tracked-file diff on Git 2.29.0–2.35.x, disclosing unavailable snapshot guarantees and untracked-file patches. Below 2.29.0 the version check reports `git-unsupported`: PR review attempts degraded API capture without a workspace, while LOCAL refuses full capture and its explicit committed-range retry retains an identity but no canonical patch or workspace. Git 2.29.0–2.35.x supports PR review with a snapshot workspace; an explicit LOCAL retry captures only the committed range, disclosing omitted staged, unstaged and untracked work. Upgrade to Git 2.36.0 or newer for full LOCAL capture and eligible exact-clean in-place reads.
 
 The package declares `"engines": { "opencode": ">=2.0.20" }`. OpenCode 2 ignores this field; it is not a universal compatibility guard. OpenCode 1 handling is version- and install-dependent; see [Upgrading from OpenCode 1](#upgrading-from-opencode-1).
@@ -104,7 +104,7 @@ npx corvus-ai@0.12.0
 
 The installer saves the pin `corvus-ai@<installer version>` in the `plugins` array of your global OpenCode config. The explicit version runs this release's installer rather than an older copy that an unqualified `npx corvus-ai` can select from the current project.
 
-Once the pin loads, agents, commands, skills, review tools and the default `web-research` MCP server load automatically. Your settings remain authoritative within the [protected boundaries](#protected-agents); see [Configuration Precedence](#configuration-precedence). Quit and restart OpenCode after changing the config.
+Once the pin loads, agents, commands, skills and review tools load automatically. Your settings remain authoritative within the [protected boundaries](#protected-agents); see [Configuration Precedence](#configuration-precedence). Quit and restart OpenCode after changing the config.
 
 #### What The Installer Writes
 
@@ -150,7 +150,7 @@ cp -r skill/ ~/.config/opencode/skill/
 
 Manual installs expose agent frontmatter directly to OpenCode, so the native singular `permission` field is required. Corvus's plugin loader still accepts legacy `permissions` metadata when `permission` is absent, but that read-compatibility path is not the canonical format and should not be used for new or manually installed agents.
 
-OpenCode 2 discovers these directories (singular or plural names) and automatically translates this corpus's agent frontmatter; the [upstream migration guide](https://opencode.ai/v2/docs/migrate-v1) calls that format deprecated but still translated. A manual install supplies prompts only: no review tools, protected-agent enforcement, light fixed-deny boundary or default MCP server.
+OpenCode 2 discovers these directories (singular or plural names) and automatically translates this corpus's agent frontmatter; the [upstream migration guide](https://opencode.ai/v2/docs/migrate-v1) calls that format deprecated but still translated. A manual install supplies prompts only: no review tools, protected-agent enforcement, light fixed-deny boundary or [web search default](#configuration-precedence).
 
 #### Coming From A Manual Install
 
@@ -224,7 +224,7 @@ Corvus contributes records through registration transforms, and OpenCode applies
 
 - **Agents and commands are user-last by host ordering**: Corvus upserts each agent (assigning only the fields its prompt files declare) and registers each command as a function. Your `agents` and `commands` entries are applied after package plugins, so your permission rules are appended after Corvus's, where last-match-wins normally makes them decisive. Corvus runs no merge of its own — see [Protected Agents](#protected-agents) for the boundaries re-applied at request time.
 - **Skills are keyed records**: a skill of yours sharing an id replaces the packaged one, again by host ordering.
-- **MCP collisions are preserved exactly**: the `web-research` default is added only when `mcp.servers["web-research"]` is absent. A present entry is left exactly as it is, even when it is disabled or points elsewhere.
+- **Your web search choice wins**: Corvus uses OpenCode's built-in `websearch`. To choose, set `"websearch": { "provider": "exa" }` or `"websearch": false` in `opencode.jsonc` ([OpenCode web search](https://opencode.ai/docs/websearch)). Config always wins, and Corvus never changes a choice stored by OpenCode's own question. Without a usable choice, any available provider, including a paid one you have connected, may receive queries from every agent in that OpenCode instance that can search. On an instance's first search, Corvus sends one short fixed query and sets `"random"` there only when OpenCode would otherwise ask you to choose a provider, which ends a non-interactive run. When a chosen provider is available, this costs one extra search per instance. If a stored choice's provider was unavailable then, or another OpenCode stored the choice later, a restart makes OpenCode consider it again.
 
 These rules apply to the OpenCode configuration Corvus is given by the host. A repository-local `.opencode/opencode.jsonc` is user-local state, not a Corvus package input or a source of plugin defaults.
 
@@ -939,7 +939,7 @@ bash scripts/smoke-v2.sh --tarball --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
 bash scripts/smoke-v2.sh --negative-control --opencode-bin "$CORVUS_SMOKE_OPENCODE_V2"
 ```
 
-- Default mode boots OpenCode 2 with the local-directory plugin. `--full` also asserts all 18 agents, 4 commands, 19 skills with absolute `path`s, and the default MCP server. Skill records retain both `location` and `path`.
+- Default mode boots OpenCode 2 with the local-directory plugin. `--full` also asserts all 18 agents, 4 commands, and 19 skills with absolute `path`s. Skill records retain both `location` and `path`.
 - `--refs` checks host-registered permission maps through the local matcher and probes all eight review tools on OpenCode 2 (`dist/server.js` setup); `--full` includes these probes. Their `fake/local probe` labels distinguish them from real-host registration assertions and model execution. `scripts/probe-tools.ts` reports `review tools registered on v2 (setup; …)`.
 - `--tarball` packs and installs the working tree for npm-specifier resolution emulation: no `dist/index.js` ships, both `corvus-ai` and `corvus-ai/server` resolve to `dist/server.js`, and the default export is an object with `id` and callable `setup`. It does not boot a host, and `--full` / `--refs` are inert in that mode. `--registry <spec>` is a post-publish real-host check only, never evidence for unpublished local changes.
 - `--negative-control` strips skill `path` in a temporary copy. Expect exit 1 at the named plugin-state assertion, not a passing gate; the repaired source remains untouched.
