@@ -5,9 +5,9 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.12.0 — Unreleased
+## 0.12.0 — 2026-12-23
 
-Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"plugin": ["corvus-ai@0.11.2"]` and do not run this release's installer ([Upgrading](README.md#upgrading-from-opencode-v1)). **OpenCode 2 users:** remove older Corvus entries from global and project configs; see the load-order rule below. Load-tested on OpenCode 2.0.20, 2.0.32 and 2.6.5 (registration checks, not model-driven sessions). Agent, command and skill formats, existing review markers, and protected-agent enforcement are unaffected. See [ADR-0011](docs/decisions/0011-opencode-v2-only.md).
+Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"plugin": ["corvus-ai@0.11.2"]` and do not run this release's installer ([Upgrading](README.md#upgrading-from-opencode-v1)). **OpenCode 2 users:** remove older Corvus entries from global and project configs; see the load-order rule below. Load-tested on OpenCode 2.0.20, 2.0.32, 2.6.5 and 2.6.7 (registration checks); full reviews were also run live on 2.6.7. Agent, command and skill formats, existing review markers, and protected-agent enforcement are unaffected. See [ADR-0011](docs/decisions/0011-opencode-v2-only.md).
 
 ### Breaking
 
