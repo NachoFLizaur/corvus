@@ -27,9 +27,9 @@ For `pr-code-reviewer` and `security-reviewer`: your agent file and this page ar
 
 `done` is `{summary, limitations, probes, unfinished}`. The tool refuses it while readable pages are not handed in and names them; findings in the same call are kept.
 - `summary`: your assessment in one or two sentences, with the worst concern.
-- `limitations`: one line for each thing that limited your depth, such as runtime behavior, upstream code, a missing description or an unreadable file, with the tool's own reason. They are shown to the reader and do not make the review incomplete.
+- `limitations`: one line for each thing that limited your depth, such as a missing description or an unreadable file, with the tool's own reason. The reader sees them.
 - `probes`: one line per probe: cases, and result or gap.
-- `unfinished`: `{axis, dimension, reason}` only for a check you could not carry out. It makes the review incomplete.
+- `unfinished`: `{axis, dimension, reason}` only for assigned pages or files you did not check; it makes the review incomplete. A fact outside the captured code (host, upstream, runtime, another repository) is always a limitation, and its finding follows the evidence ceiling.
 
 ## Surrounding Code
 

@@ -10,7 +10,7 @@ import { cacheRoot, locateCaptureArea, locateIdentityArea, repositoryKey } from 
 
 const GROUP_MAX_CODE_LINES = 800, GROUP_MAX_LINES = 3_200, GROUP_FULL_CODE_LINES = 600, GROUP_FULL_LINES = 2_000
 const WHOLE_SCOPE = ["std", "sec", "security"]
-const TEST_PATH = /(^|\/)(__tests__|tests?|spec|fixtures|test-utils)\/|[._-](test|spec)\.[^/]+$/i
+const TEST_PATH = /(^|\/)(__tests__|tests?|spec|fixtures|test-utils)\/|[._-](test|spec)\.[^/]+$|(^|\/)(test_[^/]*|conftest)\.py$/i
 const DATA_PATH = /(^|\/)docs\/|\.(mdx?|txt|rst|lock|snap|csv|svg|example)$|lock\.(json|ya?ml)$/i
 export type PlanRequest = { unit_plan: UnitTuple[]; passes?: Record<string, boolean>; groups?: Record<string, string[]>; final?: boolean; delta_base?: string; focus?: Record<string, string>; exclusions?: PlanExclusion[] }
 export type PlanExclusion = { pattern: string; dimensions: string[] }

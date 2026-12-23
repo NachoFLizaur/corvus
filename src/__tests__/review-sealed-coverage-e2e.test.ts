@@ -18,8 +18,7 @@ import { commitFiles, createFixtureRepository, withTemporaryDirectory } from "./
 const realPr = { ...prModule }, realVerdict = { ...verdictModule }
 const makePr = prModule.createPrExecutor, makeVerdict = verdictModule.createVerdictExecutor
 type Value = Record<string, any>
-type Scenario = "complete" | "missing-unit" | "released" | "staged" | "staged-failed" | "large" | "delta-chain" | "planned" | "narrowed" | "unchecked"
-const dimensions = ["architecture", "correctness", "conventions", "security"] as const
+type Scenario = "complete" | "missing-unit" | "released" | "staged" | "staged-failed" | "large" | "delta-chain" | "planned" | "narrowed"
 
 async function scenario(kind: Scenario) {
   const repo = createFixtureRepository({ files: { "file.txt": "before\n", "mode.txt": "unchanged\n", ...(kind === "planned" ? { "code.ts": "line\n".repeat(40) } : {}) } })
@@ -80,10 +79,8 @@ async function scenario(kind: Scenario) {
         const checked = { evidence_id: captured.evidence_id, groups, focus, final: true, ...(kind === "narrowed" ? { delta_base: base } : {}) }
         if (kind === "narrowed") expect(await call("corvus_review_pr", { op: "lineage", capture: captured.capture, reviewed_head: base })).toMatchObject({ relation: "ancestor" })
         if (planned) expect(await writePlan({ ...checked, final: false })).toMatchObject({ reason: "plan-incomplete", items: ["code.test.ts#*", "code.ts#2", "docs/guide.md#*", "large.txt#*"].map(coordinate => ({ kind: "missing", coordinate })) })
-        if (kind === "unchecked") await call("corvus_review_lock", { op: "release", reviewRoot, runId, mode: "delete" })
-        const filled = await writePlan(kind === "unchecked" ? { evidence_id: null, unit_plan: [["plain", "sec", "spec", ...dimensions], ["plain", "sec", "standards", "security"]] } : checked)
-        if (kind === "unchecked") await call("corvus_review_lock", { op: "acquire", reviewRoot, runId })
-        const labels: string[] = (filled.dispatch ?? []).map((line: Value) => line.unit)
+        const filled = await writePlan(checked)
+        const labels: string[] = filled.dispatch.map((line: Value) => line.unit)
         if (kind === "staged-failed") {
           const located = locateCapture(repo.root, captured.staged_capture)
           if (!located.ok) throw new Error(located.reason)
@@ -116,7 +113,7 @@ async function scenario(kind: Scenario) {
         const full = ["complete", "staged", "large", "delta-chain", "planned"].includes(kind)
         expect(sealed.full).toBe(full)
         expect(sealed.complete).toBe(full)
-        if (["narrowed", "unchecked"].includes(kind)) expect(sealed.coverage).toContain("plan-differs-from-check")
+        if (kind === "narrowed") expect(sealed.coverage).toContain("plan-differs-from-check")
         if (kind === "missing-unit") expect(sealed.coverage).toContain("unit-not-covered:plain/sec:no-delivery")
         if (kind === "released") expect(sealed.coverage).toContain("evidence-released")
         if (kind === "staged-failed") expect(sealed.coverage).toContain("coverage-incomplete:view-uncovered:staged")
@@ -133,7 +130,7 @@ async function scenario(kind: Scenario) {
         if (kind !== "released") {
           const specialist = analysis.unit_results.filter((row: { tuple: UnitTuple }) => row.tuple[0] === "plain" && row.tuple[1] === "sec")
           expect(specialist).toHaveLength(5)
-          const completed = !["missing-unit", "unchecked", "staged-failed"].includes(kind)
+          const completed = !["missing-unit", "staged-failed"].includes(kind)
           expect(specialist.every((row: { status: string }) => row.status === (completed ? "completed" : "error"))).toBe(true)
           expect(projection.units.filter((row: Value) => row.label === "plain/sec")).toHaveLength(1)
           if (full) expect(projection.units.find((row: Value) => row.label === "plain/sec").settled_label).toBe("plain/sec")
@@ -186,6 +183,6 @@ async function scenario(kind: Scenario) {
 }
 
 describe("real coverage sealing", () => {
-  test.each(["complete", "missing-unit", "released", "staged", "staged-failed", "large", "delta-chain", "planned", "narrowed", "unchecked"] as Scenario[])(
+  test.each(["complete", "missing-unit", "released", "staged", "staged-failed", "large", "delta-chain", "planned", "narrowed"] as Scenario[])(
     "%s uses real captures, briefs, reports and saved generations", kind => scenario(kind), 60_000)
 })

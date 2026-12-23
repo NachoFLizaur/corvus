@@ -34,6 +34,13 @@ describe("registerWebSearch", () => {
     expect(fake.websearch.queries).not.toContain(search.input.query)
   })
 
+  test("a failed hook registration leaves no search default behind", async () => {
+    const fake = createFakeContext(), dispose = jest.fn(async () => {})
+    const websearch = { ...fake.ctx.websearch, transform: async () => ({ dispose }) }, tool = { ...fake.ctx.tool, hook: () => Promise.reject(new Error("no hook")) }
+    await expect(Promise.resolve(registerWebSearch({ ...fake.ctx, websearch, tool }))).rejects.toThrow("no hook")
+    expect(dispose).toHaveBeenCalledTimes(1)
+  })
+
   test("a failed reload does not reach the tool call", async () => {
     const fake = createFakeContext()
     fake.websearch.error = required

@@ -95,10 +95,9 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
   detectors never receive or read this parent-only file. Rerun units extend the plan,
   and undispatched errors retain error rows, because a pre-result inventory catches
   dropped units that self-consistency alone cannot. Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): findings live
-  in the run's temporary area, and without an accepted plan no reviewer starts. The write also carries the file groups,
+  in the run's temporary area, and without an accepted plan no reviewer starts and the review ends. The write also carries the file groups,
   because a model-made split can leave files out: the tool checks them against the capture,
-  accepts one correction, then adds groups for whatever is missing. If the final write fails,
-  only the whole-scope units run and the skipped ones are a coverage gap;
+  accepts one correction, then adds groups for whatever is missing;
   advisory validation and R3 save repair remain best effort. [ADR-0013](0013-durable-saved-rounds.md) seals the plan with compact unit-status controls because raw source findings are not persisted.
 
 ## Consequences

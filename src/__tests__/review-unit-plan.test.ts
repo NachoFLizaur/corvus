@@ -44,8 +44,8 @@ test("folders take the rest, sizes count code apart from tests, and the fill pac
 }))
 
 test("on a large change a requirement group must name its files, and it and the whole-scope units read only the code",
-  () => withCapture({ "a.ts": lines(10), "a.test.ts": lines(3200) }, async (write, _planPath, read) => {
-  const meta = { groups: { m001: ["a.ts#*"], t001: ["a.test.ts#*"], q001: ["#*"] }, focus: { q001: "R1: keep the value." } }
+  () => withCapture({ "a.ts": lines(10), "test_a.py": lines(3200) }, async (write, _planPath, read) => {
+  const meta = { groups: { m001: ["a.ts#*"], t001: ["test_a.py#*"], q001: ["#*"] }, focus: { q001: "R1: keep the value." } }
   const oversized = { kind: "oversized", unit: "q001", files: 2, code_lines: 10, lines: 3210 }
   expect(await write(meta)).toMatchObject({ ok: false, reason: "plan-incomplete", whole_scope: "code", items: [oversized] })
   expect(await write({ ...meta, final: true })).toMatchObject({ ok: true, whole_scope: "code", items: [{ ...oversized, kept: "code" }] })

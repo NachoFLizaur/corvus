@@ -9,7 +9,7 @@ import type { ReferenceEvidence } from "./review-evidence-binding"
 import type { CandidateRequest } from "./review-payload"
 import type { HistoryView } from "./review-round-compute"
 import { completedRow } from "./review-detection"
-import { unitRows } from "./review-document-shape"
+import { unitRows, VerdictError } from "./review-document-shape"
 import { parseFindingId } from "./review-finding-id"
 import { acceptedPlan, planEvidence, type PlanExclusion } from "./review-unit-plan"
 import { canonicalJsonBytes, isReviewHead as sha, isReviewUuid as uuid, isReviewDigest, STATE_FILE_MAX_BYTES } from "./review-state-io"
@@ -192,7 +192,7 @@ export function candidateConvergedOpening(candidate: CandidateRequest): boolean 
 }
 
 /** The alias list as it is saved: cut at the bound, and empty when a pair repeats an alias or points at one. */
-export function savedAliases(d: FreshDecisions): { aliases: ReviewControls["analysis"]["aliases"]; omitted: number; invalid: boolean } {
+function savedAliases(d: FreshDecisions): { aliases: ReviewControls["analysis"]["aliases"]; omitted: number; invalid: boolean } {
   const all = d.aliases ?? [], aliases = all.slice(0, ALIASES_MAX).map(([alias_id, presented_id]) => ({ alias_id, presented_id,
     kind: parseFindingId(alias_id)!.axis === parseFindingId(presented_id)!.axis ? "same_axis" as const : "cross_axis" as const }))
   const invalid = aliases.some((row, i) => row.alias_id === row.presented_id || aliases.some((other, j) => i !== j
@@ -215,7 +215,7 @@ export function assembleControls(input: { decisions: FreshDecisions; attempt: st
   stateDirectory: string; runId: string; coverageSource?: CoverageSource | null }): ReviewControls {
   const d = input.decisions, { aliases, omitted, invalid } = savedAliases(d), reasons: string[] = [], e = input.resolvedIdentity
   if (FRESH_DECISION_KEYS.some(key => key !== "delta_base" && !Object.hasOwn(d, key))) reasons.push("decisions-absent")
-  if (d.aliases === undefined) reasons.push("aliases-absent")
+  if (d.aliases === undefined || invalid) reasons.push("aliases-absent")
   if (omitted) reasons.push(`aliases-over-bound:${omitted}`)
   const lookup = input.evidence.ok ? readCoverageForSeal(input.stateDirectory, input.evidence.evidence_id, input.coverageSource)
     : { ok: false as const, reason: !input.stateDirectory || input.coverageSource === null ? "coverage-unavailable"
@@ -224,7 +224,8 @@ export function assembleControls(input: { decisions: FreshDecisions; attempt: st
   const checked = required ? acceptedPlan(input.stateDirectory, required.identity.evidence_id) : undefined
   const assessment = lookup.ok && input.evidence.ok ? interpretCoverage(lookup.record, input.plan ?? [], input.evidence.identity,
     { stateDirectory: input.stateDirectory, runId: input.runId }) : null
-  if (required && (!checked || JSON.stringify(checked.unit_plan) !== JSON.stringify(input.plan) || checked.delta_base && checked.delta_base !== d.delta_base)) reasons.push("plan-differs-from-check")
+  if (required && !checked) throw new VerdictError("plan-not-accepted")
+  if (checked && (JSON.stringify(checked.unit_plan) !== JSON.stringify(input.plan) || checked.delta_base && checked.delta_base !== d.delta_base)) reasons.push("plan-differs-from-check")
   if (!lookup.ok) reasons.push(lookup.reason)
   if (assessment) reasons.push(...assessment.reasons)
   if (input.planReason) reasons.push(input.planReason)
@@ -233,7 +234,6 @@ export function assembleControls(input: { decisions: FreshDecisions; attempt: st
     const label = unitLabel(tuple), unit = lookup.ok ? lookup.record.units.find(row => row.unit === label) : undefined
     return { tuple, status: assessment?.covered.has(label) && completedRow(unit, tuple) ? "completed" : "error" }
   })
-  if (invalid) reasons.push("aliases-absent")
   const complete = !reasons.length && unit_results.every(row => row.status === "completed")
   return { schema: "controls/5", attempt_id: input.attempt, intent: "fresh", code_head: input.head,
     analysis: { coverage_record: assessment?.projection ?? null, degradation: [...new Set(reasons)], omissions: { aliases: omitted, incomplete_units: 0, coverage_gaps: 0 },
