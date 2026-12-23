@@ -170,10 +170,10 @@ describe("plugin.setup", () => {
     expect(fake.tools.get("corvus_review_payload")!.description).toContain("JSON-decoded frozen artifact")
     expect(fake.tools.has("corvus_review_verify")).toBe(false)
     for (const [name, ops, required] of [
-      ["corvus_review_persist", ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts", "read_generation",
+      ["corvus_review_persist", ["write_meta", "write_candidate", "write_facts", "read_facts", "read_generation",
         "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"], ["op", "reviewRoot"]],
       ["corvus_review_lock", ["acquire", "release", "status"], ["op", "reviewRoot"]],
-      ["corvus_review_pr", ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state"], ["op"]],
+      ["corvus_review_pr", ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state", "decide", "notes"], ["op"]],
       ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "config", "intent"]],
       ["corvus_review_sync", ["resolve", "pull", "push"], ["op"]],
       ["corvus_review_worktree", ["locate", "create", "remove", "acquire", "release"], ["op"]],
@@ -208,7 +208,7 @@ describe("plugin.setup", () => {
       properties: {
         facts: { type: "object", additionalProperties: true }, name: { type: "string" },
         legacy_root: { type: "string" }, owner: { type: "string" }, pr: { type: ["integer", "null"] }, branch: { type: "string" },
-        target: { enum: ["input", "candidate"], description: expect.stringContaining("zero-based part/parts with a fixed parts count") },
+        target: { enum: ["candidate"], description: expect.stringContaining("zero-based part/parts with a fixed parts count") },
         commit_id: { type: "string", pattern: "^[a-f0-9]{40}$" },
         event: { enum: ["APPROVE", "REQUEST_CHANGES", "COMMENT"] },
         comment: { type: "integer", minimum: 0 }, field: { enum: ["path", "body", "controls"] },
@@ -222,7 +222,6 @@ describe("plugin.setup", () => {
         expected_comments: { type: "integer", minimum: 0 },
       },
     })
-    expect(fake.tools.get("corvus_review_persist")!.description).toContain("target: input|candidate")
     expect(fake.tools.get("corvus_review_persist")!.description.length).toBeLessThanOrEqual(1_950)
     expect(fake.tools.get("corvus_review_persist")!.input).toMatchObject({ properties: {
       runId: { type: "string" }, delivery: { additionalProperties: false, properties: { history: { additionalProperties: false } } },

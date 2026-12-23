@@ -135,13 +135,12 @@ describe("review tool hooks", () => {
     } finally { await cleanup?.() }
   })
 
-  test("allows nested objects in persistence input, metadata and candidates", async () => {
+  test("allows nested objects in persisted metadata and candidates", async () => {
     const fake = createFakeContext()
     const cleanup = await registerTools(fake.ctx)
     try {
       expect(fake.tools.get("corvus_review_persist")!.input).toMatchObject({
         properties: {
-          input: { type: "object", additionalProperties: true },
           meta: { type: "object", additionalProperties: true },
           candidate: { type: "object", additionalProperties: true },
         },
@@ -304,7 +303,7 @@ describe("review tool hooks", () => {
       const description = fake.tools.get("corvus_review_pr")!.description
       expect(description.length).toBeLessThanOrEqual(3_600)
       const operations = new Set(Object.values(REVIEW_CALLER_POLICY.corvus_review_pr).flat())
-      expect(operations.size).toBe(21)
+      expect(operations.size).toBe(23)
       for (const op of operations) expect(description).toMatch(new RegExp(`\\b${op}\\b`))
       expect(description).toContain("paths selects intact patches, missing_paths")
       expect(description).toContain("anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk")
@@ -331,7 +330,7 @@ describe("review tool hooks", () => {
       const policies = [
         { name: "corvus_review_payload", ops: ["measure", "freeze", "preview"], allowed: orchestrators },
         { name: "corvus_review_post", ops: [undefined], allowed: ["pr-comment-writer"] },
-        { name: "corvus_review_persist", ops: ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts",
+        { name: "corvus_review_persist", ops: ["write_meta", "write_candidate", "write_facts", "read_facts",
           "read_generation", "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"], allowed: ["corvus-review", "corvus-review-auto"] },
         { name: "corvus_review_lock", ops: ["acquire", "release", "status"], allowed: orchestrators },
       ] as const
@@ -396,17 +395,17 @@ describe("review tool hooks", () => {
       const candidate = { commit_id: "a".repeat(40), event: "COMMENT", body: "Light review", comments: [] }
       const rejected = { ok: false, reason: "caller-not-allowed" }
       const light = "corvus-review-light"
-      for (const op of ["write_document", "write_input", "write_meta", "read_document", "write_facts", "read_facts", "read_generation", "write_delivery", "read_delivery"]) {
+      for (const op of ["write_document", "write_meta", "read_document", "write_facts", "read_facts", "read_generation", "write_delivery", "read_delivery"]) {
         expect(await call("corvus_review_persist", { op, reviewRoot }, light)).toEqual(rejected)
       }
-      for (const target of ["document", "input", "controls"]) {
+      for (const target of ["document", "controls"]) {
         expect(await call("corvus_review_persist", { op: "begin", reviewRoot, target }, light)).toEqual(rejected)
       }
       expect(await call("corvus_review_persist", { op: "begin", reviewRoot, target: "candidate",
         base: { round: 1, generation_id: "a".repeat(36) } }, light)).toEqual(rejected)
       expect(existsSync(reviewRoot)).toBe(false)
-      for (const op of ["append", "finalize", "abort", "status"]) for (const staging_id of ["input:id", "document:id"]) {
-        expect(await call("corvus_review_persist", { op, reviewRoot, staging_id }, light)).toEqual(rejected)
+      for (const op of ["append", "finalize", "abort", "status"]) {
+        expect(await call("corvus_review_persist", { op, reviewRoot, staging_id: "document:id" }, light)).toEqual(rejected)
       }
       const candidatePath = join(reviewRoot, ".light/candidate.json"), artifactPath = join(reviewRoot, ".light/post-request.json")
       expect(await call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate }, light)).toMatchObject({ ok: true, path: candidatePath })
@@ -547,10 +546,6 @@ describe("review tool hooks", () => {
       const sections = [{ heading: "", body: "# Review\n" }, { heading: "Findings", body: "No findings.\n" }]
       expect(await call("corvus_review_persist", { op: "write_document", reviewRoot, headSha, sections }, "corvus-review")).toEqual({ ok: false, reason: "invalid-op" })
       expect(await call("corvus_review_persist", { op: "read_document", reviewRoot, headSha }, "corvus-review")).toEqual({ ok: false, reason: "invalid-op" })
-      const input = { schema: "review-input/1", mode: "local", repo: "fixture", pr_number: null,
-        evidence: { unavailable: "repository-unavailable" }, description: { source: "local" }, verified_facts: { nested: { evidence: ["preserved"] } } }
-      expect(await call("corvus_review_persist", { op: "write_input", reviewRoot, input }, "corvus-review")).toMatchObject({ ok: true })
-      expect(JSON.parse(readFileSync(join(reviewRoot, "review-input.json"), "utf8"))).toEqual(input)
       expect(await call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha, meta: { posted: false } }, "corvus-review"))
         .toEqual({ ok: false, reason: "missing-field", field: "name" })
       expect(await call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha, name: "meta.yaml", meta: { posted: false } }, "corvus-review"))
@@ -592,7 +587,7 @@ describe("review tool hooks", () => {
       expect(await call("corvus_review_lock", { op: "release", reviewRoot, runId: "run-1", mode: "complete" }, "corvus-review")).toMatchObject({ ok: true })
       expect(await call("corvus_review_lock", { op: "status", reviewRoot }, "corvus-review")).toMatchObject({ held: false })
       for (const name of ["corvus_review_persist", "corvus_review_lock"] as const) {
-        const args = name === "corvus_review_persist" ? { op: "write_input", reviewRoot, input } : { op: "status", reviewRoot }
+        const args = name === "corvus_review_persist" ? { op: "write_facts", reviewRoot, facts } : { op: "status", reviewRoot }
         expect(await call(name, { ...args, reviewStateRoot: directory }, "corvus-review")).toMatchObject({ ok: false, reason: "invalid-arguments" })
         expect(await call(name, { ...args, reviewRoot: directory }, "corvus-review")).toMatchObject({ ok: false, reason: "path-outside-root" })
         expect(await call(name, { op: "post" }, "corvus-review")).toMatchObject({ ok: false, reason: "invalid-op" })
@@ -602,14 +597,14 @@ describe("review tool hooks", () => {
 
   test("gates every PR op on host caller identity before transport", async () => {
     await withReviewTools(async (_directory, call) => {
-      const ops = ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state"]
+      const ops = ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state", "decide", "notes"]
       for (const agent of ["pr-comment-writer", "corvus-review", "corvus-review-auto", "corvus-review-light", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "researcher", "unknown", "", undefined, null]) {
         for (const op of ops) {
           const args = { op, owner: "!", name: "r", pr: 1, paginate: true }
           const allowed = agent === "pr-comment-writer" ? ["head", "diff", "files", "reviews"].includes(op)
             : agent === "pr-code-reviewer" || agent === "security-reviewer" || agent === "pr-light-reviewer"
               ? ["metadata", "head", "files", "diff", "reviews", "checks"].includes(op) || agent !== "pr-light-reviewer" && ["inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report"].includes(op)
-              : !["brief", "report"].includes(op) && (["corvus-review", "corvus-review-auto"].includes(agent as string) || agent === "corvus-review-light" && !["capture", "inventory", "evidence", "content", "history", "blame", "lineage", "state"].includes(op) || agent === "pr-context-gatherer" && !["capture", "state"].includes(op))
+              : !["brief", "report"].includes(op) && (["corvus-review", "corvus-review-auto"].includes(agent as string) || agent === "corvus-review-light" && !["capture", "inventory", "evidence", "content", "history", "blame", "lineage", "state", "decide", "notes"].includes(op) || agent === "pr-context-gatherer" && !["capture", "state", "decide"].includes(op))
           const result = await call("corvus_review_pr", args, agent)
           expect(result).toMatchObject({ ok: false, api_calls: 0 })
           expect(result.reason === "caller-not-allowed").toBe(!allowed)
@@ -653,7 +648,7 @@ describe("review tool hooks", () => {
       expect(await call("corvus_review_persist", { op: "read_document", reviewRoot, headSha }, "corvus-review")).toEqual({ ok: false, reason: "invalid-op" })
       expect(await call("corvus_review_lock", { op: "release", reviewRoot, runId: "local-run", mode: "complete" }, "corvus-review")).toMatchObject({ ok: true })
       for (const name of ["corvus_review_persist", "corvus_review_lock"] as const) {
-        const args = name === "corvus_review_persist" ? { op: "write_input", input: {} } : { op: "acquire", runId: "local-run" }
+        const args = name === "corvus_review_persist" ? { op: "write_facts", facts: {} } : { op: "acquire", runId: "local-run" }
         expect(await call(name, { ...args, reviewRoot: `${reviewRoot}/../../outside` }, "corvus-review")).toMatchObject({ ok: false, reason: "path-outside-root" })
       }
     })

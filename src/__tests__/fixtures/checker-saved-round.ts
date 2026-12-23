@@ -84,21 +84,18 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
   const issued = [event("corvus_review_pr", captureArgs, captured), event("corvus_review_worktree", workspaceArgs, workspace)]
   if (!presentationOnly) {
   const persist = createPersistExecutor(join(input.fixture, ".corvus"), { stateDirectory: input.fixture })
-  const inputArgs = { op: "write_input", reviewRoot: root, input: { schema: "review-input/1", mode: local ? "local" : "pr", repo: input.repo,
-    pr_number: local ? null : Number(input.pr), evidence: { evidence_id: captured.evidence_id }, description: { source: local ? "local" : "pr-body" } } }
-  const inputResult = JSON.parse(persist(inputArgs)); assert(inputResult.ok)
+  const notesArgs = { op: "notes", evidence_id: captured.evidence_id, notes: [] }
+  const notes = JSON.parse(await createPrExecutor({ ...options, agent: "corvus-review" })(notesArgs)); assert(notes.ok, JSON.stringify(notes))
   const planArgs = { op: "write_meta", reviewRoot: root, headSha: input.head, name: "unit-plan.yaml",
     meta: { evidence_id: captured.evidence_id, groups: {}, final: true } }
   const planResult = JSON.parse(persist(planArgs)); assert(planResult.ok)
-  issued.push(event("corvus_review_persist", inputArgs, inputResult), event("corvus_review_persist", planArgs, planResult))
+  issued.push(event("corvus_review_pr", notesArgs, notes), event("corvus_review_persist", planArgs, planResult))
   const db = new Database(input.db!)
   issued.push(...await reviewUnits(db, options, captured, planResult.dispatch, first))
   db.close()
   }
   const at = events.findIndex(item => args(item).op === "acquire" && item.part?.tool === "corvus_review_lock")
   events.splice(at + 1, 0, ...issued)
-  const oldInput = events.find(item => item.part?.tool === "corvus_review_persist" && args(item).op === "write_input" && !issued.includes(item))
-  if (oldInput) events.splice(events.indexOf(oldInput), 1)
   return async () => {
     const releaseArgs = { op: "release" as const, runId }, result = await runWorkspace(releaseArgs, options)
     assert(result.ok)
@@ -113,6 +110,7 @@ export async function installSavedRound(data: Fixture, settings: { live?: boolea
   keepLock?: boolean; keepCoverage?: boolean; scope?: "full" | "delta"; deltaBase?: string; done?: Value } = {}) {
   const { input, root, events } = data, local = input.intake === "local", namespace = relative(input.fixture, root), runId = "run-1"
   const options = { ...savedRoundOptions(input), stateDirectory: input.fixture, caller: "corvus-review-auto",
+    ...(settings.candidate ? { decisionSource: () => ({ ok: true as const, aliases: [] }) } : {}), // These cases test presentation, not decisions.
     historyProvider: createHistoryProvider(local ? undefined : { ok: true, author: "reviewer", reviews: settings.lightGap ? [{ id: 1, user: "reviewer",
       state: "COMMENTED", commit_id: input.head, submitted_at: "2026-12-22T00:00:00Z", html_url: "https://github.com/owner/repo/pull/8#pullrequestreview-1",
       body: `<!-- corvus-review v2 path=${namespace} head=${input.head} round=1 -->\nLight review` }] : [], api_calls: 1 }) }
@@ -143,8 +141,7 @@ export async function installSavedRound(data: Fixture, settings: { live?: boolea
     const captured = events.find(item => item.part?.tool === "corvus_review_pr" && args(item).op === "capture")
     const computeArgs = { reviewRoot: namespace, ...identity, config: {}, intent: "fresh" as const, runId, code_head: input.head,
       evidence: captured ? { evidence_id: output(captured).evidence_id } : { unavailable: "repository-unavailable" }, scope: settings.scope ?? "full",
-      ...(settings.scope === "delta" ? { delta_base: settings.deltaBase ?? history.delta_base ?? undefined } : {}),
-      aliases: [] as [string, string][], aliases_omitted: 0 }
+      ...(settings.scope === "delta" ? { delta_base: settings.deltaBase ?? history.delta_base ?? undefined } : {}) }
     const computed = await computeRound(computeArgs, options)
     assert(computed.ok, JSON.stringify(computed))
     const sealed = [event("corvus_review_verdict", { op: "compute", ...computeArgs }, computed)]

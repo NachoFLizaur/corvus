@@ -11,7 +11,7 @@ export type WorkspaceRegistration = { id: string; kind: "snapshot" | "in-place";
 export const RUN_AREA_SCAN_LIMIT = 128
 export const WORKSPACE_SCAN_LIMIT = 1024
 type Marker = { repoKey: string; runKey: string; created: string }
-const MARKER = "owner.json"
+const MARKER = "owner.json", CLOSED = "reports-closed"
 const RUN_AREA_CREATE_ATTEMPTS = 32
 const KEY = /^[a-f0-9]{64}$/
 const CAPTURE = /^capture-([a-f0-9]{64})-([a-f0-9]{64})-([a-f0-9]{32})$/
@@ -502,6 +502,12 @@ function removeEmptyRepositoryDirectory(area: RunArea): void {
   }
 }
 
+/** Closing precedes deletion, so a run whose folder stays keeps no report or note and accepts none. They go even when the marker cannot be written. */
+export function closeRun(area: RunArea): void {
+  try { fs.writeFileSync(join(area.root, CLOSED), "", { mode: 0o600 }) } finally { fs.rmSync(join(area.root, "reports"), { recursive: true, force: true }) }
+}
+export const runClosed = (root: string) => exists(join(root, CLOSED))
+
 /** Markers and registrations gate removal; live snapshots or invalid ownership fail closed without override.
  * Empty parents are removed non-recursively after ownership checks; absent/nonempty parents are skipped, other cleanup errors fail not-owned. */
 export function releaseRunArea(stateDirectory: string, runId: string, env?: NodeJS.ProcessEnv): { state: "released" | "absent" } | { ok: false; reason: "not-owned" | "workspaces-registered" } {
@@ -524,7 +530,7 @@ export function releaseRunArea(stateDirectory: string, runId: string, env?: Node
   } catch { return { ok: false, reason: "not-owned" } }
 }
 
-/** Marker age gates pruning: old reports always go, the whole area unless a snapshot is registered, without override.
+/** Marker age gates pruning: an old run is always closed, and its whole area goes unless a snapshot is registered, without override.
  * Canonical owned empty parents are removed non-recursively; absent/nonempty parents are skipped, other cleanup errors propagate. */
 export function pruneStaleRunAreas(stateDirectory: string, o: { maxAgeMs: number; now?: () => Date; env?: NodeJS.ProcessEnv }): { pruned: string[]; kept: string[] } {
   if (!Number.isFinite(o.maxAgeMs) || o.maxAgeMs < 0) throw new TypeError("Expected a nonnegative maximum age")
@@ -536,7 +542,7 @@ export function pruneStaleRunAreas(stateDirectory: string, o: { maxAgeMs: number
     try {
       const owner = marker(area), workspaces = join(area.root, "workspaces")
       if (now - Date.parse(owner.created) <= o.maxAgeMs) { result.kept.push(area.root); continue }
-      fs.rmSync(join(area.root, "reports"), { recursive: true, force: true })
+      closeRun(area)
       if (exists(workspaces)) directory(workspaces)
       if (exists(workspaces) && fs.readdirSync(workspaces).some(name => { const found = readWorkspace(area, name.slice(0, -5)); return !found.ok || found.registration.kind === "snapshot" })) { result.kept.push(area.root); continue }
       marker(area)

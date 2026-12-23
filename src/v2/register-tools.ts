@@ -12,7 +12,7 @@ import { createWorktreeExecutor, lightPrDirectory } from "../review-worktree"
 import { isReviewCallerAllowed } from "../review-callers"
 import { reviewStateDirectory, reviewStorageDirectory } from "../review-state-root"
 import { REVIEW_UUID_PATTERN } from "../review-state-io"
-import { DONE_SHAPE, FINDING_SHAPE } from "../review-detection"
+import { DECIDE_SHAPE, DONE_SHAPE, FINDING_SHAPE, NOTES_SHAPE } from "../review-detection"
 import type { Registrar, SetupContext } from "./types"
 
 type ToolDraft = Parameters<Parameters<SetupContext["tool"]["transform"]>[0]>[0]
@@ -102,26 +102,24 @@ export const registerTools: Registrar = async (ctx) => {
       name: "corvus_review_persist",
       description: [
         ".corvus/{reviews,tasks/<task>/reviews} (main tree; light: located repo). op,reviewRoot:",
-        "write_input(input: closed review-input/1, <=65,536 serialized UTF-8 bytes, evidence: {evidence_id} resolved from the live run record or {unavailable: reason}),",
         "write_meta(headSha,meta,name): unit-plan.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml; write_candidate(candidate), write_facts(facts), read_facts(legacy_root + identity): copy absent facts forward.",
         "Identity: owner/name/pr or LOCAL name/pr:null/branch. read_generation(code_head,identity,round?,generation_id?,evidence_id?): strings/anchors/digests,full=full-scope,complete=full|admitted-delta, evidence_match same|different|unknown, presentation_recovery:{eligible,reason}, newer_gap_rounds:[{round,reason}].",
         "Parts: field body/path/controls,comment?,part; <=5,000 JSON-encoded chars. Pass the index generation_id on every part call.",
         "write_delivery(code_head, round, generation_id, runId,identity,delivery); read_delivery(code_head,identity,round?,generation_id?): ok/exists/delivery|superseded_delivery.",
-        "begin(target: input|candidate), append(staging_id; input:key/value; candidate:field/text,comment?/anchor?; part/parts), finalize(staging_id,ordered expected_keys/expected_comments), abort(staging_id), status(staging_id).",
+        "begin(target: candidate), append(staging_id,field/text,comment?/anchor?,part/parts), finalize(staging_id,expected_comments), abort(staging_id), status(staging_id).",
         "Seed: base:{round,generation_id},identity,code_head or commit_id; inherits commit_id/event. Saved controls remain readable for aliases.",
         "base_comments maps output comments to distinct base indexes (drop/reorder only).",
-        "Checked plan: evidence_id,groups:{<unit>:[path#*]} ({} if none),passes?:{security:false},focus:{q001:text<=400},exclusions?:[{pattern,dimensions}],final?,delta_base?; needs the lock and review-input.json; returns dispatch.",
+        "Checked plan: evidence_id,groups:{<unit>:[path#*]} ({} if none),passes?:{security:false},focus:{q001:text<=400},exclusions?:[{pattern,dimensions}],final?,delta_base?; needs the lock and corvus_review_pr notes; returns dispatch.",
         "Abort/status: target,appended_parts,missing; status adds received.",
         "I/O: seed-read-error,generation-read-error,history-read-error; code?. Gaps: record-read-error,record-over-limit,record-scan-truncated.",
       ].join(" "),
       input: {
         type: "object",
         properties: {
-          op: { type: "string", enum: ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts",
+          op: { type: "string", enum: ["write_meta", "write_candidate", "write_facts", "read_facts",
             "read_generation", "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"] },
           reviewRoot: { type: "string" },
           headSha: { type: "string" },
-          input: { type: "object", additionalProperties: true },
           meta: { type: "object", additionalProperties: true },
           name: { type: "string" },
           facts: { type: "object", additionalProperties: true },
@@ -154,11 +152,10 @@ export const registerTools: Registrar = async (ctx) => {
             required: ["round", "generation_id"], additionalProperties: false },
           base_comments: { type: "array", items: { type: "integer", minimum: 0 }, uniqueItems: true },
           candidate: { type: "object", additionalProperties: true },
-          target: { type: "string", enum: ["input", "candidate"], description: "Begin candidate: commit_id/event. Split body and each comment's path/body into zero-based part/parts with a fixed parts count; concatenate text without separators. comment indexes define final order." },
+          target: { type: "string", enum: ["candidate"], description: "Begin needs commit_id/event. Split body and each comment's path/body into zero-based part/parts with a fixed parts count; concatenate text without separators. comment indexes define final order." },
           commit_id: { type: "string", pattern: "^[a-f0-9]{40}$" },
           event: { type: "string", enum: ["APPROVE", "REQUEST_CHANGES", "COMMENT"] },
-          staging_id: { type: "string", pattern: `^(?:input|candidate):${REVIEW_UUID_PATTERN.slice(1, -1)}$(?![\\s\\S])` },
-          expected_keys: { type: "array", items: { type: "string" } },
+          staging_id: { type: "string", pattern: `^candidate:${REVIEW_UUID_PATTERN.slice(1, -1)}$(?![\\s\\S])` },
           expected_comments: { type: "integer", minimum: 0 },
           comment: { type: "integer", minimum: 0 },
           field: { type: "string", enum: ["path", "body", "controls"] },
@@ -166,9 +163,6 @@ export const registerTools: Registrar = async (ctx) => {
           anchor: { type: "object", properties: { line: { type: "integer", minimum: 1 }, side: { type: "string", enum: ["LEFT", "RIGHT"] }, start_line: { type: "integer", minimum: 1 }, start_side: { type: "string", enum: ["LEFT", "RIGHT"] } }, required: ["line", "side"], additionalProperties: false, description: "Required exactly on comment path part 0; supply line/side and optional start_line/start_side once." },
           part: { type: "integer", minimum: 0 },
           parts: { type: "integer", minimum: 1 },
-          key: { type: "string" },
-          value: {},
-          chunk: {},
         },
         required: ["op", "reviewRoot"],
         additionalProperties: true,
@@ -206,11 +200,11 @@ export const registerTools: Registrar = async (ctx) => {
     })
     draft.add({
       name: "corvus_review_pr",
-      description: "Read PR metadata and capture/retrieve revision-bound review evidence. metadata/head/diff/reviews/checks: owner/name/pr; files: paginate:true. paths selects intact patches, missing_paths and diff_anchor=diff-<SHA256(path)> (Files-tab #<diff_anchor>R<line> or R<start>-R<end>). anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk; returns postable/reason/diff_anchor, source:api|local, complete_pagination; no patches or files unless paths also supplied. Missing anchor patches: stable local PR diffs. Each selector <=50; normalized relative paths <=1,024 chars; paths deduplicated; both reject names_only/include_corvus true. include_corvus implies names-only; files/diffs exclude .corvus by default (excluded_corvus); local changed_files unfiltered. metadata/head/local return head_sha and code_head skipping state commits. config: owner/name/ref (base SHA); identity: no fields; repo: optional cwd, gh/origin; find: optional cwd/branch; local: optional cwd/base, bounded diff. capture: runId/name plus owner/pr/head_sha/base_sha (raw PR tip/base OIDs), or mode:local/cwd?/base?/committed_range?:true; returns evidence_id/capture/staged_capture and context (PR frozen prose summary/path; LOCAL null). Capture-bound reads (untrusted): inventory(cursor?) pages records; evidence(coordinates[1..50],page?|cursor?,unit?,resolve_only?; or unit alone: its planned coordinates) returns frozen hunks/errors and indexed page/pages: fetch page 1 then the rest in one turn. Inventory and whole-file evidence expose old_mode/new_mode/old_oid/new_oid; unavailable UTF-8 is a non-utf8-content gap. brief(evidence_id,unit): a reviewer's assignment; ties the unit to this session. report(evidence_id,unit,findings?,done?), <=6,000 characters: stores findings under tool-made ids and hands in the pages in full view of the request that led to it; only those count, never pooled across sessions. done:{summary,limitations,probes,unfinished:[{axis,dimension,reason}]} ends the unit; refused while a page is missing. state(evidence_id?,page?,retry?:units,id?): run, phase, next step, units, gaps, checks, exclusions and findings in pages; id returns one finding or one unit's reports in full; retry admits one more session per unit, three in total. Coordinates: path#n (hunk), path#a-b (inclusive hunks), path#* (file record), path#n:L<a>-<b>/path#n:R<a>-<b> (base/head slice, clipped), #* (one reviewable capture); split at last #, positive safe decimals without leading zeros, ordinals/lines from inventory/evidence resolve_only, renames by new path; content(path,side?:head|base,start_line?,end_line?,cursor?) pages frozen text or metadata; history(path,limit?:1..20) lists path commits; blame(path,side?:head|base,start_line,end_line) attributes <=400 lines at head commit/merge base (LOCAL head basis: HEAD, uncommitted lines marked), with complete/next_start_line continuation; lineage(reviewed_head,path?,cursor?) returns ancestry, commits_after and exact zero-context changed ranges. Pages <=32KiB: complete/next, evidence and state page/pages; object reads unavailable for API captures/missing objects; .corvus paths refused. Callers: corvus-review/corvus-review-auto all except brief/report; pr-context-gatherer all except capture/state/brief/report; corvus-review-light metadata/head/files/diff/reviews/checks/identity/config/repo/find/local; pr-light-reviewer metadata/head/files/diff/reviews/checks; pr-code-reviewer/security-reviewer those six plus capture-bound reads, brief and report; pr-comment-writer head/diff/files/reviews. Unknown: caller-not-allowed.",
+      description: "Read PR metadata and capture/retrieve revision-bound review evidence. metadata/head/diff/reviews/checks: owner/name/pr; files: paginate:true. paths selects intact patches, missing_paths and diff_anchor=diff-<SHA256(path)> (Files-tab #<diff_anchor>R<line> or R<start>-R<end>). anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk; returns postable/reason/diff_anchor, source:api|local, complete_pagination; no patches or files unless paths also supplied. Missing anchor patches: stable local PR diffs. Each selector <=50; normalized relative paths <=1,024 chars; paths deduplicated; both reject names_only/include_corvus true. include_corvus implies names-only; files/diffs exclude .corvus by default (excluded_corvus); local changed_files unfiltered. metadata/head/local return head_sha and code_head skipping state commits. config: owner/name/ref (base SHA); identity: no fields; repo: optional cwd, gh/origin; find: optional cwd/branch; local: optional cwd/base, bounded diff. capture: runId/name plus owner/pr/head_sha/base_sha (raw PR tip/base OIDs), or mode:local/cwd?/base?/committed_range?:true; returns evidence_id/capture/staged_capture and context (PR frozen prose summary/path; LOCAL null). Capture-bound reads (untrusted): inventory(cursor?) pages records; evidence(coordinates[1..50],page?|cursor?,unit?,resolve_only?; or unit alone: its planned coordinates) returns frozen hunks/errors and indexed page/pages: fetch page 1 then the rest in one turn. Inventory and whole-file evidence expose old_mode/new_mode/old_oid/new_oid; unavailable UTF-8 is a non-utf8-content gap. notes(evidence_id,notes:[{kind,path|null,text}]), <=6,000 characters: context for the reviewers, added up; the main session must call it before the plan, [] for none. brief(evidence_id,unit,page?): a reviewer's assignment and the notes on it; page 1 ties the unit to this session. report(evidence_id,unit,findings?,done?), <=6,000 characters: stores findings under tool-made ids and hands in the pages in full view of the request that led to it; only those count. done:{summary,limitations,probes,unfinished:[{axis,dimension,files,reason}]} ends the unit; refused while a page is missing. state(evidence_id?,page?,retry?:units,id?): run, phase, next step, units, gaps, checks, exclusions and findings with their decisions in pages; id returns one finding or one unit's reports in full, \"notes\" all notes; retry admits one more session per unit, three in total. decide(evidence_id,present?:[id],merge?:[{into,ids}],drop?:[{reason,ids,note?}]), <=6,000 characters: what becomes of each finding; the newest decision wins. Coordinates: path#n (hunk), path#a-b (inclusive hunks), path#* (file record), path#n:L<a>-<b>/path#n:R<a>-<b> (base/head slice, clipped), #* (one reviewable capture); split at last #, positive safe decimals without leading zeros, ordinals/lines from inventory/evidence resolve_only, renames by new path; content(path,side?:head|base,start_line?,end_line?,cursor?) pages frozen text or metadata; history(path,limit?:1..20) lists path commits; blame(path,side?:head|base,start_line,end_line) attributes <=400 lines at head commit/merge base (LOCAL head basis: HEAD, uncommitted lines marked), with complete/next_start_line continuation; lineage(reviewed_head,path?,cursor?) returns ancestry, commits_after and exact zero-context changed ranges. Pages <=32KiB: complete/next; evidence, brief and state page/pages; object reads unavailable for API captures/missing objects; .corvus paths refused. Ops outside your role: caller-not-allowed.",
       input: {
         type: "object",
         properties: {
-          op: { type: "string", enum: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state"] },
+          op: { type: "string", enum: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state", "decide", "notes"] },
           runId: { type: "string", minLength: 1 },
           head_sha: { type: "string", pattern: "^[a-f0-9]{40}$" },
           base_sha: { type: "string", pattern: "^[a-f0-9]{40}$" },
@@ -226,7 +220,7 @@ export const registerTools: Registrar = async (ctx) => {
           cursor: { type: "string", minLength: 1, maxLength: 2048 },
           page: { type: "integer", minimum: 1 },
           unit: { type: "string", minLength: 1, maxLength: 128, pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f]+$" },
-          findings: { type: "array", items: FINDING_SHAPE }, done: DONE_SHAPE,
+          findings: { type: "array", items: FINDING_SHAPE }, done: DONE_SHAPE, notes: NOTES_SHAPE, ...DECIDE_SHAPE.properties,
           retry: { type: "array", items: { type: "string" } }, id: { type: "string" },
           resolve_only: { type: "boolean" },
           evidence_id: { type: "string", pattern: "^[a-f0-9]{64}$" },
@@ -268,9 +262,10 @@ export const registerTools: Registrar = async (ctx) => {
       name: "corvus_review_verdict",
       description: [
         "Seal the staged candidate with tool-derived controls. Fresh: code_head,runId,attempt_id? (defaults to pending)," +
-        " evidence:{evidence_id}|{unavailable:reason}, scope:full|delta, delta_base (40-hex; delta scope only), aliases:[alias,presented][] (<=64),aliases_omitted.",
+        " evidence:{evidence_id}|{unavailable:reason}, scope:full|delta, delta_base (40-hex; delta scope only).",
         "Unit status, coverage and reduced scope come from the accepted plan, the reviewers' reads and their reports." +
-        " Missing decisions or excess bounds seal full:false with named coverage reasons, not argument rejection." +
+        " Every finding needs its `decide`, and the candidate shows exactly the presented ones; a refusal names total,ids,expected and keeps the attempt."
+        + " Missing evidence or scope seals full:false with named coverage reasons." +
         " Returns generation_id,manifest_digest,durability,full (full scope),complete (full or admitted delta),coverage,delivery_summary (<=170 chars; delivery reason with edit note <=240).",
         "Revision inherits analysis and rechecks completeness; also needs round and base_generation, no fresh arguments. History returns the next round,delta_base,gaps,last_gap_round,observations,acknowledgements; with runId and its lock issues attempt_id, without runId writes nothing. No pending attempt: attempt-required. Marker mismatch never publishes.",
         "Intent is required: history|fresh|revision. New roots require owner/name/pr, or name/pr:null/branch for LOCAL. PR calls authenticate marker authors and fetch complete history; unavailable history refuses delta.",
@@ -300,8 +295,6 @@ export const registerTools: Registrar = async (ctx) => {
           ] },
           scope: { type: "string", enum: ["full", "delta"] },
           delta_base: { type: "string", pattern: "^[a-f0-9]{40}$", minLength: 40, maxLength: 40 },
-          aliases: { type: "array", items: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 2 } },
-          aliases_omitted: { type: "integer", minimum: 0 },
           round: { type: "integer", minimum: 1 },
           base_generation: { type: "string", pattern: REVIEW_UUID_PATTERN, minLength: 36, maxLength: 36 },
         },

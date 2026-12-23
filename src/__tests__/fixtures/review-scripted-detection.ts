@@ -1,9 +1,8 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
 import { compileRules } from "../../evaluate-rules"
 import { isReviewCallerAllowed } from "../../review-callers"
 import { readRunCoverage } from "../../review-detection"
-import { auditPersistedReviewInput } from "../../review-input-schema"
+import { resolveEvidenceRecord } from "../../review-evidence-ops"
 import { createLockExecutor } from "../../review-lock"
 import { createPersistExecutor } from "../../review-persist"
 import { createPrExecutor } from "../../review-pr"
@@ -79,19 +78,11 @@ export async function scriptedDetection(root: string, storage: string, captureIn
     { op: "lineage", reviewed_head: captured.evidence.code_head },
   ]) assert((await call(gatherer, "corvus_review_pr", { ...input, capture: contextCapture })).ok)
   const units = ["plain/std", "plain/sec", "v3/security", ...Array.from({ length: 9 }, (_, index) => `v3/${index < 5 ? "m" : "q"}00${index + 1}`)].map(unit => ({ unit, agent: /sec|q/.test(unit) ? "security-reviewer" : "pr-code-reviewer" }))
-  const input = { schema: "review-input/1", mode: "local", repo: "project", pr_number: null,
-    evidence: { evidence_id: captured.evidence_id }, description: { source: "local", text: "Quoted `code`" } }
-  const direct = await call(primary, "corvus_review_persist", { op: "write_input", reviewRoot, input })
-  assert(direct.ok, JSON.stringify(direct))
-  const bytes = readFileSync(direct.path)
-  assert(auditPersistedReviewInput(bytes).ok)
-  assert.deepEqual(JSON.parse(bytes.toString()).evidence, captured.evidence)
-  const started = await call(primary, "corvus_review_persist", { op: "begin", reviewRoot, target: "input" })
-  assert(started.ok)
-  for (const [key, value] of Object.entries(input)) assert((await call(primary, "corvus_review_persist", { op: "append", reviewRoot, staging_id: started.staging_id, key, value }, "code-mode")).ok)
-  const staged = await call(primary, "corvus_review_persist", { op: "finalize", reviewRoot, staging_id: started.staging_id, expected_keys: Object.keys(input) }, "code-mode")
-  assert(staged.ok)
-  assert.deepEqual(readFileSync(staged.path), bytes)
+  const notes = (agent: string, list: Value[]) => call(agent, "corvus_review_pr", { op: "notes", evidence_id: captured.evidence_id, notes: list })
+  assert.deepEqual((await notes(gatherer, [{ kind: "file", path: "file.txt", text: "Read by inside/a.txt." }])).unmatched, [])
+  assert((await notes(primary, [])).ok)
+  const stored = resolveEvidenceRecord(root, captured.evidence_id)
+  assert(stored.ok)
   const evidence_id: string = captured.evidence_id
   const write = (final: boolean) => call(primary, "corvus_review_persist", { op: "write_meta", reviewRoot, headSha: captured.evidence.code_head, name: "unit-plan.yaml",
     meta: { evidence_id, groups: Object.fromEntries(units.slice(3).map(({ unit }) => [unit.slice(3), ["inside/a.txt#*"]])),
@@ -115,10 +106,10 @@ export async function scriptedDetection(root: string, storage: string, captureIn
   assert((await call(primary, "corvus_review_worktree", { op: "release", runId })).ok)
   const releasedRun = readRunCoverage(root, captured.evidence_id)
   assert(!releasedRun.ok && releasedRun.reason === "coverage-released")
-  assert.equal((await call(primary, "corvus_review_persist", { op: "write_input", reviewRoot, input })).reason, "evidence-unknown")
+  assert.equal((await notes(primary, [])).reason, "evidence-unknown")
   assert((await call(primary, "corvus_review_lock", { op: "release", reviewRoot, runId, mode: "delete" })).ok)
   await tools.cleanup?.()
   const changes = diffFingerprints(before, fingerprintRepository(root), { objectMtimes: "strict" })
   assert.deepEqual(changes, [])
-  return { captured, assigned, units, state, run: run.record, texts, calls: tools.calls, persisted: JSON.parse(bytes.toString()) }
+  return { captured, assigned, units, state, run: run.record, texts, calls: tools.calls, persisted: { evidence: stored.identity } }
 }

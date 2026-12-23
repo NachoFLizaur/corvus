@@ -70,6 +70,7 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
   Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): the tool writes the briefs, and the pass is part of the unit name.
 - The plain pass does not see v3 packets or findings. Both passes get the same revision, scope,
   dimensions, exclusions and prior-review controls from one common reference input.
+  Amended by [ADR-0020](0020-saved-review-decisions-and-notes.md): notes and the brief replace that input; the passes stay independent.
   [ADR-0012](0012-revision-bound-evidence-and-snapshot-workspaces.md) moves capture to R0,
   R1 maps capture-qualified coordinates, and detectors retrieve indexed evidence pages
   with tool-recorded delivery settled by `coverage`, not model-authored receipts;

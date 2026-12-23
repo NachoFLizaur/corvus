@@ -205,7 +205,7 @@ decisions: `evidence`, `scope`, optional 40-hex `delta_base` only with delta sco
 `coverage_gaps` (at most 4 strings of at most 160 characters), and
 `ledger_limitation` (at most 160 characters or null). Empty lists and zero counters
 are explicit because missing decisions cannot mean completed analysis.
-Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): only `evidence`, `scope`, `delta_base` and the aliases remain arguments. The tool
+Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): only `evidence`, `scope`, `delta_base` and the aliases remain arguments. Amended by [ADR-0020](0020-saved-review-decisions-and-notes.md): aliases come from saved decisions, without a cap, and an open finding is refused, not degraded. The tool
 derives alias kinds, unit statuses, presentation and all already-held fields;
 controls never contain original findings (`src/review-controls.ts:165`,
 `src/review-controls.ts:241`). Controls seal nullable `analysis.delta_base` because

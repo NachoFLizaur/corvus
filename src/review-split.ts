@@ -5,6 +5,8 @@ import { parseReviewMarker } from "./review-pr"
 
 const MARKER_MAX = 512, FRAMING_BYTES = 160 // Room for one key line and one "Part 1 of 3" line, whatever the part count.
 const HEADING = /^ {0,3}#{1,6}(?:[ \t\r]|$)/
+/** GitHub changes line endings and trailing space, so posted text is compared without them. */
+export const plain = (text: string) => text.replace(/\r\n/g, "\n").trimEnd()
 /** Bytes that a text needs inside canonical JSON. UTF-8 bytes are never fewer than characters, so they alone decide. */
 const jsonBytes = (text: string) => Buffer.byteLength(JSON.stringify(text)) - 2
 

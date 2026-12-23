@@ -3,8 +3,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import * as nodeFs from "node:fs"
 import { isAbsolute, resolve, sep } from "node:path"
 import { canonicalize, verify, type CandidateRequest, type ReviewPayloadFs } from "./review-payload"
-import { identity, reviewMark, reviews, type PrOptions } from "./review-pr"
-import { splitReview } from "./review-split"
+import { identity, parseReviewMarker, reviewMark, reviews, type PrOptions } from "./review-pr"
+import { plain, splitReview } from "./review-split"
 import { isReviewCallerAllowed } from "./review-callers"
 import { classifyReviewPath, LIGHT_REVIEW_DIRECTORY } from "./review-storage-class"
 import { lightReviewDirectory } from "./review-worktree"
@@ -276,12 +276,20 @@ async function postParts(parts: CandidateRequest[], input: PostInput, opts: Post
   if (!sentParts.get(keys[last])) {
     const listing = await reviews({ ...repo, pr: prNumber }, readOptions); calls += listing.api_calls
     if (!listing.ok) return stop(listing)
-    const listed = listing.reviews.map(row => ({ ...row, key: keyOf(row.body, row.state) }))
-      .filter(row => row.commit_id === headSha && keys.includes(row.key) && !sentParts.get(row.key) && row.html_url.startsWith("https://github.com/"))
+    // A user's edit keeps the round marker, so the text tells an earlier version from this one.
+    // A marker without a round names only the head, so another text under it is a separate review.
+    const { body } = parts[last], marker = parseReviewMarker(body), headOnly = marker && !marker.round
+    const listed = listing.reviews.map(row => ({ ...row, key: keyOf(row.body, row.state),
+      earlier: reviewMark(row.body) === reviewMark(body) && plain(row.body) !== plain(body) }))
+      .filter(row => row.commit_id === headSha && row.html_url.startsWith("https://github.com/")
+        && (row.earlier ? !headOnly : keys.includes(row.key) && !sentParts.get(row.key)))
     if (listed.length) { // Anyone can copy a marker or key, so only the posting account's own reviews count.
       const viewer = await identity(readOptions); calls += viewer.api_calls
       if (!viewer.ok) return stop(viewer)
-      for (const row of listed) if (row.user?.toLowerCase() === viewer.login.toLowerCase()) sentParts.set(row.key, row.html_url)
+      const own = listed.filter(row => row.user?.toLowerCase() === viewer.login.toLowerCase()), earlier = own.findLast(row => row.earlier)
+      for (const row of own) if (!row.earlier) sentParts.set(row.key, row.html_url)
+      if (earlier && !sentParts.get(keys[last])) return { outcome: "unknown", inline_comments_posted, tool_api_calls: calls,
+        reason: `an earlier version of this review is already posted: ${earlier.html_url}` }
     }
   }
   for (let index = 0; index <= last && !sentParts.get(keys[last]);) {

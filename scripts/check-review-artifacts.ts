@@ -26,7 +26,6 @@ import { classifyMutationEvidence, readMutationEvidence, type AttestationResult,
 import { redact } from "./redact"
 import { validateEvidenceIdentity, evidenceIdOf } from "../src/review-evidence-identity"
 import { parseCoordinate, resolveCoordinates, type CaptureFileRecord } from "../src/review-evidence-coordinates"
-import { auditPersistedReviewInput, REVIEW_INPUT_MAX_BYTES, REVIEW_INPUT_FIELDS, validateEvidenceReference, validateReviewInputFields } from "../src/review-input-schema"
 import { shellProfileOf, evaluateShellProfile, isReaderShellCommand } from "../src/review-shell-profiles"
 import { isUnitPlan, type UnitTuple } from "../src/review-document-shape"
 
@@ -60,8 +59,6 @@ export type Inputs = {
 }
 const record = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value)
   ? value as RecordValue : {}
-/** Host read tools truncate lines above 2,000 characters; the schema chunks values at 1,500, leaving JSON framing headroom. */
-export const REVIEW_INPUT_LINE_LIMIT = 1900
 const text = (value: unknown): string => typeof value === "string" ? value : ""
 const json = (value: string): RecordValue => record(JSON.parse(value))
 export const MODEL_REFERENCE_GRAMMAR = "provider/model[#variant]: letters, digits and `_ . : -`; the model part may also contain `/`"
@@ -94,7 +91,7 @@ export const denied = (value: string): boolean => /permission denied|subagent de
 const shell = (tool: Tool): boolean => ["bash", "shell"].includes(tool.name)
 const publicToolName = (name: string) => /^(?:corvus_review_(?:pr|sync|persist|payload|lock|post|verdict|worktree)|read|glob|grep|bash|shell|task|subagent|question|skill|patch|edit|write|apply_patch)$/.test(name) ? name : "other-tool"
 const publicIdentifier = (value: string) => /^(?:ses|call|toolu|msg|prt|tool|part|turn|req|request)_[A-Za-z0-9_-]{1,160}$/.test(value) ? value : "unavailable"
-const toolLocation = (tool: Tool) => `session=${publicIdentifier(tool.parentID)}; call=${publicIdentifier(tool.callID)}; ${tool.line ? `jsonl line=${tool.line}` : `stored part=${tool.index}`}; tool=${publicToolName(tool.name)}; op=${/^(?:metadata|head|files|diff|reviews|checks|identity|config|repo|find|local|resolve|pull|push|measure|freeze|preview|acquire|release|status|write_input|write_meta|write_candidate|read_generation|read_delivery|write_delivery|write_facts|read_facts|begin|append|finalize|abort|compute|locate|create|remove)$/.test(text(tool.input.op)) ? tool.input.op : "none"}`
+const toolLocation = (tool: Tool) => `session=${publicIdentifier(tool.parentID)}; call=${publicIdentifier(tool.callID)}; ${tool.line ? `jsonl line=${tool.line}` : `stored part=${tool.index}`}; tool=${publicToolName(tool.name)}; op=${/^(?:metadata|head|files|diff|reviews|checks|identity|config|repo|find|local|resolve|pull|push|measure|freeze|preview|acquire|release|status|write_meta|write_candidate|read_generation|read_delivery|write_delivery|write_facts|read_facts|begin|append|finalize|abort|compute|locate|create|remove)$/.test(text(tool.input.op)) ? tool.input.op : "none"}`
 const spawnedShell = (tool: Tool): boolean => shell(tool) && (tool.state.status === "completed"
   || typeof record(tool.state.metadata).exit === "number" || Boolean(text(record(tool.state.metadata).shellID)))
 const writer = (tool: Tool): boolean => ["task", "subagent"].includes(tool.name)
@@ -2418,39 +2415,6 @@ function evidenceRead(path: string, limit = EVIDENCE_FILE_MAX_BYTES): string {
   return source
 }
 
-function restoredInput(value: unknown, depth = 0): unknown {
-  if (Array.isArray(value)) return value.map(item => {
-    if (Array.isArray(item) && item.length && item.every(part => typeof part === "string" && part.length <= 1500)) {
-      const joined = item.join("")
-      if (joined.length > 1500 || depth * 2 + 3 + JSON.stringify(joined).length > 1900) return joined
-    }
-    return restoredInput(item, depth + 1)
-  })
-  if (!value || typeof value !== "object") return value
-  return Object.fromEntries(Object.entries(record(value)).map(([key, item]) => key.endsWith("_chunks")
-    ? [key.slice(0, -7), (item as string[]).join("")] : [key, restoredInput(item, depth + 1)]))
-}
-
-function inputContentMatches(tool: Tool, bytes: string, tools: Tool[]): boolean {
-  if (!auditPersistedReviewInput(bytes).ok || tool.output.bytes !== undefined && tool.output.bytes !== Buffer.byteLength(bytes)) return false
-  const persisted = record(restoredInput(json(bytes))), source = record(tool.input.input)
-  const identity = text(record(persisted.evidence).evidence_id), capture = tools.find(tool => tool.name === "corvus_review_pr"
-    && tool.input.op === "capture" && completedOK(tool) && tool.output.evidence_id === identity)
-  const context = record(capture?.output.context)
-  if (context.id === identity && persisted.mode === "pr") {
-    const description = record(context.description), expected = Object.hasOwn(description, "unavailable")
-      ? { source: "unavailable", reason: description.unavailable } : { source: "pr-body", context: identity, ...description }
-    if (!isDeepStrictEqual(persisted.description, expected) || !Array.isArray(context.issues)
-      || !isDeepStrictEqual(persisted.linked_issues_detail, context.issues.map(issue => ({ context: identity, ...record(issue) })))) return false
-  }
-  if (tool.input.op !== "write_input") return true
-  return Object.entries(source).every(([key, value]) => key === "evidence" && validateEvidenceReference(value)
-    ? value.evidence_id === record(persisted.evidence).evidence_id
-    : key === "description" && record(value).source === "pr-body" && !Object.hasOwn(record(value), "text")
-      ? record(persisted.description).source === "unavailable" || record(persisted.description).context === record(persisted.evidence).evidence_id
-      : isDeepStrictEqual(value, persisted[key]))
-}
-
 const GIT_READ = new RegExp(String.raw`^git(?: --no-pager)?(?: -C [\w./][\w./-]*)?`
   + " (?:show|log|diff|blame|grep|status|merge-base|cat-file|ls-files|ls-tree|rev-list|rev-parse|diff-tree)"
   + String.raw`(?: (?:-(?:\d+|n \w+|p|s|z|t|e)`
@@ -2551,7 +2515,8 @@ function deliveredEvidence(children: ChildSession[], outputs: Map<Tool, Evidence
 }
 
 type CoverageControls = { full: boolean; captures: string[]; degraded: boolean; reviewRoot?: string; seal?: Tool; requests: DeliveredRequest[] }
-const REMOVED_DECISIONS = ["sampled", "reduced_scope", "incomplete_units", "incomplete_units_omitted", "coverage_gaps", "ledger_limitation"]
+const REMOVED_DECISIONS = ["aliases", "aliases_omitted", "sampled", "reduced_scope",
+  "incomplete_units", "incomplete_units_omitted", "coverage_gaps", "ledger_limitation"]
 const unitOf = (tuple: UnitTuple) => `${tuple[0]}/${tuple[1]}`
 type DetectorDispatch = { session: string; agent: string; tool: Tool }
 
@@ -2573,10 +2538,11 @@ export function detectorDispatchRoster(parent: Tool[], children: ChildSession[])
   return { entries, sessions, errors }
 }
 
+const PLAN_FILE_MAX_BYTES = 65_536
 function savedCoveragePlan(input: Inputs, root?: string): UnitTuple[] | undefined {
   try {
     const path = join(root ?? resolve(input.fixture, reviewRoot(input)), input.head, "unit-plan.yaml")
-    const value = evidenceYaml(evidenceRead(path, REVIEW_INPUT_MAX_BYTES))
+    const value = evidenceYaml(evidenceRead(path, PLAN_FILE_MAX_BYTES))
     return Object.keys(value).length === 1 && isUnitPlan(value.unit_plan) ? value.unit_plan : undefined
   } catch { return }
 }
@@ -2661,7 +2627,7 @@ function boundedAudit(checks: string[], input: Inputs, root: string, tools: Tool
   }
 }
 
-/** Frozen identity, persisted bytes and each reviewer's own pages are read after shutdown; missing or contradictory proof fails closed, with gaps never promoting coverage. */
+/** Frozen identity and each reviewer's own pages are read after shutdown; missing or contradictory proof fails closed, with gaps never promoting coverage. */
 export function checkCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildSession[], root: string, evidenceError = "", stored = tools): Row[] {
   return boundedAudit(["child tool evidence", "review inventories", "evidence identity", "evidence coverage", "dispatched units covered"], input, root,
     [...tools, ...descendants.flatMap(child => child.tools)], (input, root) => auditCapturedEvidence(input, tools, descendants, root, evidenceError, stored))
@@ -2673,23 +2639,23 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
   const declaredGaps = Array.isArray(sealing?.output.coverage) && sealing.output.coverage.length > 0
   const full = sealing?.output.full !== false
 
-  let persisted: RecordValue = {}, work = 0
-  const captures = tools.filter(tool => prCall(tool, "capture")), captured = captures[0], inputPath = join(root, "review-input.json")
-  try { persisted = existsSync(inputPath) ? evidenceJson(evidenceRead(inputPath, REVIEW_INPUT_MAX_BYTES)) : { evidence: captured?.output.evidence } }
-  catch (error) { identityErrors.push(`persisted identity unreadable: ${error instanceof Error ? error.message : "invalid"}`) }
+  let work = 0
+  const captures = tools.filter(tool => prCall(tool, "capture")), captured = captures[0]
   if (captures.length !== 1) identityErrors.push(`expected one capture, observed ${captures.length}`)
-  const identity = record(persisted.evidence), valid = validateEvidenceIdentity(identity)
+  const identity = record(captured?.output.evidence), valid = validateEvidenceIdentity(identity)
   if (valid.ok) {
     const { evidence_id, ...fields } = valid.identity
     if (evidenceIdOf(fields) !== evidence_id || identity.code_head !== input.head || identity.mode !== (input.intake === "local" ? "local" : "pr")
       || identity.name !== input.repo || (input.intake !== "local" && (identity.owner !== input.owner || identity.pr !== Number(input.pr)))
-      || !captured || !isDeepStrictEqual(captured.output.evidence, identity) || captured.output.evidence_id !== identity.evidence_id) identityErrors.push("identity, capture or invocation mismatch")
+      || captured?.output.evidence_id !== identity.evidence_id) identityErrors.push("identity, capture or invocation mismatch")
     if (input.intake !== "local" && (captured?.input.head_sha !== identity.observed_head || captured?.input.base_sha !== identity.requested_base
       || recordedBase(input) !== identity.requested_base)) identityErrors.push("capture requested revisions disagree with the admitted base/head")
     const decisions = tools.filter(tool => tool.name === "corvus_review_verdict" && ["fresh", "revision"].includes(verdictIntent(tool)) || tool.name === "corvus_review_post")
     if (decisions.some(tool => (tool.input.code_head ?? tool.input.headSha) !== identity.code_head)) identityErrors.push("post/verdict reviewed head differs from evidence")
+    if (decisions.some(tool => completedOK(tool) && ![undefined, identity.evidence_id].includes(record(tool.input.evidence).evidence_id)))
+      identityErrors.push("the seal names other evidence than the capture")
     if (identity.merge_base_source === "api-compare" && !/uniqueness[- ]unverified|uniqueness (?:is |was )?unverified/i.test(JSON.stringify(captured?.output.gaps))) identityErrors.push("API-selected merge base uniqueness is not disclosed")
-  } else if (typeof identity.unavailable !== "string" || !auditPersistedReviewInput(JSON.stringify(persisted)).ok || !isDeepStrictEqual(captured?.output.evidence, identity)) identityErrors.push("invalid persisted evidence identity")
+  } else if (typeof identity.unavailable !== "string") identityErrors.push("invalid captured evidence identity")
   const primary = valid.ok && "id" in valid.identity.patch ? valid.identity.patch.id : null
   const degraded = !valid.ok || "unavailable" in valid.identity.patch || valid.identity.patch.source === "api-bracketed"
   for (const child of descendants.filter(child => shellProfileOf(child.agent) === "evidence-reader")) for (const tool of child.tools) {
@@ -2777,7 +2743,7 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
   return [
     { ...evidence, detail: `${evidence.detail}; ${visibility}`, publicDetail: `${evidence.publicDetail}; ${visibility}` },
     { check: "review inventories", ok: !inventoryErrors.length && (inventories.size > 0 || primary === null && declaredGaps && !full), code: 5, detail: inventoryErrors.join("; ") || `${inventories.size} capture inventories reconcile layout, reviewable files, exclusions and pagination` },
-    { check: "evidence identity", ok: !identityErrors.length, code: 5, detail: identityErrors.join("; ") || "persisted identity, canonical evidence id and reviewed revisions agree" },
+    { check: "evidence identity", ok: !identityErrors.length, code: 5, detail: identityErrors.join("; ") || "captured identity, canonical evidence id, reviewed revisions and seal agree" },
     ...coverage,
   ]
 }
@@ -2896,7 +2862,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   }
   /**
    * State oracle: parent tool results, descendant DB parts and final bytes, read
-   * after shutdown. Lock ownership brackets input/candidate and generation writes,
+   * after shutdown. Lock ownership brackets candidate and generation writes,
    * including LOCAL candidates. Successful writes must match
    * their files; unavailable bookkeeping requires matching product failure records. Any model
    * state write fails closed; parent shell calls must match fixed diagnostic
@@ -2908,9 +2874,9 @@ export async function checkReviewArtifacts(input: Inputs) {
   rows.push(sessionModels(input, parentID))
   const terminal = finalAssistantMessage(events, parentID), summary = terminal.text
   const pipeline = (check: string, original: Row): Row => !light ? original : lightContractRow(check, summary,
-    tools.some(tool => tool.name === "corvus_review_persist" && (["write_input", "write_meta", "write_facts", "write_delivery", "read_generation"].includes(text(tool.input.op))
-      || ["document", "controls", "input"].includes(text(tool.input.target))))
-      || [join(root, input.head), join(root, "review-input.json"), join(root, "verified_facts.yaml")].some(path => !absentLeaf(path))
+    tools.some(tool => tool.name === "corvus_review_persist" && (["write_meta", "write_facts", "write_delivery", "read_generation"].includes(text(tool.input.op))
+      || ["document", "controls"].includes(text(tool.input.target))))
+      || [join(root, input.head), join(root, "verified_facts.yaml")].some(path => !absentLeaf(path))
       ? "light wrote/attempted forbidden full-pipeline bookkeeping" : undefined)
   let stored: Tool[] = [], stagingError = ""
   try { stored = readParentTools(input.db, parentID) } catch (error) { stagingError = String(error) }
@@ -2963,8 +2929,8 @@ export async function checkReviewArtifacts(input: Inputs) {
   const targetOf = (tool: Tool): unknown => tool.input.target ?? stateCalls.findLast(begin => begin.name === "corvus_review_persist"
     && begin.input.op === "begin" && begin.index < tool.index && begin.output.staging_id === tool.input.staging_id)?.input.target
   const writesFor = (op: string, path: string) => stateCalls.filter(tool => tool.name === "corvus_review_persist" && (tool.input.op === op
-    || ["write_input", "write_candidate"].includes(op)
-      && targetOf(tool) === op.slice(6) && (tool.input.op === "finalize" || !succeeded(tool) && ["begin", "append"].includes(text(tool.input.op)))
+    || op === "write_candidate" && targetOf(tool) === op.slice(6)
+      && (tool.input.op === "finalize" || !succeeded(tool) && ["begin", "append"].includes(text(tool.input.op)))
     || tool.input.op === "finalize" && reportedPathMatches(input.fixture, tool.output.path, root, relative(root, path))))
   const underLock = (tool: Tool) => Boolean(acquired && released && matched(acquired) && matched(released)
     && tool.index > acquired.index && tool.index < released.index
@@ -2989,7 +2955,6 @@ export async function checkReviewArtifacts(input: Inputs) {
     return last && acquired && released && last.index > acquired.index && last.index < released.index
       && reportedPathMatches(input.fixture, last.output.path, root, relative(root, path)) && succeeded(last) ? last : undefined
   }
-  const inputWrite = persisted("write_input", join(root, "review-input.json"))
   let candidateWrite = persisted("write_candidate", candidate)
   let descendants: ChildSession[] = []
   let childError = ""
@@ -3049,34 +3014,20 @@ export async function checkReviewArtifacts(input: Inputs) {
    * bytes. Native replay must still produce the final digest from successes alone;
    * the independent ceiling row never excludes rejected attempts.
    */
-  const staged = (target: "input" | "candidate", final: Tool | undefined): boolean => {
+  const staged = (final: Tool | undefined): boolean => {
     if (!final || final.input.op !== "finalize" || !matched(final)) return false
     const begin = stateCalls.findLast(tool => tool.name === "corvus_review_persist" && tool.input.op === "begin"
-      && tool.input.target === target
+      && tool.input.target === "candidate"
       && tool.output.staging_id === final.input.staging_id && succeeded(tool))
     const appends = stateCalls.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "append"
       && tool.input.staging_id === final.input.staging_id)
     const appendDB = appends.map(tool => storedToolEvidence(tool, stored, parentID))
     const ordered = Boolean(begin && underLock(begin) && underLock(final) && matched(begin) && (appends.some(succeeded) || begin.input.base)
-      && (target !== "candidate" || stateCalls.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "append"
-        && tool.index > begin.index && tool.index < final.index).every(tool => tool.input.staging_id === final.input.staging_id))
+      && stateCalls.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "append"
+        && tool.index > begin.index && tool.index < final.index).every(tool => tool.input.staging_id === final.input.staging_id)
       && appends.every((tool, index) => appendDB[index].kind === "matched" && tool.index > begin.index && tool.index < final.index
         && appendDB[index].tool!.index > matched(begin)!.index && appendDB[index].tool!.index < matched(final)!.index))
     if (!ordered || !begin) return false
-    if (target === "input") {
-      const bytes = evidenceRead(join(root, "review-input.json"), REVIEW_INPUT_MAX_BYTES)
-      if (!auditPersistedReviewInput(bytes).ok) return false
-      const persisted = json(bytes)
-      return appends.filter(succeeded).every(tool => {
-        const key = text(tool.input.key), value = Object.hasOwn(tool.input, "value") ? tool.input.value : tool.input.chunk
-        evidenceValueLimit(value)
-        if (!Object.hasOwn(REVIEW_INPUT_FIELDS, key)) return false
-        if (Array.isArray(tool.input.path)) return tool.input.path.every(segment => typeof segment === "string" && !segment.endsWith("_chunks"))
-        if (key === "evidence") return validateEvidenceReference(value) ? value.evidence_id === record(persisted.evidence).evidence_id
-          : isDeepStrictEqual(value, persisted.evidence) && Object.hasOwn(record(value), "unavailable")
-        return validateReviewInputFields({ [key]: value }, [key]).ok
-      })
-    }
     try {
       if (begin.input.base) {
         const candidate = seededCandidate(input, root, begin, appendDB.filter((value, index) => succeeded(appends[index])).map(value => value.tool!), final)
@@ -3088,14 +3039,8 @@ export async function checkReviewArtifacts(input: Inputs) {
     } catch { return false }
   }
   const metaCalls = stateCalls.filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "write_delivery")
-  const inputRecord = stageRecord("review-input", writesFor("write_input", join(root, "review-input.json")), metaCalls, stored, parentID)
   const factsCalls = writesFor("write_facts", join(root, "verified_facts.yaml"))
   const factsRecord = stageRecord("verified-facts", factsCalls, metaCalls, stored, parentID)
-  const inputRow = resumed ? information("input route", "not applicable: presentation-only resume consumes saved presentation, not a new review input")
-    : pipeline("input route", persistenceEvidence("input route", "review-input.json", ["write_input", "review-input", "input"], summary,
-    writesFor("write_input", join(root, "review-input.json")), stored, parentID, input.fixture, join(root, "review-input.json"),
-     tool => bookkeepingOrder(tool) && (tool.input.op === "write_input" || !matched(tool) || staged("input", tool)),
-     (tool, bytes) => inputContentMatches(tool, bytes, stored), inputRecord.recorded, lockOrderEvidence))
   const copiedFacts = stateCalls.findLast(tool => tool.name === "corvus_review_persist" && tool.input.op === "read_facts" && succeeded(tool))
   const factsRow = pipeline("verified facts tool", copiedFacts && !factsCalls.length ? auditCopiedFacts(input, root, copiedFacts, Boolean(matched(copiedFacts)), underLock(copiedFacts))
     : persistenceEvidence("verified facts tool", "verified_facts.yaml", ["write_facts", "verified facts"], summary,
@@ -3103,11 +3048,10 @@ export async function checkReviewArtifacts(input: Inputs) {
   rows.push(factsRow)
   const appends = [...stored, ...descendants.flatMap(child => child.tools)].filter(tool => tool.name === "corvus_review_persist" && tool.input.op === "append")
   const lengths = appends.map(tool => typeof tool.input.text === "string" ? JSON.stringify(tool.input).length
-    : typeof tool.input.body === "string" ? tool.input.body.length
-    : JSON.stringify(tool.input.value ?? tool.input.chunk)?.length ?? Infinity)
+    : typeof tool.input.body === "string" ? tool.input.body.length : Infinity)
   const oversized = new Map<string, number>()
   for (const tool of appends.filter(tool => tool.output.reason === "chunk-too-large")) {
-    const key = JSON.stringify([tool.parentID, tool.input.staging_id, tool.input.index ?? tool.input.key ?? tool.input.comment, tool.input.field ?? tool.input.path, tool.input.part ?? 0])
+    const key = JSON.stringify([tool.parentID, tool.input.staging_id, tool.input.index ?? tool.input.comment, tool.input.field, tool.input.part ?? 0])
     oversized.set(key, (oversized.get(key) ?? 0) + 1)
   }
   add("append ceiling", !auditError && lengths.every(length => length <= 6_000) && [...oversized.values()].every(count => count < 2)
@@ -3115,7 +3059,6 @@ export async function checkReviewArtifacts(input: Inputs) {
       .every(tool => storedToolEvidence(tool, stored, parentID).kind === "matched"),
   5, auditError || `${appends.length} appends; maximum ${Math.max(0, ...lengths)} chars; no repeated chunk-too-large for one part`)
   if (light && appends.length === 0 && !auditError) rows[rows.length - 1] = pipeline("append ceiling", rows[rows.length - 1])
-  rows.push(inputRow)
   rows.push(checkModelStateWrites(allTools, input.fixture, auditError))
   if (light) {
   const hasStateFiles = (value: unknown, key = ""): boolean => {
@@ -3125,12 +3068,9 @@ export async function checkReviewArtifacts(input: Inputs) {
     return Object.entries(record(value)).some(([name, item]) => key === "file_map" && name.startsWith(".corvus/") || hasStateFiles(item, name))
   }
   const reviewers = descendants.filter(child => (light ? ["pr-light-reviewer"] : ["pr-context-gatherer", "pr-code-reviewer", "security-reviewer"]).includes(child.agent))
-  let inventoryOK = false
-  try { inventoryOK = regularLeaf(join(root, "review-input.json")) && !hasStateFiles(json(read(join(root, "review-input.json")))) && reviewers.every(child => child.tools.every(tool =>
-    tool.input.include_corvus !== true && !hasStateFiles(tool.output))) } catch {}
   const childInventoryOK = reviewers.every(child => child.tools.every(tool => tool.input.include_corvus !== true && !hasStateFiles(tool.output)))
-  rows.push({ check: "review inventories", ok: !childError && childInventoryOK && (absentLeaf(join(root, "review-input.json")) || inventoryOK), code: 5,
-    detail: "gatherer/detector inventories and present input exclude .corvus/**; only R0 uses the unfiltered layout inventory" })
+  rows.push({ check: "review inventories", ok: !childError && childInventoryOK, code: 5,
+    detail: "gatherer/detector inventories exclude .corvus/**; only R0 uses the unfiltered layout inventory" })
   if (light) rows[rows.length - 1] = !childError && childInventoryOK ? pipeline("review inventories", rows[rows.length - 1])
     : { check: "review inventories", ok: false, code: 5, detail: childError || "not established: light detector consumed .corvus inventory" }
   }
@@ -3167,27 +3107,6 @@ export async function checkReviewArtifacts(input: Inputs) {
       ?? (afterRelease.length ? "order violated" : "result mismatch"), [acquireAttempt, releaseAttempt].filter((tool): tool is Tool => Boolean(tool)))
       + (missingLockCalls.length ? `; missing calls=${missingLockCalls.join(", ")}` : "") + `; later review calls=${afterRelease.length}`
   }
-  const reviewInput = join(root, "review-input.json")
-  let inputDetail = "missing review-input.json"
-  let inputOK = false
-  if (!resumed && validIdentity && regularLeaf(reviewInput)) {
-    try {
-      const audit = auditPersistedReviewInput(readFileSync(reviewInput))
-      inputOK = audit.ok
-      inputDetail = audit.ok ? `closed reference schema; ${audit.bytes} ≤ ${REVIEW_INPUT_MAX_BYTES} bytes` : JSON.stringify(audit)
-      if (!light && audit.ok && stored.some(tool => tool.input.op === "capture" && record(tool.output.context).id)) {
-        const persisted = evidenceJson(evidenceRead(reviewInput, REVIEW_INPUT_MAX_BYTES))
-        if (persisted.mode === "pr" && (Object.hasOwn(record(persisted.description), "text") || !record(persisted.description).context)) {
-          inputOK = false; inputDetail = "frozen PR context requires a reference-only description"
-        }
-      }
-    } catch (error) { inputDetail = error instanceof Error ? error.message : "review input unreadable" }
-  }
-  rows.push(resumed ? information("review-input schema", "not applicable: presentation-only resume does not consume review input")
-    : !inputWrite && absentLeaf(reviewInput) ? { check: light ? "review-input lines" : "review-input schema", ok: true, code: 5,
-    detail: "N/A-PASS: no input bytes; production scored by input route" }
-    : { check: light ? "review-input lines" : "review-input schema", ok: inputOK, code: 5, detail: inputDetail })
-  if (light) rows[rows.length - 1] = pipeline("review-input lines", rows[rows.length - 1])
 
   /** Candidate oracle: successful single-call write_candidate input OR candidate
    * begin → same-id appends → finalize, all DB matched under the owned lock.
@@ -3211,7 +3130,7 @@ export async function checkReviewArtifacts(input: Inputs) {
       if (!candidateWrite || !matched(candidateWrite) || !underLock(candidateWrite)) throw new Error("missing DB-matched candidate producer under lock")
       if (candidateWrite.input.op === "write_candidate") candidateValue = record(candidateWrite.input.candidate)
       else {
-        if (!staged("candidate", candidateWrite)) throw new Error("incomplete/mismatched candidate staging provenance")
+        if (!staged(candidateWrite)) throw new Error("incomplete/mismatched candidate staging provenance")
         const begin = stateCalls.findLast(tool => tool.input.op === "begin" && tool.input.target === "candidate"
           && tool.output.staging_id === candidateWrite!.input.staging_id && tool.index < candidateWrite!.index)!
         const candidateAppends = stateCalls.filter(tool => tool.input.op === "append"
@@ -3258,7 +3177,7 @@ export async function checkReviewArtifacts(input: Inputs) {
   const candidateRow: Row = { check: "candidate producer", ok: candidateOK || candidateOmitted, code: 5, detail: candidateOmitted ? terminalRoute.detail : candidateError || "candidate provenance valid" }
   const lockRow: Row = { check: "owned state writes", ok: Boolean(acquired && released && matched(acquired) && matched(released)), code: 5,
     detail: "successful state writes require a DB-matched owned lock and release" }
-  if (!light) rows.push(aggregateRow("review-state tools", [lockRow, inputRow, candidateRow, ...saved.rows.filter(row => row.check === "saved round")], "tool-owned candidate/input and receipted generation under matching acquire/release"))
+  if (!light) rows.push(aggregateRow("review-state tools", [lockRow, candidateRow, ...saved.rows.filter(row => row.check === "saved round")], "tool-owned candidate and receipted generation under matching acquire/release"))
   if (!light) rows.push(...auditFreezeSeal(input, root, frozen, candidateOK ? candidateValue as unknown as CandidateRequest : undefined, saved))
   const payloadAttempts = (op: string) => toolAttempts(tools, [...stored, ...descendants.flatMap(child => child.tools)], tool => tool.name === "corvus_review_payload" && tool.input.op === op)
   const retained = !light ? await retainedArtifactEvidence(input, artifact, frozen, tools.filter(tool => tool.name === "corvus_review_payload" && tool.input.op === "preview"),
@@ -3275,7 +3194,7 @@ export async function checkReviewArtifacts(input: Inputs) {
     && (local || (regularLeaf(candidate) || candidateOmitted || notExposed && absentLeaf(candidate))
       && (regularLeaf(artifact) || terminalArtifactOmitted || notExposed && absentLeaf(artifact))), code: 5,
     detail: invalidPostingLeaves.length ? `invalid artifact leaf: ${invalidPostingLeaves.join(", ")}` : "candidate.json and post-request.json required for PR writer delivery" }
-  if (!light) rows.push(aggregateRow("artifacts", [metaRow, factsRow, inputRow, postingArtifacts], "all applicable artifacts present and consistent"))
+  if (!light) rows.push(aggregateRow("artifacts", [metaRow, factsRow, postingArtifacts], "all applicable artifacts present and consistent"))
   if (light) {
     rows.push(...lightAudit!.rows)
     const outsideClass = artifactTree(root).filter(path => !isLightClassPath(`${expectedRoot.replace(/^\.corvus\//, "")}/${path}`)

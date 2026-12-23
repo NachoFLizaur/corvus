@@ -3,13 +3,14 @@ import { Buffer } from "node:buffer"
 import { createHash, randomUUID } from "node:crypto"
 import * as fs from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import released from "./fixtures/rounds-0.12.0.json"
 import type { ReviewControls } from "../review-controls"
 import { stableEvidenceIdentity } from "../review-evidence-binding"
 import { canonicalEvidenceJson, sealEvidenceIdentity, type EvidenceIdentity } from "../review-evidence-identity"
 import { inspectGenerations, publishGeneration, type CurrentGeneration, type ReviewGenerationFs } from "../review-generation-store"
 import { GENERATION_MANIFEST_FILE, GENERATION_POINTER_FILE, generationDirectoryName, roundEntryName } from "../review-storage-class"
-import { deriveReceiptIdentity, validateHistoryIdentity } from "../review-history"
+import { createHistoryProvider, deriveReceiptIdentity, validateHistoryIdentity } from "../review-history"
 import { acquire } from "../review-lock"
 import { canonicalize, freeze, preview, type CandidateRequest } from "../review-payload"
 import { createPersistExecutor, type PersistOptions } from "../review-persist"
@@ -29,6 +30,7 @@ async function fixture(local = false) {
   const identity = local ? { name: "project", pr: null, branch: "topic" } : { owner: "example", name: "project", pr: 42 }
   const args: RoundComputeInput = { reviewRoot, code_head: HEAD, ...identity, config: {}, intent: "fresh", runId: "saved-review", attempt_id: randomUUID() }
   const opts: RoundComputeOptions & { stateDirectory: string } = { reviewStateRoot, stateDirectory: repository, now: () => new Date(NOW),
+    decisionSource: () => ({ ok: true, aliases: analysis.aliases }),
     receipts: { env: { [RECEIPT_DIRECTORY_ENV]: join(directory, "receipts") } } }
   const execute = createPersistExecutor(reviewStateRoot, opts)
   const call = (input: object, caller = "corvus-review") => {
@@ -52,8 +54,7 @@ async function fixture(local = false) {
     history: { source: local ? "local" : "fetched", complete: true, disclosures: [] },
     aliases: [{ alias_id: "logic-spec-v3-q001-001", presented_id: ids[0], kind: "cross_axis" }] }
   const controls = () => {
-    Object.assign(args, { scope: "full", aliases: analysis.aliases.map(row => [row.alias_id, row.presented_id]),
-      aliases_omitted: 0 })
+    Object.assign(args, { scope: "full" })
   }
   expect(acquire({ reviewRoot, runId: args.runId }, opts).ok).toBe(true)
   const history = await computeHistory({ reviewRoot, ...identity, config: {}, intent: "history", runId: args.runId }, opts)
@@ -145,15 +146,11 @@ function installEvidence(f: Fixture, identity: EvidenceIdentity): Buffer {
   writeIdentityRecord(area, identity)
   f.args.evidence = { evidence_id: identity.evidence_id }
   f.analysis.evidence_id = identity.evidence_id; f.controls()
-  fs.writeFileSync(join(f.root, "review-input.json"), JSON.stringify({ schema: "review-input/1", mode: "pr", repo: "example/project", pr_number: 42,
-    description: { source: "pr-body", text: "Review description" }, evidence: identity }, null, 2))
   return Buffer.from(canonicalEvidenceJson(identity))
 }
 function installUnavailable(f: Fixture): void {
   f.args.evidence = { unavailable: "objects-unavailable" }
   f.analysis.evidence_id = null; f.controls()
-  fs.writeFileSync(join(f.root, "review-input.json"), JSON.stringify({ schema: "review-input/1", mode: "pr", repo: "example/project", pr_number: 42,
-    description: { source: "pr-body", text: "Review description" }, evidence: { unavailable: "objects-unavailable" } }, null, 2))
 }
 
 describe("saved candidate parts and seeded revisions", () => {
@@ -173,7 +170,6 @@ describe("saved candidate parts and seeded revisions", () => {
   test("index reports sealed evidence without claiming that expired capture handles remain readable", () => using(async f => {
     const identity = savedIdentity(), member = installEvidence(f, identity)
     stage(f); await seal(f)
-    fs.writeFileSync(join(f.root, "review-input.json"), "invalid newer input")
     expect(index(f)).toMatchObject({ ok: true, evidence: { available: true, complete: true, stable: stableEvidenceIdentity(identity) } })
     expect(index(f)).not.toHaveProperty("evidence_match")
     expect<Buffer>(Buffer.from(current(f).members["evidence.json"])).toEqual(member)
@@ -342,6 +338,33 @@ describe("saved candidate parts and seeded revisions", () => {
       .toEqual({ ok: false, reason: "generation-read-error", code })
   }))
 
+  // Both rounds, their manifests and receipts are the bytes that the released 0.12.0 wrote in a review of two heads on a real host.
+  test("rounds sealed by 0.12.0, one with too many aliases, are read, revised and continued", () => using(async f => {
+    for (const [path, text] of Object.entries(released)) {
+      fs.mkdirSync(dirname(join(f.directory, path)), { recursive: true }); fs.writeFileSync(join(f.directory, path), text)
+    }
+    const reviewRoot = "reviews/pr7", identity = { reviewRoot, owner: "example", name: "project", pr: 7 }, runId = "after-upgrade"
+    const [first, second] = ["9747a4b5758d8cd34fbd8ada74effe23f507a7d9", "f301c260adcb0894fcdcf856b8e6c5ef8d620fa3"]
+    const opts = { ...f.opts, historyProvider: createHistoryProvider({ ok: true, author: "reviewer", reviews: [], api_calls: 1 }) }
+    const execute = createPersistExecutor(f.opts.reviewStateRoot, opts), call = (args: object) => JSON.parse(execute({ reviewRoot, ...args }, "corvus-review"))
+    expect(acquire({ reviewRoot, runId }, opts).ok).toBe(true)
+    for (const [code_head, aliases, coverage] of [[first, 64, ["aliases-over-bound:8", "coverage-incomplete", "reviewability:partial"]],
+      [second, 1, []]] as const) {
+      const { round, generation_id, strings } = call({ op: "read_generation", ...identity, code_head })
+      const select = { op: "read_generation", ...identity, code_head, round, generation_id }
+      const text = (field: string) => Array.from({ length: strings.find((row: { id: string }) => row.id === field).parts },
+        (_, part) => call({ ...select, field, part }).text).join("")
+      expect(JSON.parse(text("controls")).analysis.aliases).toHaveLength(aliases)
+      const { staging_id } = call({ op: "begin", target: "candidate", ...identity, code_head, base: { round, generation_id } })
+      call({ op: "append", staging_id, field: "body", text: `${text("body")}\nClarified.`, part: 0, parts: 1 })
+      expect(call({ op: "finalize", staging_id, expected_comments: 0 }).ok).toBe(true)
+      const revised = await computeRound({ ...identity, config: {}, runId, intent: "revision", code_head, round, base_generation: generation_id }, opts)
+      expect(revised).toMatchObject({ ok: true, revision: 2, full: !coverage.length, coverage })
+    }
+    const next = await computeHistory({ ...identity, config: {}, intent: "history", runId }, opts)
+    expect(next).toMatchObject({ ok: true, round: 3, delta_base: second, refuse_delta: false })
+  }))
+
   test("oversized strings save, read byte-identically and relocate with only changed strings in bounded calls", async () => using(async f => {
     const escaped = "é😀\"\\\n".repeat(4_000)
     f.candidate.body += `\n${escaped}`
@@ -357,7 +380,6 @@ describe("saved candidate parts and seeded revisions", () => {
     expect(Buffer.from(canonicalize(rebuilt))).toEqual(original)
     expect(values.get("controls")).toBe(Buffer.from(current(f).members["controls.json"]).toString("utf8"))
     expect(hash(values.get("controls")!)).toBe(before.controls_sha256)
-    expect(JSON.parse(values.get("controls")!).analysis.aliases).toEqual([{ alias_id: "logic-spec-v3-q001-001", presented_id: ids[0], kind: "cross_axis" }])
     const generation = current(f), manifest = join(f.root, HEAD, roundEntryName(1, generation.allocationId),
       generationDirectoryName(first.generation_id), GENERATION_MANIFEST_FILE)
     expect(hash(fs.readFileSync(manifest))).toBe(first.manifest_digest)

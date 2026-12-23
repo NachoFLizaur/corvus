@@ -6,6 +6,7 @@ import { dump, load } from "js-yaml"
 import type { Inputs } from "../../../scripts/check-review-artifacts"
 import { captureEvidence, type CaptureApi, type EvidenceOptions } from "../../review-evidence-ops"
 import { createPersistExecutor } from "../../review-persist"
+import { createPrExecutor } from "../../review-pr"
 import { runWorkspace } from "../../review-workspace"
 import { fingerprintRepository } from "./review-repo-preservation"
 import { acquire as acquireLock, release as releaseLock } from "../../review-lock"
@@ -14,7 +15,7 @@ import { installSavedRound, releaseEvidence, reviewUnits } from "./checker-saved
 
 type Value = Record<string, any>
 export type CapturedReviewFixture = { input: Inputs; root: string; events: Value[] }
-export type CaptureRoute = "objects" | "two-view" | "degraded" | "staged" | "staged-rejected" | "staged-path"
+export type CaptureRoute = "objects" | "two-view" | "degraded"
 /** `resealed` leaves the evidence live for `resealPresentedRound`, which releases it. */
 export type SavedStateOptions = { planned?: string[][]; oldFormat?: boolean; resealed?: true }
 let sequence = 0
@@ -75,18 +76,9 @@ export async function addCapturedReview({ input, root, events }: CapturedReviewF
     if (!local) writeFileSync(join(directory, "base-sha"), base + "\n")
     const persist = createPersistExecutor(join(input.fixture, ".corvus"), { stateDirectory: input.fixture }), reviewRoot = relative(input.fixture, root)
     const call = (request: Value) => { const output = JSON.parse(persist(request)); return { output, event: event("corvus_review_persist", request, output) } }
-    const value = { schema: "review-input/1", mode: local ? "local" : "pr", repo: input.repo, pr_number: local ? null : Number(input.pr),
-      evidence: { evidence_id: captured.evidence_id }, description: { source: local ? "local" : "pr-body" }, open_questions: ["Review question"] }
-    const writes = [call({ op: "write_input", reviewRoot, input: value })]
-    if (route.startsWith("staged")) {
-      const earlier = route === "staged-path" ? { path: ["text"], chunk: "earlier evidence" } : { value: [route === "staged" ? "earlier evidence" : "x".repeat(6_001)] }
-      writes[0] = call({ op: "begin", reviewRoot, target: "input" })
-      const staging_id = writes[0].output.staging_id
-      writes.push(call({ op: "append", reviewRoot, staging_id, key: "open_questions", ...earlier }))
-      for (const [key, item] of Object.entries(value)) writes.push(call({ op: "append", reviewRoot, staging_id, key, value: item }))
-      writes.push(call({ op: "finalize", reviewRoot, staging_id, expected_keys: Object.keys(value) }))
-    }
-    assert(writes.every((write, index) => write.output.ok === !(index === 1 && ["staged-rejected", "staged-path"].includes(route))), JSON.stringify(writes.map(write => write.output)))
+    const notesInput = { op: "notes", evidence_id: captured.evidence_id, notes: [] }
+    const notes = JSON.parse(await createPrExecutor({ ...options, agent: "corvus-review" })(notesInput))
+    assert(notes.ok, JSON.stringify(notes))
     // A plan needs its run's lock; the seal below takes the lock itself.
     assert(acquireLock({ reviewRoot: root, runId }, savedRoundOptions(input)).ok)
     const planned = call({ op: "write_meta", reviewRoot, headSha: input.head, name: "unit-plan.yaml", meta: { evidence_id: captured.evidence_id, groups: {}, final: true } })
@@ -94,7 +86,7 @@ export async function addCapturedReview({ input, root, events }: CapturedReviewF
     assert(planned.output.ok, JSON.stringify(planned.output))
     if (saved.planned) writeFileSync(planned.output.path, dump({ unit_plan: [...(load(readFileSync(planned.output.path, "utf8")) as { unit_plan: string[][] }).unit_plan, ...saved.planned] }))
     const detectorEvents = await reviewUnits(db, options, captured, planned.output.dispatch)
-    events.splice(position(events, "corvus_review_persist", "write_input"), 1, ...writes.map(write => write.event), planned.event, ...detectorEvents)
+    events.splice(position(events, "corvus_review_persist", "write_facts"), 0, event("corvus_review_pr", notesInput, notes), planned.event, ...detectorEvents)
     if (!saved.oldFormat) await installSavedRound({ input, root, events }, { keepLock: true })
     if (!saved.resealed) await releaseEvidence({ input, root, events }, runId)
     fingerprint("after")
@@ -198,7 +190,8 @@ export const capturedReviewCases: CapturedReviewCase[] = [
     writeFileSync(join(root, input.head, "unit-plan.yaml"), "unit_plan: [[plain, std, standards, correctness], [v3, m999, standards, correctness]]\n") },
   { name: "expected shell denial", change: denied("shell", { command: "git show HEAD:x" }) },
   { name: "unexpected read denial", fail: "unexpected denials", change: denied("read", { path: "x" }) },
-  { name: "input content mismatch", fail: "input route", change: parent("corvus_review_persist", "write_input", input => { input.input.open_questions = ["Different requirement"] }) },
+  { name: "seal of other evidence", fail: "evidence identity", detail: "seal names other evidence",
+    change: compute(state => { state.input.evidence = { evidence_id: "f".repeat(64) } }) },
   { name: "index timestamp only", change: fingerprints(value => { value.index.mtime_ns += "1" }) },
   { name: "changed index", fail: checkout, detail: "changed", change: fingerprints(value => { value.index.bytes = "00" + value.index.bytes.slice(2) }) },
   { name: "changed working file", fail: checkout, detail: "changed", change: fingerprints(value => { value.workingTree.x.sha256 = "f".repeat(64) }) },

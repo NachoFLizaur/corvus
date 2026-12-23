@@ -12,13 +12,14 @@ import type { UnitTuple } from "../review-document-shape"
 import type { GitExec } from "../review-git"
 import { createFakeContext } from "./fake-context"
 import { withLocalEnvironment } from "./fixtures/review-local-states"
-import { createReviewer, done } from "./fixtures/review-reviewer"
+import { createReviewer, done, finding, presented, unfinished } from "./fixtures/review-reviewer"
 import { commitFiles, createFixtureRepository, withTemporaryDirectory } from "./fixtures/review-repo-preservation"
 
 const realPr = { ...prModule }, realVerdict = { ...verdictModule }
 const makePr = prModule.createPrExecutor, makeVerdict = verdictModule.createVerdictExecutor
 type Value = Record<string, any>
-type Scenario = "complete" | "missing-unit" | "released" | "staged" | "staged-failed" | "large" | "delta-chain" | "planned" | "narrowed"
+const SCENARIOS = ["complete", "missing-unit", "released", "staged", "staged-failed", "staged-document", "large", "delta-chain", "planned", "narrowed"] as const
+type Scenario = typeof SCENARIOS[number]
 
 async function scenario(kind: Scenario) {
   const repo = createFixtureRepository({ files: { "file.txt": "before\n", "mode.txt": "unchanged\n", ...(kind === "planned" ? { "code.ts": "line\n".repeat(40) } : {}) } })
@@ -26,7 +27,7 @@ async function scenario(kind: Scenario) {
     const base = repo.git(["rev-parse", "HEAD"]).toString().trim()
     fs.chmodSync(join(repo.root, "mode.txt"), 0o755)
     const extra = kind === "large" ? Object.fromEntries(Array.from({ length: 119 }, (_, n) => [`extra-${n}.txt`, `extra ${n}\n`]))
-      : kind === "planned" ? { "code.ts": `first\n${"line\n".repeat(40)}last\n`, "code.test.ts": "test\n", "docs/guide.md": "guide\n" } : kind === "delta-chain" ? { "code.ts": "code\n" } : {}
+      : kind === "planned" ? { "code.ts": `first\n${"line\n".repeat(40)}last\n`, "code.test.ts": "test\n", "docs/guide.md": "guide\n" } : ["delta-chain", "staged-document"].includes(kind) ? { "code.ts": "code\n" } : {}
     let head = commitFiles(repo, { "file.txt": "after\n", "mode.txt": "unchanged\n", "large.txt": "evidence line\n".repeat(3500), ...extra })
     repo.git(["remote", "add", "origin", "https://github.com/example/project.git"])
     const local = kind.startsWith("staged")
@@ -73,9 +74,8 @@ async function scenario(kind: Scenario) {
         const groups = Object.fromEntries(ids.map(id => [id, id.startsWith("m") ? planned ? [...files, "code.ts#1"] : files : ["file.txt#*"]]))
         const focus = Object.fromEntries(ids.filter(id => id.startsWith("q")).map(id => [id, "Keep the requirement."]))
         const writePlan = (meta: object) => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: head, name: "unit-plan.yaml", meta })
-        const writeInput = (evidence_id: string) => call("corvus_review_persist", { op: "write_input", reviewRoot, input: { schema: "review-input/1", mode: local ? "local" : "pr", repo: "project", pr_number: local ? null : 1,
-          evidence: { evidence_id }, description: { source: local ? "local" : "pr-body" } } })
-        expect(await writeInput(captured.evidence_id)).toMatchObject({ ok: true })
+        const notes = (evidence_id: string) => call("corvus_review_pr", { op: "notes", evidence_id, notes: [] })
+        expect(await notes(captured.evidence_id)).toMatchObject({ ok: true })
         const checked = { evidence_id: captured.evidence_id, groups, focus, final: true, ...(kind === "narrowed" ? { delta_base: base } : {}) }
         if (kind === "narrowed") expect(await call("corvus_review_pr", { op: "lineage", capture: captured.capture, reviewed_head: base })).toMatchObject({ relation: "ancestor" })
         if (planned) expect(await writePlan({ ...checked, final: false })).toMatchObject({ reason: "plan-incomplete", items: ["code.test.ts#*", "code.ts#2", "docs/guide.md#*", "large.txt#*"].map(coordinate => ({ kind: "missing", coordinate })) })
@@ -87,11 +87,23 @@ async function scenario(kind: Scenario) {
           fs.unlinkSync(join(located.directory, "manifest.json"))
         }
         let pageCount = 0
+        const shown: string[] = []
         const reviewer = createReviewer(fake, run, captured.evidence_id)
         for (const unit of labels) if (kind !== "missing-unit" || unit !== "plain/sec") {
-          const { read, report } = reviewer(unit)
-          pageCount += (await read()).read.length
-          expect(await report({ done })).toMatchObject({ ok: true })
+          const { read, report, turn } = reviewer(unit), assignment = await read(), security = ["plain/sec", "v3/security"].includes(unit)
+          pageCount += assignment.read.length
+          // Only the secret search still reaches a staged view that differs in a document.
+          const views = assignment.secret_search?.map((row: Value) => row.view), staged = assignment.secret_search?.[1]
+          if (kind === "staged-document" && security)
+            expect([assignment.captures.length, views]).toEqual([1, unit === "v3/security" ? ["primary", "staged"] : undefined])
+          const search = { op: "evidence", unit: undefined, capture: staged?.capture, coordinates: ["file.txt#*"] }
+          if (staged) expect(await turn(search)).toMatchObject([{ ok: true, complete: true }])
+          const findings = kind === "delta-chain" ? [] : unit === "plain/sec" ? [{ ...finding, dimension: "security", title: "Bound the value" }]
+            : unit === "plain/std" ? Array.from({ length: kind === "large" ? 9 : 1 }, (_, index) => ({ ...finding, line_start: index + 1 })) : []
+          // The code-only units of a large change have no guide, but the secret search covers every file.
+          if (planned && security) expect((await report(unfinished("security", "docs/guide.md"))).ok).toBe(unit === "v3/security")
+          const reported = await report({ findings, done })
+          expect(reported.ok).toBe(true); shown.push(...reported.ids)
         }
         const runRecord = readRunCoverage(repo.root, captured.evidence_id)
         if (!runRecord.ok) throw new Error(runRecord.reason)
@@ -99,18 +111,18 @@ async function scenario(kind: Scenario) {
         if (local) { expect(captured.staged_capture).toBeString(); expect(runRecord.record.captures).toHaveLength(2) }
         const history = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "history", runId })
         expect(history).toMatchObject({ ok: true, round: 1 })
-        const count = kind === "delta-chain" ? 0 : kind === "large" ? 10 : 2
+        if (shown.length)
+          expect(await call("corvus_review_pr", { op: "decide", evidence_id: captured.evidence_id, present: shown })).toMatchObject({ ok: true, undecided: 0 })
         const body = `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${head} round=${history.round} -->\n\n`
-          + (kind === "delta-chain" ? "Review complete." : Array.from({ length: count - 1 }, (_, n) => `**major** (standards/correctness, logic-standards-plain-std-${String(n + 1).padStart(3, "0")}): Fixture finding`).join("\n")
-            + "\n**major** (standards/security, sec-standards-plain-sec-001): Independent security finding")
+          + ["Review complete.", ...shown.map(presented)].join("\n")
         expect(await call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: { commit_id: head, event: "COMMENT", body, comments: [] } }))
           .toMatchObject({ ok: true })
         if (kind === "released") expect(await call("corvus_review_worktree", { op: "release", runId })).toMatchObject({ ok: true })
         const args = { op: "compute", reviewRoot, ...identity, config: {}, intent: "fresh", runId, code_head: head,
-          evidence: { evidence_id: captured.evidence_id }, scope: "full", aliases: [], aliases_omitted: 0 }
+          evidence: { evidence_id: captured.evidence_id }, scope: "full" }
         const sealed = await call("corvus_review_verdict", args)
-        expect(sealed).toMatchObject({ ok: true, state: "published", round: 1, counts: { total: { major: count } } })
-        const full = ["complete", "staged", "large", "delta-chain", "planned"].includes(kind)
+        expect(sealed).toMatchObject({ ok: true, state: "published", round: 1, counts: { total: { major: shown.length } } })
+        const full = ["complete", "staged", "staged-document", "large", "delta-chain", "planned"].includes(kind)
         expect(sealed.full).toBe(full)
         expect(sealed.complete).toBe(full)
         if (kind === "narrowed") expect(sealed.coverage).toContain("plan-differs-from-check")
@@ -158,15 +170,19 @@ async function scenario(kind: Scenario) {
           const capture = await call("corvus_review_pr", { op: "capture", runId, owner: "example", name: "project", pr: 1, head_sha: head, base_sha: base })
           expect(capture).toMatchObject({ ok: true, source: "git-objects" })
           expect(await call("corvus_review_pr", { op: "lineage", capture: capture.capture, reviewed_head: delta_base })).toMatchObject({ relation: "ancestor" })
-          expect(await writeInput(capture.evidence_id)).toMatchObject({ ok: true })
+          expect(await notes(capture.evidence_id)).toMatchObject({ ok: true })
           const narrow = (...names: string[]) => writePlan({ evidence_id: capture.evidence_id, groups: { ...groups, m002: ["file.txt#*", "moved.txt#*", ...names] }, focus, delta_base, final: names.length > 1 })
           expect(await narrow("large.txt#*")).toMatchObject({ whole_scope: "code", items: [{ kind: "oversized" }, ...(round === 3 ? [{ kind: "missing", coordinate: "mode.txt#*" }] : [])] })
           expect(await narrow("large.txt#*", round === 3 ? "mode.txt#*" : "file.txt#*")).toMatchObject({ ok: true, delta_base, items: [{ kind: "oversized", unit: "m002" }] })
-          for (const unit of labels) { const { read, report } = createReviewer(fake, run, capture.evidence_id)(unit, `child-${round}-${unit}`); await read(); expect(await report({ done })).toMatchObject({ ok: true }) }
+          for (const unit of labels) { const { read, report } = createReviewer(fake, run, capture.evidence_id)(unit, `child-${round}-${unit}`); await read()
+            // A renamed file counts by its new path.
+            if (round === 2 && unit === "v3/m002")
+              for (const file of ["mode.txt", "moved.txt"]) expect((await report(unfinished("correctness", file))).ok).toBe(file === "moved.txt")
+            expect(await report({ done })).toMatchObject({ ok: true }) }
           expect(await call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: { commit_id: head, event: "COMMENT", comments: [],
             body: `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${head} round=${round} -->\n\nConverged — Review complete.` } })).toMatchObject({ ok: true })
           const args = { op: "compute", reviewRoot, ...identity, config: {}, intent: "fresh", runId, code_head: head,
-            scope: "delta", delta_base, evidence: { evidence_id: capture.evidence_id }, aliases: [], aliases_omitted: 0 }
+            scope: "delta", delta_base, evidence: { evidence_id: capture.evidence_id } }
           const result = await call("corvus_review_verdict", args)
           expect(result).toMatchObject({ ok: true, state: "published", round, full: false, complete: true, converged: true,
             coverage: ["delta-scope"], delivery_summary: "Delta coverage complete; details in saved coverage." })
@@ -183,6 +199,5 @@ async function scenario(kind: Scenario) {
 }
 
 describe("real coverage sealing", () => {
-  test.each(["complete", "missing-unit", "released", "staged", "staged-failed", "large", "delta-chain", "planned", "narrowed"] as Scenario[])(
-    "%s uses real captures, briefs, reports and saved generations", kind => scenario(kind), 60_000)
+  test.each([...SCENARIOS])("%s uses real captures, briefs, reports and saved generations", kind => scenario(kind), 60_000)
 })

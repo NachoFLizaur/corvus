@@ -5,7 +5,6 @@ import { parseFrontmatter } from "../parse-frontmatter"
 import { root } from "../paths"
 import { FINDING_SHAPE } from "../review-detection"
 import { unitKind } from "../review-document-shape"
-import { REVIEW_INPUT_FIELDS, REVIEW_INPUT_SCHEMA, validateReviewInput } from "../review-input-schema"
 import { scanReviewMarkdown } from "../review-markdown"
 import { parseReviewMarker } from "../review-pr"
 import { axes, dimensions } from "./fixtures/review-dual-pass"
@@ -55,7 +54,6 @@ const block = (text: string, language: string) => {
 }
 const table = (text: string) => text.split("\n").filter(line => /^\|/.test(line) && !/^\|[- ]+\|/.test(line))
   .slice(1).map(line => line.slice(1, -1).split(/(?<!\\)\|/).map(cell => cell.trim()))
-const fieldNames = (text: string) => [...text.matchAll(/(?:^|[,{])\s*([a-z_]+):/gm)].map(match => match[1]).sort()
 
 type Pin = { name: string; path: string; heading: string; pattern: RegExp }
 const pins: Pin[] = [
@@ -74,7 +72,6 @@ const pins: Pin[] = [
   { name: "sharing after filters", path: r3, heading: "Share Across Axes", pattern: /After each axis's own filters and suppressions, share a Standards\/Spec pair only under the same non-transitive defect\/location\/fix rule above, including cross-dimension and evidenced producer\/consumer pairs/ },
   { name: "cross-axis primary and context", path: r3, heading: "Share Across Axes", pattern: /Choose the higher-severity original as primary; ties choose Standards.*Also breaks \(Spec\): <requirement quote>.*Also breaks \(Standards\): <cited obligation quote>.*Render once under the primary axis using unchanged <label> \(<axis>\/<dimension>, <id>\) grammar, never light's standards\+spec label/ },
   { name: "primary-axis counts and shared headlines", path: r3, heading: "Share Across Axes", pattern: /Count each shared defect once in its primary axis's stats and actionable totals; the other axis's headline adds \(\+k shared\).*summary\.by_axis\.<axis>\.shared, outside stats.*grand total counts distinct defects and per-axis stats equal verdict per-axis counts/ },
-  { name: "aliases preserve suppression", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Resolve earlier-feedback and suppression matches through merge-log aliases and original members' locations\/title\/body: an applicable suppression of any member suppresses its representative/ },
    { name: "candidate first for both modes", path: r3, heading: "Render and Persist", pattern: /facts → candidate → seal once, PR and LOCAL alike, before measurement/ },
   { name: "bounded save corrections", path: state, heading: "Save Repair", pattern: /allow one corrective action per trigger, then disclose unresolved diagnostics in Review limits under the Delivery Principle, without blocking delivery/ },
    { name: "revision inherits analysis", path: state, heading: "Stage Candidate", pattern: /intent: "revision", runId, round, base_generation.*no fresh decision arguments or attempt_id.*Revisions inherit plan\/evidence\/analysis and cannot gain identities; presentation is derived from the candidate/ },
@@ -166,11 +163,11 @@ describe("full review dual-pass contract", () => {
 
   test("shared shapes have one owner and linked producers/consumers", () => {
     const shipped = corpus()
-    for (const [heading, owner] of [["Triage", shared], ["Decomposition Map", shared], ["Unit Contributions", shared], ["Cross-Pass Merge Log", shared], ["Named Invariant Probes", reviewing], ["Origin", reviewing]]) {
+    for (const [heading, owner] of [["Triage", shared], ["Decomposition Map", shared], ["Unit Contributions", shared], ["Named Invariant Probes", reviewing], ["Origin", reviewing]]) {
       const definitions = Object.entries(shipped).filter(([, text]) => text.split("\n").includes(`## ${heading}`)).map(([path]) => path)
       expect(definitions, heading).toEqual([owner])
     }
-    for (const path of [schema, `${extras}SKILL.md`, r1, r2, r3, gatherer]) {
+    for (const path of [`${extras}SKILL.md`, r1, r2, gatherer]) {
       const links = [...read(path).matchAll(/\]\(([^\s)]+\.md)(?:#([^\s)]+))?\)/g)]
         .filter(match => posix.normalize(posix.join(posix.dirname(path), match[1])) === shared)
       expect(links.length, `${path} consumes the shared owner`).toBeGreaterThan(0)
@@ -183,27 +180,16 @@ describe("full review dual-pass contract", () => {
     expect(fields).toEqual(["chunks", "requirements", "boundaries", "units", "producer_contexts", "spec_sources", "probe_tasks", "gaps"])
     const probes = [...section(read(reviewing), "Named Invariant Probes").matchAll(/^- \*\*(.+?):\*\*/gm)].map(match => match[1])
     expect(probes).toEqual(["Contract completeness", "Temporal and causal order", "One-sided and absent inputs"])
+    const names = Object.values(shipped).map(normalize).join("\n")
+    expect([...names.matchAll(/Mysterious Name → clarify\/rename/g)]).toHaveLength(1)
   })
 
-  test("Finding fields agree between the schema, R2 and the report tool", () => {
+  test("Finding fields agree between the schema and the report tool", () => {
     const fields = block(section(read(schema), "Finding"), "yaml")
-    const stored = [...fields.matchAll(/^([a-z_]+):/gm)].map(match => match[1]).filter(name => !["related_to", "suppressed"].includes(name)).sort()
-    expect(fieldNames(block(section(read(r2), "Detection and Report Contract"), "text"))).toEqual(stored)
+    const stored = [...fields.matchAll(/^([a-z_]+):/gm)].map(match => match[1]).filter(name => name !== "related_to").sort()
     expect(stored.filter(name => !["id", "severity"].includes(name))).toEqual(Object.keys(FINDING_SHAPE.properties!).sort())
     for (const name of ["axis", "dimension", "origin", "label"])
       expect(new RegExp(`^${name}: "([^"\n]+)"`, "m").exec(fields)?.[1].split(" | "), name).toEqual([...FINDING_SHAPE.properties![name].enum!])
-  })
-
-  test("R1 returned fields and merge records agree at their consumers", () => {
-    const contextFields = table(section(read(schema), "REVIEW_CONTEXT — R1")).flatMap(([cell]) => cell.split(/[,;]/).map(field => field.trim()))
-    const returned = [...block(section(read(r1), "Context-Gatherer Brief"), "text").matchAll(/^([a-z_]+):/gm)].map(match => match[1])
-    expect(returned).toEqual(["file_map", "git_history", "evidence", "workspace", "inventory", "coverage_gaps", "dependency_graph", "conventions", "test_coverage", "delta", "prior_review"])
-    for (const field of returned) expect(contextFields).toContain(field)
-    const objectFields = (heading: string) => /\{([^}]+)\}/.exec(section(read(shared), heading))?.[1].split(",").map(field => field.trim())
-    expect(objectFields("Cross-Pass Merge Log")).toEqual(["axes", "kind", "finding_ids", "disposition", "retained_id", "reason"])
-    expect(normalize(section(read(shared), "Cross-Pass Merge Log"))).toContain("kind is same_axis | cross_axis")
-    const names = Object.values(corpus()).map(normalize).join("\n")
-    expect([...names.matchAll(/Mysterious Name → clarify\/rename/g)]).toHaveLength(1)
   })
 
   test("routed unit kinds and names agree with the tool, and both agents have a method for each kind they get", () => {
@@ -217,17 +203,6 @@ describe("full review dual-pass contract", () => {
   })
 })
 
-const v3Only = /\b(?:unit_evidence|unit_plan|module_map|triage|packet(?:s|_assignments)?|producer_contexts|probe(?:s|_tasks|_planning)?|receipts?|brief_measurements|coverage_ledger|unit_results|raw_reports|current.pass.findings)\b|\bassigned (?:unit|q|task)s?\b/i
-function commonInputFields(): string[] {
-  return table(section(read(schema), "REVIEW_INPUT — R2 Children")).flatMap(([cell]) => cell === "REVIEW_INPUT-file" ? [] : cell.split(/[,;]/).map(field => field.trim()))
-}
-
-/** Oracle: the schema's closed transport fields, read
- * before mode-specific serialization and contamination probes. This models the authored
- * transport contract, not a production sanitizer. Missing fields or nested planning
- * annotations fail both modes.
- * Source quotations/prior findings remain evidence; only planning structure is excluded.
- * No fallback/mode disables isolation and these probes do not write review state. */
 describe("plain-facing transport isolation", () => {
   test("truthful checkpoint aborts are explicit without a premature size failure", () => {
     const persistence = normalize(section(read(state), "Persist at R3"))
@@ -235,36 +210,6 @@ describe("plain-facing transport isolation", () => {
     expect(persistence).toMatch(/Abort\/status return target, appended_parts.*missing.*checkpoint_failed\.failed_op.*actual tool responses and the call trace.*none-attempted.*operation that failed and its exact diagnostic/)
     expect(persistence).toContain("Zero accepted parts alone does not erase a rejected append attempt")
     expect(normalize(section(read(r3), "Render and Persist"))).toMatch(/reference owns bounded corvus_review_persist staging, attempt identity, repairs, truthful abort diagnostics and failure disclosure/)
-  })
-
-  test.each(["pr", "local"] as const)("%s review input holds only common source fields", mode => {
-    const fields = commonInputFields()
-    expect(new Set(fields).size).toBe(fields.length)
-    expect(fields).toEqual(Object.keys(REVIEW_INPUT_FIELDS))
-    expect(fields.join(" ")).not.toMatch(v3Only)
-    const common: Record<string, unknown> = Object.fromEntries(fields.map(key => [key, []]))
-    Object.assign(common, { pr_number: mode === "pr" ? 42 : null, pr_url: mode === "pr" ? "https://github.com/example/project/pull/42" : null,
-      schema: REVIEW_INPUT_SCHEMA, mode, repo: "project", evidence: { unavailable: "objects-unavailable" },
-      description: mode === "pr" ? { source: "pr-body", text: "Preserve `result.value` source semantics" } : { source: "local" },
-      ci_status: "none", flags: {}, file_notes: [{ path: "src/example.ts", origin_ranges: [], callers: [], test_files: [] }],
-      prior_review: { findings: [], dispositions: [] }, delta: { available: false } })
-    const decoded = JSON.parse(JSON.stringify(common, null, 2))
-    expect(decoded).toEqual(common)
-    expect(validateReviewInput(decoded)).toEqual({ ok: true })
-    expect(JSON.stringify(decoded)).not.toMatch(v3Only)
-    const parentPlan = { unit_plan: [["plain", "std", "standards", "correctness"], ["v3", "m001", "standards", "correctness"]] }
-    // The entire advertised file is source-only; scheduling state is a separate head-scoped record.
-    expect(JSON.stringify(parentPlan)).toMatch(v3Only)
-    expect(decoded).not.toHaveProperty("unit_plan")
-    for (const seed of ["unit_evidence", "module_map", "probe_tasks", "receipts", "unit_results"]) {
-      const contaminated = structuredClone(decoded)
-      contaminated.file_notes[0][seed] = [{ finding: "must not reach plain" }]
-      expect(JSON.stringify(contaminated)).toMatch(v3Only)
-    }
-    const v3 = { unit_id: "m001", probe_tasks: [], assigned: [{ capture: "disk-capture", coordinates: ["src/example.ts#1"] }] }
-    expect(JSON.stringify(v3)).toMatch(v3Only)
-    expect(validateReviewInput({ ...common, ...v3 }).ok).toBe(false)
-    expect(common).not.toHaveProperty("unit_evidence")
   })
 
   test("default entry points use shared R2 and dispatch templates contain no model override", () => {
@@ -327,7 +272,6 @@ describe("shipped evaluation deny-list", () => {
     }
     expect(prNumbers.some(({ pattern }) => pattern.test("PR #123"))).toBe(false)
     for (const harness of ["review-input.mjs", "review-input.js", "review-input.jsonl", "review-input-plain.json"]) expect(harness).toMatch(evaluationPatterns[3].pattern)
-    expect("review-input.json").not.toMatch(evaluationPatterns[3].pattern)
     expect("Review PR #123").not.toMatch(evaluationPatterns[0].pattern)
     for (const exemption of cutoffExemptions) {
       expect(scan[exemption.path] + "\ncutoff").toMatch(evaluationPatterns[5].pattern)

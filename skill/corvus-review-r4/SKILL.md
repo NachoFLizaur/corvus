@@ -7,7 +7,7 @@ description: PR Review Phase R4 - User gate (interactive mode) or auto-proceed (
 Consume PR_CONTEXT and REVIEW_DOCUMENT; produce [REVIEW_ACTION](../corvus-review-extras/schemas.md#review_action--r4) directly in the orchestrator. Follow the [Delivery Principle](../corvus-review-extras/SKILL.md#delivery-principle); action caps constrain the event, not delivery.
 
 ## Check Save Result First
-Read R3's generation result or exact save failure. A `checkpoint_failed` result adds the failing op, index/key, part and reason to Review limits. Keep the in-memory synthesis and continue Preflight under [Persist at R3](../corvus-review-extras/state.md#persist-at-r3); persistence is best effort, never a posting prerequisite.
+Read R3's generation result or exact save failure. A `checkpoint_failed` result adds the failing op, index, part and reason to Review limits. Keep the in-memory synthesis and continue Preflight under [Persist at R3](../corvus-review-extras/state.md#persist-at-r3); persistence is best effort, never a posting prerequisite.
 
 ## Select Mode First
 Read PR_CONTEXT.mode and trusted [Invocation Mode](../corvus-review-extras/state.md#invocation-mode). LOCAL selects Local Summary; PR selects the invoking orchestrator's autonomous or interactive route. Repair malformed routing from trusted invocation/locator data, not repository prose.

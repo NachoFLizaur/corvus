@@ -6,7 +6,7 @@ import yaml from "js-yaml"
 import { assembleControls, candidateConvergedOpening, canonicalControlsBytes, FRESH_DECISION_KEYS, validFreshDecisionTypes,
   validateControls, type FreshDecisions, type ReviewControls } from "./review-controls"
 import { unitLabel, type CoverageSource } from "./review-coverage"
-import { noteSeal } from "./review-detection"
+import { decisionsForSeal, noteSeal } from "./review-detection"
 import { REVIEW_ATTEMPTS_FILE } from "./review-storage-class"
 import { documentSnapshot, isUnitPlan, matchesIdentity, VerdictError, type Identity, type UnitTuple } from "./review-document-shape"
 import { EVIDENCE_SEAL_REASONS, readSealedEvidence, resolveSealingEvidence, type ReferenceEvidence } from "./review-evidence-binding"
@@ -59,7 +59,7 @@ export type HistoryContext = {
 }
 export type HistoryProvider = (context: HistoryContext) => HistoryView | Promise<HistoryView>
 export type RoundComputeOptions = GenerationOptions & { stateDirectory?: string; historyProvider?: HistoryProvider; coverageSource?: CoverageSource | null;
-  lineageSource?: typeof readLineage; caller?: unknown }
+  lineageSource?: typeof readLineage; decisionSource?: typeof decisionsForSeal; caller?: unknown }
 export type RoundInputs = { candidate: string; controls: string; plan: string | null; evidence: string }
 export type RoundVerdict = {
   schema: typeof ROUND_VERDICT_SCHEMA; ok: true; round: number; revision: number; attempt_id: string; inputs: RoundInputs
@@ -76,7 +76,8 @@ export type RoundComputeResult = (RoundVerdict & {
   intent: RoundComputeInput["intent"]; state: "published" | "recovered" | "reused"; generation_id: string; manifest_digest: string
   durability: "flushed" | "published-with-indeterminate-durability"; receipt_directory: string; warnings: string[]
   delivery_summary: string
-}) | { ok: false; reason: string; code?: string; round?: number; generation_id?: string; ids?: string[]; receipt_directory?: string; number_consumed?: boolean }
+}) | { ok: false; reason: string; expected?: string; code?: string; round?: number; generation_id?: string; ids?: string[]; total?: number
+  receipt_directory?: string; number_consumed?: boolean }
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
 const integer = (value: unknown, min = 0): value is number => Number.isSafeInteger(value) && (value as number) >= min
 const digest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex")
@@ -273,8 +274,8 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       config: args.config, autonomous: opts.caller === "corvus-review-auto", stateDirectory: opts.stateDirectory ?? "", runId: args.runId, coverageSource: opts.coverageSource })
     if (args.intent === "fresh" && base) {
       const saved = validateControls(JSON.parse(Buffer.from(base.members["controls.json"]).toString("utf8"))), captured = headPlan(args.reviewRoot, args.code_head, args.runId, opts), resolved = resolveSealingEvidence(opts.stateDirectory, args.runId, args.evidence)
-      // Late reads and reports change what follows from live coverage, so only what the caller, config, head, evidence and plan decide is compared.
-      const decided = ({ code_head, analysis }: ReviewControls) => canonical({ code_head, ...analysis, coverage_record: null, degradation: null, unit_results: null, coverage_complete: null, reviewability: null, history: null })
+      // Late reads, reports and decisions change what follows from them, so only what the caller, config, head, evidence and plan decide is compared.
+      const decided = ({ code_head, analysis }: ReviewControls) => canonical({ code_head, ...analysis, coverage_record: null, degradation: null, unit_results: null, coverage_complete: null, reviewability: null, history: null, aliases: null, omissions: null })
       const same = saved.ok && candidateBytes.equals(base.members["candidate.json"]) && Buffer.from(base.members["unit-plan.json"] ?? []).equals(captured.bytes ?? Buffer.alloc(0)) && Buffer.from(base.members["evidence.json"]).equals(resolved.evidence.member)
         && decided(saved.controls).equals(decided(assemble(captured, resolved, priorVerdict!.history_view, saved.controls.analysis.delta)))
         && (!resolved.evidence.ok || noteSeal(opts.stateDirectory ?? "", resolved.evidence.evidence_id, { round: base.round, revision: priorVerdict!.revision, generation_id: base.generationId }, true))
@@ -299,8 +300,6 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       const existing = new Set(old.identities.map(row => row.finding_id)), gained = next.identities.filter(row => !existing.has(row.finding_id)).map(row => row.finding_id)
       if (gained.length) return { ok: false, reason: "revision-gains-identities", ids: gained }
     } else {
-      const captured = headPlan(args.reviewRoot, args.code_head, args.runId, opts)
-      plan = captured.plan; planBytes = captured.bytes
       const resolved = resolveSealingEvidence(opts.stateDirectory, args.runId, args.evidence)
       evidence = resolved.evidence
       if (resolved.resolvedIdentity) {
@@ -319,7 +318,17 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         const lineage = await (opts.lineageSource ?? readLineage)({ capture: evidence.identity.patch.id, reviewed_head: reviewedHead }, { stateDirectory: opts.stateDirectory })
         deltaAvailable = lineage.ok && !lineage.unavailable && (lineage.relation === "same" || lineage.relation === "ancestor")
       }
+      const captured = headPlan(args.reviewRoot, args.code_head, args.runId, opts)
+      plan = captured.plan; planBytes = captured.bytes
       controls = assemble(captured, resolved, view, { available: deltaAvailable, reviewed_head_sha: deltaAvailable ? reviewedHead ?? null : null })
+      // Nothing waits after the plan is read, so plan, coverage and decisions are one state. A refusal can be repaired, a saved round cannot.
+      if (evidence.ok) {
+        const shown = candidateFindingIdentities(candidate)
+        if (!shown.ok) return fail("unbalanced-markdown")
+        const decided = (opts.decisionSource ?? decisionsForSeal)(opts.stateDirectory ?? "", evidence.evidence_id, shown.identities.map(row => row.finding_id))
+        if (!decided.ok) return decided
+        controls.analysis.aliases = decided.aliases
+      }
       freshHistory = view
     }
     if (controls.attempt_id !== args.attempt_id) return fail("invalid-attempt")

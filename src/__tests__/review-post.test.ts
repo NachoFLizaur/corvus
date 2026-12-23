@@ -365,17 +365,17 @@ describe("a review sent in parts", () => {
   /** Three parts on a PR of their own, because the tool remembers sent parts for the whole process. The review list shows only what a test puts there. */
   function prepare({ opts, input }: Fixture, marker = `<!-- corvus-review v1 head:${HEAD_SHA} -->\n`) {
     const pr = ++prNumber, bytes = canonicalize({ ...request, event: "REQUEST_CHANGES", body: marker + "text\n\n".repeat(17_000) }), parts = splitReview(JSON.parse(bytes))
-    const gh = { sent: [] as number[], listed: [] as number[], page: "", head: HEAD_SHA, user: "me", answer: async (_part: number): Promise<PostExecResult | void> => {} }
+    const gh = { sent: [] as number[], listed: [] as number[], others: [] as object[], page: "", head: HEAD_SHA, user: "me", answer: async (_part: number): Promise<PostExecResult | void> => {} }
     const exec: PostExec = async (argv, stdin) => {
       const target = argv.join(" "), part = parts.findIndex(part => canonicalize(part) === stdin) + 1, answer = part && await gh.answer(part)
       if (answer) return answer; if (part) gh.sent.push(part)
-      const value = part ? { html_url: REVIEW_URL + part } : target.includes("/comments") ? [] : target.includes("/reviews") ? gh.listed.map(part => ({ id: part, user: { login: "me" },
-        state: part < 3 ? "COMMENTED" : "CHANGES_REQUESTED", commit_id: HEAD_SHA, submitted_at: null, html_url: REVIEW_URL + part, body: parts[part - 1].body }))
+      const value = part ? { html_url: REVIEW_URL + part } : target.includes("/comments") ? [] : target.includes("/reviews") ? gh.others.concat(gh.listed.map(part => ({ id: part, user: { login: "me" },
+        state: part < 3 ? "COMMENTED" : "CHANGES_REQUESTED", commit_id: HEAD_SHA, submitted_at: null, html_url: REVIEW_URL + part, body: parts[part - 1].body })))
         : target.includes("/commits/") ? [{ sha: gh.head, parents: [], commit: { message: "Product change" }, files: [] }] : { head: { sha: gh.head } }
       return { code: 0, stdout: argv[2] === "user" ? gh.user : JSON.stringify(value) + (target.includes("/reviews") ? gh.page : ""), stderr: "" }
     }
     fs.writeFileSync(input.artifactPath, bytes)
-    return { gh, send: () => post({ ...input, prNumber: pr, event: "REQUEST_CHANGES", expectedSha256: createHash("sha256").update(bytes).digest("hex") }, { ...opts, exec }) }
+    return { gh, parts, send: () => post({ ...input, prNumber: pr, event: "REQUEST_CHANGES", expectedSha256: createHash("sha256").update(bytes).digest("hex") }, { ...opts, exec }) }
   }
   const posted = { outcome: "posted", review_url: REVIEW_URL + 3 }, stopped = (reason: string) => ({ outcome: "unknown", reason: `partial: ${reason}` }), unverified = { outcome: "unknown", reason: expect.stringMatching(/^parts unverified: /) }
   test.each([[2, 422, "HTTP 422: Refused"], [3, 422, "HTTP 422: Refused"], [2, 429, "head-moved"]])("a stop at part %i after HTTP %i reports the count and cause, and identical calls send only what is missing", (stop, status, cause) => withFixture(async f => {
@@ -407,6 +407,23 @@ describe("a review sent in parts", () => {
     const running = send(); await begun.promise; gh.listed = [2]; await send()
     gh.listed = []; held.resolve(); await running; gh.answer = async () => {}
     expect([await send(), gh.sent]).toMatchObject([posted, [1, 3]])
+  }))
+  test("an edited review stops at its earlier version instead of counting that as posted", () => withFixture(async f => {
+    const round = `<!-- corvus-review v2 path=.corvus/reviews/pr42 head=${HEAD_SHA} round=2 -->\n`
+    const { gh, parts, send } = prepare(f, round), body = parts[2].body.replaceAll("\n", "\r\n")
+    // What GitHub kept has another verdict and another last text, and none of the earlier parts is listed.
+    const version = (text: string, state: string, login = "me") =>
+      ({ id: 9, user: { login }, state, commit_id: HEAD_SHA, submitted_at: null, html_url: REVIEW_URL + 9, body: text })
+    gh.others = [version(`${body}Before the edit.`, "COMMENTED")]
+    expect(await send()).toMatchObject({ outcome: "unknown", reason: expect.stringContaining(REVIEW_URL + 9), inline_comments_posted: 0 })
+    expect(gh.sent).toEqual([])
+    gh.others.unshift({ ...version(body, "CHANGES_REQUESTED"), html_url: REVIEW_URL + 3 })
+    expect([await send(), gh.sent]).toMatchObject([posted, []])
+    // Neither a stranger's copy nor another review under a marker without a round, which names only the head, is an earlier version or our post.
+    for (const [marker, state, login] of [[round, "COMMENTED", "someone"], [undefined, "COMMENTED"], [undefined, "CHANGES_REQUESTED"]] as const) {
+      const other = prepare(f, marker); other.gh.others = [version(`${other.parts[2].body}Other text.`, state, login)]
+      expect([await other.send(), other.gh.sent]).toMatchObject([posted, [1, 2, 3]])
+    }
   }))
   test.each([undefined, ""].flatMap(marker => ([[{ listed: [1, 2] }, [3], posted], [{ listed: [1, 2, 3] }, [], posted], [{ listed: [1, 2, 3], user: "copied-from" }, [1, 2, 3], posted],
     [{ page: "[" }, [], unverified], [{ listed: [1], user: "" }, [], unverified]] as const).map(row => [marker, ...row] as const)))(

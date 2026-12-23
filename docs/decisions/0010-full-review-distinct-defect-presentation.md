@@ -84,6 +84,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
   `kind: same_axis | cross_axis`, because one audit now covers merging and sharing.
   Resolve earlier-feedback and suppression matches through merge-log aliases/originals in-session; [ADR-0013](0013-durable-saved-rounds.md) persists only alias-to-presented-ID mappings because resume cannot reconstruct originals.
   Keep alias IDs out of posted bodies, because an inline root must expose exactly one ID.
+  Amended by [ADR-0020](0020-saved-review-decisions-and-notes.md): the tool stores merges and drops as decisions; there is no log in the conversation.
 - Preserve event decision and convergence rules, because the representative retains the
   maximum severity. R5 notes shared counts separately from primary-axis series trends.
   Light's behavior stays unchanged, because its own label/count contract is not this decision.

@@ -3,6 +3,7 @@ import { isReviewHead, isReviewUuid as uuid } from "./review-state-io"
 
 export const LIGHT_REVIEW_DIRECTORY = ".light"
 const REVIEW_STAGING_DIRECTORY = ".staging"
+export const CANDIDATE_STAGING_PATH = `${REVIEW_STAGING_DIRECTORY}/candidate`
 export const ROUND_ENTRY_PREFIX = "round-"
 export const GENERATION_DIRECTORY_PREFIX = "generation-"
 export const GENERATION_TEMPORARY_SUFFIX = ".tmp"
@@ -18,7 +19,7 @@ export type GenerationMemberName = typeof GENERATION_MEMBER_NAMES[keyof typeof G
 export type ReviewStorageKind = "namespace-root" | "head-directory" | "legacy-head-record" | "round-entry"
   | "staged-plan-input" | "auxiliary-head-record" | "attempt-state"
   | "generation-directory" | "generation-member" | "manifest" | "pointer" | "delivery-record" | "staging"
-  | "root-candidate" | "root-delivery-artifact" | "reference-input" | "facts" | "lock" | "light" | "legacy-root" | "other" | "outside"
+  | "root-candidate" | "root-delivery-artifact" | "facts" | "lock" | "light" | "legacy-root" | "other" | "outside"
 type ReviewStorageClass = {
   kind: ReviewStorageKind
   path: string | null
@@ -41,7 +42,7 @@ const headRecords = new Map<string, ReviewStorageKind>([
 const rootRecords = new Map<string, ReviewStorageKind>([["candidate.json", "root-candidate"], ["post-request.json", "root-delivery-artifact"],
   [REVIEW_ATTEMPTS_FILE, "attempt-state"],
   [UNIT_PLAN_REJECTION_FILE, "staged-plan-input"],
-  ["review-input.json", "reference-input"], ["verified_facts.yaml", "facts"], ["lock.yaml", "lock"], [".lock", "lock"]])
+  ["verified_facts.yaml", "facts"], ["lock.yaml", "lock"], [".lock", "lock"]])
 
 export function roundEntryName(round: number, allocationId: string): string {
   if (!positive(round) || !uuid(allocationId)) throw new Error("Invalid round entry")
@@ -74,9 +75,6 @@ export function parseGenerationTemporaryName(name: string): { targetName: string
     ? { targetName, temporaryId } : null
 }
 
-export function reviewStagingPath(target: "input" | "candidate"): string {
-  return `${REVIEW_STAGING_DIRECTORY}/${target}`
-}
 export function completedStagingName(id: string): string { return `.completed-${id}` }
 
 function temporarySegment(name: string): boolean {

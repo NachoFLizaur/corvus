@@ -24,7 +24,7 @@ describe("full-review documentation matches prompt contracts", () => {
   })
 
   test("0.11.2 records the numbered-unit, diagnostics, staging and durable-worktree patch", () => {
-    expect(read("CHANGELOG.md").match(/^## (.+)$/m)?.[1]).toMatch(/^0\.12\.0 — /)
+    expect(read("CHANGELOG.md").match(/^## (\d.+)$/m)?.[1]).toMatch(/^0\.12\.0 — /)
     expect(JSON.parse(read("package.json")).version).toBe("0.12.0")
     const entry = releaseEntry("0.11.2")
     expect(entry).toContain("### Fixed")
@@ -179,7 +179,7 @@ describe("full-review documentation matches prompt contracts", () => {
     for (const option of ["Keep the separation", "Reuse light's standards+spec label", "Count shared defects in both axes", "Primary axis plus (+k shared)"]) expect(adr).toContain(option)
     expect(read("docs/decisions/README.md")).toContain("For partial supersession, qualify `supersedes` with the exact clause and scope")
     expect(read("docs/decisions/0001-single-adaptive-plan.md")).not.toMatch(/^superseded_by:/m)
-    for (const path of ["README.md", "docs/CORVUS-REVIEW-SKILL-SET.md", "AGENTS.md", r3, "skill/corvus-review-extras/dual-pass.md", "docs/decisions/0008-full-review-dual-pass-detection.md"]) expect(read(path), path).toContain("0010-full-review-distinct-defect-presentation.md")
+    for (const path of ["README.md", "docs/CORVUS-REVIEW-SKILL-SET.md", "AGENTS.md", r3, "docs/decisions/0008-full-review-dual-pass-detection.md"]) expect(read(path), path).toContain("0010-full-review-distinct-defect-presentation.md")
     for (const prose of [normalize(detection), normalize(read(r3))]) {
       expect(prose).toContain("(+k shared)")
       expect(prose).toMatch(/grand total counts distinct defects/i)
