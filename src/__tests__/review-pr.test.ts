@@ -36,9 +36,9 @@ describe("review PR metadata, head and files", () => {
       for (const op of ["identity", "config", "find", "local", "repo", "post", undefined]) expect(isPrCallerAllowed(caller, op)).toBe(false)
     }
     for (const caller of [undefined, null, "unknown", { agent: "security-reviewer" }]) expect(isPrCallerAllowed(caller, "metadata")).toBe(false)
-    for (const op of ["capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"]) {
+    for (const op of ["capture", "inventory", "evidence", "content", "history", "blame", "lineage", "state"]) {
       for (const caller of ["pr-light-reviewer", "corvus-review-light", "pr-comment-writer"]) expect(isPrCallerAllowed(caller, op)).toBe(false)
-      for (const caller of ["pr-code-reviewer", "security-reviewer", "pr-context-gatherer"]) expect(isPrCallerAllowed(caller, op)).toBe(!["capture", "coverage"].includes(op))
+      for (const caller of ["pr-code-reviewer", "security-reviewer", "pr-context-gatherer"]) expect(isPrCallerAllowed(caller, op)).toBe(!["capture", "state"].includes(op))
       for (const caller of ["corvus-review", "corvus-review-auto"]) expect(isPrCallerAllowed(caller, op)).toBe(true)
     }
     for (const op of ["head", "diff", "files", "reviews"]) expect(isPrCallerAllowed("pr-comment-writer", op)).toBe(true)

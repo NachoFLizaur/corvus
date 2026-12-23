@@ -3,9 +3,10 @@ import { createHash, randomUUID } from "node:crypto"
 import * as nodeFs from "node:fs"
 import { resolve } from "node:path"
 import yaml from "js-yaml"
-import { assembleControls, candidateConvergedOpening, canonicalControlsBytes, FRESH_DECISION_KEYS, validFreshDecisionTypes,
+import { assembleControls, candidateConvergedOpening, canonicalControlsBytes, FRESH_DECISION_KEYS, savedAliases, validFreshDecisionTypes,
   validateControls, type FreshDecisions, type ReviewControls } from "./review-controls"
 import { unitLabel, type CoverageSource } from "./review-coverage"
+import { noteSeal } from "./review-detection"
 import { REVIEW_ATTEMPTS_FILE } from "./review-storage-class"
 import { documentSnapshot, isUnitPlan, matchesIdentity, VerdictError, type Identity, type UnitTuple } from "./review-document-shape"
 import { EVIDENCE_SEAL_REASONS, readSealedEvidence, resolveSealingEvidence, type ReferenceEvidence } from "./review-evidence-binding"
@@ -267,6 +268,14 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     let priorVerdict: RoundVerdict | undefined
     let freshHistory: HistoryView | undefined, round = args.round!
     if (base) priorVerdict = savedVerdict(base)
+    if (args.intent === "fresh" && base) {
+      const saved = validateControls(JSON.parse(Buffer.from(base.members["controls.json"]).toString("utf8"))), sealed = readSealedEvidence(base.members["evidence.json"]), { aliases, omitted } = savedAliases(args)
+      const a = saved.ok ? saved.controls.analysis : undefined, plan = headPlan(args.reviewRoot, args.code_head, args.runId, opts).bytes, evidence = args.evidence && "evidence_id" in args.evidence ? args.evidence.evidence_id : undefined
+      const same = a && sealed && candidateBytes.equals(base.members["candidate.json"]) && Buffer.from(base.members["unit-plan.json"] ?? []).equals(plan ?? Buffer.alloc(0)) && (!sealed.ok || evidence === sealed.evidence_id)
+        && a.scope === (args.scope ?? "full") && a.delta_base === (args.delta_base ?? null) && a.omissions.aliases === omitted && canonical(a.aliases).equals(canonical(aliases))
+      if (same && evidence) noteSeal(opts.stateDirectory ?? "", evidence, { round: base.round, revision: priorVerdict!.revision, generation_id: base.generationId }, true)
+      return same ? resultOf(priorVerdict!, args, { ...base, state: "recovered", durability: "flushed" }) : { ok: false, reason: "attempt-already-published", round: base.round, generation_id: base.generationId }
+    }
     if (args.intent === "revision") {
       const inherited = validateControls(JSON.parse(Buffer.from(base!.members["controls.json"]).toString("utf8")))
       if (!inherited.ok) return fail("invalid-generation-controls")
@@ -295,9 +304,9 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         if (e.code_head !== args.code_head || e.mode !== identity.mode || e.name !== (identity.mode === "pr" ? identity.repo : args.name)
           || e.owner !== (identity.mode === "pr" ? identity.owner : null) || e.pr !== (identity.mode === "pr" ? identity.pr_number : null)) return fail("invalid-review-identity")
       }
-      const view = base ? priorVerdict!.history_view : await (opts.historyProvider ?? createHistoryProvider())({ input: args, identity, receiptIdentity,
+      const view = await (opts.historyProvider ?? createHistoryProvider())({ input: args, identity, receiptIdentity,
         inventory, previousView: null, options: opts })
-      round = base?.round ?? nextRound(inventory, view, issuedRound)
+      round = nextRound(inventory, view, issuedRound)
       const admission = evaluateHistoryAdmission(view, round, args.forceDelta)
       const previous = previousCompleteRound(view, round)
       const reviewedHead = args.scope === "delta" ? args.delta_base : previous?.code_head
@@ -322,16 +331,6 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     const marker = parseReviewMarker(candidate.body)
     if (candidate.commit_id !== args.code_head || marker?.head !== args.code_head || marker.round !== round || marker.path !== `.corvus/${namespace}`) {
       return { ok: false, reason: "marker-round-mismatch", round }
-    }
-    if (args.intent === "fresh" && base && priorVerdict) {
-      controls.presentation.verdict_claim = priorVerdict.converged ? "converged" : "not_converged"
-      const inputs: RoundInputs = { candidate: digest(candidateBytes), controls: digest(canonicalControlsBytes(controls)),
-        plan: planBytes ? digest(planBytes) : null, evidence: evidence.digest }
-      if (!canonical(inputs).equals(canonical(priorVerdict.inputs))) {
-        return { ok: false, reason: "attempt-already-published", round: base.round, generation_id: base.generationId }
-      }
-      return resultOf(priorVerdict, args, { state: "recovered", durability: "flushed", generationId: base.generationId,
-        manifestDigest: base.manifestDigest, receiptDirectory: base.receiptDirectory, diagnostics: base.diagnostics })
     }
     if (args.intent === "revision") controls = { ...controls, presentation: { ...controls.presentation, converged_opening: candidateConvergedOpening(candidate) } }
     const derived = deriveRoundEvidence({ candidate, controls, plan, evidence, round, priorCoverage: priorVerdict?.coverage })
@@ -370,6 +369,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       ...(base && published.reason === "attempt-conflict" ? { round: base.round, generation_id: base.generationId } : published.round ? { round: published.round } : {}),
       receipt_directory: published.receiptDirectory, ...reviewIoDiagnostic(published),
       ...(published.numberConsumed !== undefined ? { number_consumed: published.numberConsumed } : {}) }
+    if (evidence.ok) noteSeal(opts.stateDirectory ?? "", evidence.evidence_id, { round, revision, generation_id: published.generationId }, args.intent === "fresh")
     return resultOf(verdict, args, published)
   } catch (error) {
     return { ok: false, reason: unexpectedReviewIo(error) ? "round-read-error" : error instanceof ReviewDirectoryError ? error.reason : error instanceof VerdictError ? error.message

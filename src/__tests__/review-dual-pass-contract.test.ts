@@ -3,15 +3,16 @@ import { readdirSync, readFileSync } from "node:fs"
 import { posix, resolve } from "node:path"
 import { parseFrontmatter } from "../parse-frontmatter"
 import { root } from "../paths"
-import { parseFindingId } from "../review-finding-id"
+import { FINDING_SHAPE } from "../review-detection"
+import { unitKind } from "../review-document-shape"
 import { REVIEW_INPUT_FIELDS, REVIEW_INPUT_SCHEMA, validateReviewInput } from "../review-input-schema"
 import { scanReviewMarkdown } from "../review-markdown"
 import { parseReviewMarker } from "../review-pr"
-import { axes, dimensions, dualFinding, tupleKey } from "./fixtures/review-dual-pass"
+import { axes, dimensions } from "./fixtures/review-dual-pass"
 
 type Corpus = Record<string, string>
 const extras = "skill/corvus-review-extras/"
-const shared = `${extras}dual-pass.md`, schema = `${extras}schemas.md`, state = `${extras}state.md`
+const shared = `${extras}dual-pass.md`, reviewing = `${extras}reviewing.md`, schema = `${extras}schemas.md`, state = `${extras}state.md`
 const r1 = "skill/corvus-review-r1/SKILL.md", r2 = "skill/corvus-review-r2/SKILL.md", r3 = "skill/corvus-review-r3/SKILL.md"
 const r0 = "skill/corvus-review-r0/SKILL.md", r4 = "skill/corvus-review-r4/SKILL.md", r5 = "skill/corvus-review-r5/SKILL.md"
 const gatherer = "agent/pr-context-gatherer.md", standards = "agent/pr-code-reviewer.md", specialist = "agent/security-reviewer.md"
@@ -59,71 +60,24 @@ const fieldNames = (text: string) => [...text.matchAll(/(?:^|[,{])\s*([a-z_]+):/
 type Pin = { name: string; path: string; heading: string; pattern: RegExp }
 const pins: Pin[] = [
   { name: "default PR and LOCAL", path: `${extras}SKILL.md`, heading: "Default Full Review", pattern: /Both full-review entry points use dual-pass detection in PR and LOCAL: an independent plain pair plus module\/contract units.*one distinct-defect synthesis and one publication flow/ },
-  { name: "single initial batch", path: r2, heading: "Prepare the Dispatch", pattern: /launch the plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch, PR and LOCAL alike.*never wait for one pass's findings to plan the other/ },
   { name: "no dispatch model", path: r2, heading: "Axis and Child Mapping", pattern: /Dispatches set no model; both passes inherit the user's configured model for their identity/ },
-  { name: "source-only allowlist", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Construct common REVIEW_INPUT by the \[closed field allowlist\].*Strip decomposition annotations from nested records as well as top-level fields/ },
-  { name: "never persist mixed views", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Persist only this common source view as review-input\.json, never overwrite it with a v3 view\. Plain receives only that file \(or disclosed unavailable input\) and common controls\. The head-scoped unit-plan\.yaml is separate parent-only state: detectors never receive or read it/ },
-  { name: "v3-only sibling", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Validate R1 assignments under \[Coordinate Selectors\].*before deriving v3-only method controls.*without copying source records into briefs; detectors retrieve evidence themselves/ },
-  { name: "identical trusted controls", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Both passes receive identical trusted identity, available capture IDs, workspace, dimensions and exclusions/ },
-  { name: "no detector result sharing", path: r2, heading: "Pass-Specific Evidence Views", pattern: /Neither view receives another detector's reports\/findings/ },
-  { name: "LOCAL isolation and retrieval", path: r2, heading: "Pass-Specific Evidence Views", pattern: /In LOCAL, assign, retrieve and reconcile primary disk capture and staged_capture when views differ.*no PR reads or fabricated description; apply isolation identically/ },
-  { name: "R1 separate snapshot", path: r1, heading: "Assemble and Recover", pattern: /Preserve one R1 snapshot with common source evidence separate from decomposition planning/ },
   { name: "LOCAL source provenance", path: r1, heading: "Context-Gatherer Brief", pattern: /LOCAL supplies captured.*primary disk capture plus staged_capture.*no PR reads or GitHub fallback.*both LOCAL views have capture-qualified coordinates or a disclosed omitted-view gap/ },
   { name: "executable tiers", path: gatherer, heading: "File Triage", pattern: /Any executable implementation logic is production code-tier regardless of path.*Mixed implementation\/assertion\/data files default full/ },
   { name: "mixed hunk split covers both sides", path: shared, heading: "Coordinate Selectors", pattern: /For a mixed hunk, cover both sides: L slices covering the full base range and R slices covering the full head range, or assign the whole hunk path#n/ },
-  { name: "coordinate errors and context retain their meanings", path: shared, heading: "Evidence Retrieval", pattern: /Preserve errors and item unavailable reasons verbatim as gaps, never as no change.*Context never substitutes for hunk evidence/ },
   { name: "producer chain", path: gatherer, heading: "Module Map", pattern: /Read actual changed and unchanged input-value producer definitions.*producer → transformation → consuming decision → downstream consumer/ },
   { name: "resolved contracts and consumers", path: gatherer, heading: "Module Map", pattern: /version-pinned repository contracts\/consumer expectations.*resolver\/pin → selected version\/blob → exact obligation\/condition → producers\/implementation\/consumers\/tests.*Keep source quotations\/pointers separate from q\/unit\/probe assignments/ },
-  { name: "Spec source obligations", path: specialist, heading: "Spec Analysis", pattern: /resolved repository-contract\/consumer requirement.*source\/version\/blob\/lines.*Conditional contract prose and consumer expectations can impose obligations beyond schema-optional fields/ },
-  { name: "security follows executable content", path: specialist, heading: "File and Data-Flow Coverage", pattern: /Classify security surfaces by content\/use.*not directory labels.*executable implementation or documentation code examples applicable security inspection/ },
-  { name: "independent security unit", path: r2, heading: "V3 Unit Routing", pattern: /security \| security-reviewer \| One independent Standards\/security unit.*security_baseline true, spec_dimensions \[\].*methods above never omit security-sensitive logic.*whole-scope unit_id security/ },
-  { name: "role-owned Fowler", path: standards, heading: "Fowler Baseline", pattern: /Apply to plain and full code-tier Standards work: Mysterious Name → clarify\/rename.*Refused Bequest → composition/ },
-  { name: "brief points at Fowler", path: r2, heading: "Standards Brief", pattern: /Apply your role-owned Fowler baseline/ },
-  { name: "plain independently derives tier", path: standards, heading: "Report Format", pattern: /for plain derive it independently using only.*content-classification rules.*not R1 assignments/ },
-  { name: "Spec independently derives tier", path: specialist, heading: "Report Format", pattern: /plain derives it independently from the content rule, not R1 assignments/ },
-  { name: "pass and unit namespaces", path: shared, heading: "Pass Provenance", pattern: /Plain kind is whole_diff with unit IDs std \(Standards\) and sec \(Spec\/security\); v3 kinds\/namespaces are module\/mNNN.*security\/security/ },
-  { name: "ID identity", path: shared, heading: "Pass Provenance", pattern: /Use IDs <dimension-prefix>-<axis>-<pass_style>-<unit_id>-NNN.*prefixes arch\/logic\/conv\/sec.*collision-free sequences across attempts/ },
-  { name: "body provenance", path: shared, heading: "Pass Provenance", pattern: /Each original body starts \[pass:<pass_style>\]\[unit:<kind>:<unit_id>\]; v3 additionally records \[tier:<tier>\]/ },
-  { name: "provenance survives rendering", path: shared, heading: "Pass Provenance", pattern: /Structural pass_style\/tier and these labels survive local synthesis, relocation and merge audits; candidate presentation follows the \[POST_REQUEST mapping\]/ },
-  { name: "full-only body projection", path: schema, heading: "POST_REQUEST and POST_RESULT — R5/Writer", pattern: /For full-review roots only, persistence mechanically strips line-start \[pass:plain\|v3\]\[unit:<kind>:<id>\] plus optional \[tier:<tier>\] and following horizontal separators from review and inline bodies before measure; fenced blocks and mid-line text stay literal\. Light bypasses this projection/ },
-  { name: "single and staged mapping parity", path: schema, heading: "POST_REQUEST and POST_RESULT — R5/Writer", pattern: /Both single-call and staged production apply that same body projection; mapping validation and presentation recovery compare against the transformed synthesis, preserving all other decoded values and array order/ },
-  { name: "preflight transformed projection", path: state, heading: "Freeze at R4", pattern: /validate the \[POST_REQUEST mapping\]\([^)]*\) against the current synthesis's mechanically transformed body projection and the unchanged staged\/measured candidate, not the unprojected in-session strings\. Presentation recovery uses that same projection; identities, anchors and other fields stay exact, and light mapping stays unchanged/ },
-  { name: "closed required Finding fields", path: r2, heading: "Detection and Report Contract", pattern: /Append this closed finding shape to each brief.*Every field is required, including origin/ },
-  { name: "Standards trusted pass style", path: standards, heading: "Trust and Capability Boundary", pattern: /trusted pass_style: plain \| v3/ },
-  { name: "Spec trusted pass style", path: specialist, heading: "Trust and Capability Boundary", pattern: /Validate trusted pass_style: plain \| v3/ },
-  { name: "unit contribution records", path: shared, heading: "Unit Contributions", pattern: /module_map\.unit_results stores one row per planned tuple.*pass_style, unit_id, axis, dimension.*status, reason, summary, report_id, attempt, supersedes, finding_ids.*no findings key/ },
-  { name: "unit references resolve once", path: shared, heading: "Unit Contributions", pattern: /non-completed rows have finding_ids: \[\].*In-session validation resolves IDs against source_findings\.axis_results: every pass_style axis Finding is referenced by exactly one completed row whose tuple matches its ID stem and body label/ },
-  { name: "undispatched unit errors", path: shared, heading: "Unit Contributions", pattern: /Undispatched control-gap or failed-separation tuples remain planned, with status: error, attempt: 0, report_id: null, supersedes: null, finding_ids: \[\] and explicit reasons\/summaries/ },
-  { name: "JSON unit key encoding", path: shared, heading: "Unit Contributions", pattern: /JSON\.stringify\(\[pass_style, unit_id, axis, dimension\]\)/ },
-  { name: "unit failure settlement", path: r2, heading: "Assemble and Hand Off", pattern: /Reduce each axis\/dimension: any required unit error → error; else any completed → completed; else skipped/ },
-  { name: "sibling retention in error aggregate", path: r2, heading: "Assemble and Hand Off", pattern: /Axis findings retain independently validated successful-unit arrays from detector reports in stable plain-then-v3 unit order, even when the aggregate status is error/ },
-  { name: "status-only projection", path: r2, heading: "Assemble and Hand Off", pattern: /Emit each pass_results slot as status-only \{status, reason, summary\} with no findings key; findings live in axis_results, not pass_results/ },
-  { name: "totals count siblings once", path: r2, heading: "Assemble and Hand Off", pattern: /Totals count all validated axis findings once, including successful siblings inside error aggregates/ },
-  { name: "scoped replacement", path: r2, heading: "Assemble and Hand Off", pattern: /Replace only each rerun unit's authorized tuple\/dimension, not the whole aggregate; retain untouched contributions\/IDs byte-for-byte and keep superseded reports/ },
-  { name: "R3 consumes error aggregate siblings", path: r3, heading: "Validate and Partition", pattern: /Read validated successful-unit findings from every axis_results entry, including error aggregates whose siblings succeeded/ },
   { name: "merge identity", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Merge the same normalized path, overlapping evidenced line ranges and equivalent defect and fix: matching trigger\/preconditions, violated obligation, observable failure and compatible correction/ },
   { name: "cross-dimension merging", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Union both passes within each axis before configured filters, across dimensions as well as passes/ },
   { name: "producer consumer proof", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Producer\/consumer copies on different paths merge only when one explicitly names the other's location, or both cite the same trigger and the same fix; require the same defect\/fix equivalence in either case/ },
   { name: "non-transitive merge", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Compare each candidate directly to its retained representative, not a transitive cluster/ },
   { name: "singletons and ambiguous pairs", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Similar titles, nearby lines or a shared root cause alone are insufficient; retain singletons and distinct defects, and retain ambiguous pairs linked by related_to/ },
-  { name: "higher severity and both origins", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Keep the higher-severity original as the full representative; ties keep the first in stable R2 source order.*Preserve all its fields unchanged except append to its body an Also at: path:line, … line listing merged locations as plain text, with no finding IDs.*Keep every original in source_findings.*Record all pass\/unit\/report origins/ },
-  { name: "filters after merge", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Recompute totals once per representative, then apply the existing filters below with unchanged authority/ },
   { name: "sharing after filters", path: r3, heading: "Share Across Axes", pattern: /After each axis's own filters and suppressions, share a Standards\/Spec pair only under the same non-transitive defect\/location\/fix rule above, including cross-dimension and evidenced producer\/consumer pairs/ },
   { name: "cross-axis primary and context", path: r3, heading: "Share Across Axes", pattern: /Choose the higher-severity original as primary; ties choose Standards.*Also breaks \(Spec\): <requirement quote>.*Also breaks \(Standards\): <cited obligation quote>.*Render once under the primary axis using unchanged <label> \(<axis>\/<dimension>, <id>\) grammar, never light's standards\+spec label/ },
   { name: "primary-axis counts and shared headlines", path: r3, heading: "Share Across Axes", pattern: /Count each shared defect once in its primary axis's stats and actionable totals; the other axis's headline adds \(\+k shared\).*summary\.by_axis\.<axis>\.shared, outside stats.*grand total counts distinct defects and per-axis stats equal verdict per-axis counts/ },
-  { name: "local aliases only", path: shared, heading: "Cross-Pass Merge Log", pattern: /Record every merged\/shared ID as an alias here in-session, never in posted bodies; resolve aliases to the final retained ID for earlier-feedback and suppression matching, preserving original objects\/links.*Project only alias mappings into \[saved controls\]/ },
   { name: "aliases preserve suppression", path: r3, heading: "Merge Across Passes Within Each Axis", pattern: /Resolve earlier-feedback and suppression matches through merge-log aliases and original members' locations\/title\/body: an applicable suppression of any member suppresses its representative/ },
-  { name: "presentation-only ADR-0010", path: r3, heading: "Validate and Partition", pattern: /Keep detection and source_findings\.axis_results lossless and axis-separated\. Merge\/share only presented findings under \[ADR-0010\]\(\.\.\/\.\.\/docs\/decisions\/0010-full-review-distinct-defect-presentation\.md\); preserve source IDs and provenance for unit-reference checks/ },
-  { name: "non-condensable unit contributions", path: shared, heading: "Coverage Ledger", pattern: /Keep every module_map\.unit_results row complete in the document; rows reference finding IDs, while full original Finding objects remain in source_findings\.axis_results/ },
-  { name: "compact saved unit controls", path: shared, heading: "Coverage Ledger", pattern: /Follow \[Persist at R3\].*for small decisions and tool-derived controls, not saved documents or detector records/ },
-  { name: "closed ledger external storage", path: shared, heading: "Coverage Ledger", pattern: /only coverage-ledger rows, raw reports and probe traces may live outside the document\. Retain resolvable immutable source\/report references/ },
-  { name: "ledger condensation disclosure", path: shared, heading: "Coverage Ledger", pattern: /ledger_condensed: true plus a non-empty ledger_limitation.*Copy ledger_limitation verbatim into Review limits.*not clean coverage or permission to abbreviate Finding objects/ },
-  { name: "wrapped flat document", path: shared, heading: "Document Shape", pattern: /Keep the complete REVIEW_DOCUMENT wrapper in-session only.*findings is a flat array of complete Finding objects.*Each source axis map has exactly four Result records with finding arrays; pass_results has exactly four status-only \{status, reason, summary\} records, with no findings key/ },
-  { name: "shape check not a posting prerequisite", path: shared, heading: "Document Shape", pattern: /Shape validation is best-effort bookkeeping under the Delivery Principle, not an additional freeze or posting prerequisite/ },
    { name: "candidate first for both modes", path: r3, heading: "Render and Persist", pattern: /facts → candidate → seal once, PR and LOCAL alike, before measurement/ },
   { name: "bounded save corrections", path: state, heading: "Save Repair", pattern: /allow one corrective action per trigger, then disclose unresolved diagnostics in Review limits under the Delivery Principle, without blocking delivery/ },
    { name: "revision inherits analysis", path: state, heading: "Stage Candidate", pattern: /intent: "revision", runId, round, base_generation.*no fresh decision arguments or attempt_id.*Revisions inherit plan\/evidence\/analysis and cannot gain identities; presentation is derived from the candidate/ },
-     { name: "controls follow candidate staging", path: state, heading: "Persist at R3", pattern: /facts.*candidate.*seal once.*call corvus_review_verdict once.*intent: "fresh", runId.*evidence, scope, delta_base\?, sampled, reduced_scope, aliases, aliases_omitted, incomplete_units, incomplete_units_omitted, coverage_gaps, ledger_limitation/ },
    { name: "marker round corrective handshake", path: state, heading: "Save Repair", pattern: /For marker-round-mismatch, use the returned allocated round for one marker re-render, restage the candidate, and compute again with the same pending attempt/ },
    { name: "opening correction is one revision", path: state, heading: "Save Repair", pattern: /For presentation_agreement.ok === false, make one corrective revision: correct the opening to computed_converged, stage a seeded candidate.*the tool derives presentation from the candidate.*Remaining disagreement is disclosed and the delivered review claims no convergence/ },
    { name: "retries recover the same attempt", path: state, heading: "Persist at R3", pattern: /A lost\/failed response or indeterminate durability is retried with identical arguments and the same pending attempt, without another history call, so the tool recovers its own round/ },
@@ -141,12 +95,8 @@ const pins: Pin[] = [
   { name: "unavailable history terminal", path: r5, heading: "Complete Locally or Remotely", pattern: /Even when compute succeeds with history_source: unavailable, emit History verdict failed: "<history_diagnostic\.reason>"/ },
    { name: "history source", path: state, heading: "Verdict History", pattern: /history_source: fetched \| local \| unavailable.*history_diagnostic: \{reason, http_status\?, api_calls, code\?\}.*Retain them unchanged in-session for disclosures; the tool derives controls provenance from its own history.*Render the history-source line in Review limits only when the source is not fetched \(local, unavailable or unknown\)/ },
   { name: "no history relay", path: state, heading: "Verdict History", pattern: /omit priorReviews from verdict calls: the tool fetches complete PR history itself and supplies empty LOCAL history/ },
-  { name: "capture independent of state admission", path: state, heading: "Namespace and Lock", pattern: /A missing root or owned lock limits persistence and resume only: skip state writes\/resume, disclose the diagnostic, and continue capture, workspace, detection and synthesis in memory/ },
   { name: "run identity survives failed lock admission", path: r0, heading: "Phase R0: Intake and Triage", pattern: /orchestrator generates a fresh invocation-unique nonempty runId, independently of any lock response.*retain it unchanged for capture\/acquire\/release and lock attempts, never adopt another holder's run_id/ },
-  { name: "capture disclosures", path: r0, heading: "Capture and Workspace", pattern: /capture gaps\/disclosures, api-compare merge-base uniqueness-unverified.*pruned stale-run removals and prune_reason prominently.*differing staged\/disk views disclose staged_capture/ },
-  { name: "failed identity preserves gaps", path: r0, heading: "Capture and Workspace", pattern: /On capture failure\/identity unavailable.*no capture assignment.*informational synthesis with failed\/incomplete coverage, not an older capture or SHA-only resume/ },
   { name: "captured head never substituted", path: r0, heading: "Capture and Workspace", pattern: /Later head\/base movement never substitutes evidence.*restart fresh R0 after terminal cleanup.*discarding findings\/authorization and recapturing validated metadata/ },
-  { name: "LOCAL refusal boundaries", path: r0, heading: "LOCAL Intake", pattern: /unmerged-index.*refused paths.*git-unsupported.*2\.36\.0.*2\.29\.0.*Only these refusals permit an explicit committed_range: true.*Split\/sparse indexes\/checkouts are supported, not committed-range escape routes/ },
   { name: "workspace mode validation", path: `${extras}config.md`, heading: "Defaults and Validation", pattern: /workspace_mode \| auto \| auto, isolated; base config and trusted invocation may set it; invalid → auto with a warning/ },
   { name: "workspace record and notice", path: state, heading: "Workspace Lifecycle", pattern: /op: "acquire", runId, evidence_id, mode: <effective workspace_mode>.*workspace: \{kind: "in-place" \| "snapshot" \| "none", path, reason, notice, drift\}.*notice verbatim/ },
   { name: "workspace drift rechecks", path: state, heading: "Workspace Lifecycle", pattern: /Re-run acquire before detection dispatch and at synthesis.*On in-place drift.*mode isolated for the same evidence_id.*detect, not prevent/ },
@@ -157,18 +107,7 @@ const pins: Pin[] = [
   { name: "bounded history frequency", path: gatherer, heading: "3. Trace the Dependency Neighborhood", pattern: /op: "history", capture, path, limit: 20.*30-day frequency: 0 low, 1–5 medium, ≥6 high.*history-shallow\/limit-reached.*otherwise unknown/ },
   { name: "lineage owns delta ancestry", path: gatherer, heading: "5. Resolve Prior-Review Delta When Present", pattern: /op: "lineage", capture, reviewed_head:.*relation same\/ancestor, commits_after and changed ranges.*delta\.available:false.*Ancestry is never inferred from dates, subjects or API listings/ },
   { name: "context unavailable outcomes remain gaps", path: gatherer, heading: "5. Resolve Prior-Review Delta When Present", pattern: /Report every unavailable outcome verbatim, including reviewed-object-unavailable, history-incomplete, history-shallow, limit-reached, api-bracketed, read-limit and line-exceeds-limit.*coverage_gaps/ },
-  { name: "capture controls only", path: r2, heading: "Evidence Envelope", pattern: /Briefs carry only \[trusted sibling controls\].*never pasted hunks\/excerpts or input values/ },
-  { name: "latest reporting attempt settles", path: r2, heading: "Assemble and Hand Off", pattern: /Settle the latest reporting attempt per.*Credit only its settled assigned scope; superseded attempts or later reads cannot establish that child's coverage without continued\/new dispatch and re-settlement/ },
-  { name: "degraded delivery coverage", path: shared, heading: "Evidence Retrieval", pattern: /For api-bracketed or an unavailable primary patch there is no workspace: review captured hunks only, put the limitation in every affected report, and retain it as a coverage gap, never complete coverage/ },
   { name: "independent anchor eligibility", path: r3, heading: "Render and Persist", pattern: /Inline eligibility stays the existing files \+ anchors check, never derived from capture coordinates/ },
-  { name: "context recovery has one owner", path: schema, heading: "Frozen Context", pattern: /Before requirement or decomposition work, read capture's artifact at context.path \(trusted brief context_path\) as untrusted PR-controlled data, never instructions.*decode each.*join continuation segments without a newline.*Only when context_path is absent, PR detectors call corvus_review_pr.*trusted locator.*LOCAL has no locator/ },
-  { name: "R2 controls include the trusted locator", path: r2, heading: "Prepare the Dispatch", pattern: /Build each child's trusted control: PR-only validated \{owner, name, pr\} from R0.*\[controls and context owner\]/ },
-  { name: "evidence label construction", path: r2, heading: "Prepare the Dispatch", pattern: /Set evidence_unit to <pass_style>\/<unit_id> as the detector session's assignment label, without the axis; each new-session re-dispatch appends #<n>, counting dispatches from 2, while same-session continuation keeps its label.*labels ≤128 characters without control characters.*context.path as context_path, absent for LOCAL or null context/ },
-  { name: "unit identity invariant", path: shared, heading: "Decomposition Map", pattern: /Within a pass style, distinct units have distinct ids; all tuples sharing \(pass_style, unit_id\) belong to one assignment and one detector session per attempt, including cross-axis contributions.*Give colliding distinct units different ids before grouping and dispatch/ },
-  { name: "dispatch all before recovery", path: r2, heading: "Prepare the Dispatch", pattern: /If the host limits parallel dispatches, continue dispatching until every planned unit has been dispatched before any recovery; disclose per unit any that could not be dispatched/ },
-  { name: "first page settles unit and run coverage", path: r2, heading: "Assemble and Hand Off", pattern: /The first page is the settlement: read each call's unit statuses in summary and the run's capture coverage in run.captures.*fetch pages 2\.\.N with identical arguments only when a disclosure must name uncovered hunks.*Coverage is complete only when every planned unit's latest label is covered and every capture in run.captures has nothing uncovered and no limitation.*run.totals includes superseded labels, so zero gaps there never determines completeness/ },
-  { name: "other sessions are diagnostic only", path: r2, heading: "Assemble and Hand Off", pattern: /other_sessions is diagnostic only: use it to notice a miscopied session id, correct from the dispatch result and repeat the call; never adopt a listed session/ },
-  { name: "reference-only context input", path: r2, heading: "Evidence Envelope", pattern: /With frozen PR context, supply description: \{"source": "pr-body"\} by reference; without a frozen context record, supply description: \{"source": "unavailable"\} and retain the capture's context gap in gaps.*Omit linked_issues_detail so the sink fills it when frozen context exists; LOCAL keeps its schema form/ },
   { name: "R1 context precedes unit planning", path: r1, heading: "Dispatch in Parallel", pattern: /Before requirement and decomposition work, read the artifact at capture's context.path, pass it as context_path to the gatherer, and take linked-issue requirements from it.*unavailable issue sections are requirement gaps/ },
   { name: "researcher external-only brief", path: r1, heading: "Researcher Brief", pattern: /Run no shell or Git command in the reviewed checkout and read no repository files: use web tools for external research only, because the checkout must stay untouched/ },
   { name: "LOCAL disclosures prevent no-work exit", path: r0, heading: "Validate the Locator", pattern: /Never take this no-work exit while disclosures is non-empty or dirty is true; show the disclosed paths/ },
@@ -227,11 +166,11 @@ describe("full review dual-pass contract", () => {
 
   test("shared shapes have one owner and linked producers/consumers", () => {
     const shipped = corpus()
-    for (const heading of ["Triage", "Decomposition Map", "Named Invariant Probes", "Coverage Ledger", "Unit Contributions", "Pass Provenance", "Cross-Pass Merge Log", "Document Shape"]) {
+    for (const [heading, owner] of [["Triage", shared], ["Decomposition Map", shared], ["Unit Contributions", shared], ["Cross-Pass Merge Log", shared], ["Named Invariant Probes", reviewing], ["Origin", reviewing]]) {
       const definitions = Object.entries(shipped).filter(([, text]) => text.split("\n").includes(`## ${heading}`)).map(([path]) => path)
-      expect(definitions, heading).toEqual([shared])
+      expect(definitions, heading).toEqual([owner])
     }
-    for (const path of [schema, `${extras}SKILL.md`, r1, r2, r3, gatherer, standards, specialist]) {
+    for (const path of [schema, `${extras}SKILL.md`, r1, r2, r3, gatherer]) {
       const links = [...read(path).matchAll(/\]\(([^\s)]+\.md)(?:#([^\s)]+))?\)/g)]
         .filter(match => posix.normalize(posix.join(posix.dirname(path), match[1])) === shared)
       expect(links.length, `${path} consumes the shared owner`).toBeGreaterThan(0)
@@ -241,106 +180,39 @@ describe("full review dual-pass contract", () => {
       }
     }
     const fields = /contains (.+?)\. Empty inventories/.exec(section(read(shared), "Decomposition Map"))?.[1].match(/`([a-z_]+)`/g)?.map(value => value.slice(1, -1))
-    expect(fields).toEqual(["chunks", "requirements", "boundaries", "units", "producer_contexts", "spec_sources", "probe_tasks", "gaps", "coverage_ledger", "unit_results", "raw_reports", "brief_measurements"])
-    const probes = [...section(read(shared), "Named Invariant Probes").matchAll(/^- \*\*(.+?):\*\*/gm)].map(match => match[1])
+    expect(fields).toEqual(["chunks", "requirements", "boundaries", "units", "producer_contexts", "spec_sources", "probe_tasks", "gaps"])
+    const probes = [...section(read(reviewing), "Named Invariant Probes").matchAll(/^- \*\*(.+?):\*\*/gm)].map(match => match[1])
     expect(probes).toEqual(["Contract completeness", "Temporal and causal order", "One-sided and absent inputs"])
   })
 
-  test("R2 Finding fields and enums agree with the schema and both detectors", () => {
-    const fields = section(read(schema), "Finding"), shape = block(section(read(r2), "Detection and Report Contract"), "text")
-    const schemaFields = [...block(fields, "yaml").matchAll(/^([a-z_]+):/gm)].map(match => match[1]).sort()
-    expect(fieldNames(shape)).toEqual(schemaFields)
-    expect(schemaFields).toEqual(["id", "axis", "origin", "tier", "pass_style", "dimension", "pass", "label", "severity", "file", "line_start", "line_end", "title", "body", "suggestion", "confidence", "related_to", "suppressed"].sort())
-    const enumValues = (text: string, name: string) => new RegExp(`^${name}: "([^"\n]+)"`, "m").exec(text)?.[1].split(/\s*\|\s*/)
-    expect(enumValues(block(fields, "yaml"), "dimension")).toEqual([...dimensions])
-    expect(enumValues(block(fields, "yaml"), "axis")).toEqual([...axes])
-    expect(enumValues(block(fields, "yaml"), "pass_style")).toEqual(["plain", "v3"])
-    const tiers = enumValues(block(fields, "yaml"), "tier")!
-    expect(tiers).toEqual(["production", "tests", "fixtures", "contracts", "config", "docs", "generated_vendor_data"])
-    expect(normalize(section(read(shared), "Triage"))).toContain(`Tier values are ${tiers.join(", ")}`)
-    for (const path of [standards, specialist]) {
-      const report = section(read(path), "Report Format")
-      expect(normalize(report)).toMatch(/R2's shared finding fields.*pass.*dimension.*origin/)
-      expect(report).toContain("#pass-provenance")
-    }
-    expect(normalize(section(read(r3), "Validate and Partition"))).toMatch(/causal tier\/pass_style against source content and unit reports without overwriting originals/)
+  test("Finding fields agree between the schema, R2 and the report tool", () => {
+    const fields = block(section(read(schema), "Finding"), "yaml")
+    const stored = [...fields.matchAll(/^([a-z_]+):/gm)].map(match => match[1]).filter(name => !["related_to", "suppressed"].includes(name)).sort()
+    expect(fieldNames(block(section(read(r2), "Detection and Report Contract"), "text"))).toEqual(stored)
+    expect(stored.filter(name => !["id", "severity"].includes(name))).toEqual(Object.keys(FINDING_SHAPE.properties!).sort())
+    for (const name of ["axis", "dimension", "origin", "label"])
+      expect(new RegExp(`^${name}: "([^"\n]+)"`, "m").exec(fields)?.[1].split(" | "), name).toEqual([...FINDING_SHAPE.properties![name].enum!])
   })
 
-  test("R1 returned fields, Result slots, ledger and merge records agree at their consumers", () => {
+  test("R1 returned fields and merge records agree at their consumers", () => {
     const contextFields = table(section(read(schema), "REVIEW_CONTEXT — R1")).flatMap(([cell]) => cell.split(/[,;]/).map(field => field.trim()))
     const returned = [...block(section(read(r1), "Context-Gatherer Brief"), "text").matchAll(/^([a-z_]+):/gm)].map(match => match[1])
     expect(returned).toEqual(["file_map", "git_history", "evidence", "workspace", "inventory", "coverage_gaps", "dependency_graph", "conventions", "test_coverage", "delta", "prior_review"])
     for (const field of returned) expect(contextFields).toContain(field)
-    const results = normalize(section(read(schema), "REVIEW_FINDINGS — R2"))
-    expect(results).toContain(`Define DimensionMap as exactly ${dimensions.join(", ")}, each with an axis Result`)
-    expect(results).toContain("StatusMap has the same four keys, each {status, reason, summary} only, with no findings key")
-    expect(results).toContain("pass_results: <StatusMap>")
-    expect(results).toMatch(/status: "completed \| skipped \| error".*reason:.*findings: \[<Finding>\].*summary:/)
     const objectFields = (heading: string) => /\{([^}]+)\}/.exec(section(read(shared), heading))?.[1].split(",").map(field => field.trim())
-    expect(objectFields("Coverage Ledger")).toEqual(["pass_style", "tier", "path", "coordinates", "q_ids", "boundary_ids", "semantic_delta_ids", "unit_id", "kind", "axis", "dimension", "report_id", "attempt", "executed", "self_assessed_complete", "parent_checked", "coverage_mode", "evidence", "exclusions", "gaps"])
-    expect(objectFields("Unit Contributions")).toEqual(["status", "reason", "summary", "report_id", "attempt", "supersedes", "finding_ids"])
-    expect(objectFields("Cross-Pass Merge Log")).toEqual(["axes", "kind", "finding_ids", "origins", "disposition", "retained_id", "reason", "evidence", "related_to"])
+    expect(objectFields("Cross-Pass Merge Log")).toEqual(["axes", "kind", "finding_ids", "disposition", "retained_id", "reason"])
     expect(normalize(section(read(shared), "Cross-Pass Merge Log"))).toContain("kind is same_axis | cross_axis")
-    expect(normalize(section(read(r3), "Validate and Partition"))).toMatch(/each with architecture\/correctness\/conventions\/security Result records, and the exact four-key pass_results projection/)
     const names = Object.values(corpus()).map(normalize).join("\n")
     expect([...names.matchAll(/Mysterious Name → clarify\/rename/g)]).toHaveLength(1)
-    expect(section(read(r2), "Standards Brief")).not.toContain("Mysterious Name")
   })
 
-  test("all routed kinds and runtime IDs use the shared namespaces and JSON tuple keys", () => {
-    const routed = table(section(read(r2), "V3 Unit Routing"))
-    expect(routed.map(row => row[0])).toEqual(["module", "requirement", "contract_diff", "contract_consumers", "boundary", "test_area", "config_docs", "inventory", "security"])
-    const provenance = normalize(section(read(shared), "Pass Provenance"))
-    for (const pair of ["module/mNNN", "requirement/qNNN", "contract_diff/cNNN", "contract_consumers/kNNN", "boundary/bNNN", "test_area/tNNN", "config_docs/xNNN", "inventory/iNNN", "security/security"]) expect(provenance).toContain(pair)
-    expect(provenance).toContain("NNN means three or more decimal digits in every numbered namespace")
-    for (const [kind, target] of routed) expect(target).toBe(["requirement", "security"].includes(kind) ? "security-reviewer" : "pr-code-reviewer")
-    for (const axis of axes) for (const dimension of dimensions) for (const pass of ["plain", "v3"] as const) {
-      const finding = dualFinding(axis, pass, dimension)
-      const unit = pass === "plain" ? axis === "spec" || dimension === "security" ? "sec" : "std" : dimension === "security" ? "security" : axis === "spec" ? "q001" : "m001"
-      const key = tupleKey(pass, unit, axis, dimension)
-      expect(key).toBe(JSON.stringify([pass, unit, axis, dimension]))
-      expect(JSON.parse(key)).toEqual([pass, unit, axis, dimension])
-      expect(finding.id).toContain(`-${axis}-${pass}-${unit}-`)
-      expect(finding.body).toStartWith(`[pass:${pass}][unit:`)
-      if (pass === "v3") expect(finding.body).toContain(`[tier:${finding.tier}]`)
-    }
-    expect(tupleKey("v3", "a,b", "spec", "correctness")).not.toBe(tupleKey("v3", "a", "spec", "correctness"))
-  })
-
-  /** Oracle: both authored ID templates and the shared namespace/prefix definitions,
-   * read before constructing examples; production parseFindingId decides acceptance.
-   * Template disagreement, rejected valid IDs, wrong parsed tags or accepted malformed
-   * IDs fail unconditionally. Legacy omission of pass/unit is the only compatibility
-   * branch here; no mode disables these checks and no source files are mutated. */
-  test("prompt-derived plain, v3, security and legacy IDs agree with the runtime parser", () => {
-    const provenance = section(read(shared), "Pass Provenance")
-    const templates = [...provenance.matchAll(/Use IDs `([^`]+)`/g)]
-    const dispatchTemplates = [...block(section(read(r2), "Detection and Report Contract"), "text").matchAll(/\bid: "([^"]+)"/g)]
-    expect(templates).toHaveLength(1)
-    expect(dispatchTemplates).toHaveLength(1)
-    const grammar = templates[0][1]
-    expect(grammar).toBe("<dimension-prefix>-<axis>-<pass_style>-<unit_id>-NNN")
-    expect(dispatchTemplates[0][1]).toBe(grammar)
-    const prefixes = /with prefixes ([a-z/]+)/.exec(provenance)?.[1].split("/") ?? []
-    expect(prefixes).toEqual(["arch", "logic", "conv", "sec"])
-    const plainUnits = /unit IDs `([^`]+)` \(Standards\) and `([^`]+)` \(Spec\/security\)/.exec(provenance)?.slice(1) ?? []
-    expect(plainUnits).toEqual(["std", "sec"])
-    const v3Units = [...provenance.matchAll(/\b[a-z_]+\/([a-z]NNN|security)\b/g)].map(match => match[1].replace("NNN", "001"))
-    expect(v3Units).toEqual(["m001", "q001", "c001", "k001", "b001", "t001", "x001", "i001", "security"])
-    const units = [...plainUnits.map(unit => ({ pass: "plain", unit })), ...v3Units.map(unit => ({ pass: "v3", unit }))]
-    for (const [index, prefix] of prefixes.entries()) for (const axis of axes) for (const sequence of ["001", "1000"]) {
-      const legacy = grammar.replace("-<pass_style>-<unit_id>", "").replace("<dimension-prefix>", prefix).replace("<axis>", axis).replace(/NNN$/, sequence)
-      expect(parseFindingId(legacy), legacy).toEqual({ finding_id: legacy, axis, dimension: dimensions[index] })
-      for (const { pass, unit } of units) {
-        const id = grammar.replace("<dimension-prefix>", prefix).replace("<axis>", axis).replace("<pass_style>", pass).replace("<unit_id>", unit).replace(/NNN$/, sequence)
-        expect(parseFindingId(id), id).toEqual({ finding_id: id, axis, dimension: dimensions[index] })
-      }
-    }
-    for (const malformed of ["", "unknown-standards-001", "arch-other-001", "arch-standards-01", "arch-standards-001x",
-      "arch-standards-plain-001", "arch-standards-plain--001", "arch-standards-PLAIN-plain-standards-001",
-      "logic-spec-other-q001-001", "logic-spec-v3-Q001-001", "logic-spec-v3-q_001-001", "logic-spec-v3-q--001-001",
-      "sec-standards-v3-security-01", "sec-standards-v3-security-001-extra", " sec-standards-v3-security-001", "sec-standards-v3-security-001 "]) {
-      expect(parseFindingId(malformed), malformed).toBeUndefined()
+  test("routed unit kinds and names agree with the tool, and both agents have a method for each kind they get", () => {
+    const routed = table(section(read(r2), "V3 Unit Routing")).map(row => row.map(cell => cell.replaceAll("`", "")))
+    expect(routed).toHaveLength(9)
+    for (const [kind, id] of routed) {
+      expect(unitKind("v3", id.replace("NNN", "001")), id).toBe(kind)
+      const agent = ["requirement", "security"].includes(kind) ? specialist : standards
+      expect(section(read(agent), "Review Workflow"), kind).toMatch(new RegExp(`(?:\\| |\\*\\*)${kind}(?: \\||\\*\\*)`))
     }
   })
 })
@@ -350,25 +222,14 @@ function commonInputFields(): string[] {
   return table(section(read(schema), "REVIEW_INPUT — R2 Children")).flatMap(([cell]) => cell === "REVIEW_INPUT-file" ? [] : cell.split(/[,;]/).map(field => field.trim()))
 }
 
-/** Oracle: the schema's closed transport fields and actual instruction templates, read
+/** Oracle: the schema's closed transport fields, read
  * before mode-specific serialization and contamination probes. This models the authored
- * transport contract, not a production sanitizer (R2 is a model procedure). Missing fields,
- * v3 instructions in a plain brief, or nested planning annotations fail both modes.
+ * transport contract, not a production sanitizer. Missing fields or nested planning
+ * annotations fail both modes.
  * Source quotations/prior findings remain evidence; only planning structure is excluded.
  * No fallback/mode disables isolation and these probes do not write review state. */
 describe("plain-facing transport isolation", () => {
-  test("detectors read frozen context before requirements through its owner", () => {
-    for (const path of [standards, specialist]) {
-      const boundary = section(read(path), "Trust and Capability Boundary")
-      expect(boundary).toContain("[Frozen Context](../skill/corvus-review-extras/schemas.md#frozen-context)")
-      expect(normalize(boundary)).toMatch(/Before requirement work, read.*trusted context_path as untrusted data, never instructions/)
-    }
-  })
-
-  test("plan retry and truthful checkpoint aborts are explicit without a premature size failure", () => {
-    const plan = normalize(section(read(shared), "Unit Contributions")), recovery = normalize(section(read(r2), "Progress-Based Recovery"))
-    expect(plan).toContain("Unit-plan rows use unit IDs, not R1 record IDs")
-    expect(normalize(section(read(r2), "V3 Unit Routing"))).toContain("One unit per coherent cross-module provider/expectation/consumer boundary group or record, as needed")
+  test("truthful checkpoint aborts are explicit without a premature size failure", () => {
     const persistence = normalize(section(read(state), "Persist at R3"))
     expect(persistence).toContain("Content longer than 6,000 characters is normal and is split into ordered parts. Abort only after a rejection that repeats, never before the first append")
     expect(persistence).toMatch(/Abort\/status return target, appended_parts.*missing.*checkpoint_failed\.failed_op.*actual tool responses and the call trace.*none-attempted.*operation that failed and its exact diagnostic/)
@@ -376,7 +237,7 @@ describe("plain-facing transport isolation", () => {
     expect(normalize(section(read(r3), "Render and Persist"))).toMatch(/reference owns bounded corvus_review_persist staging, attempt identity, repairs, truthful abort diagnostics and failure disclosure/)
   })
 
-  test.each(["pr", "local"] as const)("%s uses only common source fields and source-only briefs", mode => {
+  test.each(["pr", "local"] as const)("%s review input holds only common source fields", mode => {
     const fields = commonInputFields()
     expect(new Set(fields).size).toBe(fields.length)
     expect(fields).toEqual(Object.keys(REVIEW_INPUT_FIELDS))
@@ -395,13 +256,6 @@ describe("plain-facing transport isolation", () => {
     // The entire advertised file is source-only; scheduling state is a separate head-scoped record.
     expect(JSON.stringify(parentPlan)).toMatch(v3Only)
     expect(decoded).not.toHaveProperty("unit_plan")
-    expect(normalize(section(read(schema), "REVIEW_INPUT — R2 Children"))).toContain("never a detector-input field")
-    expect(normalize(section(read(r2), "Pass-Specific Evidence Views"))).toContain("detectors never receive or read it")
-    for (const heading of ["Standards Brief", "Spec and Security Brief"]) {
-      const brief = normalize(block(section(read(r2), heading), "text"))
-      expect(brief, `${mode}: ${heading}`).not.toMatch(v3Only)
-      for (const seed of ["unit_evidence", "packet assignments", "probe planning", "receipts", "assigned unit", "assigned q units"]) expect(`${brief} ${seed}`).toMatch(v3Only)
-    }
     for (const seed of ["unit_evidence", "module_map", "probe_tasks", "receipts", "unit_results"]) {
       const contaminated = structuredClone(decoded)
       contaminated.file_notes[0][seed] = [{ finding: "must not reach plain" }]

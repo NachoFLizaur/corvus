@@ -1,7 +1,7 @@
 import { basename } from "node:path"
 
-const AXES = ["standards", "spec"] as const
-const DIMENSIONS = ["architecture", "correctness", "conventions", "security"] as const
+export const AXES = ["standards", "spec"] as const
+export const DIMENSIONS = ["architecture", "correctness", "conventions", "security"] as const
 const LABELS = ["blocker", "critical", "major", "minor", "nitpick", "praise", "thought", "note"] as const
 const PASS_STYLES = ["plain", "v3"] as const
 type Axis = typeof AXES[number]
@@ -73,7 +73,7 @@ export function invocationIdentity(root: string, args: RecordValue): Identity {
   return { ...identityFromRoot(`${args.owner}__${args.name}__pr${args.pr}`), path }
 }
 
-function unitKind(pass: string, id: string): string | undefined {
+export function unitKind(pass: string, id: string): string | undefined {
   const kinds: Record<string, string> = pass === "plain" ? { std: "whole_diff", sec: "whole_diff" }
     : { security: "security" }
   return kinds[id] ?? (pass === "v3" ? ({ m: "module", q: "requirement", c: "contract_diff", k: "contract_consumers", b: "boundary", t: "test_area", x: "config_docs", i: "inventory" } as Record<string, string>)[/^([mqckbtxi])[0-9]{3,}$/.exec(id)?.[1] ?? ""] : undefined)

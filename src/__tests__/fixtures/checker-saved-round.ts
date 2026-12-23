@@ -13,6 +13,9 @@ import { captureEvidence, type CaptureApi, type EvidenceOptions } from "../../re
 import { createPrExecutor } from "../../review-pr"
 import { runWorkspace } from "../../review-workspace"
 import { fingerprintRepository } from "./review-repo-preservation"
+import { createReviewer, done } from "./review-reviewer"
+import { registerHooks } from "../../v2/register-hooks"
+import { createFakeContext } from "../fake-context"
 import { execFileSync } from "node:child_process"
 import { freeze, measureFile, preview } from "../../review-payload"
 import type { CandidateRequest } from "../../review-payload"
@@ -28,7 +31,34 @@ const event = (name: string, input: Value, output: unknown): Value => ({ type: "
 const args = (item: Value): Value => item.part?.state?.input ?? {}
 const output = (item: Value): Value => JSON.parse(item.part.state.output)
 
-async function liveCoverage(data: Fixture, runId: string, presentationOnly = false) {
+export const CHECKER_PLAN = [["plain", "std", "standards", "architecture", "correctness", "conventions"], ["plain", "sec", "spec", "correctness"], ["plain", "sec", "standards", "security"]]
+/** Every planned unit is reviewed by its own stored child session through the real brief, evidence and report operations. `first` changes the first unit's `done`. */
+export async function reviewUnits(db: Database, options: EvidenceOptions, captured: { evidence_id: string; capture: string | null; staged_capture?: string | null }, dispatch: Value[], first: Value = {}): Promise<Value[]> {
+  const fake = createFakeContext(options.cwd!), issued: Value[] = []
+  await registerHooks(fake.ctx)
+  const run = async (tool: string, args: Value, agent: string, session: string, id: string) => {
+    const text = await createPrExecutor({ ...options, sessionId: session, agent, callId: id })(args), seq = ++sequence
+    db.run("insert into session_message values (?, ?, 'assistant', ?, ?, ?, ?)", [`saved-message-${seq}`, session, seq, seq, seq,
+      JSON.stringify({ content: [{ type: "tool", name: tool, id, state: { status: "completed", input: args, content: [{ type: "text", text }] } }] })])
+    return text
+  }
+  for (const capture of [captured.capture, captured.staged_capture].filter(Boolean)) for (let cursor: string | undefined, page: Value = {}; !page.complete; cursor = page.next) {
+    page = JSON.parse(await run("corvus_review_pr", { op: "inventory", capture, ...(cursor ? { cursor } : {}) }, "pr-context-gatherer", "ses_gatherer", `inventory-${++sequence}`))
+    assert(page.ok, JSON.stringify(page))
+  }
+  for (const [index, { unit, agent, prompt }] of dispatch.entries()) {
+    const session = `ses_detector_${index}`
+    db.run("insert into session_v2 values (?, 'ses_smoke', ?, ?)", [session, agent, ++sequence])
+    const { read, report } = createReviewer(fake, (tool, args, ...caller) => run(tool, args, ...caller), captured.evidence_id)(unit, session, agent)
+    await read()
+    const finished = await report({ done: { ...done, ...(index ? {} : first) } })
+    assert(finished.ok, JSON.stringify(finished))
+    issued.push(event("subagent", { agent, prompt }, { sessionID: session, status: "completed" }))
+  }
+  return issued
+}
+
+async function liveCoverage(data: Fixture, runId: string, presentationOnly = false, first: Value = {}) {
   const { input, events, root } = data, work = dirname(input.fixture), local = input.intake === "local"
   const base = execFileSync("git", ["-C", input.fixture, "rev-parse", "main"], { encoding: "utf8" }).trim()
   const options: EvidenceOptions = { cwd: input.fixture, stateDirectory: input.fixture, gitExec: async (argv, options) => {
@@ -59,39 +89,12 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
     pr_number: local ? null : Number(input.pr), evidence: { evidence_id: captured.evidence_id }, description: { source: local ? "local" : "pr-body" } } }
   const inputResult = JSON.parse(persist(inputArgs)); assert(inputResult.ok)
   const planArgs = { op: "write_meta", reviewRoot: root, headSha: input.head, name: "unit-plan.yaml",
-    meta: { unit_plan: [["plain", "std", "standards", "correctness"], ["plain", "sec", "spec", "security"]], evidence_id: captured.evidence_id, groups: {}, final: true } }
+    meta: { unit_plan: CHECKER_PLAN, evidence_id: captured.evidence_id, groups: {}, final: true } }
   const planResult = JSON.parse(persist(planArgs)); assert(planResult.ok)
   issued.push(event("corvus_review_persist", inputArgs, inputResult), event("corvus_review_persist", planArgs, planResult))
-  const db = new Database(input.db!), assignments = []
-  for (const [index, unit] of ["plain/std", "plain/sec", ...planResult.items.map((item: Value) => item.row.slice(0, 2).join("/"))].entries()) {
-    const id = `ses_saved_detector_${index}`, agent = unit === "plain/sec" ? "security-reviewer" : "pr-code-reviewer"
-    db.run("insert into session_v2 values (?, 'ses_smoke', ?, 1)", [id, agent])
-    let seq = 0
-    const store = (tool: Value) => {
-      const part = tool.part, state = part.state
-      db.run("insert into session_message values (?, ?, 'assistant', ?, ?, ?, ?)", [`saved-message-${++sequence}`, id, seq, seq, seq++,
-        JSON.stringify({ content: [{ type: "tool", name: part.tool, id: part.callID, state: { ...state, output: undefined,
-          content: [{ type: "text", text: state.output }] } }] })])
-    }
-    const read = async (args: Value): Promise<Value> => {
-      const call = event("corvus_review_pr", args, JSON.parse(await createPrExecutor({ ...options, sessionId: id, agent })(args)))
-      store(call); return output(call)
-    }
-    for (const capture of [captured.capture, captured.staged_capture].filter(Boolean)) {
-      let cursor: string | undefined
-      do {
-        const result = await read({ op: "inventory", capture, ...(cursor ? { cursor } : {}) })
-        assert(result.ok); cursor = result.next ?? undefined
-      } while (cursor)
-      const request = { op: "evidence", capture, unit }, first = await read({ ...request, page: 1 })
-      for (let page = 2; page <= first.pages; page++) await read({ ...request, page })
-    }
-    assignments.push({ unit, session: id })
-    issued.push(event("task", { subagent_type: agent, prompt: `Review frozen evidence labelled ${unit}.` }, { sessionID: id, status: "completed" }))
-  }
+  const db = new Database(input.db!)
+  issued.push(...await reviewUnits(db, options, captured, planResult.dispatch, first))
   db.close()
-  const coverageArgs = { op: "coverage", evidence_id: captured.evidence_id, units: assignments }, coverage = JSON.parse(await createPrExecutor(options)(coverageArgs))
-  assert(coverage.ok, JSON.stringify(coverage)); issued.push(event("corvus_review_pr", coverageArgs, coverage))
   }
   const at = events.findIndex(item => args(item).op === "acquire" && item.part?.tool === "corvus_review_lock")
   events.splice(at + 1, 0, ...issued)
@@ -108,7 +111,7 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
 export async function installSavedRound(data: Fixture, settings: { live?: boolean; degraded?: boolean; recovered?: boolean; revision?: boolean;
   reuse?: boolean; posted?: boolean; edit?: boolean; lightGap?: boolean; seeded?: boolean; candidate?: CandidateRequest;
   editDisclosure?: boolean; editNote?: string; rejectedRevision?: "event-action-mismatch" | "revision-gains-identities"; staleRevision?: boolean;
-  keepLock?: boolean; keepCoverage?: boolean; scope?: "full" | "delta"; deltaBase?: string; coverageGaps?: string[] } = {}) {
+  keepLock?: boolean; keepCoverage?: boolean; scope?: "full" | "delta"; deltaBase?: string; done?: Value } = {}) {
   const { input, root, events } = data, local = input.intake === "local", namespace = relative(input.fixture, root), runId = "run-1"
   const options = { ...savedRoundOptions(input), stateDirectory: input.fixture, caller: "corvus-review-auto",
     historyProvider: createHistoryProvider(local ? undefined : { ok: true, author: "reviewer", reviews: settings.lightGap ? [{ id: 1, user: "reviewer",
@@ -121,7 +124,7 @@ export async function installSavedRound(data: Fixture, settings: { live?: boolea
     for (const name of ["REVIEW_DOCUMENT.md", "meta.yaml", "verdict.yaml"]) rmSync(join(root, input.head, name), { force: true })
     const locked = acquire({ reviewRoot: root, runId }, options)
     assert(locked.ok, JSON.stringify(locked))
-    const finishCoverage = settings.live ? await liveCoverage(data, runId) : undefined
+    const finishCoverage = settings.live ? await liveCoverage(data, runId, false, settings.done) : undefined
     const persist = createPersistExecutor(options.reviewStateRoot, options)
     const call = (value: Value) => {
       const result = JSON.parse(persist({ ...value, reviewRoot: namespace }))
@@ -142,8 +145,7 @@ export async function installSavedRound(data: Fixture, settings: { live?: boolea
     const computeArgs = { reviewRoot: namespace, ...identity, config: {}, intent: "fresh" as const, runId, code_head: input.head,
       evidence: captured ? { evidence_id: output(captured).evidence_id } : { unavailable: "repository-unavailable" }, scope: settings.scope ?? "full",
       ...(settings.scope === "delta" ? { delta_base: settings.deltaBase ?? history.delta_base ?? undefined } : {}),
-      sampled: false, reduced_scope: false, aliases: [] as [string, string][], aliases_omitted: 0, incomplete_units: [] as string[],
-      incomplete_units_omitted: 0, coverage_gaps: settings.coverageGaps ?? [], ledger_limitation: null }
+      aliases: [] as [string, string][], aliases_omitted: 0 }
     const computed = await computeRound(computeArgs, options)
     assert(computed.ok, JSON.stringify(computed))
     const sealed = [event("corvus_review_verdict", { op: "compute", ...computeArgs }, computed)]
@@ -266,6 +268,13 @@ export function fixturePayloadOptions(data: Fixture) {
     sealStatus: (path: string, candidate: CandidateRequest, sha256: string) => inspectDeliverySeal(path, candidate, sha256, options) }
 }
 
+/** Releases the run's evidence and records the call before the lock release. */
+export async function releaseEvidence({ input, events }: Fixture, runId: string) {
+  const releaseArgs = { op: "release" as const, runId }, released = await runWorkspace(releaseArgs, { cwd: input.fixture, stateDirectory: input.fixture })
+  assert(released.ok && "state" in released && released.state === "released", JSON.stringify(released))
+  events.splice(events.findIndex(item => item.part?.tool === "corvus_review_lock" && args(item).op === "release"), 0, event("corvus_review_worktree", releaseArgs, released))
+}
+
 export async function resealPresentedRound(data: Fixture, candidate: CandidateRequest) {
   const stages = new Set(data.events.filter(item => args(item).op === "begin" && args(item).target === "candidate").map(item => output(item).staging_id))
   data.events.splice(0, data.events.length, ...data.events.filter(item => !stages.has(args(item).staging_id)
@@ -273,7 +282,10 @@ export async function resealPresentedRound(data: Fixture, candidate: CandidateRe
   for (const name of readdirSync(join(data.root, data.input.head))) if (parseRoundEntryName(name)) rmSync(join(data.root, data.input.head, name), { recursive: true })
   rmSync(join(dirname(data.input.fixture), "publication-receipts"), { recursive: true, force: true })
   rmSync(join(data.root, "attempts.json"), { force: true })
-  return installSavedRound(data, { candidate })
+  const saved = await installSavedRound(data, { candidate }), cache = process.env.XDG_CACHE_HOME
+  process.env.XDG_CACHE_HOME = join(dirname(data.input.fixture), "xdg/cache")
+  try { await releaseEvidence(data, "run-1") } finally { if (cache === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = cache }
+  return saved
 }
 
 export async function installResumedRound(data: Fixture, explicitRecovery = false, omitEvidence = false) {

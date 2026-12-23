@@ -3,12 +3,13 @@ import * as fs from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { checkGitFloor, createGitRunner, GitFailure, type GitProfile, type GitRunner, type GitRunResult } from "./review-git"
 import { canonicalEvidenceJson } from "./review-evidence-identity"
+import { closeReports } from "./review-detection"
 import { quoteGitPath } from "./review-evidence-manifest"
 import { captureLocalSnapshot, localSnapshotCommit } from "./review-local-snapshot"
 import { createRunArea, findIdentityRecord, locateCapture, openEvidenceStore, openRunArea, readWorkspace, registerWorkspace, releaseRunArea, snapshotDirectory, unregisterWorkspace, WORKSPACE_SCAN_LIMIT, type EvidenceStore, type RunArea, type WorkspaceRegistration } from "./review-run-area"
 import { blobBatches, treeEntries, type WorktreeOptions } from "./review-worktree"
 
-export type WorkspaceInput = { op: "release"; runId: string } | { op: "acquire"; runId: string; evidence_id?: string; commit?: string; mode?: "auto" | "isolated" }
+export type WorkspaceInput = { op: "release"; runId: string } | { op: "acquire"; runId: string; evidence_id?: string; commit?: string; mode?: "auto" | "isolated"; registered?: true }
 type Failure = { ok: false; reason: string; path?: string; cleanup?: Failure | { ok: true; state: "removed" } }
 export type WorkspaceResult = Failure | { ok: true; state: "released" | "absent"; removed: string[] }
   | { ok: true; kind: "none"; reason: string; mode: "auto" | "isolated" }
@@ -219,6 +220,7 @@ function registrations(area: RunArea): WorkspaceRegistration[] {
 async function release(state: string, input: Extract<WorkspaceInput, { op: "release" }>, options: WorktreeOptions): Promise<WorkspaceResult> {
   const opened = openRunArea(state, input.runId)
   if (!opened.ok) return opened.reason === "absent" ? { ok: true, state: "absent", removed: [] } : fail("not-owned")
+  closeReports(opened.area)
   const area = opened.area, records = registrations(area), snapshots = records.filter(record => record.kind === "snapshot")
   const parent = join(area.root, "snapshots")
   if (exists(parent)) {
@@ -270,6 +272,8 @@ async function acquire(state: string, input: Extract<WorkspaceInput, { op: "acqu
     || (await runner.run(store.read, ["cat-file", "-e", `${reviewed.local?.head ?? reviewed.commit}^{commit}`])).code !== 0) return none("objects-unavailable")
   let id = createHash("sha256").update(canonicalEvidenceJson({ commit: reviewed.commit, ...(reviewed.local ? { local: reviewed.local } : {}) })).digest("hex"), existing = readWorkspace(area, id)
   if ((mode === "isolated" || !local || !versionAtLeast(floor.version, IN_PLACE_GIT_FLOOR)) && existing.ok && existing.registration.kind === "in-place") { id += "-isolated"; existing = readWorkspace(area, id) }
+  if (input.registered && readWorkspace(area, `${id}-isolated`).ok) { id += "-isolated"; existing = readWorkspace(area, id) }
+  if (input.registered && !existing.ok) return none("workspace-absent")
   const inspect = () => !local ? Promise.resolve("repository-unavailable") : !versionAtLeast(floor.version, IN_PLACE_GIT_FLOOR) ? Promise.resolve("git-unsupported")
     : exactState(local, area, store, reviewed, runnerFor(options, Math.max(1, Math.floor(runner.remainingMs() / 2)), floor.version))
   if (existing.ok) {

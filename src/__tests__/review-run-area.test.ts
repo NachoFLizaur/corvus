@@ -179,7 +179,7 @@ describe("private run areas", () => {
     })
   })
 
-  test("exceeding the repository scan bound prunes nothing and grants no workspace authority", () => {
+  test("exceeding the repository scan bound grants no workspace authority and stops no pruning", () => {
     withTemporaryDirectory(directory => {
       const env = { XDG_CACHE_HOME: join(directory, "cache") }
       const areas = Array.from({ length: RUN_AREA_SCAN_LIMIT }, (_, i) => createRunArea(directory, `run-${i}`, { env, now: old }))
@@ -187,8 +187,10 @@ describe("private run areas", () => {
       expect(listRepositoryWorkspaces(directory, env)).toHaveLength(1)
       createRunArea(directory, "one-more", { env, now: old })
       expect(listRepositoryWorkspaces(directory, env)).toEqual([])
-      expect(pruneStaleRunAreas(directory, { env, maxAgeMs: 0 })).toEqual({ pruned: [], kept: [], reason: "scan-limit" })
-      expect(areas.every(area => fs.existsSync(area.root))).toBe(true)
+      registerWorkspace(areas[1], registration("snapshot", snapshotDirectory(areas[1], "snapshot")))
+      fs.mkdirSync(join(areas[1].root, "reports"))
+      expect(pruneStaleRunAreas(directory, { env, maxAgeMs: 0 })).toMatchObject({ kept: [areas[1].root] })
+      expect([...areas.map(area => fs.existsSync(area.root)), fs.existsSync(join(areas[1].root, "reports"))].filter(Boolean)).toHaveLength(1)
     })
   })
 

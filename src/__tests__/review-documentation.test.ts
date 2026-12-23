@@ -16,7 +16,7 @@ const r2 = "skill/corvus-review-r2/SKILL.md", r3 = "skill/corvus-review-r3/SKILL
  * not prove model execution. No mode disables these checks or mutates the corpus. */
 describe("full-review documentation matches prompt contracts", () => {
   test("full-review prompts carry no checkout, object-shell or copied-hunk recipes", () => {
-    const extras = ["SKILL.md", "config.md", "state.md", "schemas.md", "dual-pass.md"].map(name => `skill/corvus-review-extras/${name}`)
+    const extras = ["SKILL.md", "config.md", "state.md", "schemas.md", "dual-pass.md", "reviewing.md"].map(name => `skill/corvus-review-extras/${name}`)
     const skills = [0, 1, 2, 3, 4, 5].map(phase => `skill/corvus-review-r${phase}/SKILL.md`)
     const agents = ["corvus-review", "corvus-review-auto", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer"].map(name => `agent/${name}.md`)
     const forbidden = /pr checkout|git (?:show|log|blame|diff|merge-base|ls-files|fetch)|gh api|evidence_mode|head[_-]accurate|worktree_head_accuracy|head_excerpts|description_chunks|hunk_lines|diff_hunks|\brg (?!-{2}no-config)/
@@ -31,60 +31,8 @@ describe("full-review documentation matches prompt contracts", () => {
     for (const phrase of ["`bNNN`", "`xNNN`", "`iNNN`", "`invalid-field`", "retries once", "`none-attempted`", "main working tree", "LOCAL evidence", "light keeps its located-repo storage"]) expect(entry).toContain(phrase)
     const rows = normalize(read("skill/corvus-review-extras/dual-pass.md"))
     expect(rows).toContain("Unit-plan rows use unit IDs, not R1 record IDs")
-    expect(rows).toContain("Boundary records may share one unit, or each get their own numbered bNNN unit")
     expect(normalize(read("skill/corvus-review-extras/state.md"))).toContain("Full-review relative state paths resolve against returned state_directory")
     expect(normalize(read("skill/corvus-review-r0/SKILL.md"))).toContain("never redirect pull/push to the main checkout")
-  })
-
-  test.each([
-    {
-      name: "one default batch and plain isolation",
-      document: /plain Standards\/Spec-security pair and all v3 units in one initial concurrent batch.*isolated from v3 packet assignments, module\/probe planning, receipts and findings/,
-      owner: r2,
-      contract: /plain Standards\/Spec-security pair and every v3 unit in one initial concurrent batch, PR and LOCAL alike.*Plain receives only that file \(or disclosed unavailable input\) and common controls\. The head-scoped unit-plan\.yaml is separate parent-only state: detectors never receive or read it/,
-    },
-    {
-      name: "cross-dimension merge, origins and singleton preservation",
-      document: /merges equivalent defects across passes and dimensions within each axis: same normalized path, overlapping evidenced lines.*higher-severity original \(ties: R2 order\).*Also at: path:line, ….*Singletons, ambiguous pairs and distinct defects survive.*Configured filters\/suppressions retain their authority before.*cross-axis sharing/,
-      owner: r3,
-      contract: /same normalized path, overlapping evidenced line ranges and equivalent defect and fix.*retain singletons and distinct defects, and retain ambiguous pairs linked by related_to.*Keep the higher-severity original.*Record all pass\/unit\/report origins.*apply the existing filters below with unchanged authority/,
-    },
-    {
-      name: "partial failure preserves validated sibling findings",
-      document: /preserves validated sibling findings when a required unit fails, while marking coverage incomplete/,
-      owner: r2,
-      contract: /any required unit error → error.*Axis findings retain independently validated successful-unit arrays from detector reports.*even when the aggregate status is error/,
-    },
-    {
-      name: "one configured model per reused identity",
-      document: /Both passes reuse pr-code-reviewer and security-reviewer, with no dispatch-time model override or package model default.*both plain and v3 work.*also changes independent security analysis/,
-      owner: r2,
-      contract: /Reuse these protected identities for both pass styles.*Dispatches set no model; both passes inherit the user's configured model for their identity/,
-    },
-  ])("$name", ({ document, owner, contract }) => {
-    expect(normalize(detection)).toMatch(document)
-    expect(normalize(read(owner))).toMatch(contract)
-  })
-
-  test("public presentation notes distinguish posted prefixes, local provenance and short plain IDs", () => {
-    const readmeDetection = read("README.md").split("### Full Review Detection\n")[1]?.split("### When to Use\n")[0] ?? ""
-    const unreleased = releaseEntry("0.11.0")
-    for (const prose of [readmeDetection, detection, unreleased].map(normalize)) {
-      expect(prose).toContain("Full-review GitHub comments omit the internal [pass:…][unit:…][tier:…] provenance prefixes")
-      expect(prose).toContain("Plain-pass finding IDs use the short std (Standards) and sec (Spec/security) unit tokens, for example logic-standards-plain-std-001")
-    }
-    for (const prose of [readmeDetection, detection].map(normalize)) {
-      expect(prose).toContain("while the in-session REVIEW_DOCUMENT keeps them")
-      expect(prose).toContain("Saved rounds contain the projected presentation, not raw detector findings")
-    }
-    expect(normalize(unreleased)).toContain("while the local REVIEW_DOCUMENT and checkpoints keep them")
-    // Link the summaries to their owners without asserting model execution.
-    const mapping = normalize(read("skill/corvus-review-extras/schemas.md"))
-    expect(mapping).toContain("For full-review roots only, persistence mechanically strips line-start")
-    expect(mapping).toContain("fenced blocks and mid-line text stay literal. Light bypasses this projection")
-    const provenance = normalize(read("skill/corvus-review-extras/dual-pass.md"))
-    expect(provenance).toContain("unit IDs std (Standards) and sec (Spec/security)")
-    expect(provenance).toContain("these labels survive local synthesis, relocation and merge audits")
   })
 
   test("candidate warnings trigger bounded repair before sealing", () => {
@@ -100,46 +48,9 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(normalize(read(r3))).toContain("[Save Repair](../corvus-review-extras/state.md#save-repair)")
   })
 
-  test("public saved controls preserve the in-session ID rows and pre-dispatch plan distinction", () => {
-    const readme = normalize(read("README.md")), docs = normalize(reference)
-    const change = normalize(releaseEntry("0.11.0"))
-    for (const text of [readme, docs, change]) {
-      expect(text).toMatch(/(?:In-session unit rows|Unit rows|Checkpoint unit rows) reference (?:axis )?finding IDs.*rather than duplicating Finding objects/)
-      expect(text).toContain("unit_plan")
-      expect(text).toMatch(/before dispatch|before dispatching|before dispatch,|before dispatch\./)
-      expect(text).toMatch(/dropped (?:zero-finding or failed )?units|dropped tuples/)
-    }
-    const owner = normalize(read("skill/corvus-review-extras/dual-pass.md"))
-    expect(owner).toContain("{status, reason, summary, report_id, attempt, supersedes, finding_ids} and no findings key")
-    expect(owner).toContain("non-completed rows have finding_ids: []")
-    expect(owner).toContain("every pass_style axis Finding is referenced by exactly one completed row")
-    expect(owner).toContain("Sealing binds the plan and derives controls: unit-not-completed:<tuple>, unplanned-unit:<tuple> or unmapped-finding:<id> reduces coverage rather than dropping valid findings")
-    const decision = normalize(read("docs/decisions/0008-full-review-dual-pass-detection.md").split("## Decision\n")[1]?.split("## Consequences\n")[0] ?? "")
-    expect(decision).toContain("In-session unit rows reference finding IDs in the source axis maps rather than duplicating Finding objects, and the four-slot projection is status-only")
-    expect(decision).toContain("ADR-0013")
-    expect(decision).toContain("raw source findings are not persisted")
-    expect(decision).toContain("write_meta to <review_root>/<code_head>/unit-plan.yaml immediately before dispatch")
-    expect(decision).toContain("detectors never receive or read this parent-only file")
-    expect(decision).toContain("because a pre-result inventory catches dropped units that self-consistency alone cannot")
-  })
-
-  test("head-scoped plans preserve detector input and record errors and storage gaps", () => {
-    for (const prose of [reference, read("README.md"), releaseEntry("0.11.0")].map(normalize)) {
-      expect(prose).toContain("<review_root>/<code_head>/unit-plan.yaml")
-      expect(prose).toContain("review_context.coverage_gaps")
-      expect(prose).toContain("undispatched")
-    }
-    const input = normalize(read("skill/corvus-review-extras/schemas.md").split("## REVIEW_INPUT — R2 Children\n")[1]?.split("## REVIEW_FINDINGS — R2\n")[0] ?? "")
-    expect(input).not.toContain("unit_plan")
-    const rows = normalize(read("skill/corvus-review-extras/dual-pass.md"))
-    expect(rows).toContain("Undispatched control-gap or failed-separation tuples remain planned, with status: error, attempt: 0, report_id: null, supersedes: null, finding_ids: []")
-    expect(rows).toContain("coverage is not full")
-  })
-
   test("sealing ownership, delivery records and literal terminal disclosure agree", () => {
     const state = normalize(read("skill/corvus-review-extras/state.md"))
     expect(state).toContain("R3 owns sealing")
-    expect(state).toContain('intent: "fresh", runId, ...<invocation identity>, config: <effective config>, evidence, scope, delta_base?, sampled, reduced_scope, aliases, aliases_omitted, incomplete_units, incomplete_units_omitted, coverage_gaps, ledger_limitation')
     expect(state).toContain("attempt_id is optional on fresh compute")
     expect(state).toContain("A complete: false round is backed, forces the next review to full scope")
     expect(state).toContain("Full requires full scope and no not-full reason")
@@ -198,92 +109,25 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(owner).toContain("retain phase-labelled earlier fetch diagnostics even if a later compute succeeds")
   })
 
-  test("recorded pin changes name the contract tests without changing publication rails", () => {
-    expect(detection).toContain("`src/__tests__/review-dual-pass-contract.test.ts`")
-    const pins = read("src/__tests__/review-dual-pass-contract.test.ts")
-    for (const name of ["single initial batch", "LOCAL isolation and retrieval", "body provenance", "merge identity", "unit failure settlement", "history source"]) {
-      expect(pins).toContain(`name: "${name}"`)
-      expect(detection).toContain(`\`${name}\``)
-    }
-    for (const name of ["pass and unit namespaces", "provenance survives rendering", "full-only body projection", "single and staged mapping parity", "preflight transformed projection"]) {
-      expect(pins).toContain(`name: "${name}"`)
-      expect(detection).toContain(`\`${name}\``)
-    }
-    const savedPinNames: Record<string, string> = {
-      "explicit checkpoint records": "compact saved unit controls",
-      "single bounded staged section": "candidate first for both modes",
-      "single head-verdict settlement repair": "bounded save corrections",
-      "checkpoint repair remains best effort": "save failure remains best effort",
-      "persist warnings share single repair": "candidate warnings share repair allowance",
-      "repair rebuilds explicit settlements": "revision inherits analysis",
-      "repair uses new document staging": "controls follow candidate staging",
-      "repair verifies changed checkpoint": "marker round corrective handshake",
-      "repair records second verdict": "opening correction is one revision",
-      "single head-verdict owner": "single sealing owner",
-      "verdict pointer after success": "generation receipt after success",
-      "first verdict after failed repair": "retries recover the same attempt",
-      "R4 reuses head verdict": "R4 reuses sealed result",
-    }
-    for (const name of [
-      "non-condensable unit contributions", "explicit checkpoint records", "closed ledger external storage",
-      "ledger condensation disclosure", "wrapped flat document", "shape check not a posting prerequisite",
-      "single bounded staged section", "single head-verdict settlement repair", "checkpoint repair remains best effort",
-      "metadata before file inventory", "R4 exact writer rail", "R5 exact writer rail",
-      "terminal named operation and diagnostic", "persist warnings share single repair", "repair rebuilds explicit settlements", "repair uses new document staging", "repair verifies changed checkpoint", "repair records second verdict",
-    ]) {
-      expect(pins).toContain(`name: "${savedPinNames[name] ?? name}"`)
-      expect(detection).toContain(`\`${savedPinNames[name] ?? name}\``)
-    }
-    for (const name of ["validates the corpus at its rollout flags; CORVUS_PROMPT_FINAL=1 requires convergence", "large-diff recovery keeps evidence, progress-based relocation and bounded persistence payloads"]) {
-      expect(read("src/__tests__/prompt-structure.test.ts")).toContain(`test("${name}"`)
-      expect(detection).toContain(`\`${name}\``)
-    }
-    expect(normalize(detection)).toContain("one final review and one publication flow")
-    expect(normalize(detection)).toContain("Freeze → preview → authorization, artifact/head verification and best-effort bookkeeping remain unchanged")
-    expect(normalize(detection)).toContain("Light behavior pins are unchanged; only its full-review-separation qualification now points to ADR-0010")
-  })
-
   test("the estimate and workload levers trace to their owning contracts", () => {
-    const routing = read(r2).split("## V3 Unit Routing\n")[1]?.split("## Evidence Envelope\n")[0] ?? ""
+    const routing = read(r2).split("## V3 Unit Routing\n")[1]?.split("## Start the Reviewers\n")[0] ?? ""
     const kinds = routing.split("\n").filter(line => /^\| [a-z_]+ \|/.test(line)).map(line => line.split("|")[1].trim())
     expect(kinds).toEqual(["module", "requirement", "contract_diff", "contract_consumers", "boundary", "test_area", "config_docs", "inventory", "security"])
     expect(normalize(routing)).toContain("At most three q IDs per group")
     const config = normalize(read("skill/corvus-review-extras/config.md"))
     expect(config).toContain("passes toggles dimensions, not axis names or agent identities")
     expect(config).toContain("skip_passes (list of dimension names)")
-    expect(normalize(read(r2))).toContain("apply path_rules.skip_passes per dimension")
     expect(detection).toContain("../README.md#cost-and-finding-volume")
     expect(detection).toContain("no v3 opt-out")
   })
 
   test("the maintainer on-ramp links ADR-0008 and defines the decomposition vocabulary", () => {
     const shared = read("skill/corvus-review-extras/dual-pass.md")
-    const orientation = shared.split("## Glossary\n")[0].split("\n").find(line => line.startsWith("Full review")) ?? ""
-    expect(orientation.split(/\.\s+(?=[A-Z\[])/)).toHaveLength(4)
-    expect(orientation).toContain("building or auditing decomposition, coverage and provenance records")
-    expect(orientation).toContain("../../docs/decisions/0008-full-review-dual-pass-detection.md")
     const glossary = shared.split("## Glossary\n")[1]?.split("## Triage\n")[0] ?? ""
     for (const term of ["q/b IDs", "Slice", "Delivery", "Semantic delta"]) expect(glossary).toContain(`**${term}:**`)
     const readmeDetection = read("README.md").split("### Full Review Detection\n")[1]?.split("### When to Use\n")[0] ?? ""
     expect(readmeDetection).toContain("docs/decisions/0008-full-review-dual-pass-detection.md")
     expect(detection).toContain("decisions/0008-full-review-dual-pass-detection.md")
-    const views = read(r2).split("## Pass-Specific Evidence Views\n")[1]?.split("## V3 Unit Routing\n")[0] ?? ""
-    const steps = views.split("\n").filter(line => /^\d+\. /.test(line))
-    expect(steps.map(line => Number(line.split(".")[0]))).toEqual([1, 2, 3, 4, 5])
-    for (const step of steps) expect(step).toContain("Done when")
-  })
-
-  test("stale two-dispatch wording is gone while the Evidence Envelope pin remains", () => {
-    const targets = ["agent/corvus-review.md", "agent/corvus-review-auto.md", r2,
-      "skill/corvus-review-extras/schemas.md", "skill/corvus-review-extras/interactive.md"]
-    for (const path of targets) expect(read(path), path).not.toMatch(/parallel two-child review|both children|Both detectors' briefs|before advertising the file to either child,/i)
-    expect(normalize(read(r2))).toMatch(/corvus_review_persist.*op: "write_input".*Require ok:true.*before advertising it/)
-    expect(read("skill/corvus-review-extras/interactive.md")).toContain("Both pass styles across all eligible units")
-    const decision = read("docs/decisions/0008-full-review-dual-pass-detection.md").split("## Decision\n")[1]?.split("## Consequences\n")[0] ?? ""
-    expect(decision).not.toMatch(/\. Because (?:merging across axes|these lower recall)/)
-    expect(normalize(decision)).toMatch(/source axis maps and unit references stay lossless and axis-separated in-session.*because distinct-defect counts should not discard either pass's evidence/)
-    expect(decision).toContain("0010-full-review-distinct-defect-presentation.md")
-    expect(decision).toContain("no repeat setting, finding cap or majority filter, because")
   })
 
   test("new public guidance contains no private evaluation evidence or measured savings", () => {
@@ -304,8 +148,6 @@ describe("full-review documentation matches prompt contracts", () => {
     const routing = read("AGENTS.md")
     expect(routing).toContain(`${agents} agents, ${commands} commands, ${skills} skills, and ${agents + commands + skills} prompt files`)
     expect(routing).toContain("isolated plain pair plus v3 module/contract units in one concurrent batch, with lossless axis evidence and distinct-defect presentation")
-    expect(routing).not.toContain("R2 launches two parallel children")
-    expect(normalize(detection)).toContain("dual-pass.md adds no skill or agent identity")
   })
 
   test("0.11.0 discloses the shared history fix and qualitative trade-off with ADR-0008 Proposed", () => {
@@ -343,10 +185,6 @@ describe("full-review documentation matches prompt contracts", () => {
     for (const prose of [normalize(detection), normalize(read(r3))]) {
       expect(prose).toContain("(+k shared)")
       expect(prose).toMatch(/grand total counts distinct defects/i)
-    }
-    for (const name of ["cross-dimension merging", "producer consumer proof", "sharing after filters", "cross-axis primary and context", "primary-axis counts and shared headlines", "local aliases only", "aliases preserve suppression", "presentation-only ADR-0010"]) {
-      expect(detection).toContain(`\`${name}\``)
-      expect(read("src/__tests__/review-dual-pass-contract.test.ts")).toContain(`name: "${name}"`)
     }
   })
 })

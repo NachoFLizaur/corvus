@@ -3,7 +3,7 @@ import { join } from "node:path"
 import type { UnitTuple } from "./review-document-shape"
 import type { CaptureFile } from "./review-evidence-capture"
 import { resolveCoordinate, type CaptureHunk } from "./review-evidence-coordinates"
-import { aggregateCaptures, COVERAGE_MAX_SETTLEMENTS, COVERAGE_RESULT_MAX_BYTES, DELIVERY_MAX_REQUEST_BYTES, entries, identityCaptures, indexedPages, publish, readJson } from "./review-evidence-coverage"
+import { aggregateCaptures, COVERAGE_RESULT_MAX_BYTES, DELIVERY_MAX_REQUEST_BYTES, entries, identityCaptures, indexedPages, publish, readJson } from "./review-evidence-coverage"
 import { captured, resolveEvidenceRecord, size } from "./review-evidence-ops"
 import { cacheRoot, locateCaptureArea, locateIdentityArea, repositoryKey } from "./review-run-area"
 
@@ -11,9 +11,10 @@ const GROUP_MAX_CODE_LINES = 800, GROUP_MAX_LINES = 3_200, GROUP_FULL_CODE_LINES
 const WHOLE_SCOPE = ["std", "sec", "security"]
 const TEST_PATH = /(^|\/)(__tests__|tests?|spec|fixtures|test-utils)\/|[._-](test|spec)\.[^/]+$/i
 const DATA_PATH = /(^|\/)docs\/|\.(mdx?|txt|rst|lock|snap|csv|svg|example)$|lock\.(json|ya?ml)$/i
-export type PlanRequest = { unit_plan: UnitTuple[]; groups?: Record<string, string[]>; final?: boolean; delta_base?: string }
-export type PlanReport = { delta_base: string | null; items: Record<string, unknown>[]; total_items: number; groups: number; suggested: number; whole_scope?: "code" }
-type CheckedPlan = { evidence_id: string; captures: string[]; unit_plan: UnitTuple[]; delta_base: string | null; assigned: Record<string, { capture: string; coordinates: string[] }[]> }
+export type PlanRequest = { unit_plan: UnitTuple[]; groups?: Record<string, string[]>; final?: boolean; delta_base?: string; focus?: Record<string, string>; exclusions?: PlanExclusion[] }
+export type PlanExclusion = { pattern: string; dimensions: string[] }
+export type PlanReport = { delta_base: string | null; items: Record<string, unknown>[]; total_items: number; groups: number; suggested: number; whole_scope?: "code"; dispatch?: { unit: string; agent: string; prompt: string }[] }
+export type CheckedPlan = { evidence_id: string; captures: string[]; unit_plan: UnitTuple[]; delta_base: string | null; assigned: Record<string, { capture: string; coordinates: string[] }[]>; whole_scope?: "code"; review_root: string } & Pick<PlanRequest, "focus" | "exclusions">
 type Part = { capture: string; coordinate: string; path: string; lines: number }
 
 const kindOf = (path: string) => TEST_PATH.test(path) ? "t" : DATA_PATH.test(path) ? "x" : "m"
@@ -44,14 +45,14 @@ export function planEvidence(stateDirectory: string, evidence_id: string, head: 
     if (!area || identity?.code_head !== head || !("id" in identity.patch) || "ok" in captured(stateDirectory, identity.patch.id)) return
     const scopes = identityCaptures(stateDirectory, identity, area), directory = join(area.root, "unit-plans"), name = `${evidence_id}.json`
     return { identity, root: area.root, scopes, withdraw: () => rmSync(join(directory, name), { force: true }),
-      accept: (plan: CheckedPlan) => size(plan) <= COVERAGE_RESULT_MAX_BYTES && publish(directory, name, plan, COVERAGE_MAX_SETTLEMENTS) }
+      accept: (plan: CheckedPlan) => size(plan) <= COVERAGE_RESULT_MAX_BYTES && publish(directory, name, plan) }
   } catch { return undefined }
 }
 
 export const capturedByRun = (stateDirectory: string, runKey: string, head: string) => entries(join(cacheRoot(), repositoryKey(stateDirectory), runKey, "identities")).flatMap(name => planEvidence(stateDirectory, name.slice(0, -5), head) ?? [])
 
 /** Unavailable records and views are real gaps, never required, named or filled. Degraded captures are planned like any other. `suggested`: well-filled groups the required files need; information, never a refusal. */
-export function checkPlan({ identity, root, scopes }: NonNullable<ReturnType<typeof planEvidence>>, request: PlanRequest): { plan?: CheckedPlan; report: PlanReport } {
+export function checkPlan({ identity, root, scopes }: NonNullable<ReturnType<typeof planEvidence>>, request: PlanRequest & Pick<CheckedPlan, "review_root">): { plan?: CheckedPlan; report: PlanReport } {
   const lineage = `${request.delta_base}-${identity.code_head}.json`, narrowed = identity.mode === "pr" && entries(join(root, "lineage")).includes(lineage)
   const changed = narrowed ? readJson<CaptureFile[]>(join(root, "lineage", lineage), COVERAGE_RESULT_MAX_BYTES).flatMap(file => [file.path, file.old_path]) : undefined
   const checks = request.unit_plan.filter(row => row[1] === "std" && row[2] === "standards").map(row => row[3])
@@ -118,8 +119,11 @@ export function checkPlan({ identity, root, scopes }: NonNullable<ReturnType<typ
   }
   const left: PlanReport["items"] = missing().map(({ capture, coordinate, lines }) => ({ kind: "missing", view: scopes.get(capture)!.binding.view, coordinate, lines }))
   if (detailed.size && !checks.length) left.push({ kind: "no-enabled-check", expected: "plain/std rows for the Standards checks that the detailed rows use" })
+  const units = new Set(request.unit_plan.map(row => row[1]))
+  for (const unit of units) if (/^q\d/.test(unit) && !request.focus?.[unit]) left.push({ kind: "no-focus", unit, expected: "focus: {<unit>: what to check, with the requirement quote}, or leave the unit out" })
+  for (const unit of Object.keys(request.focus ?? {})) if (!units.has(unit)) left.push({ kind: "unresolved", unit, selector: "focus" })
   const { code_lines, lines } = sizeOf([...needed].flatMap(([key, file]) => partOf(key.slice(0, -file.path.length), `${file.path}#*`) ?? [])), suggested = Math.ceil(Math.max(code_lines / GROUP_FULL_CODE_LINES, lines / GROUP_FULL_LINES))
   const delta_base = narrowed ? request.delta_base! : null, report = { delta_base, items: indexedPages([...items, ...left], 4_096)[0], total_items: items.length + left.length, groups: detailed.size, suggested, ...(reduced ? { whole_scope: "code" as const } : {}) }
   if (left.length || items.length && !(request.final && request.groups)) return { report }
-  return { report, plan: { evidence_id: identity.evidence_id, captures: [...scopes.keys()], unit_plan: planned.filter(row => assigned.get(row[1])!.length), delta_base, assigned: Object.fromEntries([...assigned].map(([unit, parts]) => [unit, byCapture(parts)])) } }
+  return { report, plan: { evidence_id: identity.evidence_id, captures: [...scopes.keys()], unit_plan: planned.filter(row => assigned.get(row[1])!.length), delta_base, review_root: request.review_root, focus: request.focus, exclusions: request.exclusions, ...(reduced ? { whole_scope: "code" as const } : {}), assigned: Object.fromEntries([...assigned].map(([unit, parts]) => [unit, byCapture(parts)])) } }
 }

@@ -8,10 +8,11 @@ import { measure, type CandidateRequest, type ReviewPayloadFs } from "./review-p
 import { isReviewCallerAllowed, REVIEW_CALLERS } from "./review-callers"
 import { classifyReviewPath, completedStagingName, LIGHT_REVIEW_DIRECTORY, reviewStagingPath, UNIT_PLAN_REJECTION_FILE } from "./review-storage-class"
 import { fullReviewPresentation } from "./review-presentation"
-import { identityFromRoot, invocationIdentity, unitPlanIssue, type UnitPlanIssue, type UnitTuple } from "./review-document-shape"
+import { DIMENSIONS, identityFromRoot, invocationIdentity, unitPlanIssue, type UnitPlanIssue, type UnitTuple } from "./review-document-shape"
 import { REVIEW_INPUT_MAX_BYTES, largestInputFields, validateEvidenceReference, validateReviewInput, validateReviewInputFields, type InputFieldSize, type ReviewInputValidation } from "./review-input-schema"
 import { canonicalEvidenceJson } from "./review-evidence-identity"
 import { resolveEvidenceRecord } from "./review-evidence-ops"
+import { dispatchLine, planUnits } from "./review-detection"
 import { capturedByRun, checkPlan, planEvidence, type PlanReport, type PlanRequest } from "./review-unit-plan"
 import { frozenContextSummary, readFrozenContext } from "./review-evidence-context"
 import { candidateMarkdownWarnings, type ReviewCandidateWarning } from "./review-markdown"
@@ -132,17 +133,20 @@ function rejectUnitPlan(issue: UnitPlanIssue): never {
 }
 
 export const UNIT_PLAN_MAX_TUPLES = 512
+const PLAN_FOCUS_MAX_LENGTH = 400
 const PLAN_REJECTION_MAX_BYTES = 1_024
 const UNIT_PLAN_ROW_HINT = "unit_plan row must be [pass_style, unit_id, axis, dimension, ...dimensions]"
 type PlanRejection = { schema: "unit-plan-rejection/1"; run_key: string; code_head: string; count: number; limit: number }
 
 function normalizeUnitPlanMeta(meta: unknown): { unit_plan: UnitTuple[]; count: number } {
-  const { unit_plan, evidence_id, groups = {}, final = false, delta_base, ...extra } = isRecord(meta) ? meta : {}
+  const { unit_plan, evidence_id, groups = {}, final = false, delta_base, focus = {}, exclusions = [], ...extra } = isRecord(meta) ? meta : {}
   const checkable = isReviewDigest(evidence_id) && typeof final === "boolean" && (delta_base === undefined || isReviewHead(delta_base)) && isRecord(groups)
     && Object.values(groups).every(selectors => Array.isArray(selectors) && selectors.every(selector => typeof selector === "string"))
+    && isRecord(focus) && Object.values(focus).every(text => typeof text === "string" && text.trim().length > 0 && text.length <= PLAN_FOCUS_MAX_LENGTH)
+    && Array.isArray(exclusions) && exclusions.every(row => isRecord(row) && Object.keys(row).sort().join(",") === "dimensions,pattern" && typeof row.pattern === "string" && Array.isArray(row.dimensions) && row.dimensions.every(value => DIMENSIONS.includes(value)))
   if (!isRecord(meta) || unit_plan === undefined || Object.keys(extra).length || !(evidence_id === null ? Object.keys(meta).length === 2 : checkable))
     rejectUnitPlan({ index: -1, field: "meta", value: meta,
-      expected: "{unit_plan, evidence_id: null} or {unit_plan, evidence_id, groups: {m001: [path#*, path#2, folder/#*]}, final?: boolean, delta_base?: 40-hex head}" })
+      expected: "{unit_plan, evidence_id: null} or {unit_plan, evidence_id, groups: {m001: [path#*, path#2, folder/#*]}, final?: boolean, delta_base?: 40-hex head, focus?: {q001: at most 400 characters}, exclusions?: [{pattern, dimensions}]}" })
   if (!Array.isArray(meta.unit_plan)) rejectUnitPlan({ index: -1, field: "meta", value: meta.unit_plan,
     expected: "unit_plan must be an array of tuple or grouped rows" })
   const plan: UnitTuple[] = [], seen = new Set<string>()
@@ -221,11 +225,11 @@ function checkUnitPlan(reviewRoot: string, headSha: string, meta: unknown, opts:
   if (id === null ? held.length : !evidence) throw new PersistFailure({ ok: false, reason: "evidence-unknown",
     pointer: "/meta/evidence_id", detail: "Supply the evidence_id captured for headSha; null is only for a head this run has not captured with a patch." })
   if (!evidence || plan.count > UNIT_PLAN_MAX_TUPLES) return plan
-  const { plan: checked, report } = checkPlan(evidence, { ...meta as PlanRequest, unit_plan: plan.unit_plan })
+  const { plan: checked, report } = checkPlan(evidence, { ...meta as PlanRequest, unit_plan: plan.unit_plan, review_root: resolveReviewDirectory(reviewRoot, opts.reviewStateRoot, opts.fs ?? nodeFs, true).path })
   if (!checked) throw new PersistFailure({ ok: false, reason: "plan-incomplete", ...report,
     expected: "Correct the groups once and send final: true. A group of several files holds at most 800 changed code lines and 3,200 in total; a requirement group at most 3,200, so name the files its requirements concern. Writes are not merged, so each one carries all rows and all groups." })
   if (checked.unit_plan.length <= UNIT_PLAN_MAX_TUPLES && !evidence.accept(checked)) fail("write-error")
-  return { unit_plan: checked.unit_plan, count: checked.unit_plan.length, report }
+  return { unit_plan: checked.unit_plan, count: checked.unit_plan.length, report: { ...report, dispatch: planUnits(checked).map(unit => dispatchLine(checked.evidence_id, unit)) } }
 }
 
 /**

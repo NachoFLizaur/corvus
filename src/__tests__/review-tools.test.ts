@@ -304,7 +304,7 @@ describe("review tool hooks", () => {
       const description = fake.tools.get("corvus_review_pr")!.description
       expect(description.length).toBeLessThanOrEqual(3_600)
       const operations = new Set(Object.values(REVIEW_CALLER_POLICY.corvus_review_pr).flat())
-      expect(operations.size).toBe(19)
+      expect(operations.size).toBe(21)
       for (const op of operations) expect(description).toMatch(new RegExp(`\\b${op}\\b`))
       expect(description).toContain("paths selects intact patches, missing_paths")
       expect(description).toContain("anchors:[{path,line,start_line?}] verifies RIGHT added/context spans in one complete hunk")
@@ -602,14 +602,14 @@ describe("review tool hooks", () => {
 
   test("gates every PR op on host caller identity before transport", async () => {
     await withReviewTools(async (_directory, call) => {
-      const ops = ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"]
+      const ops = ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state"]
       for (const agent of ["pr-comment-writer", "corvus-review", "corvus-review-auto", "corvus-review-light", "pr-context-gatherer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer", "researcher", "unknown", "", undefined, null]) {
         for (const op of ops) {
           const args = { op, owner: "!", name: "r", pr: 1, paginate: true }
           const allowed = agent === "pr-comment-writer" ? ["head", "diff", "files", "reviews"].includes(op)
             : agent === "pr-code-reviewer" || agent === "security-reviewer" || agent === "pr-light-reviewer"
-              ? ["metadata", "head", "files", "diff", "reviews", "checks"].includes(op) || agent !== "pr-light-reviewer" && ["inventory", "evidence", "content", "history", "blame", "lineage"].includes(op)
-              : ["corvus-review", "corvus-review-auto"].includes(agent as string) || agent === "corvus-review-light" && !["capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"].includes(op) || agent === "pr-context-gatherer" && !["capture", "coverage"].includes(op)
+              ? ["metadata", "head", "files", "diff", "reviews", "checks"].includes(op) || agent !== "pr-light-reviewer" && ["inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report"].includes(op)
+              : !["brief", "report"].includes(op) && (["corvus-review", "corvus-review-auto"].includes(agent as string) || agent === "corvus-review-light" && !["capture", "inventory", "evidence", "content", "history", "blame", "lineage", "state"].includes(op) || agent === "pr-context-gatherer" && !["capture", "state"].includes(op))
           const result = await call("corvus_review_pr", args, agent)
           expect(result).toMatchObject({ ok: false, api_calls: 0 })
           expect(result.reason === "caller-not-allowed").toBe(!allowed)

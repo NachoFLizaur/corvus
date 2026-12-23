@@ -87,7 +87,7 @@ export type SavedRoundAudit = {
 
 /** Stopped-host matched calls precede receipt-selected reads; missing or foreign generations fail, never fall back to old checkpoints.
  * Completion reads the seal's recorded predecessor and verified receipt as one inventory view, not its later revision; absent ancestry or parity withholds certification.
- * Released coverage is informational only; retained coverage must agree with sealed pairs/reasons. No expectation flag promotes delta to full. */
+ * Released coverage is informational only; retained coverage must still hold every pair completed in the seal, and equal it unless reads or reports came later. No expectation flag promotes delta to full. */
 export function auditSavedRound(input: Inputs, root: string, tools: Tool[], matched: (tool: Tool | undefined) => Tool | undefined,
   owned: (tool: Tool) => boolean, exempt = false): SavedRoundAudit {
   root = canonicalReviewLocation(root)
@@ -263,10 +263,13 @@ function auditCoverageSource(input: Inputs, controls: ReviewControls, evidence: 
       return { ...info("saved coverage source", detail), publicDetail: detail }
     }
     const interpreted = interpretCoverage(live.record, plan ?? [], evidence.identity, { stateDirectory: input.fixture, runId: string(compute.input.runId) })
-    return row("saved coverage source", isDeepStrictEqual(interpreted.projection, controls.analysis.coverage_record)
-      && interpreted.reasons.every(reason => reasons.includes(reason))
+    const sealed = controls.analysis.coverage_record, later = Boolean(sealed && sealed.coverage_id !== live.record.coverage_id)
+    const patches = (views?: NonNullable<typeof sealed>["views"]) => views?.map(({ view, patch_sha256, hunks }) => ({ view, patch_sha256, hunks }))
+    return row("saved coverage source", (later ? isDeepStrictEqual(patches(interpreted.projection.views), patches(sealed?.views))
+      : isDeepStrictEqual(interpreted.projection, sealed) && interpreted.reasons.every(reason => reasons.includes(reason)))
       && controls.analysis.unit_results.every(unit => unit.status !== "completed" || interpreted.covered.has(`${unit.tuple[0]}/${unit.tuple[1]}`)),
-      "readable real coverage record matches sealed projection, completed pairs and named not-full reasons")
+      later ? "reviewer activity after the seal: the same patches and every pair completed in the seal must still be covered"
+        : "readable real coverage record matches sealed projection, completed pairs and named not-full reasons")
   } finally { if (previous === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = previous }
 }
 

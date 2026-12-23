@@ -17,15 +17,12 @@ function fixture() {
     observed_head: head, code_head: head, requested_base: head, merge_base: head, merge_base_source: "local", local_snapshot: null,
     patch: { policy: "canonical-patch/1", id: capture, source: "git-objects", sha256: patch, files: 2, reviewable_files: 2, hunks: 1, bytes: 10 } })
   writeIdentityRecord(area, evidence)
-  const unit = (name = label): CoverageRecord["units"][number] => ({ unit: name, status: "covered", gaps: {},
-    assigned: [{ capture, coordinates: ["#*"] }], assigned_count: 1, covered_count: 1,
-    sessions: [{ session: "detector", agent: name.startsWith("plain/sec") || name.startsWith("v3/q") || name.startsWith("v3/security")
-      ? "security-reviewer" : "pr-code-reviewer", status: "covered", covered_count: 1, gaps: [] }], settled_session: "detector" })
-  const record: CoverageRecord = { schema: "coverage/1", coverage_id: "opaque-record", settled_at: new Date().toISOString(),
-    totals: { units: 1, covered_units: 1, units_with_gaps: 0, units_without_delivery: 0 }, units: [unit()],
+  const unit = (): CoverageRecord["units"][number] => ({ unit: label, status: "covered", gaps: {},
+    assigned: [{ capture, coordinates: ["#*"] }], session: "detector", unfinished: [] })
+  const record: CoverageRecord = { coverage_id: "opaque-record", units: [unit()],
     captures: [{ capture, evidence_id: evidence.evidence_id, view: "primary", source: "git-objects", reviewable_files: 2, hunks: 1,
       covered_hunks: 1, uncovered_hunks: 0, uncovered_records: 0, uncovered: [], excluded: [] }] }
-  return { directory, runId, area, evidence, record, unit,
+  return { directory, runId, area, evidence, record,
     assess: (plan: UnitTuple[] = [[...tuple]]) => interpretCoverage(record, plan, evidence, { stateDirectory: directory, runId }),
     cleanup: () => { if (previous === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = previous;
       fs.rmSync(directory, { recursive: true, force: true }) } }
@@ -33,8 +30,8 @@ function fixture() {
 function using(run: (f: ReturnType<typeof fixture>) => void) { const f = fixture(); try { run(f) } finally { f.cleanup() } }
 
 describe("pair coverage interpretation", () => {
-  test("pair parsing rejects axis-bearing labels and preserves numeric redispatches", () => {
-    expect(unitLabel([...tuple], 2)).toBe(`${label}#2`)
+  test("saved labels with a dispatch number stay readable and malformed ones do not", () => {
+    expect(unitLabel([...tuple])).toBe(label)
     expect(parseUnitLabel("v3/q001#12")).toEqual({ label: "v3/q001", pass_style: "v3", unit_id: "q001", attempt: 12 })
     const long = "v3/q" + "1".repeat(124)
     expect(parseUnitLabel(long)).not.toBeNull(); expect(parseUnitLabel(long + "1")).toBeNull()
@@ -58,10 +55,5 @@ describe("pair coverage interpretation", () => {
     const foreign = createRunArea(f.directory, "foreign")
     f.record.captures.push({ ...f.record.captures[0], capture: newCaptureId(foreign), view: "staged" })
     expect(f.assess().reasons).toContain("coverage-incomplete:capture-foreign")
-  }))
-  test("superseded broad assignments cannot certify a narrower current attempt", () => using(f => {
-    const retry = f.unit(`${label}#2`); retry.assigned[0].coordinates = ["text.txt#1"]; f.record.units.push(retry)
-    expect(f.assess().reasons).toContain("coverage-incomplete:superseded-coverage")
-    retry.assigned[0].coordinates = ["#*"]; expect(f.assess().reasons).toEqual([])
   }))
 })

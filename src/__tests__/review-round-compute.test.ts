@@ -39,6 +39,7 @@ const finding = (id = ID, label = "minor") => `**${label}** (standards/correctne
 const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex")
 type Success = Extract<RoundComputeResult, { ok: true }>
 type Fixture = Awaited<ReturnType<typeof fixture>>
+const STANDARDS_ROWS: UnitTuple[] = [["plain", "std", "standards", "architecture"], ["plain", "std", "standards", "correctness"], ["plain", "std", "standards", "conventions"], ["plain", "sec", "standards", "security"]]
 async function fixture(local = false) {
   const directory = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "corvus-rounds-"))), reviewStateRoot = join(directory, "repository/.corvus")
   const reviewRoot = local ? "reviews/local-topic" : "reviews/pr42", root = join(reviewStateRoot, reviewRoot)
@@ -53,7 +54,7 @@ async function fixture(local = false) {
       evidence_id: null, mode: local ? "local" : "pr", owner: local ? null : "example", repo: "project", pr_number: local ? null : 42,
       branch: local ? "topic" : null, base_sha: "b".repeat(40), observed_head: HEAD, dirty: local ? true : null,
       action: "COMMENT_ONLY", event: "COMMENT", reviewability: "complete", autonomous: true, delta: { available: false, reviewed_head_sha: null }, scope: "full",
-      coverage_gaps: [], unit_results: [{ tuple: ["plain", "std", "standards", "correctness"], status: "completed" }], coverage_complete: true,
+      coverage_gaps: [], unit_results: STANDARDS_ROWS.map(tuple => ({ tuple, status: "completed" })), coverage_complete: true,
       sampled: false, reduced_scope: false, coverage_warning: null, ledger_condensed: false, ledger_limitation: null,
       history: { source: local ? "local" : "fetched", complete: true, disclosures: [] },
       aliases: [{ alias_id: "logic-spec-v3-q001-001", presented_id: ID, kind: "cross_axis" }] },
@@ -67,10 +68,7 @@ async function fixture(local = false) {
   const candidate: CandidateRequest = { commit_id: HEAD, event: "COMMENT", body: "", comments: [] }
   const writeCandidate = (round = 1) => { candidate.body = `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${args.code_head} round=${round} -->\n\n${finding()}`; restageCandidate() }
   const restageCandidate = () => fs.writeFileSync(join(root, "candidate.json"), canonicalize(candidate))
-  const writeControls = () => Object.assign(args, { scope: controls.analysis.scope, sampled: controls.analysis.sampled,
-    reduced_scope: controls.analysis.reduced_scope, aliases: controls.analysis.aliases.map(row => [row.alias_id, row.presented_id]), aliases_omitted: 0,
-    incomplete_units: [...new Set(controls.analysis.unit_results.filter(row => row.status !== "completed").map(row => unitLabel(row.tuple)))],
-    incomplete_units_omitted: 0, coverage_gaps: controls.analysis.coverage_gaps, ledger_limitation: controls.analysis.ledger_limitation })
+  const writeControls = () => Object.assign(args, { scope: controls.analysis.scope, aliases: controls.analysis.aliases.map(row => [row.alias_id, row.presented_id]), aliases_omitted: 0 })
   const writeEvidence = () => {
     const area = createRunArea(opts.stateDirectory!, args.runId)
     if (!("unavailable" in identity.patch) && !identity.patch.id.startsWith("capture-")) identity.patch.id = newCaptureId(area)
@@ -109,8 +107,7 @@ async function fixture(local = false) {
       reviewable_files: patch?.reviewable_files ?? 1, hunks: patch?.hunks ?? 1, covered_hunks: patch?.hunks ?? 1,
       uncovered_hunks: 0, uncovered_records: 0, uncovered: [], excluded: [] }
     const units = [...new Set(controls.analysis.unit_results.map(row => unitLabel(row.tuple)))].map(unit => fixtureCoverageUnit(unit, primary.capture))
-    const value: CoverageRecord = { schema: "coverage/1", coverage_id: "c".repeat(24), settled_at: NOW,
-      totals: { units: units.length, covered_units: units.length, units_with_gaps: 0, units_without_delivery: 0 }, units,
+    const value: CoverageRecord = { coverage_id: "c".repeat(24), units,
       captures: [primary, ...(stagedCapture ? [{ ...primary, capture: stagedCapture, view: "staged" as const, source: "git-objects" as const,
         reviewable_files: 0, hunks: 0, covered_hunks: 0 }] : [])] }
     return { ok: true, record: value }
@@ -246,7 +243,7 @@ describe("complete delta round continuity", () => {
     })
   }))
 
-  test.each(["missing-base", "wrong-base", "same-head", "diverged", "unavailable", "retargeted", "expanded", "capture-gap", "sampled", "decisions"])(
+  test.each(["missing-base", "wrong-base", "same-head", "diverged", "unavailable", "retargeted", "expanded", "capture-gap", "decisions"])(
     "%s cannot establish a complete delta", kind => withFixture(async f => {
       ancestorLineage(f)
       await registered(f, async call => {
@@ -260,17 +257,16 @@ describe("complete delta round continuity", () => {
           ...(kind === "diverged" ? { relation: "diverged" as const } : { unavailable: "objects-unavailable" }) })
         if (kind === "retargeted") { f.identity.merge_base = "f".repeat(40); f.writeEvidence() }
         if (kind === "expanded") {
-          f.controls.analysis.unit_results.push({ tuple: ["plain", "std", "standards", "architecture"], status: "completed" }); f.writePlan()
+          f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" }); f.writePlan()
         }
         if (kind === "capture-gap") adjustCoverage(f, record => {
           record.captures[0].covered_hunks = 0; record.captures[0].uncovered_hunks = 1
         })
-        if (kind === "sampled") f.args.sampled = true
         if (kind === "decisions") delete f.args.aliases_omitted
         const result = await call("corvus_review_verdict", { op: "compute", ...f.args })
         const reason = kind === "same-head" ? "delta-same-head" : ["missing-base", "wrong-base"].includes(kind) ? "delta-base-mismatch"
           : ["diverged", "unavailable"].includes(kind) ? "delta-not-admitted" : ["retargeted", "expanded"].includes(kind) ? "delta-scope-changed"
-            : kind === "capture-gap" ? "coverage-incomplete:view-uncovered:primary" : kind === "sampled" ? "sampled" : "decisions-absent"
+            : kind === "capture-gap" ? "coverage-incomplete:view-uncovered:primary" : "decisions-absent"
         expect(result).toMatchObject({ state: "published", full: false, complete: false, converged: false, convergence_reason: "incomplete-coverage" })
         expect(result.coverage).toContain(reason); expect(result.delivery_summary).toStartWith("Degraded:")
         expect(await call("corvus_review_verdict", { op: "compute", ...historyInput(f) }))
@@ -319,7 +315,7 @@ describe("complete delta round continuity", () => {
 
   test("a revised predecessor remains a valid base and scope contraction uses sealed members", () => withFixture(async f => {
     ancestorLineage(f)
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "std", "standards", "architecture"], status: "completed" }); f.writePlan()
+    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" }); f.writePlan()
     await registered(f, async call => {
       const first = await call("corvus_review_verdict", { op: "compute", ...f.args })
       f.candidate.body += "\nEdited."; f.restageCandidate()
@@ -606,7 +602,7 @@ describe("sealing candidate-backed rounds", () => {
   test.each(["candidate", "controls", "plan", "evidence"])("a changed sealed %s requires revision or a new attempt", async member => withFixture(async f => {
     const first = await saved(f)
     if (member === "candidate") { f.candidate.body += "\nEdited"; f.restageCandidate() }
-    if (member === "controls") { f.args.sampled = true }
+    if (member === "controls") f.args.aliases_omitted = 1
     if (member === "plan") fs.writeFileSync(join(f.root, HEAD, "unit-plan.yaml"), '{"unit_plan":[]}')
     if (member === "evidence") { f.identity.requested_base = "d".repeat(40); f.writeEvidence() }
     expect(await computeRound(f.args, f.opts)).toEqual({ ok: false, reason: "attempt-already-published", round: first.round, generation_id: first.generation_id })
@@ -642,7 +638,7 @@ describe("sealing candidate-backed rounds", () => {
   test("revisions inherit analysis, plan and evidence, may restage presentation and reject gained identities or stale bases", async () => withFixture(async f => {
     const first = await saved(f), original = selected(f, first)
     f.candidate.body += "\nPresentation edit"; f.restageCandidate()
-    f.controls.analysis.sampled = false; f.controls.presentation.verdict_claim = "converged"; f.writeControls()
+    f.controls.presentation.verdict_claim = "converged"; f.writeControls()
     fs.writeFileSync(join(f.root, HEAD, "unit-plan.yaml"), "invalid current plan")
     fs.writeFileSync(join(f.root, "review-input.json"), "invalid current evidence")
     const edited = await saved(f, revision(f, first)), current = selected(f, edited)
@@ -719,7 +715,7 @@ describe("round history decisions", () => {
     if (!local) f.opts.historyProvider = createHistoryProvider({ ok: true, author: "reviewer", reviews: [], api_calls: 3 })
     const first = await saved(f), firstPlan = selected(f, first).members["unit-plan.json"]
     expect(first).toMatchObject({ round: 1, full: true, gaps: [], recorded_observations: [], acknowledgements: [], converged: false })
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "std", "standards", "architecture"], status: "completed" })
+    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" })
     await freshAt(f, 2, "d".repeat(40))
     const second = await saved(f)
     expect(second).toMatchObject({ round: 2, full: true, refuse_delta: false, missing_history: false, gaps: [], last_gap_round: null,
@@ -732,14 +728,14 @@ describe("round history decisions", () => {
   test.each([false, true])("an incomplete delta round forces full recovery before convergence (%s)", async local => withFixture(async f => {
     if (!local) f.opts.historyProvider = createHistoryProvider({ ok: true, author: "reviewer", reviews: [], api_calls: 3 })
     await saved(f)
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "std", "standards", "architecture"], status: "completed" })
+    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" })
     f.controls.analysis.scope = "delta"; f.controls.analysis.delta = { available: true, reviewed_head_sha: HEAD }
     await freshAt(f, 2, "d".repeat(40))
     const delta = await saved(f)
     expect(delta).toMatchObject({ round: 2, full: false, refuse_delta: false, converged: false, convergence_reason: "incomplete-coverage",
       gaps: [], recorded_observations: [], acknowledgements: [] })
     f.controls.analysis.scope = "full"; f.controls.analysis.delta = { available: false, reviewed_head_sha: null }
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "std", "standards", "conventions"], status: "completed" })
+    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "conventions"], status: "completed" })
     await freshAt(f, 3, "e".repeat(40))
     const third = await saved(f)
     expect(third).toMatchObject({ round: 3, full: true, refuse_delta: true, refuse_reason: "incomplete-previous-round", converged: false,
@@ -754,7 +750,7 @@ describe("round history decisions", () => {
     const first = await saved(f)
     expect(first.recorded_observations).toHaveLength(1)
     expect(first).toMatchObject({ last_gap_round: 0.5, acknowledgements: [{ kind: "legacy-head-record", path: HEAD, round: 1 }] })
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "std", "standards", "architecture"], status: "completed" })
+    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "architecture"], status: "completed" })
     f.writePlan()
     for (const name of ["decision.yaml", "completion.yaml", "authorization.yaml", "review-action.yaml"]) fs.writeFileSync(join(f.root, HEAD, name), "auxiliary")
     await fresh(f, 2)
@@ -910,9 +906,7 @@ function adjustCoverage(f: Fixture, change: (record: CoverageRecord) => void) {
   }
 }
 function fixtureCoverageUnit(unit: string, capture: string): CoverageRecord["units"][number] {
-  const agent = unit === "plain/sec" || unit.startsWith("v3/q") || unit === "v3/security" ? "security-reviewer" : "pr-code-reviewer"
-  return { unit, status: "covered", assigned: [{ capture, coordinates: ["#*"] }], assigned_count: 1, covered_count: 1, gaps: {},
-    sessions: [{ session: "fixture-0", agent, status: "covered", covered_count: 1, gaps: [] }], settled_session: "fixture-0" }
+  return { unit, status: "covered", assigned: [{ capture, coordinates: ["#*"] }], gaps: {}, session: "fixture-0", unfinished: [] }
 }
 function readIndex(f: Fixture) {
   const execute = createPersistExecutor(f.opts.reviewStateRoot, { receipts: f.opts.receipts, stateDirectory: f.opts.stateDirectory })
@@ -933,12 +927,8 @@ const degradedCases: Array<[string, (f: Fixture) => void]> = [
   ["unit-not-covered:plain/std:not-retrieved", f => adjustCoverage(f, record => {
     record.units[0].status = "gaps"; record.units[0].gaps = { "not-retrieved": 1 }
   })],
-  ['unit-not-completed:["plain","std","standards","correctness"]', f => { f.args.incomplete_units = ["plain/std"] }],
+  ['unit-not-completed:["plain","std","standards","correctness"]', f => adjustCoverage(f, record => { record.units[0].unfinished = [{ axis: "standards", dimension: "correctness", reason: "No time" }] })],
   ["unit-not-covered:plain/std:no-delivery", f => adjustCoverage(f, record => { record.units[0].status = "no-delivery" })],
-  ["coverage-incomplete:unplanned-coverage", f => adjustCoverage(f, record => {
-    record.units[0].assigned[0].coordinates = ["file.txt#1"]
-    record.units.push(fixtureCoverageUnit("v3/q888", record.captures[0].capture))
-  })],
   ["unmapped-finding:logic-standards-001", f => { f.candidate.body = f.candidate.body.replace(ID, "logic-standards-001"); f.restageCandidate() }],
   ["evidence-absent", f => { delete f.args.evidence }],
   ["evidence-unknown", f => { f.args.evidence = { evidence_id: "f".repeat(64) } }],
@@ -952,28 +942,16 @@ const degradedCases: Array<[string, (f: Fixture) => void]> = [
   }],
   ["api-bracketed", f => { if ("unavailable" in f.identity.patch) throw new Error("Expected patch"); f.identity.patch.source = "api-bracketed"; f.writeEvidence() }],
   ["review-input-too-large", f => { f.args.evidence = { unavailable: "review-input-too-large" } }],
-  ["decisions-absent", f => { delete f.args.incomplete_units }],
+  ["decisions-absent", f => { delete f.args.aliases_omitted }],
   ["aliases-absent", f => { delete f.args.aliases }],
   ["aliases-over-bound:1", f => { f.args.aliases = Array.from({ length: 65 }, (_, n) => [`logic-spec-v3-q001-${String(n + 1).padStart(3, "0")}`, ID]) }],
   ["aliases-over-bound:5", f => { f.args.aliases_omitted = 5 }],
-  ["incomplete-units-over-bound:1", f => { f.args.incomplete_units = Array.from({ length: 17 }, (_, n) => `v3/q${String(n).padStart(3, "0")}`) }],
-  ["incomplete-units-over-bound:3", f => { f.args.incomplete_units_omitted = 3 }],
-  ["coverage-gaps-over-bound", f => { f.args.coverage_gaps = Array.from({ length: 5 }, () => "A gap") }],
-  ["ledger-limitation-over-bound", f => { f.args.ledger_limitation = "x".repeat(161) }],
-  ["delta-scope", f => { f.args.scope = "delta" }], ["sampled", f => { f.args.sampled = true }],
-  ["reduced-scope", f => { f.args.reduced_scope = true }], ["coverage-gap:Known limitation", f => { f.args.coverage_gaps = ["Known limitation"] }],
+  ["delta-scope", f => { f.args.scope = "delta" }], ["reduced-scope", f => { f.controls.analysis.unit_results.pop(); f.writePlan() }],
   ...IDENTITY_UNAVAILABLE_REASONS.map(reason => [reason, (f: Fixture) => { f.args.evidence = { unavailable: reason } }] as [string, (f: Fixture) => void]),
   ...PATCH_UNAVAILABLE_REASONS.map(reason => [reason, (f: Fixture) => { f.identity.patch = { unavailable: reason }; f.writeEvidence() }] as [string, (f: Fixture) => void]),
 ]
 
 describe("registered tool-derived sealing", () => {
-  test.each(["plain/sec/spec", "plain/sec/standards", "plain/sec#2"])("malformed incomplete pair %s rejects before publication", label => withFixture(async f => {
-    f.args.incomplete_units = [label]
-    await registered(f, async call => {
-      expect(await call("corvus_review_verdict", { op: "compute", ...f.args })).toEqual({ ok: false, reason: "invalid-arguments" })
-      expect(await call("corvus_review_verdict", { op: "compute", ...historyInput(f) })).toMatchObject({ history_view: { known_rounds: [] } })
-    })
-  }))
   test.each(degradedCases)("%s seals a backed incomplete round and preserves the next number", (reason, change) => withFixture(async f => {
     change(f)
     await registered(f, async call => {
@@ -1028,18 +1006,16 @@ describe("registered tool-derived sealing", () => {
     })
   }))
 
-  test("omitted counts describe ignored entries and overlong disclosures are dropped rather than truncated", () => withFixture(async f => {
+  test("omitted counts describe ignored aliases, and an identical call recovers the shortened list", () => withFixture(async f => {
     f.args.aliases = Array.from({ length: 65 }, (_, n) => [realId(n + 101), ID]); f.args.aliases_omitted = 5
-    f.args.incomplete_units = Array.from({ length: 17 }, (_, n) => `v3/q${String(n).padStart(3, "0")}`)
-    f.args.incomplete_units_omitted = 3
-    f.args.coverage_gaps = ["keep", "g".repeat(161), "third", "fourth", "beyond"]
-    f.args.ledger_limitation = "l".repeat(161)
     await registered(f, async call => {
       const result = await call("corvus_review_verdict", { op: "compute", ...f.args })
-      expect(result.coverage).toEqual(expect.arrayContaining(["aliases-over-bound:6", "incomplete-units-over-bound:4", "coverage-gaps-over-bound", "ledger-limitation-over-bound"]))
+      expect(result.coverage).toContain("aliases-over-bound:6")
+      expect(await call("corvus_review_verdict", { op: "compute", ...f.args })).toMatchObject({ state: "recovered", generation_id: result.generation_id })
+      expect(await call("corvus_review_verdict", { op: "compute", ...f.args, aliases_omitted: 4 })).toMatchObject({ reason: "attempt-already-published" })
       const a = JSON.parse(Buffer.from(selected(f, result).members["controls.json"]).toString()).analysis
-      expect(a.aliases).toHaveLength(64); expect(a.coverage_gaps).toEqual(["keep", "third", "fourth"]); expect(a.ledger_limitation).toBeNull()
-      expect(a.omissions).toEqual({ aliases: 6, incomplete_units: 4, coverage_gaps: 2 })
+      expect(a.aliases).toHaveLength(64)
+      expect(a.omissions).toEqual({ aliases: 6, incomplete_units: 0, coverage_gaps: 0 })
       expect(result.delivery_summary.length).toBeLessThanOrEqual(170)
       expect(result.delivery_summary).toContain("aliases-over-bound=6")
       const editNote = "Saved round reflects the review before this in-session edit."
@@ -1051,29 +1027,6 @@ describe("registered tool-derived sealing", () => {
         delivery: { status: "local-only-final", reason, recoverable: true, posted: false, review_url: null, posted_at: null,
           artifact_sha256: null, history: { source: "fetched", authenticated_author: "reviewer" } } })).toMatchObject({ ok: true, exists: true })
     })
-  }))
-
-  test("one incomplete dimension withholds all tuples of its label and only the selected retry completes", () => withFixture(async f => {
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "std", "standards", "architecture"], status: "error" })
-    f.writePlan(); f.writeControls()
-    const first = await saved(f), a = JSON.parse(Buffer.from(selected(f, first).members["controls.json"]).toString()).analysis
-    expect(a.unit_results.every((row: { status: string }) => row.status === "error")).toBe(true)
-    await fresh(f, 2); f.args.incomplete_units = []
-    adjustCoverage(f, record => { record.units.push({ ...record.units[0], unit: "plain/std#2", status: "gaps", gaps: { "not-retrieved": 1 } }) })
-    expect((await saved(f)).coverage).toContain("unit-not-covered:plain/std:not-retrieved")
-    await fresh(f, 3); f.args.incomplete_units = []
-    adjustCoverage(f, record => { const retry = record.units.find(row => row.unit.endsWith("#2"))!; retry.status = "covered"; retry.gaps = {} })
-    expect(await saved(f)).toMatchObject({ full: true })
-  }))
-  test("one incomplete pair withholds both planned axes", () => withFixture(async f => {
-    f.controls.analysis.unit_results.push({ tuple: ["plain", "sec", "spec", "correctness"], status: "completed" },
-      { tuple: ["plain", "sec", "standards", "security"], status: "completed" })
-    f.writePlan(); f.writeControls(); f.args.incomplete_units = ["plain/sec"]
-    const result = await saved(f), controls = JSON.parse(Buffer.from(selected(f, result).members["controls.json"]).toString())
-    expect(result.full).toBe(false)
-    const child = controls.analysis.unit_results.filter((row: { tuple: UnitTuple }) => row.tuple[1] === "sec")
-    expect(child).toHaveLength(2); expect(child.every((row: { status: string }) => row.status === "error")).toBe(true)
-    expect(controls.analysis.unit_results[0].status).toBe("completed")
   }))
 
   test("history owns pending attempts, survives staging cleanup and never mints inside compute", () => withFixture(async f => {
@@ -1128,7 +1081,7 @@ describe("registered tool-derived sealing", () => {
       expect(fs.existsSync(join(f.root, "attempts.json"))).toBe(false)
       const history = await call("corvus_review_verdict", { op: "compute", ...historyInput(f, true) })
       expect(history.attempt_id).toMatch(/^[a-f0-9-]{36}$/)
-      for (const patch of [{ sampled: "false" }, { incomplete_units: null }, { aliases: [["invalid", ID]] }, { aliases_omitted: -1 }, { evidence: {} }]) {
+      for (const patch of [{ scope: "sampled" }, { aliases: [["invalid", ID]] }, { aliases_omitted: -1 }, { evidence: {} }]) {
         expect(await call("corvus_review_verdict", { op: "compute", ...f.args, ...patch })).toEqual({ ok: false, reason: "invalid-arguments" })
       }
       const inventory = inspectGenerations({ reviewRoot: f.args.reviewRoot, identity: f.receiptIdentity }, f.opts)
@@ -1249,7 +1202,7 @@ describe("registered unit-plan normalization and ceilings", () => {
       const next = await call("corvus_review_verdict", { op: "compute", ...historyInput(f, true) })
       expect(next).toMatchObject({ round: 2, refuse_reason: "incomplete-previous-round", recorded_observations: [] })
       f.args.attempt_id = next.attempt_id; f.writeCandidate(2)
-      expect(await call("corvus_review_persist", planWrite(f, [["plain", "std", "standards", "correctness"]]))).toMatchObject({ ok: true })
+      expect(await call("corvus_review_persist", planWrite(f, STANDARDS_ROWS))).toMatchObject({ ok: true })
       expect(fs.existsSync(join(f.root, UNIT_PLAN_REJECTION_FILE))).toBe(false)
       const complete = await call("corvus_review_verdict", { op: "compute", ...f.args })
       expect(complete).toMatchObject({ ok: true, state: "published", round: 2, full: true, coverage: [] })

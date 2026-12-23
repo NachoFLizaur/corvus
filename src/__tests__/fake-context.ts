@@ -209,6 +209,8 @@ export interface EvaluationInput {
 /** Input for driving `session.hook("context")`. Strings become text parts. */
 export interface ContextInput {
   readonly agent: string
+  readonly sessionID?: string
+  readonly messages?: SessionContextInput["messages"]
   readonly model?: { readonly providerID: string; readonly id: string }
   readonly system?: readonly string[]
   readonly options?: SessionContextInput["options"]
@@ -436,14 +438,14 @@ export function createFakeContext(directory = FAKE_DIRECTORY): FakeContext {
       // Only fixture IDs need nominal string brands; check the entire request
       // shape structurally so a future SDK field change cannot hide in a cast.
       const value: SessionContextInput = {
-        sessionID: "ses_fake" as SessionContextInput["sessionID"],
+        sessionID: (input.sessionID ?? "ses_fake") as SessionContextInput["sessionID"],
         agent: input.agent as SessionContextInput["agent"],
         model: {
           providerID: (input.model?.providerID ?? "fake") as SessionContextInput["model"]["providerID"],
           id: (input.model?.id ?? "fake-model") as SessionContextInput["model"]["id"],
         },
         system: (input.system ?? []).map((text) => ({ type: "text", text })),
-        messages: [],
+        messages: input.messages ?? [],
         tools: {},
         options: { ...input.options },
       }

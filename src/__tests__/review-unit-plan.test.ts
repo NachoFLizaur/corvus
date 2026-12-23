@@ -44,7 +44,7 @@ test("folders take the rest, sizes count code apart from tests, and the fill pac
 
 test("on a large change a requirement group must name its files, and it and the whole-scope units read only the code",
   () => withCapture({ "a.ts": lines(10), "a.test.ts": lines(3200) }, async (write, _planPath, read) => {
-  const meta = { unit_plan: [...plan("m001", "t001"), ["v3", "q001", "spec", "correctness"]], groups: { m001: ["a.ts#*"], t001: ["a.test.ts#*"], q001: ["#*"] } }
+  const meta = { unit_plan: [...plan("m001", "t001"), ["v3", "q001", "spec", "correctness"]], groups: { m001: ["a.ts#*"], t001: ["a.test.ts#*"], q001: ["#*"] }, focus: { q001: "R1: keep the value." } }
   const oversized = { kind: "oversized", unit: "q001", files: 2, code_lines: 10, lines: 3210 }
   expect(await write(meta)).toMatchObject({ ok: false, reason: "plan-incomplete", whole_scope: "code", items: [oversized] })
   expect(await write({ ...meta, final: true })).toMatchObject({ ok: true, whole_scope: "code", items: [{ ...oversized, kept: "code" }] })
@@ -54,7 +54,7 @@ test("on a large change a requirement group must name its files, and it and the 
 test("a refused write leaves no older plan, a captured run cannot skip the check, and unavailable records stay gaps", () => withCapture({
   "a.ts": lines(2), "b.ts": lines(2), "bad\\name.ts": lines(2),
 }, async (write, planPath, read) => {
-  const complete = { unit_plan: [...plan("m001"), ["v3", "q001", "spec", "correctness"]], groups: { m001: ["a.ts#*", "b.ts#*"], q001: ["#*"] } }
+  const complete = { unit_plan: [...plan("m001"), ["v3", "q001", "spec", "correctness"]], groups: { m001: ["a.ts#*", "b.ts#*"], q001: ["#*"] }, focus: { q001: "R1: keep the value." } }
   expect(await write(complete)).toMatchObject({ ok: true, path: planPath, items: [] })
   expect(await read()).toMatchObject({ ok: true, items: [{ coordinate: "a.ts#*" }, { coordinate: "b.ts#*" }] })
   const groups = { m001: ["a.ts#*", "gone.ts#*"], q001: ["#*"] }

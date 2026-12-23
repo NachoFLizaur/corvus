@@ -138,6 +138,8 @@ environment (`src/review-git.ts:19-59`, `src/review-shell-profiles.ts:81-108`).
   per-capture hunk/side coverage into an immutable record; detector reports describe
   analysis limitations without authoring receipts. Recover host-spilled pages by
   complete reads before relying on them, because generated output may be truncated.
+  Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): `brief`, `report` and `state` replace `coverage`, and a page counts
+  only when it is in view at a report.
 - Freeze LOCAL disk as primary and staged as secondary when different, including
   eligible non-ignored untracked files, because either view can contain changes
   absent from the other. Read/copy index bytes in process and use only tool-owned
@@ -165,7 +167,7 @@ environment (`src/review-git.ts:19-59`, `src/review-shell-profiles.ts:81-108`).
   execution, retain user models/additional denies or asks and reject pattern and
   expansion characters even when quoted, because source text is data, not shell
   authority. Add the gatherer to the protected file-mutation roster for the same
-  reason. Light keeps its separate evidence and shell policy.
+  reason. Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): the two full detectors may store their own report. Light keeps its separate evidence and shell policy.
 - Keep `review-input/1` reference-only with a 65,536-byte serialized ceiling,
   because copied evidence does not belong in a shared dispatch envelope. Validate
   direct writes and staged appends/finalization, rejecting legacy and chunk-key

@@ -36,7 +36,7 @@ const CONTRACTS = {
   corvus_review_persist: { ops: ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts", "read_generation",
     "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
   corvus_review_post: { ops: [], required: ["artifactPath", "expectedSha256", "repo", "prNumber", "headSha", "event"], caller: "pr-comment-writer" },
-  corvus_review_pr: { ops: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"], required: ["op"], caller: "corvus-review-auto" },
+  corvus_review_pr: { ops: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_sync: { ops: ["resolve", "pull", "push"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_verdict: { ops: ["compute"], required: ["op", "reviewRoot", "config", "intent"], caller: "corvus-review-auto" },
   corvus_review_worktree: { ops: ["locate", "create", "remove", "acquire", "release"], required: ["op"], caller: "corvus-review-light" },
@@ -95,10 +95,7 @@ function checkToolSchema(host: string, name: ToolName, schema: unknown): void {
       && input.additionalProperties === false, `${host}: payload exposes measure/freeze/preview fields without extra arguments`)
   }
   if (name === "corvus_review_verdict") {
-    const incomplete = record(properties.incomplete_units), item = record(incomplete.items)
-    check(incomplete.type === "array" && !Object.hasOwn(incomplete, "maxItems") && item.type === "string" && item.maxLength === 128
-      && item.pattern === "^(?:plain/(?:std|sec)|v3/(?:security|[mqckbtxi][0-9]{3,}))$",
-      `${host}: incomplete units use pair labels without axes or retries; excess count reaches sealing`)
+    check(["sampled", "reduced_scope", "incomplete_units", "coverage_gaps", "ledger_limitation"].every(key => !Object.hasOwn(properties, key)), `${host}: compute takes no unit status or coverage arguments`)
   }
   if (name === "corvus_review_persist") {
     check(sameStrings(record(properties.target).enum, ["input", "candidate"]), `${host}: persist exposes input/candidate staging`)
@@ -218,8 +215,7 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
   const savedCandidate = { ...candidate, comments: [], body: `<!-- corvus-review v2 path=${reviewRoot} head=${candidate.commit_id} round=${history.round} -->\nReview summary` }
   check((await call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: savedCandidate })).ok === true, `${host}: saved round candidate persists`)
   const sealed = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "fresh", runId,
-    code_head: candidate.commit_id, evidence: { unavailable: "repository-unavailable" }, scope: "full", sampled: false, reduced_scope: false,
-    aliases: [], aliases_omitted: 0, incomplete_units: [], incomplete_units_omitted: 0, coverage_gaps: [], ledger_limitation: null })
+    code_head: candidate.commit_id, evidence: { unavailable: "repository-unavailable" }, scope: "full", aliases: [], aliases_omitted: 0 })
   check(sealed.ok === true && sealed.state === "published" && sealed.full === false && sealed.complete === false && sealed.schema === "round-verdict/2" && Array.isArray(sealed.coverage)
     && sealed.coverage.includes("coverage-unknown"), `${host}: one compute seals unavailable-evidence degradation`)
   const next = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "history" })
