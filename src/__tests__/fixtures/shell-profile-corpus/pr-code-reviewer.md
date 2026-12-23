@@ -3,6 +3,8 @@ permission:
   "*": "allow"
   edit: "deny"
   write: "deny"
+  question: "deny"
+  websearch: "deny"
   bash:
     "*": "deny"
     "ls *": "allow"

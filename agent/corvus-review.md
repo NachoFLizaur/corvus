@@ -5,6 +5,7 @@ mode: primary
 temperature: 0.2
 permission:
   "*": "allow"
+  websearch: "deny"
   bash:
     "*": "deny"
     "gh auth status": "allow"

@@ -116,7 +116,8 @@ const reviewShellCorpus = loadAgents(resolve(root, "src/__tests__/fixtures/shell
 const permissionFor = (path: string): Record<string, unknown> => ({
   "*": path === lightOrchestrator ? "deny" : "allow",
   ...(path === lightOrchestrator ? Object.fromEntries(LIGHT_TOOLS.map(tool => [tool, "allow"])) : {}),
-  ...(leafReviewers.includes(path) ? { edit: "deny", write: "deny" } : {}),
+  ...(leafReviewers.includes(path) ? { edit: "deny", write: "deny", question: "deny" } : {}),
+  ...(leafReviewers.includes(path) || fullReviewOrchestrators.includes(path) ? { websearch: "deny" } : {}),
   ...(path === lightOrchestrator ? { edit: "deny", write: "deny", patch: "deny" } : {}),
   ...(autonomous.includes(path) ? { question: "deny" } : {}),
   ...(orchestrators.includes(path) ? { bash: { "*": "allow", ...Object.fromEntries(Object.keys(gitDenies).map(pattern => [pattern, "deny"])) } } : {}),
@@ -284,7 +285,8 @@ function validate(corpus: Corpus, c: Contract, final = false): string[] {
         check(externalSkillResources.every(resource => ["read", "external_directory"].every(action =>
           evaluateRules(rules, action, resource) === (path === lightOrchestrator && action === "external_directory" ? "deny" : "allow"))), `safety:${path}:skill-references`)
         check(evaluateRules(rules, "edit", "src/file.ts") === (leafReviewers.includes(path) || path === lightOrchestrator ? "deny" : "allow")
-          && evaluateRules(rules, "question", "*") === (autonomous.includes(path) ? "deny" : "allow"), `safety:${path}`)
+          && evaluateRules(rules, "question", "*") === (autonomous.includes(path) || leafReviewers.includes(path) ? "deny" : "allow")
+          && evaluateRules(rules, "websearch", "*") === (leafReviewers.includes(path) || reviewOrchestrators.includes(path) ? "deny" : "allow"), `safety:${path}`)
         if (orchestrators.includes(path)) {
           const bash = record(permission.bash) ? permission.bash : {}, rules = toV2Permissions(permission)
           for (const [pattern, commands] of Object.entries(gitDenies)) check(bash[pattern] === "deny"
@@ -776,7 +778,7 @@ describe("prompt structure", () => {
           (p: Record<string, unknown>) => { p.task = "ask" },
         ]) expect(validate(mutatePermission(corpus, path, mutate), contract)).toContain(`safety:${path}`)
         if (!orchestrators.includes(path)) expect(validate(mutatePermission(corpus, path, p => { p.bash = { "*": "allow" } }), contract)).toContain(`safety:${path}`)
-        for (const key of [...(leafReviewers.includes(path) ? ["edit", "write"] : []), ...(path === lightOrchestrator ? ["edit", "write", "patch"] : []), ...(autonomous.includes(path) ? ["question"] : [])]) {
+        for (const key of [...(leafReviewers.includes(path) ? ["edit", "write", "question"] : []), ...(leafReviewers.includes(path) || fullReviewOrchestrators.includes(path) ? ["websearch"] : []), ...(path === lightOrchestrator ? ["edit", "write", "patch"] : []), ...(autonomous.includes(path) ? ["question"] : [])]) {
           for (const effect of [undefined, "allow", "ask"]) expect(validate(mutatePermission(corpus, path, p => {
             if (effect === undefined) delete p[key]
             else p[key] = effect
@@ -1375,7 +1377,7 @@ describe("prompt structure", () => {
     test.each(leafReviewers)("%s denies edit aliases and retains its shell capability policy", path => {
       const corpus = readCorpus(), code = `safety:${path}`
       const { frontmatter } = parseFrontmatter(corpus[path]), rules = toV2Permissions(frontmatter.permission)
-      for (const action of ["subagent", "webfetch", "question", "unlisted-tool"]) {
+      for (const action of ["subagent", "webfetch", "unlisted-tool"]) {
         expect(evaluateRules(rules, action, "file.ts")).toBe("allow")
       }
       expect(rules.filter(rule => rule.action === "edit")).toEqual([

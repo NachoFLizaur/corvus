@@ -97,6 +97,7 @@ const KNOWN_PERMISSION_ACTIONS: readonly string[] = [
   "bash",
   "task",
   "question",
+  "websearch",
   ...LIGHT_TOOLS,
 ]
 
@@ -167,9 +168,10 @@ describe("agent corpus frontmatter", () => {
       const name = file.replace(/\.md$/, "")
       const expected = [
         ...(name === "corvus-review-light" ? ["*"] : []),
-        ...(LEAF_REVIEWERS.includes(name) ? ["edit", "write"] : []),
+        ...(LEAF_REVIEWERS.includes(name) ? ["edit", "write", "question", "websearch"] : []),
         ...(name === "corvus-review-light" ? ["edit", "write", "patch"] : []),
         ...(["corvus-auto", "corvus-review-auto", "corvus-review-light"].includes(name) ? ["question"] : []),
+        ...(["corvus-review", "corvus-review-auto"].includes(name) ? ["websearch"] : []),
         ...(["corvus", "corvus-auto"].includes(name) ? DESTRUCTIVE_BASH.map(pattern => `bash:${pattern}`) : []),
         ...(name === "corvus-review-light" ? LIGHT_BASH_DENIES.map(pattern => `bash:${pattern}`) : []),
         ...(name === "corvus-review-light" ? ["task:*"] : []),
@@ -189,9 +191,10 @@ describe("agent corpus frontmatter", () => {
       ]
       expect(entries.filter(([, effect]) => effect !== "deny").sort(), file).toEqual(expectedAllows.sort())
       expect(Object.keys(permission).sort(), file).toEqual([
-        "*", ...(LEAF_REVIEWERS.includes(name) ? ["edit", "write"] : []),
+        "*", ...(LEAF_REVIEWERS.includes(name) ? ["edit", "write", "question", "websearch"] : []),
         ...(name === "corvus-review-light" ? ["edit", "write", "patch"] : []),
         ...(["corvus-auto", "corvus-review-auto", "corvus-review-light"].includes(name) ? ["question"] : []),
+        ...(["corvus-review", "corvus-review-auto"].includes(name) ? ["websearch"] : []),
         ...(["corvus", "corvus-auto", "corvus-review-light"].includes(name) || reviewShell(name) ? ["bash"] : []),
         ...(name === "corvus-review-light" ? ["task", ...LIGHT_TOOLS] : []),
       ].sort())
