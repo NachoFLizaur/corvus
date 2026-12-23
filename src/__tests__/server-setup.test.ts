@@ -173,7 +173,7 @@ describe("plugin.setup", () => {
       ["corvus_review_persist", ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts", "read_generation",
         "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"], ["op", "reviewRoot"]],
       ["corvus_review_lock", ["acquire", "release", "status"], ["op", "reviewRoot"]],
-      ["corvus_review_pr", ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage"], ["op"]],
+      ["corvus_review_pr", ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state"], ["op"]],
       ["corvus_review_verdict", ["compute"], ["op", "reviewRoot", "config", "intent"]],
       ["corvus_review_sync", ["resolve", "pull", "push"], ["op"]],
       ["corvus_review_worktree", ["locate", "create", "remove", "acquire", "release"], ["op"]],
@@ -185,10 +185,7 @@ describe("plugin.setup", () => {
     expect(fake.tools.get("corvus_review_verdict")!.input).toMatchObject({ properties: { delta_base: {
       type: "string", pattern: "^[a-f0-9]{40}$", minLength: 40, maxLength: 40,
     } } })
-    expect(fake.tools.get("corvus_review_verdict")!.input).toMatchObject({ properties: { incomplete_units: { type: "array", items: {
-      type: "string", pattern: "^(?:plain/(?:std|sec)|v3/(?:security|[mqckbtxi][0-9]{3,}))$", maxLength: 128,
-    } } } })
-    expect(fake.tools.get("corvus_review_verdict")!.input).not.toHaveProperty("properties.incomplete_units.maxItems")
+    expect(fake.tools.get("corvus_review_verdict")!.input).not.toHaveProperty("properties.incomplete_units")
     expect(fake.tools.get("corvus_review_verdict")!.input).not.toHaveProperty("properties.headSha")
     expect(fake.tools.get("corvus_review_verdict")!.input).toHaveProperty("properties.priorReviews")
     expect(fake.tools.get("corvus_review_pr")!.input).toMatchObject({

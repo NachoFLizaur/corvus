@@ -1,3 +1,5 @@
+export const FINDING_LABELS = { blocker: 5, critical: 4, major: 3, minor: 2, nitpick: 1, praise: 0, thought: 0, note: 0 }
+export const FINDING_PREFIXES = { architecture: "arch", correctness: "logic", conventions: "conv", security: "sec" } as const
 const DIMENSIONS = { arch: "architecture", logic: "correctness", conv: "conventions", sec: "security" } as const
 
 // Legacy IDs omit pass/unit; dual-pass units are lowercase alphanumeric kebab tokens.

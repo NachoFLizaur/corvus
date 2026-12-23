@@ -8,7 +8,8 @@ import { gitCommitReader, githubCommitReader, resolveCodeHead } from "./review-c
 import { captureEvidence, EVIDENCE_COORDINATE_MAX_LENGTH, inventoryEvidence, readEvidence, type CaptureApi, type CaptureInput, type CaptureSuccess, type EvidenceInput, type EvidenceOptions, type EvidenceSuccess, type InventoryInput, type InventorySuccess } from "./review-evidence-ops"
 import type { RawPrFileRecord } from "./review-evidence-capture"
 import { readContextJson, type ContextJson } from "./review-evidence-context"
-import { coverageEvidence, coverageInputReason, validUnit, type CoverageInput, type CoverageSuccess } from "./review-evidence-coverage"
+import { validUnit } from "./review-evidence-coverage"
+import { briefUnit, reportUnit, reviewState, type ReportInput, type StateInput } from "./review-detection"
 import { acceptedPlan } from "./review-unit-plan"
 import { BLAME_MAX_LINES, HISTORY_MAX_COMMITS, readBlame, readContent, readHistory, readLineage, validReadPath, type BlameInput, type BlameSuccess, type ContentInput, type ContentSuccess, type HistoryInput, type HistorySuccess, type LineageInput, type LineageSuccess } from "./review-evidence-reads"
 
@@ -80,11 +81,10 @@ export type PrDisposition = FindingIdentity & {
   thread_url: string; state: "unknown"; evidence: string
 }
 export type PrCheck = { name: string; state: string; link: string }
-export type PrData = {
+export type PrData = Record<"brief" | "report" | "state", Record<string, unknown>> & {
   capture: Omit<CaptureSuccess, "ok">
   inventory: Omit<InventorySuccess, "ok">
   evidence: Omit<EvidenceSuccess, "ok">
-  coverage: Omit<CoverageSuccess, "ok">
   content: Omit<ContentSuccess, "ok">
   history: Omit<HistorySuccess, "ok">
   blame: Omit<BlameSuccess, "ok">
@@ -128,7 +128,7 @@ export type PrInput =
   | ({ op: "capture" } & CaptureInput)
   | ({ op: "inventory" } & InventoryInput)
   | ({ op: "evidence" } & EvidenceInput)
-  | ({ op: "coverage" } & CoverageInput)
+  | ({ op: "brief" | "report" | "state" } & ReportInput & StateInput)
   | ({ op: "content" } & ContentInput)
   | ({ op: "history" } & HistoryInput)
   | ({ op: "blame" } & BlameInput)
@@ -156,7 +156,8 @@ const ACCEPT_JSON = ["-H", "Accept: application/vnd.github+json"]
 const METADATA_FIELDS = "number,url,title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,labels,reviewRequests,isDraft,mergeable,state,mergedAt,additions,deletions,changedFiles,files,closingIssuesReferences,latestReviews,reviewDecision,isCrossRepository"
 const KEYS: Record<PrOperation, readonly string[]> = {
   capture: ["owner", "name", "pr", "runId", "head_sha", "base_sha", "mode", "cwd", "base", "committed_range"],
-  inventory: ["capture", "cursor"], evidence: ["capture", "coordinates", "cursor", "resolve_only", "page", "unit"], coverage: ["evidence_id", "units", "page"],
+  inventory: ["capture", "cursor"], evidence: ["capture", "coordinates", "cursor", "resolve_only", "page", "unit"], brief: ["evidence_id", "unit"],
+  report: ["evidence_id", "unit", "findings", "done"], state: ["evidence_id", "page", "retry", "id"],
   content: ["capture", "path", "side", "start_line", "end_line", "cursor"], history: ["capture", "path", "limit"],
   blame: ["capture", "path", "side", "start_line", "end_line"], lineage: ["capture", "reviewed_head", "path", "cursor"],
   metadata: ["owner", "name", "pr"], head: ["owner", "name", "pr"],
@@ -236,15 +237,11 @@ function fileAnchors(value: unknown): PrAnchor[] {
   return anchors
 }
 
-type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[]; captureInput?: CaptureInput; inventoryInput?: InventoryInput; evidenceInput?: EvidenceInput; coverageInput?: CoverageInput; contentInput?: ContentInput; historyInput?: HistoryInput; blameInput?: BlameInput; lineageInput?: LineageInput }
+type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[]; captureInput?: CaptureInput; inventoryInput?: InventoryInput; evidenceInput?: EvidenceInput; reviewInput?: ReportInput & StateInput; contentInput?: ContentInput; historyInput?: HistoryInput; blameInput?: BlameInput; lineageInput?: LineageInput }
 function target(op: PrOperation, input: unknown): Target {
   const args = argumentsObject(input)
   if (Object.keys(args).some(key => !KEYS[op].includes(key))) return fail("invalid-arguments")
-  if (op === "coverage") {
-    const reason = coverageInputReason(args)
-    if (reason) return fail(reason)
-    return { repo: "", endpoint: "", pr: "", coverageInput: args as CoverageInput }
-  }
+  if (op === "brief" || op === "report" || op === "state") return { repo: "", endpoint: "", pr: "", reviewInput: args as unknown as ReportInput & StateInput }
   if (["content", "history", "blame", "lineage"].includes(op)) {
     if (typeof args.capture !== "string" || !args.capture.length || args.capture.length > 256) return fail("capture-unknown")
     if ((op !== "lineage" || args.path !== undefined) && !validReadPath(args.path)) return fail("invalid-input:path")
@@ -476,16 +473,13 @@ function pages(text: string): Pages {
   return { pages: result, complete: result.length > 0 }
 }
 
-/** Reads by unit and settlement share the checked assignment. Explicit reads keep their coordinates; at settlement the checked assignment wins. The retry suffix is ignored only for this lookup. */
-function plannedAssignment(options: EvidenceOptions | undefined, id: string, unit: string, explicit?: CoverageInput["units"][number]["assigned"]) {
-  const plan = acceptedPlan(options?.stateDirectory ?? "", id), [label] = unit.split("#")
-  const planned = plan?.unit_plan.some(row => `${row[0]}/${row[1]}` === label) ? plan.assigned[label.split("/")[1]] : explicit
-  return planned ?? fail(plan ? "unit-not-planned" : "plan-unavailable")
+/** Reads by unit use the checked assignment; explicit reads keep their coordinates. */
+function plannedAssignment(options: EvidenceOptions | undefined, id: string, unit: string) {
+  const plan = acceptedPlan(options?.stateDirectory ?? "", id)
+  return (plan?.unit_plan.some(row => `${row[0]}/${row[1]}` === unit) ? plan.assigned[unit.split("/")[1]] : undefined) ?? fail(plan ? "unit-not-planned" : "plan-unavailable")
 }
 const plannedEvidence = (input: EvidenceInput, options?: EvidenceOptions): EvidenceInput => input.coordinates.length ? input : { ...input,
   coordinates: plannedAssignment(options, input.capture, input.unit!).find(part => part.capture === input.capture)?.coordinates ?? fail("nothing-assigned") }
-const plannedCoverage = (input: CoverageInput, options?: EvidenceOptions): CoverageInput => ({ ...input, units: input.units.map(row => ({ ...row,
-  assigned: plannedAssignment(options, input.evidence_id ?? row.assigned[0].capture, row.unit, row.assigned) })) })
 
 type Context = { calls: number; evidenceOptions?: EvidenceOptions; contextRead?: (argv: string[], timeoutMs: number) => Promise<ContextJson>; run: (argv: string[], stdoutLimit?: number, controls?: { cwd?: string; env: NodeJS.ProcessEnv }) => Promise<PrExecResult> }
 type Listing<T> = { items: T[]; complete: boolean; error?: PrFailure }
@@ -1064,7 +1058,9 @@ const handlers: Handlers = {
   async capture(target, context) { return captureEvidence(target.captureInput!, context.evidenceOptions ?? {}, target.captureInput!.mode === "local" ? undefined : captureApi(target, context)) },
   async inventory(target, context) { return inventoryEvidence(target.inventoryInput!, context.evidenceOptions ?? {}) },
   async evidence(target, context) { return readEvidence(plannedEvidence(target.evidenceInput!, context.evidenceOptions), context.evidenceOptions ?? {}) },
-  async coverage(target, context) { return coverageEvidence(plannedCoverage(target.coverageInput!, context.evidenceOptions), context.evidenceOptions ?? {}) },
+  async brief(target, context) { return briefUnit(target.reviewInput!, context.evidenceOptions ?? {}) },
+  async report(target, context) { return reportUnit(target.reviewInput!, context.evidenceOptions ?? {}) },
+  async state(target, context) { return reviewState(target.reviewInput!, context.evidenceOptions ?? {}) },
   async content(target, context) { return readContent(target.contentInput!, context.evidenceOptions ?? {}) },
   async history(target, context) { return readHistory(target.historyInput!, context.evidenceOptions ?? {}) },
   async blame(target, context) { return readBlame(target.blameInput!, context.evidenceOptions ?? {}) },
@@ -1208,7 +1204,7 @@ async function perform<O extends PrOperation>(op: O, input: unknown, options: Pr
     if (opts.exec !== undefined && typeof opts.exec !== "function") return fail("invalid-exec")
     const capturedOp = op === "capture" || op === "inventory" || op === "evidence"
     const deadline = Date.now() + timeoutMs
-    context.evidenceOptions = { stateDirectory: options.stateDirectory, cwd: opts.cwd, timeoutMs, gitExec: options.gitExec, sessionId: options.sessionId, agent: options.agent }
+    context.evidenceOptions = { stateDirectory: options.stateDirectory, cwd: opts.cwd, timeoutMs, gitExec: options.gitExec, sessionId: options.sessionId, agent: options.agent, callId: options.callId }
     if (op === "capture") context.contextRead = (argv, remaining) => {
       context.calls++
       return readContextJson(argv, { exec: opts.exec, cwd: opts.cwd, timeoutMs: Math.max(1, Math.min(remaining, deadline - Date.now())) })
@@ -1263,7 +1259,7 @@ export async function postedReviews(owner: string, name: string, pr: number, opt
 
 /** Capture host-only exec/deadline options; tool callers receive JSON strings. */
 export function createPrExecutor(options: PrOptions = {}): (input: unknown) => Promise<string> {
-  const opts = { exec: options.exec, timeoutMs: options.timeoutMs, cwd: options.cwd, stateDirectory: options.stateDirectory, gitExec: options.gitExec, sessionId: options.sessionId, agent: options.agent }
+  const opts = { exec: options.exec, timeoutMs: options.timeoutMs, cwd: options.cwd, stateDirectory: options.stateDirectory, gitExec: options.gitExec, sessionId: options.sessionId, agent: options.agent, callId: options.callId }
   return async input => {
     try {
       const { op, ...args } = argumentsObject(input)

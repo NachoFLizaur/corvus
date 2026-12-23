@@ -5,7 +5,7 @@ import { gitCommitReader, resolveCodeHead, type CommitReader } from "./review-co
 import { acquirePrObjects, githubFetchUrl, MERGE_BASE_UNAVAILABLE_GAP, MERGE_BASE_UNVERIFIED_GAP, type PrCompareApi, type PrHeadsApi } from "./review-evidence-acquire"
 import { captureApiBracketed, captureTrees, openCapture, patchSummary, type CaptureManifest, type PrFilesApi } from "./review-evidence-capture"
 import { resolveCoordinates } from "./review-evidence-coordinates"
-import { indexedPages, recordDelivery, validUnit } from "./review-evidence-coverage"
+import { indexedPages, recordDelivery, recordSession, validUnit } from "./review-evidence-coverage"
 import { captureFrozenContext, frozenContextGaps, type ContextApi, type FrozenContextSummary } from "./review-evidence-context"
 import { canonicalEvidenceJson, isMergeBaseUniquenessUnverified, localSnapshotIdOf, sealEvidenceIdentity, type EvidenceIdentity, type EvidenceIdentityFields, type EvidenceKey, type EvidencePatch, type IdentityUnavailableReason } from "./review-evidence-identity"
 import { sliceHunk } from "./review-evidence-manifest"
@@ -24,16 +24,16 @@ export type CaptureInput = { runId: string; name: string } & (
   | { mode: "local"; cwd?: string; base?: string; committed_range?: true })
 export type InventoryInput = { capture: string; cursor?: string }
 export type EvidenceInput = InventoryInput & { coordinates: string[]; resolve_only?: boolean; page?: number; unit?: string }
-export type EvidenceOptions = { stateDirectory?: string; cwd?: string; timeoutMs?: number; gitExec?: GitExec; sessionId?: string; agent?: string }
+export type EvidenceOptions = { stateDirectory?: string; cwd?: string; timeoutMs?: number; gitExec?: GitExec; sessionId?: string; agent?: string; callId?: string }
 export type CaptureApi = PrHeadsApi & PrCompareApi & PrFilesApi & { commitReader: CommitReader; context?: ContextApi }
 type Totals = { files: number; reviewable_files: number; hunks: number; bytes: number }
 export type CaptureSuccess = {
   ok: true; evidence_id: string; evidence: EvidenceIdentity; capture: string | null; staged_capture?: string
   source: "git-objects" | "api-bracketed"; totals: Totals; gaps: string[]; disclosures?: LocalDisclosure[]
   context: FrozenContextSummary | null
-  store: string | null; git_version: string | null; pruned: string[]; prune_reason?: "scan-limit"; workspace_hint?: "unavailable"
+  store: string | null; git_version: string | null; pruned: string[]; workspace_hint?: "unavailable"
 }
-export type CaptureFailure = { ok: false; reason: string; evidence: EvidenceKey; gaps: string[]; paths?: string[]; git_version?: string | null; git_floor?: string; local_git_floor?: string; pruned?: string[]; prune_reason?: "scan-limit" }
+export type CaptureFailure = { ok: false; reason: string; evidence: EvidenceKey; gaps: string[]; paths?: string[]; git_version?: string | null; git_floor?: string; local_git_floor?: string; pruned?: string[] }
 type Item = Record<string, unknown> & { text?: string }
 type CoordinateIssue = { coordinate: string; error: string; reason?: string; expected?: string }
 export type ReadFailure = { ok: false; reason: string; pages?: number }
@@ -186,10 +186,9 @@ export async function captureEvidence(input: CaptureInput, options: EvidenceOpti
   const stateDirectory = options.stateDirectory
   const refuse = (reason: string, unavailable: IdentityUnavailableReason, gaps: string[] = [], extra: Partial<CaptureFailure> = {}): CaptureFailure => ({ ok: false, reason, evidence: { unavailable }, gaps, ...extra })
   if (!stateDirectory || !isAbsolute(stateDirectory)) return refuse("state-directory-unavailable", "repository-unavailable")
-  let gitVersion: string | null = null, pruned: string[] = [], pruneReason: "scan-limit" | undefined
+  let gitVersion: string | null = null, pruned: string[] = []
   try {
-    const pruning = ownedArea(() => pruneStaleRunAreas(stateDirectory, { maxAgeMs: 7 * 24 * 60 * 60 * 1000 }))
-    pruned = pruning.pruned; pruneReason = pruning.reason
+    pruned = ownedArea(() => pruneStaleRunAreas(stateDirectory, { maxAgeMs: 7 * 24 * 60 * 60 * 1000 })).pruned
     const area = ownedArea(() => createRunArea(stateDirectory, input.runId)), cwd = options.cwd ?? stateDirectory
     const underlying = createGitRunner({ timeoutMs: options.timeoutMs, exec: options.gitExec })
     const version = await underlying.run({ cwd }, ["--version"]).catch(() => ({ code: -1, stdout: Buffer.alloc(0), stderr: "", argv: [] }))
@@ -331,13 +330,14 @@ export async function captureEvidence(input: CaptureInput, options: EvidenceOpti
       }
     }
     try { writeIdentityRecord(area, identity) } catch { throw new OperationFailure("identity-record-unavailable", "repository-unavailable") }
+    if (options.sessionId) recordSession(area.root, { session: options.sessionId, run_id: input.runId })
     remembered.set(key(stateDirectory, identity.evidence_id), area.root)
     return { ok: true, evidence_id: identity.evidence_id, evidence: identity, capture: primary, ...(staged ? { staged_capture: staged } : {}), source, context,
       totals: "id" in identity.patch ? { files: identity.patch.files, reviewable_files: identity.patch.reviewable_files, hunks: identity.patch.hunks, bytes: identity.patch.bytes } : { files: 0, reviewable_files: 0, hunks: 0, bytes: 0 },
-      gaps, ...(disclosures ? { disclosures } : {}), store: source === "git-objects" ? store.gitDir : null, ...(source === "api-bracketed" || primary === null ? { workspace_hint: "unavailable" as const } : {}), git_version: gitVersion, pruned, ...(pruneReason ? { prune_reason: pruneReason } : {}) }
+      gaps, ...(disclosures ? { disclosures } : {}), store: source === "git-objects" ? store.gitDir : null, ...(source === "api-bracketed" || primary === null ? { workspace_hint: "unavailable" as const } : {}), git_version: gitVersion, pruned }
   } catch (error) {
     return refuse(error instanceof OperationFailure ? error.reason : "capture-failed", error instanceof OperationFailure ? error.unavailable : input.mode === "local" ? "local-state-unsupported" : "repository-unavailable",
-      ["Evidence capture could not complete."], { git_version: gitVersion, pruned, ...(pruneReason ? { prune_reason: pruneReason } : {}) })
+      ["Evidence capture could not complete."], { git_version: gitVersion, pruned })
   }
 }
 
@@ -450,7 +450,7 @@ export function readEvidence(input: EvidenceInput, options: EvidenceOptions): Ev
       result = structuredClone(layout.data![page - 1])
     }
     if (!input.resolve_only) {
-      const delivery = recordDelivery(input, page, layout.pages, options)
+      const delivery = recordDelivery(input, page, layout.pages, JSON.stringify({ ...result, api_calls: 0 }), options)
       if (delivery) return delivery
     }
     return result

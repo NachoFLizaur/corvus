@@ -34,6 +34,7 @@ separation kept those reports apart (ADR-0008, Decision; ADR-0001:136–140).
 The runtime already distinguishes lossless evidence from presentation: unit references
 resolve against source axes (`src/review-document-shape.ts:216`), while presented findings
 retain a source ID and axis/dimension/pass/tier/origin provenance (`:236–241`).
+Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): the tier is retired; the pass is in the ID.
 Posted identity grammar and per-axis count parity remain compatibility constraints:
 `src/review-finding-id.ts` recognizes only standards/spec identity prefixes,
 `src/review-pr.ts:556–558` requires exactly one ID per inline root, and

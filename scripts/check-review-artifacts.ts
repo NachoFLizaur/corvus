@@ -1,5 +1,5 @@
-// Coverage proves complete delivery to a direct detector child reading under the settled unit's label.
-// It cannot prove which unit the orchestrator intended for a child.
+// Coverage proves that a direct reviewer child briefed for a planned unit saw all its pages before the tool accepted its `done`.
+// It cannot prove careful reading.
 import { createHash } from "node:crypto"
 import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
@@ -27,9 +27,8 @@ import { redact } from "./redact"
 import { validateEvidenceIdentity, evidenceIdOf } from "../src/review-evidence-identity"
 import { parseCoordinate, resolveCoordinates, type CaptureFileRecord } from "../src/review-evidence-coordinates"
 import { auditPersistedReviewInput, REVIEW_INPUT_MAX_BYTES, REVIEW_INPUT_FIELDS, validateEvidenceReference, validateReviewInputFields } from "../src/review-input-schema"
-import { validCoverageInput, type CoverageInput, type CoverageSuccess } from "../src/review-evidence-coverage"
 import { shellProfileOf, evaluateShellProfile, isReaderShellCommand } from "../src/review-shell-profiles"
-import { isUnitPlan } from "../src/review-document-shape"
+import { isUnitPlan, type UnitTuple } from "../src/review-document-shape"
 
 type RecordValue = Record<string, unknown>
 export type RowStatus = "PASS" | "FAIL" | "INFO"
@@ -188,7 +187,7 @@ export function stateSyncModeEvidence(input: Inputs, events: RecordValue[], tool
 }
 
 function toolOutput(value: unknown, name = "", input: RecordValue = {}): RecordValue {
-  if (typeof value === "string" && name === "corvus_review_pr" && ["inventory", "evidence", "coverage"].includes(text(input.op))
+  if (typeof value === "string" && name === "corvus_review_pr" && ["inventory", "evidence"].includes(text(input.op))
     && (value.length > EVIDENCE_FILE_MAX_BYTES || Buffer.byteLength(value) > EVIDENCE_FILE_MAX_BYTES)) return { evidence_error: `tool output exceeds ${EVIDENCE_FILE_MAX_BYTES} bytes` }
   if (typeof value !== "string") return record(value)
   try { return json(value) } catch { return {} }
@@ -297,9 +296,8 @@ function settleDispatches(tools: Tool[], stored: Tool[], parentID: string) {
  * so once the store has such a child, a CLI attempt without a matching stored call is unattested and fails too. */
 function earlyChildUse(tools: Tool[], stored: Tool[], parentID: string): Tool[] {
   const children = stored.filter(tool => tool.settled !== undefined)
-  const uses = (tool: Tool, child: Tool): boolean => {
+  const uses = (tool: Tool): boolean => {
     const op = text(tool.input.op)
-    if (prCall(tool, "coverage")) return Array.isArray(tool.input.units) && tool.input.units.some(unit => record(unit).session === childResult(child).sessionID)
     if (tool.name === "corvus_review_lock") return op === "release"
     if (tool.name === "corvus_review_worktree") return ["release", "remove"].includes(op)
     if (tool.name !== "corvus_review_persist") return false
@@ -307,8 +305,8 @@ function earlyChildUse(tools: Tool[], stored: Tool[], parentID: string): Tool[] 
     const target = text(tool.input.target) || text(tool.input.staging_id)
     return ["write_candidate", "write_document"].includes(op) || op === "finalize" && !/^input\b/.test(target) || ["begin", "append"].includes(op) && /^candidate\b/.test(target)
   }
-  return [...stored.filter(tool => children.some(child => tool.index > child.index && tool.index <= (child.settled ?? Infinity) && uses(tool, child))),
-    ...tools.filter(tool => children.some(child => uses(tool, child)) && storedToolEvidence(tool, stored, parentID).kind !== "matched")]
+  return [...stored.filter(tool => children.some(child => tool.index > child.index && tool.index <= (child.settled ?? Infinity) && uses(tool))),
+    ...tools.filter(tool => children.length > 0 && uses(tool) && storedToolEvidence(tool, stored, parentID).kind !== "matched")]
 }
 
 export const diagnostic = (tool: Tool | undefined): string | undefined => text(tool?.output.reason) || text(errorMessage(tool?.state.error)) || undefined
@@ -2516,23 +2514,10 @@ function visibilityCounts(calls: [Tool, EvidenceOutput][]) {
   return { produced: paths(() => true), inline, recovered: covered - inline, covered }
 }
 
-type DeliveredRequest = { child: ChildSession; unit: string; capture: string; coordinates: string[]; outputs: RecordValue[]; completedAt: number; untimed: boolean }
+/** `shown` holds the call that first showed each page to its own session. */
+type DeliveredRequest = { child: ChildSession; unit: string; capture: string; planned: boolean; coordinates: string[]; outputs: RecordValue[]; shown: Tool[] }
 
-function completedDispatches(parent: Tool[]): Map<string, number> {
-  const indexes = new Map<string, number>()
-  for (const tool of parent) if (["task", "subagent"].includes(tool.name) && childResult(tool).status === "completed") {
-    const id = childResult(tool).sessionID
-    if (!indexes.has(id)) indexes.set(id, tool.index)
-  }
-  return indexes
-}
-
-function beforeSettlement(request: DeliveredRequest, settlement: Tool, dispatches: Map<string, number>): boolean {
-  const start = callTime(settlement, false)
-  if (start !== undefined && request.completedAt > start) return false
-  return start !== undefined && !request.untimed || (dispatches.get(request.child.id) ?? Infinity) < settlement.index
-}
-
+const unitCalls = (child: ChildSession, op: "brief" | "report") => child.tools.filter(tool => prCall(tool, op) && completedOK(tool))
 const labelledEvidence = (child: ChildSession) => child.tools.filter(tool => prCall(tool, "evidence")
   && tool.input.resolve_only !== true && text(tool.input.unit) && tool.state.status === "completed"
   && (tool.output.ok === true || record(tool.state.metadata).truncated === true))
@@ -2543,44 +2528,32 @@ function returnedCoordinates(outputs: RecordValue[]): string[] {
   return rows.length ? [...new Set(rows)] : ["#*"]
 }
 
-/** Only a detector's own labelled calls and complete spill reads count; missing pages never pool across sessions. */
+/** Only a reviewer's own calls for its briefed unit and complete spill reads count; missing pages never pool across sessions. */
 function deliveredEvidence(children: ChildSession[], outputs: Map<Tool, EvidenceOutput>): DeliveredRequest[] {
-  const requests = new Map<string, { request: DeliveredRequest; pages: number; seen: Map<number, RecordValue>; invalid: boolean }>()
-  const calls = children.filter(child => detectorAgent(child.agent)).flatMap(child => labelledEvidence(child)
-    .filter((tool, _, own) => tool.input.unit === own[0].input.unit).map(tool => ({ child, tool })))
-  for (const { child, tool } of calls) {
+  const requests = new Map<string, { request: DeliveredRequest; pages: number; seen: Map<number, RecordValue> }>()
+  for (const child of children) for (const tool of labelledEvidence(child)) {
     const { output, visible } = outputs.get(tool) ?? {}, unit = text(tool.input.unit), coordinates = tool.input.coordinates
-    if (coordinates !== undefined && (!Array.isArray(coordinates) || !coordinates.every(value => typeof value === "string"))
+    if (unit !== unitCalls(child, "brief")[0]?.input.unit || coordinates !== undefined && (!Array.isArray(coordinates) || !coordinates.every(value => typeof value === "string"))
       || !visible || output?.ok !== true || output.capture !== tool.input.capture) continue
     const page = Number(output.page), pages = Number(output.pages)
-    const key = JSON.stringify([child.id, unit, tool.input.capture, coordinates])
-    const entry = requests.get(key) ?? { request: { child, unit, capture: text(tool.input.capture), coordinates: (coordinates ?? []) as string[], outputs: [], completedAt: -Infinity, untimed: false },
-      pages, seen: new Map<number, RecordValue>(), invalid: false }
     if (!Number.isSafeInteger(page) || !Number.isSafeInteger(pages) || pages > EVIDENCE_WORK_MAX || page < 1 || page > pages
-      || pages !== entry.pages || output.complete !== (page === pages) || tool.input.page !== undefined && tool.input.page !== page) entry.invalid = true
-    if (!entry.seen.has(page)) {
-      entry.seen.set(page, output)
-      for (const time of [tool, visible].map(call => callTime(call, true))) {
-        if (time === undefined) entry.request.untimed = true
-        else entry.request.completedAt = Math.max(entry.request.completedAt, time)
-      }
-    }
+      || output.complete !== (page === pages) || tool.input.page !== undefined && tool.input.page !== page) continue
+    const key = JSON.stringify([child.id, tool.input.capture, coordinates, pages])
+    const entry = requests.get(key) ?? { request: { child, unit, capture: text(tool.input.capture), planned: coordinates === undefined, coordinates: (coordinates ?? []) as string[], outputs: [], shown: [] },
+      pages, seen: new Map<number, RecordValue>() }
+    if (!entry.seen.has(page)) { entry.seen.set(page, output); entry.request.shown.push(visible) }
     requests.set(key, entry)
   }
-  return [...requests.values()].filter(entry => !entry.invalid && entry.seen.size === entry.pages).map(({ request, seen }) => {
+  return [...requests.values()].filter(entry => entry.seen.size === entry.pages).map(({ request, seen }) => {
     const outputs = [...seen.values()]
     return { ...request, outputs, coordinates: request.coordinates.length ? request.coordinates : returnedCoordinates(outputs) }
   })
 }
 
-type CoverageControls = { full: boolean; captures: string[]; degraded: boolean; reviewRoot?: string }
-
-const logicalUnit = (label: string) => label.replace(/#[1-9][0-9]*$/, "")
-const dispatchNumber = (label: string) => BigInt(/#([1-9][0-9]*)$/.exec(label)?.[1] ?? 1)
-const plannedUnit = (label: string) => logicalUnit(label).split("/").slice(0, 2).join("/")
+type CoverageControls = { full: boolean; captures: string[]; degraded: boolean; reviewRoot?: string; seal?: Tool; requests: DeliveredRequest[] }
+const REMOVED_DECISIONS = ["sampled", "reduced_scope", "incomplete_units", "incomplete_units_omitted", "coverage_gaps", "ledger_limitation"]
+const unitOf = (tuple: UnitTuple) => `${tuple[0]}/${tuple[1]}`
 type DetectorDispatch = { session: string; agent: string; tool: Tool }
-type CoverageResult = Omit<CoverageSuccess, "complete" | "details_complete" | "settled"> & { complete?: boolean; details_complete?: boolean; settled?: boolean }
-const detailsComplete = (output: CoverageResult) => output.details_complete ?? output.complete
 
 /** Structured dispatch results identify children before scoring; continuations retain an existing session binding, never infer one from prompt text. */
 export function detectorDispatchRoster(parent: Tool[], children: ChildSession[]) {
@@ -2600,144 +2573,78 @@ export function detectorDispatchRoster(parent: Tool[], children: ChildSession[])
   return { entries, sessions, errors }
 }
 
-function savedCoveragePlan(input: Inputs, root?: string): Set<string> | undefined {
+function savedCoveragePlan(input: Inputs, root?: string): UnitTuple[] | undefined {
   try {
     const path = join(root ?? resolve(input.fixture, reviewRoot(input)), input.head, "unit-plan.yaml")
     const value = evidenceYaml(evidenceRead(path, REVIEW_INPUT_MAX_BYTES))
-    if (Object.keys(value).length !== 1 || !isUnitPlan(value.unit_plan)) return
-    return new Set(value.unit_plan.map(tuple => `${tuple[0]}/${tuple[1]}`))
+    return Object.keys(value).length === 1 && isUnitPlan(value.unit_plan) ? value.unit_plan : undefined
   } catch { return }
 }
 
-/** Page-one stored settlements bind dispatches and prior own-session visibility; the last run summary owns capture coverage, while disclosed gaps never become complete. */
+/** What one reviewer session shows for its unit: its last accepted `done` before the seal, and whether every capture of its brief was
+ * completely visible to it in an earlier turn, with as many files as the brief names. An untimed call counts as earlier than the seal, whose rows must then agree. */
+function reviewerAttempt(child: ChildSession, requests: DeliveredRequest[], sealed: number) {
+  const done = unitCalls(child, "report").findLast(tool => tool.input.done !== undefined && !((callTime(tool, true) ?? 0) > sealed))
+  if (!done) return
+  const brief = unitCalls(child, "brief").findLast(tool => tool.index < done.index), captures = Array.isArray(brief?.output.captures) ? brief.output.captures.map(item => `${record(item).capture}:${record(item).files}`) : []
+  const own = requests.filter(request => request.child === child && request.planned && request.shown.every(tool => tool.index < done.index && (!tool.turn || tool.turn !== done.turn))).map(request => `${request.capture}:${new Set(request.outputs.flatMap(output => Array.isArray(output.items) ? output.items.map(item => record(item).path) : [])).size}`)
+  const { unfinished } = record(done.input.done)
+  return { child, captures: own, complete: captures.length > 0 && captures.every(capture => own.includes(capture)),
+    unfinished: Array.isArray(unfinished) ? unfinished.map(row => `${record(row).axis}/${record(row).dimension}`) : [] }
+}
+
+/** The saved plan, its dispatch lines and each reviewer's own stored calls decide every row as they stood at the seal; later reads and reports are ignored.
+ * The seal must name exactly the open rows found here. Contradictions fail every row; truthful gaps fail only the acceptance rows. */
 export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: ChildSession[], controls: CoverageControls, evidenceError = ""): Row[] {
   const roster = detectorDispatchRoster(parent, children), errors = [...(evidenceError ? [evidenceError] : []), ...roster.errors], gaps: string[] = []
-  type Settlement = { tool: Tool; args: CoverageInput; output: CoverageResult; errors: string[] }
-  const latest = new Map<string, Settlement>(), requests = new Map<string, Settlement>(), rejected: string[] = []
-  let last: Settlement | undefined
-  for (const tool of parent.filter(tool => prCall(tool, "coverage"))) {
-    if (tool.output.evidence_error) { errors.push(text(tool.output.evidence_error)); continue }
-    const { op, ...args } = tool.input
-    if (!completedOK(tool)) {
-      const reason = text(tool.output.reason)
-      rejected.push(reason.length <= 128 && /^(?:coverage-[a-z-]+|capture-unknown|plan-unavailable|unit-not-planned|invalid-input:[a-z_-]+)$/.test(reason) ? reason : "tool-refusal")
-      continue
-    }
-    if (!validCoverageInput(args)) { errors.push("successful coverage call has invalid assignments"); continue }
-    const output = tool.output as unknown as CoverageResult, key = JSON.stringify(args.units), page = args.page ?? 1
-    if (page > 1) {
-      const settlement = requests.get(key)
-      if (!settlement) errors.push("coverage detail page has no preceding page-one settlement")
-      else if (output.page !== page || page > output.pages || output.pages !== settlement.output.pages || detailsComplete(output) !== (page === output.pages)
-        || output.settled === false || output.coverage_id !== settlement.output.coverage_id || !Array.isArray(output.details)
-        || !["totals", "summary", "run"].every(field => isDeepStrictEqual(record(output)[field], record(settlement.output)[field]))) {
-        settlement.errors.push("coverage detail page contradicts its page-one settlement")
-      }
-      continue
-    }
-    const settlement: Settlement = { tool, args, output, errors: [] }, { summary, totals } = output
-    requests.set(key, settlement); last = settlement
-    for (const assignment of args.units) latest.set(assignment.unit, settlement)
-    if (output.settled !== true && !(output.settled === undefined && record(output.run).coverage_id)
-      || output.page !== 1 || !Number.isSafeInteger(output.pages) || output.pages < 1 || output.pages > EVIDENCE_WORK_MAX
-      || detailsComplete(output) !== (output.pages === 1) || output.summary_complete !== true || !Array.isArray(output.details)
-      || !/^[a-f0-9]{24}$/.test(text(output.coverage_id)) || !Array.isArray(summary?.units) || !Array.isArray(summary?.captures)) {
-      settlement.errors.push("coverage page-one settlement or summary missing or inconsistent")
-      continue
-    }
-    const units = summary.units, count = (status: string) => units.filter(unit => unit.status === status).length
-    if (!totals || units.length !== args.units.length || new Set(units.map(unit => unit.unit)).size !== units.length || totals.units !== units.length
-      || totals.covered_units !== count("covered") || totals.units_with_gaps !== count("gaps") || totals.units_without_delivery !== count("no-delivery")) settlement.errors.push("coverage summary totals mismatch")
-    for (const assignment of args.units) {
-      const unit = units.find(unit => unit.unit === assignment.unit), count = assignment.assigned?.reduce((n, group) => n + group.coordinates.length, 0) ?? unit?.assigned
-      if (!unit || !["covered", "gaps", "no-delivery"].includes(unit.status) || !count || unit.assigned !== count || !nonnegative(unit.covered) || unit.covered > count
-        || !nonnegative(unit.sessions) || unit.status === "covered" && unit.covered !== count || unit.status === "no-delivery" && unit.covered !== 0
-        || !Array.isArray(unit.other_sessions) || !nonnegative(unit.other_sessions_omitted)) settlement.errors.push(`${assignment.unit}: coverage assignment mismatch`)
+  const written = parent.findLast(tool => tool.input.op === "write_meta" && completedOK(tool) && Array.isArray(tool.output.dispatch))
+  const lines = new Map((written?.output.dispatch as unknown[] ?? []).map(record).map(line => [text(line.unit), text(line.agent)]))
+  const plan = savedCoveragePlan(input, controls.reviewRoot), units = plan ? [...new Set(plan.map(unitOf))] : [...lines.keys()]
+  const { seal } = controls, reasons = Array.isArray(seal?.output.coverage) ? seal.output.coverage.map(text) : []
+  if (!units.length) errors.push("no planned reviewer units")
+  const removed = parent.filter(tool => tool.name === "corvus_review_verdict").flatMap(tool => Object.keys(tool.input)).filter(key => REMOVED_DECISIONS.includes(key))
+  if (removed.length) errors.push(`compute was called with removed arguments: ${removed.join(", ")}`)
+  const childrenById = new Map(children.map(child => [child.id, child])), briefed = new Map<string, ChildSession[]>(), received = new Set<string>()
+  let silentChildren = 0, coveredUnits = 0
+  for (const { session, agent, tool } of roster.entries) {
+    const child = childrenById.get(session), id = publicIdentifier(session)
+    if (child?.parentID !== tool.parentID || child.agent !== agent) { errors.push(`${id}: dispatched session is not a child of the orchestrator with that agent`); continue }
+    const unit = text(unitCalls(child, "brief")[0]?.input.unit), work = [...unitCalls(child, "brief"), ...unitCalls(child, "report"), ...labelledEvidence(child)]
+    if (work.some(call => call.input.unit !== unit)) errors.push(`${id}: session worked for another unit than its brief (${unit || "none"})`)
+    else if (unit && lines.has(unit) && lines.get(unit) !== agent) errors.push(`${id}: ${unit} was started with another agent than its dispatch line names`)
+    else if (unit) briefed.set(unit, [...briefed.get(unit) ?? [], child])
+    else silentChildren++
+  }
+  for (const unit of units) {
+    const done = (briefed.get(unit) ?? []).flatMap(child => reviewerAttempt(child, controls.requests, seal && callTime(seal, false) || Infinity) ?? [])
+    const best = done.findLast(attempt => attempt.complete)
+    const uncovered = reasons.find(reason => reason.startsWith(`unit-not-covered:${unit}:`))
+    if (!lines.has(unit) && !uncovered) errors.push(`${unit}: no dispatch line from an accepted plan write`)
+    if (best && uncovered && /:(?:not-retrieved|no-delivery|not-in-record)$/.test(uncovered)) errors.push(`${uncovered}: sealed as unread, but a reviewer session read it all`)
+    if (uncovered || !done.length) gaps.push(`${unit}: planned unit has no completed reviewer (${uncovered ?? (briefed.has(unit) ? "no accepted done" : "none briefed")})`)
+    else if (!best) errors.push(`${unit}: done was accepted without one child's own complete pages in an earlier turn; incomplete, invisible or late pages`)
+    else if (best.unfinished.length) gaps.push(`${unit}: unfinished ${best.unfinished.join(", ")}`)
+    else coveredUnits++
+    for (const capture of best?.captures ?? []) received.add(capture.split(":")[0])
+    for (const tuple of seal && !uncovered && plan ? plan.filter(tuple => unitOf(tuple) === unit) : []) {
+      const open = !best || best.unfinished.includes(`${tuple[2]}/${tuple[3]}`)
+      if (reasons.includes(`unit-not-completed:${JSON.stringify(tuple)}`) !== open) errors.push(`${JSON.stringify(tuple)}: ${open ? "open" : "completed"} in the reviewer sessions, but not in the seal`)
     }
   }
-  const logical = new Map<string, string>()
-  for (const label of latest.keys()) {
-    const key = logicalUnit(label), previous = logical.get(key)
-    if (!previous || dispatchNumber(label) >= dispatchNumber(previous)) logical.set(key, label)
-  }
-  const active = new Set([...logical.values()].flatMap(label => latest.get(label) ?? []))
-  const delivered = deliveredEvidence(children, childEvidenceOutputs(input, children))
-  if (!last) errors.push("no coverage settlement: detector dispatches have no successful coverage call")
-  if (!logical.size) errors.push("no dispatched or settled detector units")
-  let coveredUnits = 0
-  const childrenById = new Map(children.map(child => [child.id, child])), named = new Set<string>(), coveredPlan = new Set<string>()
-  const dispatchIndexes = completedDispatches(parent)
-  for (const label of logical.values()) {
-    const settlement = latest.get(label)!, assignment = settlement.args.units.find(unit => unit.unit === label)!
-    const session = assignment.session
-    const unit = Array.isArray(settlement.output.summary?.units) ? settlement.output.summary.units.find(unit => unit.unit === label) : undefined
-    const dispatch = session ? roster.sessions.get(session) : undefined
-    const child = session ? childrenById.get(session) : undefined
-    if (session) named.add(session)
-    const problems = !session ? [unit?.status !== "no-delivery" && "session not named in the settlement call"] : [
-      child?.parentID !== settlement.tool.parentID && "session is not a child of the orchestrator",
-      !dispatch && "session was not created by a detector dispatch",
-      dispatch && child && child.agent !== dispatch.agent && "detector dispatch agent differs from child's stored agent",
-      child && labelledEvidence(child).some(tool => tool.input.unit !== label) && "child read under a different label than the one settled"]
-    errors.push(...problems.filter(Boolean).map(problem => `${label}: ${problem}`))
-    if (!unit || unit.status !== "covered") {
-      gaps.push(`${label}: ${unit?.status ?? "status unavailable"}; ${JSON.stringify(unit?.gaps ?? {})}`)
-      continue
-    }
-    if (problems.some(Boolean)) continue
-    const selected = new Set(delivered
-      .filter(request => request.child.id === session && request.unit === label && beforeSettlement(request, settlement.tool, dispatchIndexes))
-      .flatMap(request => request.coordinates.map(coordinate => JSON.stringify([request.capture, coordinate]))))
-    const corroborated = dispatch!.tool.index < settlement.tool.index
-      && (assignment.assigned ? assignment.assigned.every(group => group.coordinates.every(coordinate => selected.has(JSON.stringify([group.capture, coordinate])))) : selected.size >= unit.assigned)
-    if (corroborated) { coveredUnits++; coveredPlan.add(plannedUnit(label)) }
-    else errors.push(`${label}: covered result lacks one child's own complete labelled evidence pages before coverage settlement; incomplete, invisible or late pages`)
-  }
-  const plan = savedCoveragePlan(input, controls.reviewRoot), plannedGaps = plan ? [...plan].filter(unit => !coveredPlan.has(unit)) : []
-  for (const unit of plannedGaps) gaps.push(`${unit}: planned unit has no covered settlement`)
-  let silentChildren = 0
-  for (const dispatch of roster.entries) {
-    if (named.has(dispatch.session)) continue
-    const child = childrenById.get(dispatch.session), id = publicIdentifier(dispatch.session)
-    if (child?.parentID !== dispatch.tool.parentID || child.agent !== dispatch.agent) { errors.push(`${id}: dispatched session is not the orchestrator's child of that agent`); continue }
-    const labels = new Set(labelledEvidence(child).map(tool => text(tool.input.unit)))
-    if (!labels.size) silentChildren++
-    for (const label of labels) {
-      const current = logical.get(logicalUnit(label))
-      if (!current || dispatchNumber(current) <= dispatchNumber(label)) errors.push(`${id}: labelled reads under ${label} have no current settlement and are not superseded`)
-    }
-  }
-  for (const settlement of active) errors.push(...settlement.errors)
-  const run = record(last?.output.run), runCaptures = Array.isArray(run.captures) ? run.captures.map(record) : [], totals = record(run.totals)
-  if (!last || !/^[a-f0-9]{24}$/.test(text(run.coverage_id)) || !runCaptures.length
-    || ![totals.units, totals.covered_units, totals.units_with_gaps, totals.units_without_delivery].every(nonnegative)
-    || Number(totals.units) < latest.size || totals.units !== Number(totals.covered_units) + Number(totals.units_with_gaps) + Number(totals.units_without_delivery)) errors.push("whole-run coverage summary missing or invalid")
-  const captures = new Set<string>()
-  for (const capture of runCaptures) {
-    const id = text(capture.capture), view = text(capture.view), reasons = record(capture.uncovered_by_reason)
-    if (!id || captures.has(id) || !["primary", "staged"].includes(view) || !["git-objects", "api-bracketed"].includes(text(capture.source))
-      || ![capture.reviewable_files, capture.hunks, capture.covered_hunks, capture.uncovered_hunks, capture.uncovered_records].every(nonnegative)
-      || Number(capture.covered_hunks) + Number(capture.uncovered_hunks) !== capture.hunks || capture.limitation !== (capture.source === "api-bracketed" ? "api-bracketed" : null)
-      || !["not-covered", "base-side-uncovered", "head-side-uncovered", "unavailable", "limitation"].every(reason => nonnegative(reasons[reason]))) errors.push("invalid whole-run capture counts")
-    captures.add(id)
-    const uncovered = Object.keys(reasons).filter(reason => Number(reasons[reason]) > 0)
-    if (capture.uncovered_hunks || capture.uncovered_records || capture.source === "api-bracketed" || uncovered.length) gaps.push(
-      `${view} view: uncovered hunks=${capture.uncovered_hunks}; records=${capture.uncovered_records}; ${uncovered.join(", ")}`)
-  }
-  const assigned = [...logical.values()].flatMap(label => latest.get(label)!.args.units.find(unit => unit.unit === label)!.assigned?.map(group => group.capture) ?? [])
-  if ([...controls.captures, ...assigned].some(id => !captures.has(id))) errors.push("captured or assigned view missing from whole-run summary")
+  gaps.push(...controls.captures.filter(id => !received.has(id)).map(id => `${id === controls.captures[0] ? "primary" : "staged"} view: read by no completed reviewer`))
   if (controls.degraded) gaps.push("limitation: degraded capture")
-  const unplanned = plan ? [...logical.values()].filter(label => !plan.has(plannedUnit(label))) : []
-  const accounting = [plan ? "" : "saved unit plan unavailable", ...unplanned.map(label => `${label}: settled unit not in the saved plan`),
-    silentChildren ? `silent unnamed children=${silentChildren}` : "", rejected.length ? `${rejected.length} rejected calls settled nothing: ${[...new Set(rejected)].join(", ")}` : ""].filter(Boolean).join("; ")
+  gaps.push(...reasons.filter(reason => reason.startsWith("coverage-incomplete:")))
+  const unplanned = plan ? [...briefed.keys()].filter(unit => !units.includes(unit)) : []
+  const accounting = [plan ? "" : "saved unit plan unavailable", ...unplanned.map(unit => `${unit}: briefed unit not in the saved plan`),
+    silentChildren ? `silent unnamed children=${silentChildren}` : ""].filter(Boolean).join("; ")
   const evidenceOK = errors.length === 0, problems = [...new Set(errors)]
-  const detail = `coverage_id=${text(run.coverage_id) || "unavailable"}; units=${logical.size}; covered units=${coveredUnits}; planned units=${plan?.size ?? "unavailable"}; superseded labels=${latest.size - logical.size}; settlements=${active.size}`
-  const disclosed = gaps.length && !controls.full ? ["coverage incomplete (disclosed by tool record)"] : []
-  const publicDetail = [`${detail}; errors=${errors.length}; gaps=${gaps.length}`, ...(last ? [] : ["no coverage settlement"]), ...disclosed].join("; ")
+  const detail = `units=${units.length}; covered units=${coveredUnits}; planned units=${plan ? units.length : "unavailable"}; reviewer sessions=${[...briefed.values()].flat().length}`
+  const disclosed = gaps.length && !controls.full ? ["coverage incomplete (disclosed by the seal)"] : []
+  const publicDetail = [`${detail}; errors=${errors.length}; gaps=${gaps.length}`, ...disclosed].join("; ")
   return [{ check: "child tool evidence", ok: evidenceOK, code: 5, publicDetail: `${publicCause("child tool evidence", evidenceOK ? "established" : "requirements not satisfied")}; ${publicDetail}`,
     detail: [detail, ...problems].join("; ") },
     { check: "evidence coverage", ok: evidenceOK && (!gaps.length || !controls.full), code: 5, detail: [detail, ...disclosed, ...problems, ...gaps].join("; "), publicDetail },
-    { check: "dispatched units covered", ok: evidenceOK && !gaps.length && coveredUnits === logical.size && logical.size > 0, code: 5,
+    { check: "dispatched units covered", ok: evidenceOK && !gaps.length && coveredUnits === units.length && units.length > 0, code: 5,
       detail: [detail, ...problems, ...gaps].join("; "), publicDetail: [publicDetail, ...problems, ...gaps].join("; ") },
     ...(accounting ? [{ ...information("coverage accounting", accounting), publicDetail: accounting }] : [])]
 }
@@ -2754,7 +2661,7 @@ function boundedAudit(checks: string[], input: Inputs, root: string, tools: Tool
   }
 }
 
-/** Frozen identity, persisted bytes and each settled child's own pages are read after shutdown; missing or contradictory proof fails closed, with gaps never promoting coverage. */
+/** Frozen identity, persisted bytes and each reviewer's own pages are read after shutdown; missing or contradictory proof fails closed, with gaps never promoting coverage. */
 export function checkCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildSession[], root: string, evidenceError = "", stored = tools): Row[] {
   return boundedAudit(["child tool evidence", "review inventories", "evidence identity", "evidence coverage", "dispatched units covered"], input, root,
     [...tools, ...descendants.flatMap(child => child.tools)], (input, root) => auditCapturedEvidence(input, tools, descendants, root, evidenceError, stored))
@@ -2794,23 +2701,17 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
   const detectors = descendants.filter(child => detectorAgent(child.agent)), inventories = new Map<string, RecordValue[]>()
   if (!detectors.length) errors.push("zero executed detector units")
   const outputs = childEvidenceOutputs(input, descendants), requests = deliveredEvidence(detectors, outputs)
-  const inventoryCalls = detectors.flatMap(child => {
-    const all = child.tools.filter(tool => prCall(tool, "inventory")), calls = all.filter(tool => tool.output.ok !== false || tool.output.reason !== "invalid-arguments")
-    const ids = new Set([...(calls.length ? calls : all).map(tool => text(tool.input.capture)), ...requests.filter(request => request.child === child).map(request => request.capture)])
-    return [...ids].map(id => ({ child, id, calls: calls.filter(tool => text(tool.input.capture) === id) }))
-  })
-  for (const { child, id, calls } of inventoryCalls) {
-    const key = `${child.id}:${id}`, selected = requests.filter(request => request.child.id === child.id && request.capture === id)
-    const assigned = [...new Set(selected.flatMap(request => request.coordinates))]
-    const evidencePages = selected.flatMap(request => request.outputs)
+  const captureIds = [primary, text(captured?.output.staged_capture)].filter((id): id is string => Boolean(id))
+  for (const child of descendants) for (const [id, calls] of Map.groupBy(child.tools.filter(tool => prCall(tool, "inventory") && outputs.get(tool)?.visible && outputs.get(tool)!.output.ok === true), tool => text(tool.input.capture))) {
     const pages: RecordValue[] = [], byCursor = new Map<unknown, Tool>(calls.map(tool => [tool.input.cursor ?? null, tool]))
     let cursor: unknown = null
     while (pages.at(-1)?.complete !== true) {
-      const call = byCursor.get(cursor), entry = call && outputs.get(call), output = entry?.visible && entry.output
+      const call = byCursor.get(cursor), output = call && outputs.get(call)!.output
       byCursor.delete(cursor)
-      if (output?.ok !== true || output.capture !== id) { inventoryErrors.push(`${key}: inventory chain incomplete`); break }
+      if (output?.capture !== id) break
       pages.push(output); cursor = output.next
     }
+    if (pages.at(-1)?.complete !== true) continue
     const files = pages.flatMap(output => Array.isArray(output.files) ? output.files.map(record) : []), prior = inventories.get(id)
     if (prior && !isDeepStrictEqual(prior, files)) inventoryErrors.push(`${id}: inventories disagree`)
     inventories.set(id, files)
@@ -2827,6 +2728,11 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
         if (!degraded && (paths.size !== layout.size || [...paths].some(path => !layout.has(text(path))))) inventoryErrors.push("capture/layout inventory mismatch")
       } catch { inventoryErrors.push("layout inventory unavailable") }
     }
+  }
+  for (const id of new Set([...captureIds, ...requests.map(request => request.capture)])) if (!inventories.has(id)) inventoryErrors.push(`${id}: inventory chain incomplete`)
+  for (const [key, selected] of Map.groupBy(requests, request => `${request.child.id}:${request.capture}`)) {
+    const files = inventories.get(selected[0].capture) ?? [], assigned = [...new Set(selected.flatMap(request => request.coordinates))]
+    const evidencePages = selected.flatMap(request => request.outputs)
     const items = evidencePages.flatMap(output => Array.isArray(output.items) ? output.items.map(record) : [])
     const byPath = Map.groupBy(items, item => item.path), byCoordinate = Map.groupBy(items, item => item.coordinate)
     const hunkCounts = new Map(files.map(file => [file.path, Number(file.hunks)]))
@@ -2859,8 +2765,8 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
       }
     }
   }
-  const captureIds = [primary, text(captured?.output.staged_capture)].filter((id): id is string => Boolean(id))
-  const [evidence, ...coverage] = checkCoverageEvidence(input, stored, descendants, { full, captures: captureIds, degraded, reviewRoot: root }, errors.join("; "))
+  const seal = stored.findLast(tool => tool.name === "corvus_review_verdict" && verdictIntent(tool) === "fresh" && completedOK(tool))
+  const [evidence, ...coverage] = checkCoverageEvidence(input, stored, descendants, { full, captures: captureIds, degraded, reviewRoot: root, seal, requests }, errors.join("; "))
   const read = [...outputs].filter(([tool, { output }]) => prCall(tool, "evidence") && tool.input.resolve_only !== true && output.ok === true)
   const union = visibilityCounts(read), total = Number(record(record(captured?.output.evidence).patch).reviewable_files) || 0
   const visibility = [`produced by tools=${union.produced}; model-visible inline=${union.inline}; recovered by a later read=${union.recovered}; covered=${union.covered}/${total}; `
@@ -2938,7 +2844,7 @@ function auditReviewWorkspaces(input: Inputs, tools: Tool[], root: string): Row[
       + (timestampNotice ? "; notice: timestamp-only change" : "") }]
 }
 
-/** After shutdown, captured coverage and each detector's own visible pages establish delivery; gaps never establish completeness.
+/** After shutdown, the saved plan and each reviewer's own visible pages establish delivery; gaps never establish completeness.
  * Correlate stored calls with guard, ownership and effects; missing/forbidden proof fails code 6 in every mode.
  * Disclosure cannot exempt mutation evidence; host snapshot failures use code 3. */
 export async function checkReviewArtifacts(input: Inputs) {

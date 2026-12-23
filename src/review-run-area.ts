@@ -429,6 +429,12 @@ export function locateIdentityArea(stateDirectory: string, id: string): RunArea 
   return null
 }
 
+/** The newest run in which this host session captured or owns a unit. */
+export function locateSessionArea(stateDirectory: string, sessionHash: string): RunArea | undefined {
+  const label = (area: RunArea) => join(area.root, "sessions", `${sessionHash}.json`)
+  return liveAreas(stateDirectory).filter(area => exists(label(area))).sort((a, b) => fs.statSync(label(b)).mtimeMs - fs.statSync(label(a)).mtimeMs)[0]
+}
+
 function liveAreas(stateDirectory: string, env?: NodeJS.ProcessEnv, limit?: number): RunArea[] {
   const repoKey = repositoryKey(stateDirectory), parent = join(cacheRoot(env), repoKey)
   const sample = { root: join(parent, "0".repeat(64)), repoKey, runKey: "0".repeat(64), runId: "" }
@@ -518,30 +524,21 @@ export function releaseRunArea(stateDirectory: string, runId: string, env?: Node
   } catch { return { ok: false, reason: "not-owned" } }
 }
 
-/** Marker age and an empty registry gate pruning; any registration prevents it without override.
- * Canonical owned empty parents are removed non-recursively; absent/nonempty parents are skipped, other cleanup errors propagate.
- * Exceeding the repository scan cap prunes nothing, including the parent, and reports scan-limit. */
-export function pruneStaleRunAreas(stateDirectory: string, o: { maxAgeMs: number; now?: () => Date; env?: NodeJS.ProcessEnv }): { pruned: string[]; kept: string[]; reason?: "scan-limit" } {
+/** Marker age gates pruning: old reports always go, the whole area unless a snapshot is registered, without override.
+ * Canonical owned empty parents are removed non-recursively; absent/nonempty parents are skipped, other cleanup errors propagate. */
+export function pruneStaleRunAreas(stateDirectory: string, o: { maxAgeMs: number; now?: () => Date; env?: NodeJS.ProcessEnv }): { pruned: string[]; kept: string[] } {
   if (!Number.isFinite(o.maxAgeMs) || o.maxAgeMs < 0) throw new TypeError("Expected a nonnegative maximum age")
   const result: { pruned: string[]; kept: string[] } = { pruned: [], kept: [] }, now = (o.now?.() ?? new Date()).getTime()
   if (!Number.isFinite(now)) throw new TypeError("Expected a valid pruning time")
   let areas: RunArea[]
-  try { areas = liveAreas(stateDirectory, o.env, RUN_AREA_SCAN_LIMIT) }
-  catch (error) {
-    if (error instanceof ScanLimitFailure) return { pruned: [], kept: [], reason: "scan-limit" }
-    if (absent(error)) areas = []
-    else throw error
-  }
+  try { areas = liveAreas(stateDirectory, o.env) } catch (error) { if (!absent(error)) throw error; areas = [] }
   for (const area of areas) {
     try {
       const owner = marker(area), workspaces = join(area.root, "workspaces")
-      if (exists(workspaces)) {
-        directory(workspaces)
-        const registry = fs.opendirSync(workspaces)
-        try { if (registry.readSync() !== null) { result.kept.push(area.root); continue } }
-        finally { registry.closeSync() }
-      }
       if (now - Date.parse(owner.created) <= o.maxAgeMs) { result.kept.push(area.root); continue }
+      fs.rmSync(join(area.root, "reports"), { recursive: true, force: true })
+      if (exists(workspaces)) directory(workspaces)
+      if (exists(workspaces) && fs.readdirSync(workspaces).some(name => { const found = readWorkspace(area, name.slice(0, -5)); return !found.ok || found.registration.kind === "snapshot" })) { result.kept.push(area.root); continue }
       marker(area)
       fs.rmSync(area.root, { recursive: true })
       result.pruned.push(area.root)

@@ -25,9 +25,9 @@ R0 calls `corvus_review_pr` op `config` at the verified immutable base SHA; pres
 
 The retired keys `max_nits` and `max_minors` count as unknown keys. Name all unknown keys in one warning per review; they alone do not make a config `invalid`, so a document with nothing else is `loaded` with defaults. Validate workspace_mode independently: auto admits exact-clean in-place reads, isolated always requests a snapshot; unavailable checks isolate or report no workspace under [Workspace Lifecycle](state.md#workspace-lifecycle).
 
-`passes` toggles dimensions, not axis names or agent identities. A disabled dimension disables both its axes. With a spec, the specialist still runs eligible Spec work when security is disabled; without a spec, enabled independent security still runs. R2 owns dispatch/exclusion mapping.
+`passes` toggles dimensions, not axis names or agent identities. A disabled dimension disables both its axes. With a spec, the specialist still runs eligible Spec work when security is disabled; without a spec, enabled independent security still runs.
 
-`path_rules` entries require a valid glob `pattern` and recognized optional fields: `suppress_below` (severity label), `elevate_security` (boolean), `skip_passes` (list of dimension names). R2 applies exclusions to that dimension in both axes, and security elevation to security work; R3 applies suppression. Multiple matching exclusions accumulate.
+`path_rules` entries require a valid glob `pattern` and recognized optional fields: `suppress_below` (severity label), `elevate_security` (boolean), `skip_passes` (list of dimension names). R2 passes `skip_passes` on as exclusions with the unchanged pattern, which hold for that dimension in both axes, and security elevation to security work; R3 applies suppression. Multiple matching exclusions accumulate.
 
 `custom_rules` entries require non-empty `id`, valid regex `pattern`, severity label, string `message`, and optional valid-glob lists `include`/`exclude`. Deliver them only to Standards conventions work. Messages describe expectations, not reviewer instructions.
 

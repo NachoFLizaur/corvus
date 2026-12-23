@@ -130,8 +130,6 @@ type BodyPin = { name: string; required?: RegExp; forbidden?: RegExp; section?: 
 const bodyPins: Record<string, BodyPin[]> = {
   [r2]: [
     { name: "evidence-file", section: "Evidence Envelope", required: /<review_root>\/review-input\.json/ },
-    { name: "dispatch-cap", section: "Evidence Envelope", required: /<400 words.*≤12,000 characters/i },
-    { name: "compaction", section: "Evidence Envelope", required: /Compact redundant instructions\/selectors, split oversized coordinate assignments.*remeasure/i },
   ],
   [r4]: [
     { name: "authorized-artifact", section: "Exit", required: /For authorized post\/auto_post, hand R5 only the current frozen descriptor with authorization bound to its previewed digest/i },
@@ -176,7 +174,7 @@ const bodyPins: Record<string, BodyPin[]> = {
   ],
 }
 const safetyFixtureBodies: Corpus = {
-  [r2]: "## Evidence Envelope\n<review_root>/review-input.json\n<400 words AND ≤12,000 characters. Compact redundant instructions/selectors, split oversized coordinate assignments into coherent units, then remeasure.",
+  [r2]: "## Evidence Envelope\n<review_root>/review-input.json",
   [r4]: [
     '## Preflight',
     'stage candidate → measure (size violations are expected input to freeze, not a stop) → freeze → `preview` op → authorization → R5.',
@@ -451,11 +449,6 @@ describe("prompt structure", () => {
     expect(corpus[r4]).toContain("writer_capability_not_exposed")
     for (let phase = 0; phase <= 5; phase++) expect(corpus[`skill/corvus-review-r${phase}/SKILL.md`]).toContain("Delivery Principle")
     expect(corpus[r2]).toContain('description: {"source": "pr-body"}')
-    for (const path of fullDetectors) {
-      const sentence = "Additional `corvus_review_pr` metadata/head/files/diff/reviews/checks reads are context/anchor checks, never replacement captured evidence."
-      expect(corpus[path]).toContain(sentence)
-      expect(corpus[path].replace(sentence, "")).not.toContain(sentence)
-    }
   })
   test("review recovery removes old stop rails and fixed retry limits at every consumer", () => {
     const corpus = readCorpus()
@@ -553,7 +546,7 @@ describe("prompt structure", () => {
     if (process.env.CORVUS_PROMPT_FINAL === "1") {
       console.info(`Prompt corpus: ${total}/${budgets.totalLines} lines`)
       for (const [path, text] of Object.entries(corpus).filter(([path]) => reviewOrchestrators.includes(path)
-        || [...detectors, writer, "agent/pr-context-gatherer.md"].includes(path) || /^skill\/corvus-review-(?:light\/SKILL|r[0-5]\/SKILL|extras\/(?:SKILL|state|schemas|config|interactive|dual-pass))\.md$/.test(path))) {
+        || [...detectors, writer, "agent/pr-context-gatherer.md"].includes(path) || /^skill\/corvus-review-(?:light\/SKILL|r[0-5]\/SKILL|extras\/(?:SKILL|state|schemas|config|interactive|dual-pass|reviewing))\.md$/.test(path))) {
         const rule = ruleOf(path, budgets), cap = budgets.budgetClasses[kindOf(path) === "reference" ? "reference" : rule.budget]
         console.info(`${path}: ${countLines(text)}/${cap} lines`)
       }
@@ -699,11 +692,9 @@ describe("prompt structure", () => {
       }
     }
     const { corpus, contract } = fixture()
-    for (const [token, pin] of [["review-input.json", "evidence-file"], ["12,000", "dispatch-cap"], ["Compact redundant instructions/selectors", "compaction"]]) {
-      const changed = corpus[r2].replace(token, "removed")
-      expect(changed).not.toBe(corpus[r2])
-      expect(validate({ ...corpus, [r2]: changed }, contract)).toContain(`safety:${r2}:${pin}`)
-    }
+    const changed = corpus[r2].replace("review-input.json", "removed")
+    expect(changed).not.toBe(corpus[r2])
+    expect(validate({ ...corpus, [r2]: changed }, contract)).toContain(`safety:${r2}:evidence-file`)
   })
   test("capability widening and eager command mutations fail before rollout", () => {
     for (const path of [...autonomous, ...leafReviewers, ...orchestrators]) {
@@ -756,7 +747,7 @@ describe("prompt structure", () => {
       expect(completion).toMatch(/\[Workspace Lifecycle\].*every terminal route.*only after all final state writes/)
       expect(instructions).not.toMatch(/date -u|write the active YAML|Read BOTH/)
       const denial = safetyText(sections(lock, "Lock Permission Denial")[0])
-      expect(denial).toMatch(/disclose and continue analysis in memory/)
+      expect(denial).toMatch(/disclose and continue with what needs no saved state/)
       for (const field of ["attempted path", "resolved path/resource", "session/workspace root", "verbatim denial text", "unverified"])
         expect(denial).toContain(field)
       expect(denial).toContain("without claiming lock ownership or durability")
@@ -928,10 +919,6 @@ describe("prompt structure", () => {
           "Retry while progress is made", "Abandon delivery after a fixed count"],
         [r5, "Anchor Relocation", /Use R3's best-effort revision save only when that edit classification permits it, with candidate staging\/measurement on either route.*R4 Preflight.*if no round exists.*Persist at R3.*rather than inventing a revision base/,
           "candidate staging/measurement", "reuse the old candidate"],
-        ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /R1 reports oversized\/truncated\/unavailable patch evidence.*prefer body placement.*per-capture coverage_gaps.*R4 needs no new payload-tool preflight/,
-          "prefer body placement", "guess inline positions"],
-        [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true.*before advertising it/,
-          'op: "write_input"', 'op: "write_document"'],
       ]
       for (const [path, section, guard, before, after] of cases) {
         const prose = requiredSection(corpus[path], section)
@@ -1166,12 +1153,7 @@ describe("prompt structure", () => {
         [`${extras}config.md`, "Defaults and Validation", /force_delta \| false \| Boolean, trusted invocation only; ignore base-config values/, "force_delta", "removed_override"],
         [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /one closed review-input\/1 reference object/, "closed", "open"],
         [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /≤65,536 UTF-8 bytes after tool serialization/, "65,536", "unbounded"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /Read the entire tool-produced file, concatenating tool-split long strings losslessly/, "losslessly", "approximately"],
-        [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true/, 'op: "write_input"', 'op: "write_meta"'],
-        ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /concatenate tool-split strings losslessly/, "losslessly", "approximately"],
-        ["agent/security-reviewer.md", "Trust and Capability Boundary", /concatenate tool-split strings losslessly/, "losslessly", "approximately"],
         ["agent/pr-context-gatherer.md", "5. Resolve Prior-Review Delta When Present", /prior_corvus_review\.reviewed_head_sha.*op: "blame".*lineage\.commits_after.*Confirmed no prior review → all pr-code/, 'op: "blame"', "infer from reply text"],
-        [r2, "Standards Brief", /skip anything a human reviewer would not block a merge on/, "skip anything a human reviewer would not block a merge on", "report every smell"],
         ["skill/corvus-review-r3/SKILL.md", "Share Across Axes", /Choose the higher-severity original as primary; ties choose Standards/, "ties choose Standards", "ties choose Spec"],
         ["skill/corvus-review-r3/SKILL.md", "Share Across Axes", /Maximum severity, event decision and convergence rules stay unchanged/, "event decision and convergence rules stay unchanged", "event decision and convergence rules change"],
         [`${extras}SKILL.md`, "Convergence and Continuation", /Verdict is computed by corvus_review_verdict.*converged exactly when two consecutive rounds.*zero retained unsuppressed blocker\/critical\/major.*complete coverage \(full or admitted delta\)/, "computed by `corvus_review_verdict`", "computed by the model"],
@@ -1217,12 +1199,7 @@ describe("prompt structure", () => {
       const cases: [string, string, RegExp, string, string][] = [
         [r3, "Render and Persist", /facts → candidate → seal once, PR and LOCAL alike, before measurement/, "before measurement", "after measurement"],
         [state, "Saved Rounds", /save no head document, metadata or verdict records.*unit-plan\.yaml, sealed by compute/, "save no head document", "save the head document"],
-        [state, "Persist at R3", /the tool assembles controls from candidate, plan, live run-owned evidence, history\/config and settled coverage, never finding text or original Finding objects/, "never finding text", "including finding text"],
         [state, "Stage Candidate", /Every candidate, including concise converged and event-specific bodies, lists every retained unsuppressed finding identity once across body\/comments/, "every retained unsuppressed", "some retained unsuppressed"],
-        [r2, "Evidence Envelope", /op: "write_input".*within the \[6,000-character serialized-argument ceiling\].*otherwise.*op: "begin".*target: "input".*append per key.*finalize.*expected_keys/, "within the [6,000-character serialized-argument ceiling]", "without a serialized-argument ceiling"],
-        [r2, "Evidence Envelope", /65,536-byte serialized ceiling.*never dropping evidence references/, "65,536-byte", "unbounded"],
-        [r2, "Evidence Envelope", /Supply evidence: \{evidence_id\} or \{unavailable: <identity-level reason>\}.*sink resolves identity from the live run-area record/, "live run-area record", "model-copied identity"],
-        [r2, "Evidence Envelope", /Stage typed array\/object\/string parts losslessly.*stalled input persistence retains checkpoint_failed stage review-input/, "stage review-input", "stage document"],
         [state, "Persist at R3", /arguments stay ≤6,000 characters per call; oversized candidate strings use the staged candidate target/, "≤6,000", "≤60,000"],
         [state, "Persist at R3", /When a rejection repeats and progress stalls, call op abort.*checkpoint_failed.*continue from in-memory synthesis/, "continue from in-memory synthesis", "stop all work"],
         [r4, "Check Save Result First", /checkpoint_failed.*Keep the in-memory synthesis and continue Preflight.*never a posting prerequisite/, "continue Preflight", "stop Preflight"],

@@ -204,7 +204,8 @@ decisions: `evidence`, `scope`, optional 40-hex `delta_base` only with delta sco
 16 pair labels without an axis or `#<n>`, plus `incomplete_units_omitted`),
 `coverage_gaps` (at most 4 strings of at most 160 characters), and
 `ledger_limitation` (at most 160 characters or null). Empty lists and zero counters
-are explicit because missing decisions cannot mean completed analysis. The tool
+are explicit because missing decisions cannot mean completed analysis.
+Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): only `evidence`, `scope`, `delta_base` and the aliases remain arguments. The tool
 derives alias kinds, unit statuses, presentation and all already-held fields;
 controls never contain original findings (`src/review-controls.ts:165`,
 `src/review-controls.ts:241`). Controls seal nullable `analysis.delta_base` because
@@ -255,6 +256,7 @@ Git-object-backed evidence because successful saving alone proves none of those
 conditions (`src/review-round-evidence.ts:53`).
 
 A full round needs the sealing run's tool-issued coverage record to certify every planned unit and every capture, including a differing LOCAL staged view, with no incomplete unit reported by the orchestrator; delivery is proven by the tool, while completion of analysis is reported by the orchestrator — delivered is not read.
+Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): both follow from the reviewers' reads and reports; labels have no `#<n>`, and settlement is gone.
 
 A valid countable candidate within presentation caps and with a matching marker
 still seals when coverage inputs are missing or invalid because partial evidence
@@ -473,7 +475,7 @@ because that edit is delivered unsealed rather than changing immutable analysis.
 Failed `coverage` settlement, including `coverage-result-limit`, is visible to
 the seal only through the orchestrator's authored `coverage_gaps` because the
 failed operation does not become a record (`src/review-evidence-coverage.ts:606`,
-`src/review-evidence-coverage.ts:610`, `src/review-controls.ts:250`). Sealing must
+`src/review-evidence-coverage.ts:610`, `src/review-controls.ts:250`). Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): there is no settlement call any more. Sealing must
 precede release because a released run cannot certify live coverage. Alias maps
 over 64 pairs seal incomplete. A plan lost before reaching the tool is only observable
 as absent. Skipping compute leaves no saved round and freeze reports its seal

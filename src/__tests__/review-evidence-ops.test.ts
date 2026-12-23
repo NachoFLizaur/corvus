@@ -3,7 +3,6 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { captureEvidence, EVIDENCE_COORDINATE_MAX_LENGTH, EVIDENCE_RESPONSE_MAX_BYTES, inventoryEvidence, readEvidence } from "../review-evidence-ops"
-import { coverageEvidence } from "../review-evidence-coverage"
 import { captureApiBracketed, openCapture, type RawPrFileRecord } from "../review-evidence-capture"
 import { MERGE_BASE_UNAVAILABLE_GAP, MERGE_BASE_UNVERIFIED_GAP } from "../review-evidence-acquire"
 import { COORDINATE_ERRORS } from "../review-evidence-coordinates"
@@ -375,8 +374,6 @@ describe("revision-bound evidence operations", () => {
       for (let index = 0; index < 130; index++) expect(readEvidence({ capture, coordinates: [`file-${index}.txt#*`] }, options).ok).toBe(true)
       expect(readdirSync(layouts)).not.toContain(paused)
       expect(rest.map(page => read("paused", page))).toEqual(reference)
-      const covered = coverageEvidence({ units: [{ unit: "paused", session: "paused", assigned: [{ capture, coordinates }] }] }, options)
-      expect(covered.ok && covered.summary.units[0].status).toBe("covered")
     })
   })
 

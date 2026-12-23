@@ -24,14 +24,11 @@ export const registerWebSearch: Registrar = async (ctx) => {
     await Promise.race([askHost().catch(() => {}), limit])
     clearTimeout(timer)
   }
-  const transform = await ctx.websearch.transform((editor) => {
+  const registrations = [await ctx.websearch.transform((editor) => {
     if (nothingChosen && editor.default.get() === undefined) editor.default.set("random")
-  })
-  const hook = await ctx.tool.hook("execute.before", async (event) => {
-    if (event.tool === "websearch") await (check ??= askBriefly())
-  })
-  return async () => {
-    for (const registration of [hook, transform]) {
+  })]
+  const cleanup = async () => {
+    for (const registration of registrations) {
       try {
         await registration.dispose()
       } catch (error) {
@@ -39,4 +36,8 @@ export const registerWebSearch: Registrar = async (ctx) => {
       }
     }
   }
+  registrations.unshift(await ctx.tool.hook("execute.before", async (event) => {
+    if (event.tool === "websearch") await (check ??= askBriefly())
+  }).catch(async (error) => { await cleanup(); throw error }))
+  return cleanup
 }

@@ -8,10 +8,11 @@ import { measure, type CandidateRequest, type ReviewPayloadFs } from "./review-p
 import { isReviewCallerAllowed, REVIEW_CALLERS } from "./review-callers"
 import { classifyReviewPath, completedStagingName, LIGHT_REVIEW_DIRECTORY, reviewStagingPath, UNIT_PLAN_REJECTION_FILE } from "./review-storage-class"
 import { fullReviewPresentation } from "./review-presentation"
-import { identityFromRoot, invocationIdentity, unitPlanIssue, type UnitPlanIssue, type UnitTuple } from "./review-document-shape"
+import { DIMENSIONS, identityFromRoot, invocationIdentity, unitPlanIssue, type UnitPlanIssue, type UnitTuple } from "./review-document-shape"
 import { REVIEW_INPUT_MAX_BYTES, largestInputFields, validateEvidenceReference, validateReviewInput, validateReviewInputFields, type InputFieldSize, type ReviewInputValidation } from "./review-input-schema"
 import { canonicalEvidenceJson } from "./review-evidence-identity"
 import { resolveEvidenceRecord } from "./review-evidence-ops"
+import { dispatchLine, INPUT_FIRST, planUnits, sharedInput } from "./review-detection"
 import { capturedByRun, checkPlan, planEvidence, type PlanReport, type PlanRequest } from "./review-unit-plan"
 import { frozenContextSummary, readFrozenContext } from "./review-evidence-context"
 import { candidateMarkdownWarnings, type ReviewCandidateWarning } from "./review-markdown"
@@ -52,7 +53,7 @@ type PersistRejection = {
     | "unknown-staging" | "incomplete-staging" | "chunk-too-large"
     | "part-count-conflict" | "part-type-conflict" | "merge-conflict" | "caller-not-allowed" | "artifact-event-not-allowed"
     | "input-schema" | "input-too-large" | "evidence-unknown" | "context-unknown"
-    | "invalid-review-identity" | "plan-too-large" | "not-lock-owner" | "plan-incomplete"
+    | "invalid-review-identity" | "plan-too-large" | "not-lock-owner" | "plan-incomplete" | "review-input-missing"
   pointer?: string
   detail?: string
   bytes?: number
@@ -132,22 +133,26 @@ function rejectUnitPlan(issue: UnitPlanIssue): never {
 }
 
 export const UNIT_PLAN_MAX_TUPLES = 512
+const PLAN_FOCUS_MAX_LENGTH = 400
 const PLAN_REJECTION_MAX_BYTES = 1_024
 const UNIT_PLAN_ROW_HINT = "unit_plan row must be [pass_style, unit_id, axis, dimension, ...dimensions]"
 type PlanRejection = { schema: "unit-plan-rejection/1"; run_key: string; code_head: string; count: number; limit: number }
 
 function normalizeUnitPlanMeta(meta: unknown): { unit_plan: UnitTuple[]; count: number } {
-  const { unit_plan, evidence_id, groups = {}, final = false, delta_base, ...extra } = isRecord(meta) ? meta : {}
+  const { unit_plan, evidence_id, groups = {}, final = false, delta_base, focus = {}, exclusions = [], passes = {}, ...extra } = isRecord(meta) ? meta : {}
   const checkable = isReviewDigest(evidence_id) && typeof final === "boolean" && (delta_base === undefined || isReviewHead(delta_base)) && isRecord(groups)
     && Object.values(groups).every(selectors => Array.isArray(selectors) && selectors.every(selector => typeof selector === "string"))
-  if (!isRecord(meta) || unit_plan === undefined || Object.keys(extra).length || !(evidence_id === null ? Object.keys(meta).length === 2 : checkable))
+    && isRecord(focus) && Object.values(focus).every(text => typeof text === "string" && text.trim().length > 0 && text.length <= PLAN_FOCUS_MAX_LENGTH)
+    && isRecord(passes) && Object.entries(passes).every(([check, on]) => DIMENSIONS.some(value => value === check) && typeof on === "boolean")
+    && Array.isArray(exclusions) && exclusions.every(row => isRecord(row) && Object.keys(row).sort().join(",") === "dimensions,pattern" && typeof row.pattern === "string" && Array.isArray(row.dimensions) && row.dimensions.every(value => DIMENSIONS.includes(value)))
+  if (!isRecord(meta) || unit_plan === undefined && evidence_id === null || Object.keys(extra).length || !(evidence_id === null ? Object.keys(meta).length === 2 : checkable))
     rejectUnitPlan({ index: -1, field: "meta", value: meta,
-      expected: "{unit_plan, evidence_id: null} or {unit_plan, evidence_id, groups: {m001: [path#*, path#2, folder/#*]}, final?: boolean, delta_base?: 40-hex head}" })
-  if (!Array.isArray(meta.unit_plan)) rejectUnitPlan({ index: -1, field: "meta", value: meta.unit_plan,
+      expected: "{unit_plan, evidence_id: null} or {evidence_id, groups: {m001: [path#*, path#2, folder/#*]}, unit_plan?, passes?: {security: false}, final?: boolean, delta_base?: 40-hex head, focus?: {q001: at most 400 characters}, exclusions?: [{pattern, dimensions}]}" })
+  if (!Array.isArray(unit_plan ?? [])) rejectUnitPlan({ index: -1, field: "meta", value: meta.unit_plan,
     expected: "unit_plan must be an array of tuple or grouped rows" })
   const plan: UnitTuple[] = [], seen = new Set<string>()
   let count = 0
-  for (const [index, row] of meta.unit_plan.entries()) {
+  for (const [index, row] of ((unit_plan ?? []) as unknown[]).entries()) {
     if (!Array.isArray(row) || row.length < 4) rejectUnitPlan({ index, field: "meta", value: row, expected: UNIT_PLAN_ROW_HINT })
     for (let column = 3; column < row.length; column++) {
       const tuple = [row[0], row[1], row[2], row[column]], issue = unitPlanIssue([tuple])
@@ -210,22 +215,26 @@ function clearPlanRejection(reviewRoot: string, codeHead: string, opts: PersistO
   catch { fail("cleanup-error") }
 }
 
-/** The old plan is withdrawn and removed before anything is checked, so no rejected write leaves one in force. Only a null write from a run without a captured patch keeps it. */
-function checkUnitPlan(reviewRoot: string, headSha: string, meta: unknown, opts: PersistOptions): ReturnType<typeof normalizeUnitPlanMeta> & { report?: PlanReport } {
+/** Only the run that captured the evidence and holds the lock plans it. Its old plan is withdrawn and removed before anything is checked, so no rejected write leaves one in force.
+ * Only a null write from a run without a captured patch keeps it. The caller calls `owned` right before it writes the file and `accept` right after; a lock taken over meanwhile refuses there. */
+function checkUnitPlan(reviewRoot: string, headSha: string, meta: unknown, opts: PersistOptions): ReturnType<typeof normalizeUnitPlanMeta> & { report?: PlanReport; owned?: () => void; accept?: () => boolean } {
   const id = isRecord(meta) ? meta.evidence_id : undefined, state = opts.stateDirectory, runKey = planRunKey(reviewRoot, opts)
   const evidence = state && typeof id === "string" ? planEvidence(state, id, headSha) : undefined, held = evidence ? [evidence] : state && runKey ? capturedByRun(state, runKey, headSha) : []
+  if (evidence && evidence.runKey !== runKey) fail("not-lock-owner")
   for (const old of held) old.withdraw()
-  if (id !== null || held.length) try { (opts.fs ?? nodeFs).unlinkSync(targetPath(reviewRoot, `${headSha}/unit-plan.yaml`, opts, false)) }
+  if (held.length) try { (opts.fs ?? nodeFs).unlinkSync(targetPath(reviewRoot, `${headSha}/unit-plan.yaml`, opts, false)) }
   catch (error) { if (!(error instanceof PersistFailure)) fail("cleanup-error"); else if (error.result.reason !== "not-found") throw error }
   const plan = normalizeUnitPlanMeta(meta)
   if (id === null ? held.length : !evidence) throw new PersistFailure({ ok: false, reason: "evidence-unknown",
     pointer: "/meta/evidence_id", detail: "Supply the evidence_id captured for headSha; null is only for a head this run has not captured with a patch." })
   if (!evidence || plan.count > UNIT_PLAN_MAX_TUPLES) return plan
-  const { plan: checked, report } = checkPlan(evidence, { ...meta as PlanRequest, unit_plan: plan.unit_plan })
+  const review_root = resolveReviewDirectory(reviewRoot, opts.reviewStateRoot, opts.fs ?? nodeFs, true).path
+  if (!sharedInput(review_root, evidence.identity.evidence_id)) throw new PersistFailure({ ok: false, reason: "review-input-missing", expected: INPUT_FIRST })
+  const { plan: checked, report } = checkPlan(evidence, { ...meta as PlanRequest, unit_plan: plan.unit_plan, review_root })
   if (!checked) throw new PersistFailure({ ok: false, reason: "plan-incomplete", ...report,
-    expected: "Correct the groups once and send final: true. A group of several files holds at most 800 changed code lines and 3,200 in total; a requirement group at most 3,200, so name the files its requirements concern. Writes are not merged, so each one carries all rows and all groups." })
-  if (checked.unit_plan.length <= UNIT_PLAN_MAX_TUPLES && !evidence.accept(checked)) fail("write-error")
-  return { unit_plan: checked.unit_plan, count: checked.unit_plan.length, report }
+    expected: "Correct the groups once and send final: true. A group of several files holds at most 800 changed code lines and 3,200 in total; a requirement group at most 3,200, so name the files its requirements concern. Writes are not merged, so each one carries all groups and focus texts." })
+  const owned = () => { if (planRunKey(reviewRoot, opts) !== evidence.runKey) fail("not-lock-owner") }
+  return { unit_plan: checked.unit_plan, count: checked.unit_plan.length, owned, accept: () => { owned(); return evidence.accept(checked) }, report: { ...report, dispatch: planUnits(checked).map(unit => dispatchLine(checked.evidence_id, unit)) } }
 }
 
 /**
@@ -690,7 +699,7 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
     const fs = opts.fs ?? nodeFs
     let text: string
     let file: string
-    let report: PlanReport | undefined
+    let report: PlanReport | undefined, owned: (() => void) | undefined, accept: (() => boolean) | undefined
     switch (op) {
       case "write_delivery":
       case "read_delivery": {
@@ -710,7 +719,7 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
            const plan = checkUnitPlan(args.reviewRoot, args.headSha as string, args.meta, opts)
            if (plan.count > UNIT_PLAN_MAX_TUPLES) return rejectPlanSize(args.reviewRoot, args.headSha as string, plan.count, opts)
            args.meta = { unit_plan: plan.unit_plan }
-           report = plan.report
+           report = plan.report; owned = plan.owned; accept = plan.accept
          }
         if (!isRecord(args.meta)) fail("invalid-arguments")
          if (typeof args.name !== "string" || !META_NAMES.has(args.name)) fail("unknown-record")
@@ -729,7 +738,9 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
     }
     if (Buffer.from(text, "utf8").toString("utf8") !== text) fail("encoding-error")
     const warnings = op === "write_candidate" ? candidateWarnings(text, args.reviewRoot, opts) : []
+     owned?.()
      const result = persist(targetPath(args.reviewRoot, file, opts, true), text, fs)
+     if (result.ok && accept && !accept()) fail("write-error")
      if (result.ok && op === "write_meta" && args.name === "unit-plan.yaml") clearPlanRejection(args.reviewRoot, args.headSha as string, opts)
     return result.ok && (warnings.length || report) ? { ...result, ...report, ...(warnings.length ? { warnings } : {}) } : result
   } catch (error) {

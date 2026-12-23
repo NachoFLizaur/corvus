@@ -52,8 +52,8 @@ async function fixture(local = false) {
     history: { source: local ? "local" : "fetched", complete: true, disclosures: [] },
     aliases: [{ alias_id: "logic-spec-v3-q001-001", presented_id: ids[0], kind: "cross_axis" }] }
   const controls = () => {
-    Object.assign(args, { scope: "full", sampled: false, reduced_scope: false, aliases: analysis.aliases.map(row => [row.alias_id, row.presented_id]),
-      aliases_omitted: 0, incomplete_units: [], incomplete_units_omitted: 0, coverage_gaps: [], ledger_limitation: null })
+    Object.assign(args, { scope: "full", aliases: analysis.aliases.map(row => [row.alias_id, row.presented_id]),
+      aliases_omitted: 0 })
   }
   expect(acquire({ reviewRoot, runId: args.runId }, opts).ok).toBe(true)
   const history = await computeHistory({ reviewRoot, ...identity, config: {}, intent: "history", runId: args.runId }, opts)

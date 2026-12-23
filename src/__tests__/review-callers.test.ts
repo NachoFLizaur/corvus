@@ -13,11 +13,12 @@ const identities = [...full, light, ...detectors, writer, gatherer, ...unknown]
 describe("shared review caller roster", () => {
   test("PR matrix pins all operations independently of the policy table", () => {
     for (const caller of identities) {
-      for (const op of ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "coverage", "post", "toString", undefined]) {
+      for (const op of ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state", "post", "toString", undefined]) {
         const knownOp = typeof op === "string" && !["post", "toString"].includes(op)
         const evidenceOp = ["inventory", "evidence", "content", "history", "blame", "lineage"].includes(op!)
-        const allowed = knownOp && (full.includes(caller as string) || caller === light && !["capture", "coverage"].includes(op!) && !evidenceOp || caller === gatherer && !["capture", "coverage"].includes(op!)
-          || (detectors.includes(caller as string) && (["metadata", "head", "files", "diff", "reviews", "checks"].includes(op!) || caller !== "pr-light-reviewer" && evidenceOp))
+        const reviewerOp = ["brief", "report"].includes(op!), mainOp = ["capture", "state"].includes(op!)
+        const allowed = knownOp && (!reviewerOp && (full.includes(caller as string) || !mainOp && (caller === light && !evidenceOp || caller === gatherer))
+          || (detectors.includes(caller as string) && (["metadata", "head", "files", "diff", "reviews", "checks"].includes(op!) || caller !== "pr-light-reviewer" && (evidenceOp || reviewerOp)))
           || (caller === writer && ["head", "diff", "files", "reviews"].includes(op!)))
         expect(isReviewCallerAllowed("corvus_review_pr", caller, { op })).toBe(allowed)
       }

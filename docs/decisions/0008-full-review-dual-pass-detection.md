@@ -67,12 +67,14 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
   trusted `pass_style: plain|v3` control. Because identity drives protection, caller policy and
   user model configuration, both passes inherit one configured model per identity with no
   dispatch-time override.
+  Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): the tool writes the briefs, and the pass is part of the unit name.
 - The plain pass does not see v3 packets or findings. Both passes get the same revision, scope,
   dimensions, exclusions and prior-review controls from one common reference input.
   [ADR-0012](0012-revision-bound-evidence-and-snapshot-workspaces.md) moves capture to R0,
   R1 maps capture-qualified coordinates, and detectors retrieve indexed evidence pages
   with tool-recorded delivery settled by `coverage`, not model-authored receipts;
   briefs carry controls only, because independence must not depend on copied hunk transport.
+  Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): coverage follows from pages in view at a report.
   Independence makes the union worth its cost.
 - R3 merges equivalent defects across passes and dimensions within an axis, then shares
   surviving cross-axis equivalents after each axis's filters/suppressions,
@@ -84,7 +86,7 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
   prefixes outside fenced blocks from review and inline bodies before measurement, because posted
   provenance noise need not duplicate the lossless labelled in-session findings; [ADR-0013](0013-durable-saved-rounds.md) saves the projected candidate because resume restores presentation only. Single-call
   and staged production and the offline audit share the projection; identities, anchors, mid-line
-  evidence and light bytes stay unchanged. Freeze → preview → authorization remains ADR-0004's flow.
+  evidence and light bytes stay unchanged. Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): these labels are retired. Freeze → preview → authorization remains ADR-0004's flow.
 - There is no repeat setting, finding cap or majority filter, because these lower recall
   without a measured precision need.
 - In-session unit rows reference finding IDs in the source axis maps rather than duplicating
@@ -92,10 +94,10 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
   `write_meta` to `<review_root>/<code_head>/unit-plan.yaml` immediately before dispatch;
   detectors never receive or read this parent-only file. Rerun units extend the plan,
   and undispatched errors retain error rows, because a pre-result inventory catches
-  dropped units that self-consistency alone cannot. The write also carries the file groups,
+  dropped units that self-consistency alone cannot. Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): findings live
+  in the run's temporary area, and without an accepted plan no reviewer starts and the review ends. The write also carries the file groups,
   because a model-made split can leave files out: the tool checks them against the capture,
-  accepts one correction, then adds groups for whatever is missing. If the final write fails,
-  only the whole-scope units run and the skipped ones are a coverage gap;
+  accepts one correction, then adds groups for whatever is missing;
   advisory validation and R3 save repair remain best effort. [ADR-0013](0013-durable-saved-rounds.md) seals the plan with compact unit-status controls because raw source findings are not persisted.
 
 ## Consequences

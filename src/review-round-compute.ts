@@ -6,6 +6,7 @@ import yaml from "js-yaml"
 import { assembleControls, candidateConvergedOpening, canonicalControlsBytes, FRESH_DECISION_KEYS, validFreshDecisionTypes,
   validateControls, type FreshDecisions, type ReviewControls } from "./review-controls"
 import { unitLabel, type CoverageSource } from "./review-coverage"
+import { noteSeal } from "./review-detection"
 import { REVIEW_ATTEMPTS_FILE } from "./review-storage-class"
 import { documentSnapshot, isUnitPlan, matchesIdentity, VerdictError, type Identity, type UnitTuple } from "./review-document-shape"
 import { EVIDENCE_SEAL_REASONS, readSealedEvidence, resolveSealingEvidence, type ReferenceEvidence } from "./review-evidence-binding"
@@ -267,6 +268,18 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     let priorVerdict: RoundVerdict | undefined
     let freshHistory: HistoryView | undefined, round = args.round!
     if (base) priorVerdict = savedVerdict(base)
+    const assemble = ({ plan, reason }: ReturnType<typeof headPlan>, resolved: ReturnType<typeof resolveSealingEvidence>, history: HistoryView, delta: ReviewControls["analysis"]["delta"]) => assembleControls({
+      decisions: parsed, attempt: args.attempt_id, head: args.code_head, identity, candidate, ...resolved, name: args.name!, branch: args.branch ?? null, plan, planReason: reason, history, delta,
+      config: args.config, autonomous: opts.caller === "corvus-review-auto", stateDirectory: opts.stateDirectory ?? "", runId: args.runId, coverageSource: opts.coverageSource })
+    if (args.intent === "fresh" && base) {
+      const saved = validateControls(JSON.parse(Buffer.from(base.members["controls.json"]).toString("utf8"))), captured = headPlan(args.reviewRoot, args.code_head, args.runId, opts), resolved = resolveSealingEvidence(opts.stateDirectory, args.runId, args.evidence)
+      // Late reads and reports change what follows from live coverage, so only what the caller, config, head, evidence and plan decide is compared.
+      const decided = ({ code_head, analysis }: ReviewControls) => canonical({ code_head, ...analysis, coverage_record: null, degradation: null, unit_results: null, coverage_complete: null, reviewability: null, history: null })
+      const same = saved.ok && candidateBytes.equals(base.members["candidate.json"]) && Buffer.from(base.members["unit-plan.json"] ?? []).equals(captured.bytes ?? Buffer.alloc(0)) && Buffer.from(base.members["evidence.json"]).equals(resolved.evidence.member)
+        && decided(saved.controls).equals(decided(assemble(captured, resolved, priorVerdict!.history_view, saved.controls.analysis.delta)))
+        && (!resolved.evidence.ok || noteSeal(opts.stateDirectory ?? "", resolved.evidence.evidence_id, { round: base.round, revision: priorVerdict!.revision, generation_id: base.generationId }, true))
+      return same ? resultOf(priorVerdict!, args, { ...base, state: "recovered", durability: "flushed" }) : { ok: false, reason: "attempt-already-published", round: base.round, generation_id: base.generationId }
+    }
     if (args.intent === "revision") {
       const inherited = validateControls(JSON.parse(Buffer.from(base!.members["controls.json"]).toString("utf8")))
       if (!inherited.ok) return fail("invalid-generation-controls")
@@ -295,9 +308,9 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         if (e.code_head !== args.code_head || e.mode !== identity.mode || e.name !== (identity.mode === "pr" ? identity.repo : args.name)
           || e.owner !== (identity.mode === "pr" ? identity.owner : null) || e.pr !== (identity.mode === "pr" ? identity.pr_number : null)) return fail("invalid-review-identity")
       }
-      const view = base ? priorVerdict!.history_view : await (opts.historyProvider ?? createHistoryProvider())({ input: args, identity, receiptIdentity,
+      const view = await (opts.historyProvider ?? createHistoryProvider())({ input: args, identity, receiptIdentity,
         inventory, previousView: null, options: opts })
-      round = base?.round ?? nextRound(inventory, view, issuedRound)
+      round = nextRound(inventory, view, issuedRound)
       const admission = evaluateHistoryAdmission(view, round, args.forceDelta)
       const previous = previousCompleteRound(view, round)
       const reviewedHead = args.scope === "delta" ? args.delta_base : previous?.code_head
@@ -306,11 +319,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         const lineage = await (opts.lineageSource ?? readLineage)({ capture: evidence.identity.patch.id, reviewed_head: reviewedHead }, { stateDirectory: opts.stateDirectory })
         deltaAvailable = lineage.ok && !lineage.unavailable && (lineage.relation === "same" || lineage.relation === "ancestor")
       }
-      controls = assembleControls({ decisions: parsed, attempt: args.attempt_id, head: args.code_head, identity, candidate, evidence,
-        resolvedIdentity: resolved.resolvedIdentity, name: args.name!, branch: args.branch ?? null, plan, planReason: captured.reason, history: view,
-        delta: { available: deltaAvailable, reviewed_head_sha: deltaAvailable ? reviewedHead ?? null : null },
-        config: args.config, autonomous: opts.caller === "corvus-review-auto", stateDirectory: opts.stateDirectory ?? "", runId: args.runId,
-        coverageSource: opts.coverageSource })
+      controls = assemble(captured, resolved, view, { available: deltaAvailable, reviewed_head_sha: deltaAvailable ? reviewedHead ?? null : null })
       freshHistory = view
     }
     if (controls.attempt_id !== args.attempt_id) return fail("invalid-attempt")
@@ -322,16 +331,6 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     const marker = parseReviewMarker(candidate.body)
     if (candidate.commit_id !== args.code_head || marker?.head !== args.code_head || marker.round !== round || marker.path !== `.corvus/${namespace}`) {
       return { ok: false, reason: "marker-round-mismatch", round }
-    }
-    if (args.intent === "fresh" && base && priorVerdict) {
-      controls.presentation.verdict_claim = priorVerdict.converged ? "converged" : "not_converged"
-      const inputs: RoundInputs = { candidate: digest(candidateBytes), controls: digest(canonicalControlsBytes(controls)),
-        plan: planBytes ? digest(planBytes) : null, evidence: evidence.digest }
-      if (!canonical(inputs).equals(canonical(priorVerdict.inputs))) {
-        return { ok: false, reason: "attempt-already-published", round: base.round, generation_id: base.generationId }
-      }
-      return resultOf(priorVerdict, args, { state: "recovered", durability: "flushed", generationId: base.generationId,
-        manifestDigest: base.manifestDigest, receiptDirectory: base.receiptDirectory, diagnostics: base.diagnostics })
     }
     if (args.intent === "revision") controls = { ...controls, presentation: { ...controls.presentation, converged_opening: candidateConvergedOpening(candidate) } }
     const derived = deriveRoundEvidence({ candidate, controls, plan, evidence, round, priorCoverage: priorVerdict?.coverage })
@@ -370,6 +369,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       ...(base && published.reason === "attempt-conflict" ? { round: base.round, generation_id: base.generationId } : published.round ? { round: published.round } : {}),
       receipt_directory: published.receiptDirectory, ...reviewIoDiagnostic(published),
       ...(published.numberConsumed !== undefined ? { number_consumed: published.numberConsumed } : {}) }
+    if (evidence.ok) noteSeal(opts.stateDirectory ?? "", evidence.evidence_id, { round, revision, generation_id: published.generationId }, args.intent === "fresh")
     return resultOf(verdict, args, published)
   } catch (error) {
     return { ok: false, reason: unexpectedReviewIo(error) ? "round-read-error" : error instanceof ReviewDirectoryError ? error.reason : error instanceof VerdictError ? error.message
