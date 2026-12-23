@@ -49,7 +49,7 @@ export function materialize(path: string, host: Host, tool?: SyntheticTool, scop
 }
 
 export const bookkeepingOps = ["history verdict", "head verdict", "verdict.yaml", "verdict document counts", "document staging",
-  "document checkpoint", "review-input.json", "verified_facts.yaml", "meta.yaml", "verdict round", "artifacts", "review-state tools",
+  "document checkpoint", "verified_facts.yaml", "meta.yaml", "verdict round", "artifacts", "review-state tools",
   "history continuation", "sync metadata", "sync.resolve", "sync.pull", "sync.push", "sync receipt", "checkpoint", "LOCAL summary"]
 export const bookkeepingCases = [
   { name: "consistent", tool: { name: "corvus_review_persist", input: { op: "write_meta" }, output: '{"ok":true}' }, summary: "", correlation: "matched", expected: "PASS" },

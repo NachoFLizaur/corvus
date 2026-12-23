@@ -19,9 +19,9 @@ const capturedReads = ["inventory", "evidence", "content", "history", "blame", "
 /** Per-tool subsets. A wildcard delegates operation validation to the executor. */
 export const REVIEW_CALLER_POLICY = {
   corvus_review_pr: {
-    ...callers(REVIEW_CALLERS.fullOrchestrators, [...prOps, "capture", "state", ...capturedReads]),
+    ...callers(REVIEW_CALLERS.fullOrchestrators, [...prOps, "capture", "state", "decide", "notes", ...capturedReads]),
     [REVIEW_CALLERS.lightOrchestrator]: prOps,
-    [REVIEW_CALLERS.gatherer]: [...prOps, ...capturedReads],
+    [REVIEW_CALLERS.gatherer]: [...prOps, ...capturedReads, "notes"],
     ...callers(REVIEW_CALLERS.detectors.filter(caller => caller !== "pr-light-reviewer"), [...detectorOps, ...capturedReads, "brief", "report"]),
     "pr-light-reviewer": detectorOps,
     [REVIEW_CALLERS.writer]: ["head", "diff", "files", "reviews"],

@@ -115,7 +115,7 @@ describe("durable main-worktree review state", () => {
       expect(await call("corvus_review_verdict", { op: "compute", intent: "history", reviewRoot: ".corvus/reviews/local-review-temp", name: "project", pr: null, branch: "review-temp", config: {} }))
         .toMatchObject({ ok: true, history_source: "local" })
       const linkedAbsolute = join(f.linked, root)
-      expect(await call("corvus_review_persist", { op: "write_input", reviewRoot: linkedAbsolute, input: {} })).toMatchObject({ ok: false, reason: "path-outside-root" })
+      expect(await call("corvus_review_persist", { op: "write_facts", reviewRoot: linkedAbsolute, facts: {} })).toMatchObject({ ok: false, reason: "path-outside-root" })
       expect(await call("corvus_review_lock", { op: "release", reviewRoot: root, runId: "full", mode: "complete" })).toMatchObject({ ok: true })
       const lightRoot = ".corvus/reviews/local-review-temp"
       expect(await call("corvus_review_persist", { op: "write_candidate", reviewRoot: lightRoot, candidate }, "corvus-review-light"))

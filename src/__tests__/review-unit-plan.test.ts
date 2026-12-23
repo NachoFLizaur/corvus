@@ -22,7 +22,7 @@ async function withCapture(files: Record<string, string>, use: (write: (meta: Va
       }
       expect(await call("corvus_review_lock", { op: "acquire", reviewRoot, runId: "plan" })).toMatchObject({ ok: true })
       const { evidence_id, capture } = await call("corvus_review_pr", { op: "capture", mode: "local", name: "project", runId: "plan", base })
-      expect(await call("corvus_review_persist", { op: "write_input", reviewRoot, input: { schema: "review-input/1", mode: "local", repo: "project", pr_number: null, evidence: { evidence_id }, description: { source: "local" } } })).toMatchObject({ ok: true })
+      expect(await call("corvus_review_pr", { op: "notes", evidence_id, notes: [] })).toMatchObject({ ok: true })
       await use(meta => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha, name: "unit-plan.yaml", meta: { evidence_id, ...meta } }),
         join(repo.root, ".corvus", reviewRoot, headSha, "unit-plan.yaml"), (unit = "v3/m001") => call("corvus_review_pr", { op: "evidence", capture, unit, page: 1 }))
       await cleanup?.()

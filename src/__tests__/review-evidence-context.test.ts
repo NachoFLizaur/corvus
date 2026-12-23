@@ -6,10 +6,8 @@ import { captureFrozenContext, CONTEXT_ARTIFACT_MAX_BYTES, CONTEXT_DESCRIPTION_M
 import { captureEvidence } from "../review-evidence-ops"
 import type { GitExec } from "../review-git"
 import { sealEvidenceIdentity } from "../review-evidence-identity"
-import { auditPersistedReviewInput } from "../review-input-schema"
-import { append, begin, finalize, write_input } from "../review-persist"
 import { createPrExecutor } from "../review-pr"
-import { createRunArea, releaseRunArea, writeIdentityRecord, type RunArea } from "../review-run-area"
+import { createRunArea, writeIdentityRecord, type RunArea } from "../review-run-area"
 import { contextDescription, parseContextArtifact } from "./fixtures/review-context"
 import { withLocalEnvironment } from "./fixtures/review-local-states"
 import { createPrRemoteFixture, FETCH_URL } from "./fixtures/review-pr-remotes"
@@ -86,57 +84,6 @@ test("raw context reads reject invalid UTF-8, oversized output and timed-out chi
   expect(await readContextJson([process.execPath, "-e", "setTimeout(()=>{},10000)"], { timeoutMs: 10 })).toEqual({ ok: false, reason: "timeout" })
   expect(await readContextJson([process.execPath, "-e", "process.stdout.write('x'.repeat(3*1024*1024))"], { timeoutMs: 2000 })).toEqual({ ok: false, reason: "response-too-large" })
 })
-
-const inputFor = (directory: string, evidenceId: string) => ({
-  opts: { stateDirectory: directory, reviewStateRoot: join(directory, ".corvus") }, reviewRoot: "reviews/pr1",
-  input: { schema: "review-input/1", mode: "pr", repo: "example/project", pr_number: 1, evidence: { evidence_id: evidenceId }, description: { source: "pr-body" } },
-})
-
-function stageInput(input: Record<string, unknown>, { opts, reviewRoot }: Pick<ReturnType<typeof inputFor>, "opts" | "reviewRoot">) {
-  const started = begin({ reviewRoot, target: "input" }, opts)
-  if (!started.ok || !("staging_id" in started)) throw new Error(JSON.stringify(started))
-  const session = { reviewRoot, staging_id: started.staging_id }
-  for (const [key, value] of Object.entries(input)) expect(append({ ...session, key, value }, opts)).toMatchObject({ ok: true })
-  return finalize({ ...session, expected_keys: Object.keys(input) }, opts)
-}
-
-test("direct and staged input sinks resolve context and discard writer-supplied text", async () => withArea(async (area, directory) => {
-  const id = identity().evidence_id, frozen = await captureFrozenContext(area, id, api(contextDescription()), 10_000)
-  const { input, ...target } = inputFor(directory, id), { opts, reviewRoot } = target
-  const authored = { ...input, description: { source: "pr-body", text: "WRITER_SENTINEL" }, linked_issues_detail: [{ text: "WRITER_ISSUE_SENTINEL" }] }
-  const direct = write_input({ reviewRoot, input: authored }, opts)
-  if (!direct.ok) throw new Error(JSON.stringify(direct))
-  const expected = fs.readFileSync(direct.path, "utf8"), stored = JSON.parse(expected)
-  expect(stored.description).toEqual({ source: "pr-body", context: id, ...frozen.summary.description })
-  expect(stored.linked_issues_detail).toEqual(frozen.summary.issues.map(issue => ({ context: id, ...issue })))
-  for (const marker of ["DESCRIPTION_SENTINEL", "ISSUE_SENTINEL", "WRITER_SENTINEL"]) expect(expected).not.toContain(marker)
-  expect(auditPersistedReviewInput(expected)).toMatchObject({ ok: true })
-  expect(stageInput({ ...input, linked_issues_detail: { context: id } }, target)).toMatchObject({ ok: true })
-  expect(fs.readFileSync(direct.path, "utf8")).toBe(expected)
-  expect(write_input({ reviewRoot, input: { ...input, linked_issues_detail: { context: "b".repeat(64) } } }, opts)).toMatchObject({ ok: false, reason: "context-unknown", pointer: "/linked_issues_detail/context" })
-}))
-
-test("missing and released context references fail with their field pointer; fallback prose remains accepted", async () => withArea(async (area, directory) => {
-  const id = identity().evidence_id, { opts, reviewRoot, input } = inputFor(directory, id)
-  const unknown = { ok: false, reason: "context-unknown", pointer: "/description/context" }
-  expect(write_input({ reviewRoot, input: { ...input, description: { source: "pr-body", text: "fallback" } } }, opts)).toMatchObject({ ok: true })
-  expect(fs.readFileSync(join(directory, ".corvus/reviews/pr1/review-input.json"), "utf8")).toContain('"text": "fallback"')
-  expect(write_input({ reviewRoot, input }, opts)).toMatchObject(unknown)
-  await captureFrozenContext(area, id, api("body"), 10_000)
-  expect(releaseRunArea(directory, "context")).toEqual({ state: "released" })
-  expect(write_input({ reviewRoot, input: { ...input, description: { source: "pr-body", context: id } } }, opts)).toMatchObject(unknown)
-}))
-
-test("unavailable frozen descriptions resolve identically for direct and staged input writes", async () => withArea(async (area, directory) => {
-  const id = identity().evidence_id, source = api("unused")
-  source.pull = () => new Promise(() => {})
-  await captureFrozenContext(area, id, source, 50)
-  const { input, ...target } = inputFor(directory, id)
-  for (const result of [write_input({ reviewRoot: target.reviewRoot, input }, target.opts), stageInput(input, target)]) {
-    if (!result.ok || !("path" in result)) throw new Error(JSON.stringify(result))
-    expect(JSON.parse(fs.readFileSync(result.path as string, "utf8")).description).toEqual({ source: "unavailable", reason: "timeout" })
-  }
-}))
 
 type CaptureOptions = NonNullable<Parameters<typeof createPrExecutor>[0]>
 

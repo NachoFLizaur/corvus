@@ -33,10 +33,10 @@ const CONTRACTS = {
   corvus_plan_review_models: { ops: ["check"], required: ["op"], caller: "corvus" },
   corvus_review_lock: { ops: ["acquire", "release", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
   corvus_review_payload: { ops: ["measure", "freeze", "preview"], required: ["op"], caller: "corvus-review-auto" },
-  corvus_review_persist: { ops: ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts", "read_generation",
+  corvus_review_persist: { ops: ["write_meta", "write_candidate", "write_facts", "read_facts", "read_generation",
     "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"], required: ["op", "reviewRoot"], caller: "corvus-review-auto" },
   corvus_review_post: { ops: [], required: ["artifactPath", "expectedSha256", "repo", "prNumber", "headSha", "event"], caller: "pr-comment-writer" },
-  corvus_review_pr: { ops: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state"], required: ["op"], caller: "corvus-review-auto" },
+  corvus_review_pr: { ops: ["metadata", "head", "files", "diff", "reviews", "checks", "identity", "config", "repo", "find", "local", "capture", "inventory", "evidence", "content", "history", "blame", "lineage", "brief", "report", "state", "decide", "notes"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_sync: { ops: ["resolve", "pull", "push"], required: ["op"], caller: "corvus-review-auto" },
   corvus_review_verdict: { ops: ["compute"], required: ["op", "reviewRoot", "config", "intent"], caller: "corvus-review-auto" },
   corvus_review_worktree: { ops: ["locate", "create", "remove", "acquire", "release"], required: ["op"], caller: "corvus-review-light" },
@@ -95,10 +95,10 @@ function checkToolSchema(host: string, name: ToolName, schema: unknown): void {
       && input.additionalProperties === false, `${host}: payload exposes measure/freeze/preview fields without extra arguments`)
   }
   if (name === "corvus_review_verdict") {
-    check(["sampled", "reduced_scope", "incomplete_units", "coverage_gaps", "ledger_limitation"].every(key => !Object.hasOwn(properties, key)), `${host}: compute takes no unit status or coverage arguments`)
+    check(["aliases", "sampled", "reduced_scope", "incomplete_units", "coverage_gaps", "ledger_limitation"].every(key => !Object.hasOwn(properties, key)), `${host}: compute takes no unit status or coverage arguments`)
   }
   if (name === "corvus_review_persist") {
-    check(sameStrings(record(properties.target).enum, ["input", "candidate"]), `${host}: persist exposes input/candidate staging`)
+    check(sameStrings(record(properties.target).enum, ["candidate"]), `${host}: persist stages candidates only`)
     for (const key of ["sections", "frontmatterYaml", "expected_sections", "index", "heading", "body"])
       check(!Object.hasOwn(properties, key), `${host}: persist omits document argument ${key}`)
   }
@@ -136,6 +136,8 @@ async function checkCallers(host: string, call: Call): Promise<void> {
   for (const [name, op, caller, allowed] of [
     ["corvus_review_pr", "capture", "corvus-review", true], ["corvus_review_pr", "capture", "pr-code-reviewer", false],
     ["corvus_review_pr", "evidence", "pr-code-reviewer", true], ["corvus_review_pr", "evidence", "pr-light-reviewer", false],
+    ["corvus_review_pr", "notes", "pr-context-gatherer", true], ["corvus_review_pr", "notes", "pr-code-reviewer", false],
+    ["corvus_review_pr", "decide", "corvus-review-auto", true], ["corvus_review_pr", "decide", "pr-context-gatherer", false],
     ["corvus_review_worktree", "acquire", "corvus-review-auto", true], ["corvus_review_worktree", "create", "corvus-review-auto", false],
   ] as const) {
     const denied = (await call(name, { op }, caller)).reason === "caller-not-allowed"
@@ -147,11 +149,6 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
   const relative = ".corvus/reviews/pr1"
   const dir = join(workspace, relative)
   mkdirSync(dir, { recursive: true })
-  const input = { schema: "review-input/1", mode: "local", repo: "probe", pr_number: null, evidence: { unavailable: "repository-unavailable" }, description: { source: "local" } }
-  const writeInput = (value: object) => call("corvus_review_persist", { op: "write_input", reviewRoot: relative, input: value })
-  check((await writeInput(input)).ok === true, `${host}: closed reference input persists`)
-  const copied = await writeInput({ ...input, patch_chunks: ["+copied"] })
-  check(copied.reason === "input-schema" && typeof copied.pointer === "string", `${host}: copied patch input rejects with a field pointer`)
   const candidate = {
     commit_id: "a".repeat(40),
     event: "COMMENT",
@@ -215,7 +212,7 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
   const savedCandidate = { ...candidate, comments: [], body: `<!-- corvus-review v2 path=${reviewRoot} head=${candidate.commit_id} round=${history.round} -->\nReview summary` }
   check((await call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: savedCandidate })).ok === true, `${host}: saved round candidate persists`)
   const sealed = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "fresh", runId,
-    code_head: candidate.commit_id, evidence: { unavailable: "repository-unavailable" }, scope: "full", aliases: [], aliases_omitted: 0 })
+    code_head: candidate.commit_id, evidence: { unavailable: "repository-unavailable" }, scope: "full" })
   check(sealed.ok === true && sealed.state === "published" && sealed.full === false && sealed.complete === false && sealed.schema === "round-verdict/2" && Array.isArray(sealed.coverage)
     && sealed.coverage.includes("coverage-unknown"), `${host}: one compute seals unavailable-evidence degradation`)
   const next = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "history" })

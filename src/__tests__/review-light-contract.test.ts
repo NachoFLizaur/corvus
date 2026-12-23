@@ -68,15 +68,15 @@ describe("light prompt contracts", () => {
     }
     expect(skill).not.toMatch(/extras hub is optional/i)
     pin(normalize(skill), /closed roster/)
-    pin(normalize(skill), /no todos ceremony, phase-completion markers, context-gatherer\/researcher, review-input staging, document checkpoint\/read_document, head records, meta\/facts writes, convergence compute, sync pull\/push, user-checkout changes or resumable-state reuse/)
+    pin(normalize(skill), /no todos ceremony, phase-completion markers, context-gatherer\/researcher, document checkpoint\/read_document, head records, meta\/facts writes, convergence compute, sync pull\/push, user-checkout changes or resumable-state reuse/)
     const operativePhaseLoad = /\b(?:Load skill|skill\s*\()\s*[`"']?corvus-review-r[0-5]\b/i
     for (const text of [agent, skill]) {
       expect(text).not.toMatch(operativePhaseLoad)
       expect(text + '\nLoad skill `corvus-review-r0` at intake.').toMatch(operativePhaseLoad)
     }
-    const forbiddenCall = /op:\s*["'](?:write_document|write_input|write_meta|write_facts|read_generation|write_delivery|read_delivery|pull|push)["']|target:\s*["'](?:document|input|controls)["']|intent:\s*["'](?:fresh|revision)["']/
+    const forbiddenCall = /op:\s*["'](?:write_document|write_meta|write_facts|read_generation|write_delivery|read_delivery|pull|push)["']|target:\s*["'](?:document|controls)["']|intent:\s*["'](?:fresh|revision)["']/
     expect(skill).not.toMatch(forbiddenCall)
-    for (const op of ["write_document", "write_input", "write_meta", "write_facts", "read_generation", "write_delivery", "read_delivery", "pull", "push"])
+    for (const op of ["write_document", "write_meta", "write_facts", "read_generation", "write_delivery", "read_delivery", "pull", "push"])
       expect(skill + `\nCall tool with {op: "${op}"}.`).toMatch(forbiddenCall)
     for (const intent of ["fresh", "revision"]) expect(skill + `\nCall tool with {op: "compute", intent:"${intent}"}.`).toMatch(forbiddenCall)
     expect(normalize(state)).toMatch(/corvus-review-light → true/)

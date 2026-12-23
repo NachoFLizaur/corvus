@@ -46,12 +46,12 @@ describe("shared review caller roster", () => {
       ...["append", "finalize", "abort", "status"].map(op => ({ op, staging_id: "candidate:invalid-id" })),
     ]
     const forbidden = [
-      ...["write_input", "write_meta", "write_facts", "read_facts", "read_generation", "write_delivery", "read_delivery"].map(op => ({ op })),
+      ...["write_meta", "write_facts", "read_facts", "read_generation", "write_delivery", "read_delivery"].map(op => ({ op })),
       { op: "begin", target: "candidate", base: { round: 1, generation_id: "saved" } },
       { op: "begin", target: "candidate", base: undefined },
-      { op: "begin" }, { op: "begin", target: "input" },
+      { op: "begin" }, { op: "begin", target: "document" },
       ...["append", "finalize", "abort", "status"].flatMap(op => [
-        { op }, { op, staging_id: "input:id" },
+        { op }, { op, staging_id: "document:id" },
       ]),
     ]
     for (const input of [...cases, ...forbidden]) for (const caller of identities) {

@@ -4,11 +4,9 @@ import { inspectGenerations, readCurrentGeneration, receiptsFromDigest, type Gen
 import { submittedHere, type AuthenticatedHistory } from "./review-history"
 import { deliveredReview, roundDigestOf } from "./review-payload"
 import { parseReviewMarker, postedReviews, type PrOptions } from "./review-pr"
-import { splitReview } from "./review-split"
+import { plain, splitReview } from "./review-split"
 import type { PublicationReceipt, ReceiptIdentity } from "./review-receipts"
 import { parseRoundEntryName } from "./review-storage-class"
-
-const plain = (text: string) => text.replace(/\r\n/g, "\n").trimEnd()
 
 /** Receipts, for this call only, for rounds without one here that an unedited review by a trusted account proves: the review names the round
  * and its manifest digest, and its text is exactly the last (or only) post of what freeze writes for the saved candidate. Files and posts are untrusted until then.

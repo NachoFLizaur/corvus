@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- Full review keeps its decisions. The tool stores for every reported finding whether it is presented, merged into another or dropped with a reason, and merges identical reports itself, so a compaction before saving loses nothing. A review that disagrees with these decisions is not saved until it is repaired: `findings-undecided`, `presented-finding-missing`, `merged-or-dropped-finding-shown` or `unreported-finding-shown`. `corvus_review_pr` gains `decide`; `corvus_review_verdict` no longer accepts `aliases` and `aliases_omitted`. See ADR-0020 (Proposed).
+- Reviewers get their context as notes in their brief instead of through a shared `review-input.json`. `corvus_review_pr` gains `notes`, and `brief` returns pages; `corvus_review_persist` loses `write_input` and the staging target `input`. Notes, reports and decisions live in the run's temporary area and are deleted with it. `pr-context-gatherer` may write notes, and nothing else.
+- A reviewer's `unfinished` row must name files of its own assignment. Anything else is a limitation and does not make the round incomplete.
+
+### Fixed
+
+- Without a workspace the security reviewer passed over files that it had not searched for secrets, and the round could still be saved as full. It now searches their captured changes, and a text file it did not search keeps the round from being full. In a LOCAL review the search now also covers a staged version that differs from disk only outside the assigned code.
+- A finished review was saved as not full when a reviewer reported a missing outside fact as unfinished work.
+- A round with more than 64 merged findings was saved as not full.
+- An interrupted run whose reports the seven-day cleanup had deleted still accepted reports, so an empty review could be saved as clean. It now answers `run-closed`, and the review starts again.
+- After a lost response, an edited review in several posts was reported as posted although GitHub had the earlier text. Corvus now stops and names the address of the earlier version.
+
+### Upgrading
+
+- Finish running full reviews before you upgrade. A review that began under 0.12.0 needs a `notes` call before another reviewer can start or the review can be saved.
+- A leftover `review-input.json` is ignored but not deleted; you can remove it by hand.
+- Rounds saved by 0.12.0 stay readable and can be continued.
+
 ## 0.12.0 — 2026-12-23
 
 Corvus now supports OpenCode 2 only (floor 2.0.20). **OpenCode 1 users:** pin `"plugin": ["corvus-ai@0.11.2"]` and do not run this release's installer ([Upgrading](README.md#upgrading-from-opencode-v1)). **OpenCode 2 users:** remove older Corvus entries from global and project configs; see the load-order rule below. Load-tested on OpenCode 2.0.20, 2.0.32, 2.6.5 and 2.6.7 (registration checks); full reviews were also run live on 2.6.7. Agent, command and skill formats, existing review markers, and protected-agent enforcement are unaffected. See [ADR-0011](docs/decisions/0011-opencode-v2-only.md).

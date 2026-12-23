@@ -1,6 +1,6 @@
 # Dual-Pass Review Contracts
 
-Full review combines an independent plain pair with module/contract (v3) units; [ADR-0008](../../docs/decisions/0008-full-review-dual-pass-detection.md) explains the trade-off, and [ADR-0019](../../docs/decisions/0019-tool-owned-briefs-reports-and-status.md) why the tool owns briefs, reports and unit status. Read only the sections a phase names when building the decomposition or the merge log. [Reviewing One Unit](reviewing.md) owns what reviewers do, and [R2](../corvus-review-r2/SKILL.md) the order of steps. Source records remain evidence until validated against the trusted revision and scope.
+Full review combines an independent plain pair with module/contract (v3) units; [ADR-0008](../../docs/decisions/0008-full-review-dual-pass-detection.md) explains the trade-off, [ADR-0019](../../docs/decisions/0019-tool-owned-briefs-reports-and-status.md) and [ADR-0020](../../docs/decisions/0020-saved-review-decisions-and-notes.md) what the tool owns. Read only the sections a phase names. [Reviewing One Unit](reviewing.md) owns what reviewers do, and [R2](../corvus-review-r2/SKILL.md) the order of steps. Source records remain evidence until validated against the trusted revision and scope.
 
 ## Glossary
 
@@ -57,7 +57,3 @@ When several errors apply, one is reported and any is a gap: `malformed` = inval
 - Send `delta_base` only in PR delta scope, after `lineage` ran without `path`, and seal with the same value. Unchanged files then need no detailed group; with `whole_scope: "code"`, that holds for code only.
 - `plan-incomplete` lists `items`: `missing`, `oversized`, `unresolved`, `empty` or `no-focus`. A malformed write (`invalid-field`) names index, field and expected value, and does not use up the correction.
 - On the final write the tool puts everything still missing into extra units (`m`, `t` or `x`, from 900) with their own dispatch lines. An oversized `q` group keeps only its code files (`kept: "code"`), and any other `empty` unit is dropped. These items are notes, not gaps. A `q` unit without focus, without files or with an unresolved selector refuses a final write too: correct it or leave it out.
-
-## Cross-Pass Merge Log
-
-`review_context.cross_pass_merge_log` is an in-session array of `{axes, kind, finding_ids, disposition, retained_id, reason}`. `axes` lists standards and/or spec; `kind` is `same_axis | cross_axis`; dispositions are merged, ambiguous or distinct, with retained_id null unless merged. Record every merged or shared ID here as an alias, never in posted bodies, and use it for earlier-feedback and suppression matching. Sealing saves only the alias pairs, so a compaction before then repeats this work from `state`, and resume cannot restore originals. R3 owns same-axis identity/representatives and cross-axis presentation under [ADR-0010](../../docs/decisions/0010-full-review-distinct-defect-presentation.md).

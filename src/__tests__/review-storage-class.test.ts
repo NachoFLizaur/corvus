@@ -5,7 +5,7 @@ import { join, resolve } from "node:path"
 import {
   classifyReviewPath, completedStagingName, generationDirectoryName, generationTemporaryName,
   GENERATION_MANIFEST_FILE, GENERATION_MEMBER_NAMES, GENERATION_POINTER_FILE, ROUND_DELIVERY_FILE,
-  hostRelativePath, isLightClassPath, LIGHT_REVIEW_DIRECTORY, namespaceRelative, reviewNamespaceOf, reviewStagingPath, roundEntryName,
+  hostRelativePath, isLightClassPath, LIGHT_REVIEW_DIRECTORY, CANDIDATE_STAGING_PATH, namespaceRelative, reviewNamespaceOf, roundEntryName,
   parseGenerationDirectoryName, parseRoundEntryName,
   type ReviewStorageKind,
 } from "../review-storage-class"
@@ -77,7 +77,7 @@ describe("review path classification", () => {
       [`${HEAD}/unit-plan.yaml`, "staged-plan-input"],
       ...["decision.yaml", "completion.yaml", "authorization.yaml", "review-action.yaml"]
         .map(name => [`${HEAD}/${name}`, "auxiliary-head-record"] as [string, ReviewStorageKind]),
-      ["candidate.json", "root-candidate"], ["post-request.json", "root-delivery-artifact"], ["review-input.json", "reference-input"],
+      ["candidate.json", "root-candidate"], ["post-request.json", "root-delivery-artifact"],
       ["attempts.json", "attempt-state"], ["unit-plan-rejection.json", "staged-plan-input"],
       ["verified_facts.yaml", "facts"], ["lock.yaml", "lock"], [".lock", "lock"],
       ...["", "/candidate.json", "/post-request.json", "/nested/x", "/.staging/candidate/manifest.json"]
@@ -91,9 +91,8 @@ describe("review path classification", () => {
 
   test("staging builders and temporary grammar cannot be confused with published members", () => {
     const namespace = "reviews/pr42"
-    const staged = [reviewStagingPath("input"), reviewStagingPath("candidate")]
-    expect(staged).toEqual([".staging/input", ".staging/candidate"])
-    for (const suffix of [".staging", ...staged, ...staged.map(path => `${path}/manifest.json`),
+    expect(CANDIDATE_STAGING_PATH).toBe(".staging/candidate")
+    for (const suffix of [".staging", CANDIDATE_STAGING_PATH, `${CANDIDATE_STAGING_PATH}/manifest.json`,
       `.staging/${completedStagingName(TEMPORARY)}`, `${HEAD}/.staging/${completedStagingName(TEMPORARY)}/candidate.json`,
       `${HEAD}/${generationTemporaryName(roundEntryName(2, ALLOCATION), TEMPORARY)}`,
       `${ENTRY}/${generationTemporaryName(generationDirectoryName(GENERATION), TEMPORARY)}`,

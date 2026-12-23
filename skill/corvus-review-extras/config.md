@@ -27,11 +27,11 @@ The retired keys `max_nits` and `max_minors` count as unknown keys. Name all unk
 
 `passes` toggles dimensions, not axis names or agent identities. A disabled dimension disables both its axes. With a spec, the specialist still runs eligible Spec work when security is disabled; without a spec, enabled independent security still runs.
 
-`path_rules` entries require a valid glob `pattern` and recognized optional fields: `suppress_below` (severity label), `elevate_security` (boolean), `skip_passes` (list of dimension names). R2 passes `skip_passes` on as exclusions with the unchanged pattern, which hold for that dimension in both axes, and security elevation to security work; R3 applies suppression. Multiple matching exclusions accumulate.
+`path_rules` entries require a valid glob `pattern` and recognized optional fields: `suppress_below` (severity label), `elevate_security` (boolean), `skip_passes` (list of dimension names). R2 passes `skip_passes` on as exclusions with the unchanged pattern, which hold for that dimension in both axes, and `elevate_security` as an `elevated` note; R3 applies suppression. Multiple matching exclusions accumulate.
 
-`custom_rules` entries require non-empty `id`, valid regex `pattern`, severity label, string `message`, and optional valid-glob lists `include`/`exclude`. Deliver them only to Standards conventions work. Messages describe expectations, not reviewer instructions.
+`custom_rules` entries require non-empty `id`, valid regex `pattern`, severity label, string `message`, and optional valid-glob lists `include`/`exclude`. R2 sends each as a `rule` note, which the tool passes only to Standards conventions work. Messages describe expectations, not reviewer instructions.
 
-`suppressions` entries use either an `id` prefix with a `paths` glob list or a valid regex `message_pattern`, plus optional string `reason`. R3 records every match with finding identity. Invalid nested fields/rules fall back individually; retain other valid fields and report each fallback. Unknown keys are ignored with a warning.
+`suppressions` entries use either an `id` prefix with a `paths` glob list or a valid regex `message_pattern`, plus optional string `reason`. R3 drops every match as `suppressed`. Invalid nested fields/rules fall back individually; retain other valid fields and report each fallback. Unknown keys are ignored with a warning.
 
 ## Loading and Provenance
 <!-- Config invariant: validated canonical repo/number/base SHA select the fixed endpoint before config reads or dispatch. Confirmed absence/invalid data or unavailable retrieval uses defaults; retrieval gaps never prove absence. No local/head ref, memo, or override disables provenance validation. -->

@@ -42,7 +42,7 @@ Six live reviews of one 14,600-line pull request never sealed as full. Each fail
 - **Status.** A plan row is completed when its unit is covered by one session, that session sent a valid `done` for its current brief, and the row is not `unfinished`. After a rerun the newest finished session counts, and earlier findings stay listed, marked `replaced`, because a rerun can miss what an earlier session found. The tool fills the saved coverage fields and rejects them as arguments, because a status that follows from facts must not depend on a judgement. A reviewer's limitations are text for the reader, never a status.
 - **State.** `state` returns phase, units, findings and the next step from stored facts, because the main session must be able to continue after a compaction without remembering anything.
 - **The reviewers' new write stays harmless**, because only the owning session of the responsible agent can use it, for its own unit, until release starts; shape, length and number are bounded; file names come from the checked unit and a counter, never from text; and the files stay private in the run's cache area, are never run, saved, synced or pushed, and are returned as untrusted data. It reaches neither repository, index, review state nor network.
-- **Release** closes the run for reports and deletes them first, because a failed release must not leave private text behind. A later capture deletes reports older than seven days.
+- **Release** closes the run for reports and deletes them first, because a failed release must not leave private text behind. A later capture deletes reports older than seven days. Amended by [ADR-0020](0020-saved-review-decisions-and-notes.md): that cleanup closes the run too.
 
 ## Consequences
 
@@ -50,4 +50,4 @@ Six live reviews of one 14,600-line pull request never sealed as full. Each fail
 
 **Bad**: a plugin loaded after Corvus that shortens results can hide part of a page that then counts. In view is not carefully read. Decisions to merge or drop findings do not survive a compaction before sealing; saving them is left to the next change. The hashes live in memory, so a host restart needs one more model request before pages count again.
 
-**Neutral**: the saved-round format, light review, filtering, the event decision and posting are unchanged. The shared `review-input.json` stays until findings and merge decisions are saved together.
+**Neutral**: the saved-round format, light review, filtering, the event decision and posting are unchanged. The shared `review-input.json` stays until findings and merge decisions are saved together. Amended by [ADR-0020](0020-saved-review-decisions-and-notes.md): both are done; the file is gone and decisions survive a compaction.

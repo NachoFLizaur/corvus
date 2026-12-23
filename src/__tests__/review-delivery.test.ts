@@ -203,7 +203,7 @@ describe("delivery file boundaries", () => {
   test("full measure/freeze/preview reject every non-root role on requested and resolved paths", () => withFixture(f => {
     const saved = f.seal(), entry = `${HEAD}/round-1-${saved.allocationId}`, generation = `${entry}/generation-${saved.generationId}`
     const leaves = [`${generation}/candidate.json`, `${generation}/manifest.json`, `${entry}/current.json`, `${entry}/delivery.json`,
-      "controls.json", "review-input.json", "verified_facts.yaml", ".staging/candidate/body.json", "post-request.json", "other.json"]
+      "controls.json", "verified_facts.yaml", ".staging/candidate/body.json", "post-request.json", "other.json"]
     const bytes = canonicalize(f.candidate), sha256 = hash(bytes)
     for (const leaf of leaves) {
       const target = join(f.root, leaf)

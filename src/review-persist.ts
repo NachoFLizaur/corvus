@@ -6,15 +6,12 @@ import { isDeepStrictEqual } from "node:util"
 import yaml from "js-yaml"
 import { measure, type CandidateRequest, type ReviewPayloadFs } from "./review-payload"
 import { isReviewCallerAllowed, REVIEW_CALLERS } from "./review-callers"
-import { classifyReviewPath, completedStagingName, LIGHT_REVIEW_DIRECTORY, reviewStagingPath, UNIT_PLAN_REJECTION_FILE } from "./review-storage-class"
+import { classifyReviewPath, CANDIDATE_STAGING_PATH, completedStagingName, LIGHT_REVIEW_DIRECTORY, UNIT_PLAN_REJECTION_FILE } from "./review-storage-class"
 import { fullReviewPresentation } from "./review-presentation"
 import { DIMENSIONS, identityFromRoot, invocationIdentity, unitPlanIssue, type UnitPlanIssue, type UnitTuple } from "./review-document-shape"
-import { REVIEW_INPUT_MAX_BYTES, largestInputFields, validateEvidenceReference, validateReviewInput, validateReviewInputFields, type InputFieldSize, type ReviewInputValidation } from "./review-input-schema"
-import { canonicalEvidenceJson } from "./review-evidence-identity"
-import { resolveEvidenceRecord } from "./review-evidence-ops"
-import { dispatchLine, INPUT_FIRST, planUnits, sharedInput } from "./review-detection"
+import { dispatchLine, NOTES_FIRST, notesHandedOver, planUnits, RUN_CLOSED } from "./review-detection"
+import { runClosed } from "./review-run-area"
 import { capturedByRun, checkPlan, planEvidence, type PlanReport, type PlanRequest } from "./review-unit-plan"
-import { frozenContextSummary, readFrozenContext } from "./review-evidence-context"
 import { candidateMarkdownWarnings, type ReviewCandidateWarning } from "./review-markdown"
 import type { ReceiptOptions } from "./review-receipts"
 import { executeDelivery, type DeliveryResult } from "./review-delivery"
@@ -34,7 +31,6 @@ export type ReviewPersistFs = Omit<ReviewPayloadFs, "writeFileSync"> & {
   linkSync?(existingPath: string, newPath: string): void
 }
 export type PersistOptions = { reviewStateRoot: string; fs?: ReviewPersistFs; stateDirectory?: string; receipts?: ReceiptOptions }
-type InputInput = { reviewRoot: string; input: object }
 type MetaInput = { reviewRoot: string; headSha: string; meta: object; name: string }
 type FactsInput = { reviewRoot: string; facts: object }
 type CandidateInput = { reviewRoot: string; candidate: CandidateRequest }
@@ -46,19 +42,16 @@ type PersistRejection = {
     | "receipt-store-unavailable" | "saved-elsewhere-no-local-receipt" | "missing-or-corrupt" | "publication-outcome-unknown"
     | "duplicate-or-contradictory" | "unbalanced-markdown"
     | "invalid-json" | "invalid-yaml"
-    | "unknown-field" | "missing-field" | "invalid-field" | "chunk-field-collision"
-    | "unbreakable-line" | "line-too-long" | "path-outside-root" | "path-resolution-error"
+    | "unknown-field" | "missing-field" | "invalid-field"
+    | "unbreakable-line" | "path-outside-root" | "path-resolution-error"
     | "not-regular-file" | "symlink-target" | "write-error" | "read-error" | "encoding-error"
     | "readback-mismatch" | "cleanup-error" | "unknown-record" | "not-found"
     | "unknown-staging" | "incomplete-staging" | "chunk-too-large"
-    | "part-count-conflict" | "part-type-conflict" | "merge-conflict" | "caller-not-allowed" | "artifact-event-not-allowed"
-    | "input-schema" | "input-too-large" | "evidence-unknown" | "context-unknown"
-    | "invalid-review-identity" | "plan-too-large" | "not-lock-owner" | "plan-incomplete" | "review-input-missing"
+    | "part-count-conflict" | "part-type-conflict" | "caller-not-allowed" | "artifact-event-not-allowed"
+    | "evidence-unknown" | "invalid-review-identity" | "plan-too-large" | "not-lock-owner" | "plan-incomplete" | "notes-missing" | "run-closed"
   pointer?: string
   detail?: string
-  bytes?: number
   limit?: number
-  largest_fields?: InputFieldSize[]
   count?: number
   expectedBytes?: number
   actualBytes?: number
@@ -81,14 +74,12 @@ type ReadFactsResult = PersistRejection | {
 type ReadFactsInput = { reviewRoot: string; legacy_root?: string; owner?: string; name?: string; pr?: number | null; branch?: string }
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
-type Operation = "write_input" | "write_meta" | "write_candidate" | "write_facts" | "read_facts" | "read_generation"
+type Operation = "write_meta" | "write_candidate" | "write_facts" | "read_facts" | "read_generation"
   | "write_delivery" | "read_delivery"
 type StagingOperation = "begin" | "append" | "finalize" | "abort" | "status"
 type StagingFs = ReviewPersistFs & Required<Pick<ReviewPersistFs, "rmSync" | "linkSync">>
 const LINE_LIMIT = 1_900
-const STRING_LIMIT = 1_500
 const KEYS: Record<Operation, readonly string[]> = {
-  write_input: ["reviewRoot", "input"],
   write_meta: ["reviewRoot", "headSha", "meta", "name"],
   write_candidate: ["reviewRoot", "candidate"],
   write_facts: ["reviewRoot", "facts"],
@@ -101,8 +92,8 @@ const META_NAMES = new Set(["decision.yaml", "completion.yaml", "authorization.y
 const STAGING_KEYS: Record<StagingOperation, readonly string[]> = {
   begin: ["reviewRoot", "target", "commit_id", "event",
     "base", "code_head", "owner", "name", "pr", "branch"],
-  append: ["reviewRoot", "staging_id", "part", "parts", "key", "value", "chunk", "path", "comment", "field", "text", "anchor"],
-  finalize: ["reviewRoot", "staging_id", "expected_keys", "expected_comments", "base_comments"],
+  append: ["reviewRoot", "staging_id", "part", "parts", "comment", "field", "text", "anchor"],
+  finalize: ["reviewRoot", "staging_id", "expected_comments", "base_comments"],
   abort: ["reviewRoot", "staging_id"],
   status: ["reviewRoot", "staging_id"],
 }
@@ -221,6 +212,8 @@ function checkUnitPlan(reviewRoot: string, headSha: string, meta: unknown, opts:
   const id = isRecord(meta) ? meta.evidence_id : undefined, state = opts.stateDirectory, runKey = planRunKey(reviewRoot, opts)
   const evidence = state && typeof id === "string" ? planEvidence(state, id, headSha) : undefined, held = evidence ? [evidence] : state && runKey ? capturedByRun(state, runKey, headSha) : []
   if (evidence && evidence.runKey !== runKey) fail("not-lock-owner")
+  // A closed run cannot be planned again, and withdrawing its plan would hide a round that it already saved.
+  if (held.some(({ root }) => runClosed(root))) throw new PersistFailure({ ok: false, reason: "run-closed", expected: RUN_CLOSED })
   for (const old of held) old.withdraw()
   if (held.length) try { (opts.fs ?? nodeFs).unlinkSync(targetPath(reviewRoot, `${headSha}/unit-plan.yaml`, opts, false)) }
   catch (error) { if (!(error instanceof PersistFailure)) fail("cleanup-error"); else if (error.result.reason !== "not-found") throw error }
@@ -229,7 +222,7 @@ function checkUnitPlan(reviewRoot: string, headSha: string, meta: unknown, opts:
     pointer: "/meta/evidence_id", detail: "Supply the evidence_id captured for headSha; null is only for a head this run has not captured with a patch." })
   if (!evidence || plan.count > UNIT_PLAN_MAX_TUPLES) return plan
   const review_root = resolveReviewDirectory(reviewRoot, opts.reviewStateRoot, opts.fs ?? nodeFs, true).path
-  if (!sharedInput(review_root, evidence.identity.evidence_id)) throw new PersistFailure({ ok: false, reason: "review-input-missing", expected: INPUT_FIRST })
+  if (!notesHandedOver(evidence.root, evidence.identity.evidence_id)) throw new PersistFailure({ ok: false, reason: "notes-missing", expected: NOTES_FIRST })
   const { plan: checked, report } = checkPlan(evidence, { ...meta as PlanRequest, unit_plan: plan.unit_plan, review_root })
   if (!checked) throw new PersistFailure({ ok: false, reason: "plan-incomplete", ...report,
     expected: "Correct the groups once and send final: true. A group of several files holds at most 800 changed code lines and 3,200 in total; a requirement group at most 3,200, so name the files its requirements concern. Writes are not merged, so each one carries all groups and focus texts." })
@@ -381,23 +374,6 @@ function targetPath(reviewRoot: string, file: string, opts: PersistOptions, crea
   }
 }
 
-function preflightInputTarget(input: unknown, opts: PersistOptions, operation?: string): void {
-  if (!input || typeof input !== "object" || !opts || typeof opts.reviewStateRoot !== "string" || !isAbsolute(opts.reviewStateRoot)) return
-  const value = (key: string) => Object.getOwnPropertyDescriptor(input, key)?.value
-  const op = operation ?? value("op"), root = value("reviewRoot")
-  if (typeof root !== "string" || !(op === "write_input" || op === "begin" && value("target") === "input")) return
-  const fs = opts.fs ?? nodeFs
-  let location: ReturnType<typeof reviewLocation>
-  try { location = reviewLocation(root, opts.reviewStateRoot, fs) }
-  catch (error) { rejectTargetError(error) }
-  if ((location.workspaceRoot || location.conventional) && isLegacyReviewPath(location.absolute)) fail("path-outside-root")
-  try { targetPath(root, op === "begin" ? ".staging/input/manifest.json" : "review-input.json", opts, false) }
-  catch (error) {
-    // Missing contained targets are created only after content validation succeeds.
-    if (!(error instanceof PersistFailure && error.result.reason === "not-found")) throw error
-  }
-}
-
 /**
  * Serialized bytes are the write oracle. An exclusive sibling temp is written
  * before rename; full final-file read-back must equal those bytes before success
@@ -437,14 +413,6 @@ function persist(path: string, text: string, fs: ReviewPersistFs): WriteResult {
     }
   }
   return result
-}
-
-function boundary(text: string, limit: number): number {
-  let end = 0
-  for (let index = 0; index < Math.min(text.length, limit); index++) {
-    if (text[index] === " " || text[index] === "\t" || text[index] === ",") end = index + 1
-  }
-  return end
 }
 
 function wrapQuotedYaml(line: string): string {
@@ -492,144 +460,6 @@ function formatYaml(text: string): string {
     if (error instanceof PersistFailure) throw error
     fail("invalid-yaml")
   }
-}
-
-/**
- * Decoded string lengths and escaped JSON line lengths are checked before writes.
- * Chunks retain every delimiter: joining them recovers the original string.
- * Prefer newline boundaries, then word/comma boundaries, then a Unicode-safe cut
- * for a single oversized source line. R2 rejects key collisions or a serialized
- * line that still exceeds the ceiling; neither ceiling has a bypass.
- */
-// JSON.stringify's escaped length (ECMA-262 QuoteJSONString), per code point.
-function jsonCharWidth(text: string, index: number): readonly [length: number, cost: number] {
-  const code = text.charCodeAt(index)
-  if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) return [1, 2]
-  if (code < 0x20) return [1, 6]
-  if (code >= 0xd800 && code <= 0xdfff) {
-    const next = code <= 0xdbff ? text.charCodeAt(index + 1) : NaN
-    return next >= 0xdc00 && next <= 0xdfff ? [2, 2] : [1, 6]
-  }
-  return [1, 1]
-}
-
-function chunks(text: string, depth: number): string[] {
-  const budget = LINE_LIMIT - depth * 2 - 1
-  if (budget < 2) fail("line-too-long")
-  if (!text) return [""]
-  const output: string[] = []
-  let start = 0
-  while (start < text.length) {
-    let end = start
-    let encodedLength = 2
-    while (end < text.length) {
-      const [length, cost] = jsonCharWidth(text, end)
-      if (end + length - start > STRING_LIMIT || encodedLength + cost > budget) break
-      encodedLength += cost
-      end += length
-    }
-    if (end <= start) fail("unbreakable-line")
-    if (end < text.length && text.charCodeAt(end - 1) !== 0x0a) {
-      const segment = text.slice(start, end)
-      const newline = segment.lastIndexOf("\n")
-      end = newline >= 0 ? start + newline + 1 : start + (boundary(segment, segment.length) || segment.length)
-    }
-    output.push(text.slice(start, end))
-    start = end
-  }
-  return output
-}
-
-const CHUNKS_SUFFIX = "_chunks"
-
-function chunkField(key: string, item: JsonValue, depth: number): [string, JsonValue] {
-  if (typeof item === "string" && (item.length > STRING_LIMIT
-    || (depth + 1) * 2 + JSON.stringify(key).length + 3 + JSON.stringify(item).length > LINE_LIMIT)) {
-    return [`${key}${CHUNKS_SUFFIX}`, chunks(item, depth + 2)]
-  }
-  return [key, chunkInput(item, depth + 1)]
-}
-
-function chunkInput(value: JsonValue, depth = 0): JsonValue {
-  if (Array.isArray(value)) return value.map(item => {
-    if (typeof item === "string" && (item.length > STRING_LIMIT || depth * 2 + 3 + JSON.stringify(item).length > LINE_LIMIT)) {
-      return chunks(item, depth + 2)
-    }
-    return chunkInput(item, depth + 1)
-  })
-  if (!isRecord(value)) return value
-  const entries: Array<[string, JsonValue]> = []
-  const used = new Set<string>()
-  for (const [key, item] of Object.entries(value)) {
-    const [name, next] = chunkField(key, item as JsonValue, depth)
-    if (used.has(name) || (name !== key && Object.hasOwn(value, name))) fail("chunk-field-collision")
-    used.add(name)
-    entries.push([name, next])
-  }
-  return Object.fromEntries(entries)
-}
-
-function assembleInput(input: JsonValue, opts: PersistOptions): string {
-  if (!isRecord(input)) fail("invalid-arguments")
-  input = resolveInputEvidence(input, opts)
-  rejectInputIssue(validateReviewInput(input))
-  const text = JSON.stringify(chunkInput(input), null, 2) + "\n"
-  enforceInputBytes(Buffer.byteLength(text, "utf8"), JSON.parse(text))
-  if (overlong(text)) fail("line-too-long")
-  return text
-}
-
-// Live run-area records are resolved before validation and again at finalization; missing provenance fails closed, while unavailable evidence only downgrades coverage.
-function resolveInputEvidence(input: Record<string, JsonValue>, opts: PersistOptions): Record<string, JsonValue> {
-  const description = isRecord(input.description) ? input.description : null
-  const issues = input.linked_issues_detail
-  const references = [
-    ...(description && Object.hasOwn(description, "context") ? [{ pointer: "/description/context", id: description.context }] : []),
-    ...(isRecord(issues) && Object.hasOwn(issues, "context") ? [{ pointer: "/linked_issues_detail/context", id: issues.context }] : []),
-    ...(Array.isArray(issues) ? issues.flatMap((issue, index) => isRecord(issue) && Object.hasOwn(issue, "context") ? [{ pointer: `/linked_issues_detail/${index}/context`, id: issue.context }] : []) : []),
-  ]
-  const rejectContext = (pointer: string): never => { throw new PersistFailure({ ok: false, reason: "context-unknown", pointer, detail: "Supply a context reference for the same live evidence identity; missing or released context cannot be reused. Capture again." }) }
-  if (!Object.hasOwn(input, "evidence")) {
-    if (references.length) rejectContext(references[0].pointer)
-    return input
-  }
-  const evidence = input.evidence
-  if (!isRecord(evidence) || Object.hasOwn(evidence, "unavailable")) {
-    if (references.length) rejectContext(references[0].pointer)
-    return input
-  }
-  const id = evidence.evidence_id
-  const reject = (detail: string): never => { throw new PersistFailure({ ok: false, reason: "evidence-unknown", pointer: "/evidence", detail }) }
-  if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) return reject("Supply an evidence_id from a live capture.")
-  if (!opts.stateDirectory) return reject("The host state directory is unavailable; capture evidence again in this repository.")
-  const record = resolveEvidenceRecord(opts.stateDirectory, id)
-  if (!record.ok) {
-    if (references.length) rejectContext(references[0].pointer)
-    return reject(record.reason === "released" ? "The evidence run area was released; capture evidence again." : "No live evidence record matches this id; capture evidence again (released records cannot be reused).")
-  }
-  if (!validateEvidenceReference(evidence) && canonicalEvidenceJson(evidence) !== canonicalEvidenceJson(record.identity)) return reject("The supplied identity differs from the live evidence record; supply only its evidence_id.")
-  const resolved: Record<string, JsonValue> = { ...input, evidence: record.identity as unknown as JsonValue }
-  for (const reference of references) if (reference.id !== id) rejectContext(reference.pointer)
-  const context = readFrozenContext(opts.stateDirectory, id)
-  if (!context.ok) {
-    if (references.length || context.reason === "context-invalid" || description?.source === "pr-body" && !Object.hasOwn(description, "text")) rejectContext(references[0]?.pointer ?? "/description/context")
-    return resolved
-  }
-  const summary = frozenContextSummary(context.area, context.record)
-  if (description?.source === "pr-body") resolved.description = "unavailable" in summary.description
-    ? { source: "unavailable", reason: summary.description.unavailable }
-    : { source: "pr-body", context: id, ...summary.description }
-  resolved.linked_issues_detail = summary.issues.map(issue => ({ context: id, ...issue })) as JsonValue
-  return resolved
-}
-
-function rejectInputIssue(result: ReviewInputValidation): void {
-  if (!result.ok) throw new PersistFailure({ ok: false, reason: "input-schema", pointer: result.pointer.slice(0, 256), detail: result.reason,
-    ...(result.expected ? { expected: result.expected } : {}) })
-}
-
-function enforceInputBytes(bytes: number, input: unknown): void {
-  if (bytes > REVIEW_INPUT_MAX_BYTES) throw new PersistFailure({ ok: false, reason: "input-too-large", bytes, limit: REVIEW_INPUT_MAX_BYTES, largest_fields: largestInputFields(input) })
 }
 
 function factsText(facts: unknown): string {
@@ -687,7 +517,6 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
   WriteResult | ReadFactsResult | SavedCandidateResult | DeliveryResult {
   try {
     if (!opts || typeof opts.reviewStateRoot !== "string" || !isAbsolute(opts.reviewStateRoot)) fail("invalid-review-state-root")
-    if (op === "write_input") preflightInputTarget(input, opts, op)
     const args = snapshot(input)
     if (op === "write_meta" && isRecord(args) && !Object.hasOwn(args, "name")) fail("missing-field", { field: "name" })
     if (!isRecord(args) || Object.keys(args).some(key => !KEYS[op].includes(key))
@@ -710,10 +539,6 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
       case "read_facts": {
         return readFacts(args, opts)
       }
-      case "write_input":
-        text = assembleInput(args.input as JsonValue, opts)
-        file = "review-input.json"
-        break
        case "write_meta":
          if (args.name === "unit-plan.yaml") {
            const plan = checkUnitPlan(args.reviewRoot, args.headSha as string, args.meta, opts)
@@ -748,9 +573,6 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
   }
 }
 
-export function write_input(input: InputInput, opts: PersistOptions): WriteResult {
-  return execute("write_input", input, opts) as WriteResult
-}
 /** Ceiling records use the sole fresh lock holder before mutation; absent/changed ownership refuses recording, without an override. */
 export function write_meta(input: MetaInput, opts: PersistOptions): WriteResult {
   return execute("write_meta", input, opts) as WriteResult
@@ -768,30 +590,29 @@ export function write_candidate(input: CandidateInput, opts: PersistOptions): Wr
 type StagingGap = { key?: string; parts?: number[] }
 type CandidateAnchor = Omit<CandidateRequest["comments"][number], "path" | "body">
 type CandidatePart = { comment?: number; field: "path" | "body"; anchor?: CandidateAnchor }
-type StagedPart = Partial<CandidatePart> & { key?: string; path?: string[]; part: number; parts: number; file: string; bytes: number; sha256: string }
+type StagedPart = CandidatePart & { part: number; parts: number; file: string; bytes: number; sha256: string }
 type StagingManifest = {
-  staging_id: string; target: "input" | "candidate"; reviewRoot: string
-  commit_id?: string; event?: CandidateRequest["event"]
+  staging_id: string; target: "candidate"; reviewRoot: string
+  commit_id: string; event: CandidateRequest["event"]
   seed?: CandidateSeed
   received: StagedPart[]
 }
 export type StagingResult = PersistRejection | {
   ok: true; staging_id: string; replaced_stale?: boolean; received?: StagedPart[]; missing?: StagingGap[]
   target?: StagingManifest["target"]; appended_parts?: number
-} | (Extract<WriteResult, { ok: true }> & { keys?: string[]; parts?: number; staged_bytes?: number; cleanup_pending?: boolean })
-const STAGING_ID = /^(?:input|candidate):([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/
+} | (Extract<WriteResult, { ok: true }> & { cleanup_pending?: boolean })
+const STAGING_ID = /^candidate:([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/
 const nonnegative = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
 const positive = (value: unknown): value is number => nonnegative(value) && value > 0
 const candidateIdentity = (comment: number | undefined, field: "path" | "body"): string => comment === undefined ? field : `comments[${comment}].${field}`
-const partIdentity = (part: StagedPart): string => part.field === undefined ? part.key! : candidateIdentity(part.comment, part.field)
-const valueType = (value: JsonValue): string => Array.isArray(value) ? "array" : value === null ? "null" : typeof value
+const partIdentity = (part: StagedPart): string => candidateIdentity(part.comment, part.field)
 
 /**
  * The shared candidate schema is read before either writer mutates its final
  * target. Full roots project local provenance before measure on both paths;
  * light roots bypass projection. Both use canonical bytes and reject schema failures;
  * size violations deliberately remain input to freeze, not persistence failures.
- * No option disables schema validation or routes candidates through input formatting.
+ * No option disables schema validation.
  */
 function assembleCandidate(candidate: unknown, reviewRoot: string, opts: PersistOptions): string {
   const measured = measure(lightReviewRoot(reviewRoot, opts) ? candidate : fullReviewPresentation(candidate))
@@ -842,7 +663,7 @@ function candidatePart(value: Record<string, unknown>): CandidatePart {
 
 // JSON-encoded UTF-16 length is checked before part mutation; excess payloads reject at 6,000 units.
 // Encoding preserves split surrogate pairs. No option disables the bound; callers also bound the complete envelope.
-function boundedPart(value: JsonValue): string {
+function boundedPart(value: string): string {
   const text = JSON.stringify(value)
   if (text.length > 6_000) throw new PersistFailure({ ok: false, reason: "chunk-too-large", length: text.length })
   if (Buffer.from(text, "utf8").toString("utf8") !== text) fail("encoding-error")
@@ -875,9 +696,7 @@ function stagingLocation(reviewRoot: string, stagingId: unknown, opts: PersistOp
   if (typeof stagingId !== "string") fail("unknown-staging")
   const match = STAGING_ID.exec(stagingId)
   if (!match || match[0] !== stagingId) fail("unknown-staging")
-  const file = reviewStagingPath(stagingId.split(":")[0] as "input" | "candidate")
-  const directory = stagingDirectory(reviewRoot, file, opts, false)
-  return { directory, file }
+  return { directory: stagingDirectory(reviewRoot, CANDIDATE_STAGING_PATH, opts, false), file: CANDIDATE_STAGING_PATH }
 }
 
 /**
@@ -940,10 +759,8 @@ function readManifest(reviewRoot: string, stagingId: unknown, opts: PersistOptio
   try { value = snapshot(JSON.parse(fs.readFileSync(path).toString("utf8"))) } catch { fail("unknown-staging") }
   const root = resolveReviewDirectory(reviewRoot, opts.reviewStateRoot, fs, false).path
   if (!isRecord(value) || value.staging_id !== stagingId || value.reviewRoot !== root
-    || (value.target !== "input" && value.target !== "candidate") || !Array.isArray(value.received)
-    || !(stagingId as string).startsWith(`${value.target}:`) || value.headSha !== undefined
-    || (value.target === "candidate" ? !candidateHeader(value) : value.commit_id !== undefined || value.event !== undefined)) fail("unknown-staging")
-  if (value.target === "candidate" && Object.hasOwn(value, "seed")) {
+    || value.target !== "candidate" || !Array.isArray(value.received) || value.headSha !== undefined || !candidateHeader(value)) fail("unknown-staging")
+  if (Object.hasOwn(value, "seed")) {
     if (!validCandidateSeed(value.seed) || value.seed.query.code_head !== value.commit_id
       || resolveReviewDirectory(value.seed.query.reviewRoot, opts.reviewStateRoot, fs, false).path !== root) fail("unknown-staging")
     for (const item of value.received) {
@@ -956,19 +773,17 @@ function readManifest(reviewRoot: string, stagingId: unknown, opts: PersistOptio
     if (!isRecord(item) || !nonnegative(item.part) || !positive(item.parts) || item.part >= item.parts
       || !nonnegative(item.bytes) || typeof item.sha256 !== "string" || item.sha256.length !== 64 || !/^[a-f0-9]{64}$/.test(item.sha256)
       || typeof item.file !== "string" || item.file.length !== 41 || !/^[a-f0-9-]{36}\.part$/.test(item.file)
-       || (item.path !== undefined && (!Array.isArray(item.path) || !item.path.every(segment => typeof segment === "string")))
-        || (value.target === "candidate" ? ["index", "key", "path", "heading"].some(key => Object.hasOwn(item, key))
-          : ["comment", "field", "anchor"].some(key => Object.hasOwn(item, key)) || typeof item.key !== "string" || item.index !== undefined)) fail("unknown-staging")
-    if (value.target === "candidate") candidatePart(item)
-    const identity = JSON.stringify([partIdentity(item as StagedPart), item.part])
+      || ["index", "key", "path", "heading"].some(key => Object.hasOwn(item, key))) fail("unknown-staging")
+    candidatePart(item)
+    const identity = JSON.stringify([partIdentity(item as unknown as StagedPart), item.part])
     if (seen.has(identity)) fail("unknown-staging")
     seen.add(identity)
   }
   return { ...location, manifest: value as unknown as StagingManifest }
 }
 
-/** Part bytes and sidecars are read before merging or final-file mutation; any missing or corrupt part rejects without an integrity bypass. */
-function readPart(reviewRoot: string, file: string, part: StagedPart, opts: PersistOptions): JsonValue {
+/** Part bytes and sidecars are read before joining or final-file mutation; any missing or corrupt part rejects without an integrity bypass. */
+function readPart(reviewRoot: string, file: string, part: StagedPart, opts: PersistOptions): string {
   const fs = opts.fs ?? nodeFs
   const bytes = fs.readFileSync(targetPath(reviewRoot, `${file}/${part.file}`, opts, false))
   const meta = JSON.parse(fs.readFileSync(targetPath(reviewRoot, `${file}/${part.file}.meta.json`, opts, false)).toString("utf8")) as unknown
@@ -976,69 +791,14 @@ function readPart(reviewRoot: string, file: string, part: StagedPart, opts: Pers
     || bytes.length !== part.bytes || digest(bytes) !== part.sha256) fail("readback-mismatch")
   const text = bytes.toString("utf8")
   if (!Buffer.from(text, "utf8").equals(bytes)) fail("encoding-error")
-  return snapshot(JSON.parse(text))
+  const value: unknown = JSON.parse(text)
+  return typeof value === "string" ? value : fail("part-type-conflict")
 }
 
-function mergeParts(values: JsonValue[], complete: boolean): JsonValue {
-  const first = values[0]
-  if (values.some(value => valueType(value) !== valueType(first))) fail("part-type-conflict")
-  if (typeof first === "string") return (values as string[]).join("")
-  if (Array.isArray(first)) return (values as JsonValue[][]).flat()
-  if (isRecord(first)) {
-    const entries = new Map<string, JsonValue>()
-    for (const value of values) for (const [key, item] of Object.entries(value as Record<string, JsonValue>)) {
-      if (!entries.has(key)) entries.set(key, item)
-      else {
-        const previous = entries.get(key)!
-        if (valueType(previous) !== valueType(item)) fail("merge-conflict")
-        if (typeof item !== "string" && !Array.isArray(item) && !isRecord(item)) {
-          if (!isDeepStrictEqual(previous, item)) fail("merge-conflict")
-        } else entries.set(key, mergeParts([previous, item], true))
-      }
-    }
-    return Object.fromEntries(entries)
-  }
-  if (!complete || values.length !== 1) fail("part-type-conflict")
-  return first
-}
-
-/**
- * Verified part values and literal JSON-pointer segments under each key are read
- * in part order before final-file mutation. Nested chunks concatenate at their
- * path before merging with ordinary values; arrays concatenate and objects merge
- * recursively. Conflicting scalars or invalid array indexes reject with
- * merge-conflict for append/finalize alike. No option disables these checks.
- */
-function mergeInputParts(items: StagedPart[], values: JsonValue[], complete: boolean): JsonValue {
-  const ordinary = values.filter((_, index) => items[index].path === undefined)
-  let result = ordinary.length ? mergeParts(ordinary, complete) : undefined
-  const paths = new Map<string, { path: string[]; chunks: string[] }>()
-  items.forEach((item, index) => {
-    if (item.path === undefined) return
-    if (typeof values[index] !== "string") fail("merge-conflict")
-    const identity = JSON.stringify(item.path)
-    const group = paths.get(identity) ?? { path: item.path, chunks: [] }
-    group.chunks.push(values[index] as string)
-    paths.set(identity, group)
-  })
-  const insert = (value: JsonValue | undefined, path: string[], chunk: string): JsonValue => {
-    if (!path.length) {
-      if (value === undefined) return chunk
-      if (typeof value !== "string") fail("merge-conflict")
-      return value + chunk
-    }
-    const [key, ...rest] = path
-    if (Array.isArray(value)) {
-      if (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= value.length) fail("merge-conflict")
-      return value.map((item, index) => index === Number(key) ? insert(item, rest, chunk) : item)
-    }
-    if (value !== undefined && !isRecord(value)) fail("merge-conflict")
-    const object = (value ?? {}) as Record<string, JsonValue>
-    return Object.fromEntries([...Object.entries(object).filter(([name]) => name !== key),
-      [key, insert(Object.hasOwn(object, key) ? object[key] : undefined, rest, chunk)]])
-  }
-  for (const { path, chunks } of paths.values()) result = insert(result, path, chunks.join(""))
-  return result!
+/** The text of one body or path, joined from its verified parts in the given order. */
+function readParts(reviewRoot: string, file: string, items: StagedPart[], opts: PersistOptions): string {
+  if (items.some(item => item.parts !== items[0].parts)) fail("part-count-conflict")
+  return items.map(item => readPart(reviewRoot, file, item, opts)).join("")
 }
 
 function stagingGaps(manifest: StagingManifest, expected: string[], available = manifest.received): { missing: StagingGap[]; unexpected: string[] } {
@@ -1057,32 +817,30 @@ function stagingGaps(manifest: StagingManifest, expected: string[], available = 
 function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptions): StagingResult {
   try {
     if (!opts || typeof opts.reviewStateRoot !== "string" || !isAbsolute(opts.reviewStateRoot)) fail("invalid-review-state-root")
-    if (op === "begin") preflightInputTarget(input, opts, op)
     const args = snapshot(input)
     if (!isRecord(args) || typeof args.reviewRoot !== "string" || Object.keys(args).some(key => !STAGING_KEYS[op].includes(key))) fail("invalid-arguments")
     const fs = stagingFs(opts)
     if (op === "begin") {
-      if (["base", "code_head", "owner", "name", "pr", "branch"].some(key => Object.hasOwn(args, key))
-        && (args.target !== "candidate" || !Object.hasOwn(args, "base"))) fail("invalid-arguments")
+      if (args.target !== "candidate" || !Object.hasOwn(args, "base")
+        && ["code_head", "owner", "name", "pr", "branch"].some(key => Object.hasOwn(args, key))) fail("invalid-arguments")
       let seeded: ReturnType<typeof beginCandidateSeed> | undefined
-      if (args.target === "candidate" && Object.hasOwn(args, "base")) {
+      if (Object.hasOwn(args, "base")) {
         if (lightReviewRoot(args.reviewRoot, opts)) fail("caller-not-allowed")
         seeded = beginCandidateSeed(args, opts)
         args.commit_id = seeded.candidate.commit_id; args.event = seeded.candidate.event
       }
-      if (args.target !== "input" && args.target !== "candidate") fail("invalid-arguments")
-      if (args.target === "candidate" ? !candidateHeader(args) : Object.hasOwn(args, "commit_id") || Object.hasOwn(args, "event")) fail("invalid-arguments")
-      if (args.target === "candidate") rejectLightApproval(args.event, args.reviewRoot, opts)
+      if (!candidateHeader(args)) fail("invalid-arguments")
+      rejectLightApproval(args.event, args.reviewRoot, opts)
       const root = resolveReviewDirectory(args.reviewRoot, opts.reviewStateRoot, fs, true).path
-      const file = reviewStagingPath(args.target)
+      const file = CANDIDATE_STAGING_PATH
       let replaced_stale = false
       try {
         const prior = stagingDirectory(args.reviewRoot, file, opts, false)
         fs.rmSync(prior, { recursive: true, force: true }); replaced_stale = true
       } catch (error) { if (!missing(error) && !(error instanceof ReviewDirectoryError && error.reason === "not-found")) throw error }
-      const staging_id = `${args.target}:${randomUUID()}`
-      const manifest: StagingManifest = { staging_id, target: args.target, reviewRoot: root, received: [],
-        ...(args.target === "candidate" ? { commit_id: args.commit_id as string, event: args.event as CandidateRequest["event"] } : {}),
+      const staging_id = `candidate:${randomUUID()}`
+      const manifest: StagingManifest = { staging_id, target: "candidate", reviewRoot: root, received: [],
+        commit_id: args.commit_id as string, event: args.event as CandidateRequest["event"],
         ...(seeded ? { seed: seeded.seed } : {}) }
       if (seeded) stageWrite(args.reviewRoot, `${file}/seed.json`, seeded.text, opts)
       stageWrite(args.reviewRoot, `${file}/manifest.json`, JSON.stringify(manifest), opts)
@@ -1094,55 +852,20 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
       throw error
     }
     const { manifest, directory, file } = loaded
-    const candidate = manifest.target === "candidate"
     if (op === "append") {
-      const part = args.part ?? 0, parts = args.parts ?? 1
-      if (!nonnegative(part) || !positive(parts) || part >= parts) fail("invalid-arguments")
-      let candidateFields: CandidatePart | undefined
-      if (candidate) {
-        if (!nonnegative(args.part) || !positive(args.parts) || typeof args.text !== "string"
-          || ["index", "heading", "body", "key", "value", "chunk", "path"].some(key => Object.hasOwn(args, key))) fail("invalid-arguments")
-        candidateFields = candidatePart(args)
-      } else if (["comment", "field", "text", "anchor"].some(key => Object.hasOwn(args, key))) fail("invalid-arguments")
-      if (args.path !== undefined && (!Array.isArray(args.path) || !args.path.every(segment => typeof segment === "string") || typeof args.chunk !== "string" || Object.hasOwn(args, "value"))) fail("invalid-arguments")
-      if (!candidate && (typeof args.key !== "string" || ["index", "body", "heading"].some(key => Object.hasOwn(args, key))
-        || Object.hasOwn(args, "value") === Object.hasOwn(args, "chunk"))) fail("invalid-arguments")
-      let value = (candidate ? args.text : Object.hasOwn(args, "value") ? args.value : args.chunk) as JsonValue
-      let text = !candidate ? JSON.stringify(value) : boundedPart(value)
-      const identity = candidateFields ? candidateIdentity(candidateFields.comment, candidateFields.field) : args.key as string
+      const { part, parts } = args
+      if (!nonnegative(part) || !positive(parts) || part >= parts || typeof args.text !== "string") fail("invalid-arguments")
+      const fields = candidatePart(args), text = boundedPart(args.text), identity = candidateIdentity(fields.comment, fields.field)
       const siblings = manifest.received.filter(item => partIdentity(item) === identity)
       if (siblings.some(item => item.parts !== parts)) fail("part-count-conflict")
       // Candidate parts are immutable: duplicate indexes reject before any write.
-      if (candidate && siblings.some(item => item.part === part)) fail("incomplete-staging")
-      const others = siblings.filter(item => item.part !== part)
-      const record: StagedPart = { ...(candidateFields ?? { key: args.key as string }),
-        ...(args.path !== undefined ? { path: args.path as string[] } : {}),
+      if (siblings.some(item => item.part === part)) fail("incomplete-staging")
+      const record: StagedPart = { ...fields,
         part, parts, file: `${randomUUID()}.part`, bytes: Buffer.byteLength(text, "utf8"), sha256: digest(Buffer.from(text, "utf8")) }
-      if (!candidate) {
-        const items = [...others, record].sort((a, b) => a.part - b.part)
-        const key = args.key as string
-        const merged = mergeInputParts(items, items.map(item => item === record ? value : readPart(args.reviewRoot as string, file, item, opts)), parts === 1)
-        const received = manifest.received.filter(item => item.key !== key).concat(items)
-        const incomplete: string[] = []
-        const entries = [...new Set(received.map(item => item.key!))].map(name => {
-          const group = received.filter(item => item.key === name).sort((a, b) => a.part - b.part)
-          if (group.length !== group[0].parts) incomplete.push(name)
-          return [name, name === key ? merged : mergeInputParts(group,
-            group.map(item => readPart(args.reviewRoot as string, file, item, opts)), group[0].parts === 1)]
-        })
-        const accumulated = resolveInputEvidence(Object.fromEntries(entries), opts)
-        rejectInputIssue(validateReviewInputFields(accumulated, incomplete))
-        enforceInputBytes(Buffer.byteLength(JSON.stringify(accumulated), "utf8"), accumulated)
-        if (parts === 1 && args.path === undefined && (key === "description" || key === "linked_issues_detail")) value = accumulated[key]
-        text = boundedPart(value)
-        record.bytes = Buffer.byteLength(text, "utf8")
-        record.sha256 = digest(Buffer.from(text, "utf8"))
-      }
       try {
         stageWrite(args.reviewRoot, `${file}/${record.file}`, text, opts)
         stageWrite(args.reviewRoot, `${file}/${record.file}.meta.json`, JSON.stringify({ bytes: record.bytes, sha256: record.sha256 }), opts)
-        const received = manifest.received.filter(item => partIdentity(item) !== identity || item.part !== part).concat(record)
-        stageWrite(args.reviewRoot, `${file}/manifest.json`, JSON.stringify({ ...manifest, received }), opts)
+        stageWrite(args.reviewRoot, `${file}/manifest.json`, JSON.stringify({ ...manifest, received: [...manifest.received, record] }), opts)
       } catch (error) {
         for (const name of [record.file, `${record.file}.meta.json`]) {
           try { fs.unlinkSync(targetPath(args.reviewRoot, `${file}/${name}`, opts, false)) } catch { /* Unpublished parts are not consumed. */ }
@@ -1153,24 +876,16 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
     }
     let expected: string[]
     let seededText: string | undefined
-    if (!candidate && Object.hasOwn(args, "base_comments")) fail("invalid-arguments")
-    if (!candidate && Object.hasOwn(args, "expected_comments")) fail("invalid-arguments")
-    if (candidate) {
-      if (Object.hasOwn(args, "expected_keys")
-        || (op === "finalize" && !nonnegative(args.expected_comments))) fail("invalid-arguments")
-      const count = op === "finalize" ? args.expected_comments as number
-        : manifest.received.reduce((total, item) => Math.max(total, (item.comment ?? -1) + 1), 0)
-      if (manifest.seed) {
-        if (op === "finalize") seededCommentOrder(manifest.seed, args.expected_comments, args.base_comments)
-        expected = [...new Set(manifest.received.map(partIdentity))]
-        if (op === "finalize" && manifest.received.some(item => item.comment !== undefined && item.comment >= count)) fail("incomplete-staging")
-      } else {
-        if (Object.hasOwn(args, "base_comments")) fail("invalid-arguments")
-        expected = ["body", ...Array.from({ length: count }, (_, comment) => [candidateIdentity(comment, "path"), candidateIdentity(comment, "body")]).flat()]
-      }
+    if (op === "finalize" && !nonnegative(args.expected_comments)) fail("invalid-arguments")
+    const count = op === "finalize" ? args.expected_comments as number
+      : manifest.received.reduce((total, item) => Math.max(total, (item.comment ?? -1) + 1), 0)
+    if (manifest.seed) {
+      if (op === "finalize") seededCommentOrder(manifest.seed, args.expected_comments, args.base_comments)
+      expected = [...new Set(manifest.received.map(partIdentity))]
+      if (op === "finalize" && manifest.received.some(item => item.comment !== undefined && item.comment >= count)) fail("incomplete-staging")
     } else {
-      if (op === "finalize" && (!Array.isArray(args.expected_keys) || !args.expected_keys.every(key => typeof key === "string") || new Set(args.expected_keys).size !== args.expected_keys.length)) fail("invalid-arguments")
-      expected = op === "finalize" ? args.expected_keys as string[] : [...new Set(manifest.received.map(item => item.key!))]
+      if (Object.hasOwn(args, "base_comments")) fail("invalid-arguments")
+      expected = ["body", ...Array.from({ length: count }, (_, comment) => [candidateIdentity(comment, "path"), candidateIdentity(comment, "body")]).flat()]
     }
     const available = manifest.received.filter(item => {
       try {
@@ -1186,45 +901,33 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
     if (op === "status" || op === "abort") {
       // Manifest receipts count accepted, currently staged parts, not attempts or
       // replacements. Gaps use available files and declared counts before deletion;
-      // undeclared input keys/comments cannot be inferred. No bypass invents them.
+      // undeclared comments cannot be inferred. No bypass invents them.
       const summary = { ok: true as const, staging_id: manifest.staging_id, target: manifest.target, appended_parts: manifest.received.length, missing: gaps.missing }
       if (op === "abort") { fs.rmSync(directory, { recursive: true, force: true }); return summary }
       return { ...summary, received: available }
     }
     if (gaps.missing.length || gaps.unexpected.length) return { ok: false, reason: "incomplete-staging", ...gaps }
-    if (candidate && manifest.seed) {
+    const itemsOf = (identity: string) => manifest.received.filter(item => partIdentity(item) === identity).sort((a, b) => a.part - b.part)
+    if (manifest.seed) {
       const replacements = new Map<string, string>(), anchors = new Map<number, CandidateAnchor>()
       for (const identity of expected) {
-        const items = manifest.received.filter(item => partIdentity(item) === identity).sort((a, b) => a.part - b.part)
-        if (items.some(item => item.parts !== items[0].parts)) fail("part-count-conflict")
-        const values = items.map(item => readPart(args.reviewRoot as string, file, item, opts))
-        if (!values.every(value => typeof value === "string")) fail("part-type-conflict")
-        replacements.set(identity as string, (values as string[]).join(""))
+        const items = itemsOf(identity)
+        replacements.set(identity, readParts(args.reviewRoot, file, items, opts))
         if (items[0].anchor) anchors.set(items[0].comment!, items[0].anchor)
       }
       const bytes = readCandidateSeed(manifest.seed, resolve(directory, "seed.json"), opts)
       seededText = assembleCandidate(assembleSeededCandidate(manifest.seed, bytes, args.expected_comments, args.base_comments, replacements, anchors, opts), args.reviewRoot, opts)
       expected = []
     }
-    const assembled = expected.map(identity => {
-      const items = manifest.received.filter(item => partIdentity(item) === identity).sort((a, b) => a.part - b.part)
-      if (items.some(item => item.parts !== items[0].parts)) fail("part-count-conflict")
-      const values = items.map(item => readPart(args.reviewRoot as string, file, item, opts))
-      if (candidate) {
-        if (!values.every(value => typeof value === "string")) fail("part-type-conflict")
-        return (values as string[]).join("")
-      }
-      return mergeInputParts(items, values, items[0].parts === 1)
-    })
-    const text = candidate ? seededText ?? assembleCandidate({ commit_id: manifest.commit_id, event: manifest.event, body: assembled[0],
+    const assembled = expected.map(identity => readParts(args.reviewRoot as string, file, itemsOf(identity), opts))
+    const text = seededText ?? assembleCandidate({ commit_id: manifest.commit_id, event: manifest.event, body: assembled[0],
       comments: Array.from({ length: args.expected_comments as number }, (_, comment) => ({
         ...manifest.received.find(item => item.comment === comment && item.field === "path" && item.part === 0)!.anchor,
         path: assembled[1 + comment * 2], body: assembled[2 + comment * 2],
       })) }, args.reviewRoot, opts)
-      : assembleInput(Object.fromEntries(expected.map((key, index) => [key, assembled[index]])) as JsonValue, opts)
     if (Buffer.from(text, "utf8").toString("utf8") !== text) fail("encoding-error")
-    const warnings = candidate ? candidateWarnings(text, args.reviewRoot, opts) : []
-    const path = targetPath(args.reviewRoot, candidate ? "candidate.json" : "review-input.json", opts, true)
+    const warnings = candidateWarnings(text, args.reviewRoot, opts)
+    const path = targetPath(args.reviewRoot, "candidate.json", opts, true)
     const completed = resolve(dirname(directory), completedStagingName(randomUUID()))
     fs.renameSync(directory, completed)
     const result = installVerified(path, text, fs, completed)
@@ -1234,9 +937,7 @@ function executeStaging(op: StagingOperation, input: unknown, opts: PersistOptio
     }
     let cleanup_pending = false
     try { fs.rmSync(completed, { recursive: true, force: true }) } catch { cleanup_pending = true }
-    if (candidate) return { ...result, ...(warnings.length ? { warnings } : {}), ...(cleanup_pending ? { cleanup_pending } : {}) }
-    return { ...result, ...(warnings.length ? { warnings } : {}), keys: expected, parts: manifest.received.length,
-      staged_bytes: manifest.received.reduce((total, item) => total + item.bytes, 0), ...(cleanup_pending ? { cleanup_pending } : {}) }
+    return { ...result, ...(warnings.length ? { warnings } : {}), ...(cleanup_pending ? { cleanup_pending } : {}) }
   } catch (error) {
     if (error instanceof SavedCandidateError) return { ok: false, reason: savedCandidateErrorReason(error) as PersistRejection["reason"], ...reviewIoDiagnostic(error) }
     if (error instanceof PersistFailure) return error.result.reason === "not-found" ? { ok: false, reason: "unknown-staging" } : error.result
@@ -1260,14 +961,12 @@ export function createPersistExecutor(
   const opts: PersistOptions = { fs: options.fs, stateDirectory: options.stateDirectory, receipts: options.receipts, reviewStateRoot }
   return (input, caller) => {
     try {
-      if (caller !== REVIEW_CALLERS.lightOrchestrator) preflightInputTarget(input, opts)
       const value = snapshot(input)
       if (!isRecord(value)) fail("invalid-arguments")
       const { op, ...args } = value
       if (caller === REVIEW_CALLERS.lightOrchestrator
         && !isReviewCallerAllowed("corvus_review_persist", caller, value)) fail("caller-not-allowed")
       if (typeof op !== "string" || !Object.hasOwn(KEYS, op) && !Object.hasOwn(STAGING_KEYS, op)) fail("invalid-op")
-      if (op === "begin" && args.target !== "input" && args.target !== "candidate") fail("invalid-arguments")
       if (["append", "finalize", "abort", "status"].includes(op)
         && typeof args.staging_id === "string" && !STAGING_ID.test(args.staging_id)) fail("invalid-arguments")
       if (op === "write_meta") {

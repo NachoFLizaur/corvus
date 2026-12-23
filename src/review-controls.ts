@@ -162,13 +162,11 @@ export function validateControls(value: unknown): { ok: true; controls: ReviewCo
   }
 }
 
-const ALIASES_MAX = 64
 export type FreshDecisions = {
   evidence?: { evidence_id: string } | { unavailable: string }
   scope?: "full" | "delta"; delta_base?: string
-  aliases?: Array<[string, string]>; aliases_omitted?: number
 }
-export const FRESH_DECISION_KEYS = ["evidence", "scope", "aliases", "aliases_omitted", "delta_base"] as const
+export const FRESH_DECISION_KEYS = ["evidence", "scope", "delta_base"] as const
 
 export function validFreshDecisionTypes(value: Record<string, unknown>): boolean {
   for (const key of FRESH_DECISION_KEYS) {
@@ -179,9 +177,7 @@ export function validFreshDecisionTypes(value: Record<string, unknown>): boolean
       const row = item as Record<string, unknown>
       if (Object.keys(row).length !== 1 || !(isReviewDigest(row.evidence_id) || shortText(row.unavailable))) return false
     } else if (key === "scope") { if (item !== "full" && item !== "delta") return false }
-    else if (key === "delta_base") { if (!sha(item) || value.scope !== "delta") return false }
-    else if (key === "aliases_omitted") { if (!integer(item)) return false }
-    else if (!Array.isArray(item) || item.some(pair => !Array.isArray(pair) || pair.length !== 2 || pair.some(id => !shortText(id, 256) || !parseFindingId(id)))) return false
+    else if (!sha(item) || value.scope !== "delta") return false
   }
   return true
 }
@@ -191,15 +187,6 @@ export function candidateConvergedOpening(candidate: CandidateRequest): boolean 
   return /^(?:#{1,6}\s+)?(?:\*\*)?Converged\s*[—–-]/.test(opening)
 }
 
-/** The alias list as it is saved: cut at the bound, and empty when a pair repeats an alias or points at one. */
-function savedAliases(d: FreshDecisions): { aliases: ReviewControls["analysis"]["aliases"]; omitted: number; invalid: boolean } {
-  const all = d.aliases ?? [], aliases = all.slice(0, ALIASES_MAX).map(([alias_id, presented_id]) => ({ alias_id, presented_id,
-    kind: parseFindingId(alias_id)!.axis === parseFindingId(presented_id)!.axis ? "same_axis" as const : "cross_axis" as const }))
-  const invalid = aliases.some((row, i) => row.alias_id === row.presented_id || aliases.some((other, j) => i !== j
-    && (other.alias_id === row.alias_id || other.alias_id === row.presented_id)))
-  return { aliases: invalid ? [] : aliases, omitted: Math.max(0, all.length - ALIASES_MAX) + (d.aliases_omitted ?? 0), invalid }
-}
-
 /** A row that the config's checks ask for and the plan lacks, or an exclusion no path rule of the config covers, narrows the review. */
 function reducedScope(plan: UnitTuple[], exclusions: PlanExclusion[], config: Record<string, unknown>, spec: boolean): boolean {
   const rules = Array.isArray(config.path_rules) ? config.path_rules as { pattern?: unknown; skip_passes?: unknown }[] : []
@@ -207,16 +194,14 @@ function reducedScope(plan: UnitTuple[], exclusions: PlanExclusion[], config: Re
     || exclusions.some(({ pattern, dimensions }) => !rules.some(rule => rule?.pattern === pattern && Array.isArray(rule.skip_passes) && dimensions.every(value => (rule.skip_passes as unknown[]).includes(value))))
 }
 
-/** The plan, settled coverage and explicit analysis decisions are read before sealing; missing inputs degrade, never certify completion. */
+/** The plan, settled coverage and scope are read before sealing; missing inputs degrade, never certify completion. */
 export function assembleControls(input: { decisions: FreshDecisions; attempt: string; head: string; identity: Identity; candidate: CandidateRequest;
   name: string; branch: string | null;
   evidence: ReferenceEvidence; resolvedIdentity?: EvidenceIdentity; plan?: UnitTuple[]; planReason?: string; history: HistoryView;
   delta: ReviewControls["analysis"]["delta"]; config: Record<string, unknown>; autonomous: boolean;
   stateDirectory: string; runId: string; coverageSource?: CoverageSource | null }): ReviewControls {
-  const d = input.decisions, { aliases, omitted, invalid } = savedAliases(d), reasons: string[] = [], e = input.resolvedIdentity
+  const d = input.decisions, reasons: string[] = [], e = input.resolvedIdentity
   if (FRESH_DECISION_KEYS.some(key => key !== "delta_base" && !Object.hasOwn(d, key))) reasons.push("decisions-absent")
-  if (d.aliases === undefined || invalid) reasons.push("aliases-absent")
-  if (omitted) reasons.push(`aliases-over-bound:${omitted}`)
   const lookup = input.evidence.ok ? readCoverageForSeal(input.stateDirectory, input.evidence.evidence_id, input.coverageSource)
     : { ok: false as const, reason: !input.stateDirectory || input.coverageSource === null ? "coverage-unavailable"
       : input.evidence.reason === "evidence-released" ? "coverage-released" : "coverage-unknown" }
@@ -236,7 +221,7 @@ export function assembleControls(input: { decisions: FreshDecisions; attempt: st
   })
   const complete = !reasons.length && unit_results.every(row => row.status === "completed")
   return { schema: "controls/5", attempt_id: input.attempt, intent: "fresh", code_head: input.head,
-    analysis: { coverage_record: assessment?.projection ?? null, degradation: [...new Set(reasons)], omissions: { aliases: omitted, incomplete_units: 0, coverage_gaps: 0 },
+    analysis: { coverage_record: assessment?.projection ?? null, degradation: [...new Set(reasons)], omissions: { aliases: 0, incomplete_units: 0, coverage_gaps: 0 },
       local_snapshot_id: e?.local_snapshot?.id ?? null, evidence_id: input.evidence.ok ? input.evidence.evidence_id : null,
       mode: input.identity.mode, owner: input.identity.mode === "pr" ? input.identity.owner : null, repo: input.identity.mode === "pr" ? input.identity.repo : input.name,
       pr_number: input.identity.mode === "pr" ? input.identity.pr_number : null, branch: input.identity.mode === "local" ? input.branch : null,
@@ -248,6 +233,6 @@ export function assembleControls(input: { decisions: FreshDecisions; attempt: st
       coverage_complete: complete, sampled: false, reduced_scope: !!input.plan && reducedScope(input.plan, checked?.exclusions ?? [], input.config, !!required && required.spec), coverage_warning: null,
       ledger_condensed: false, ledger_limitation: null,
       history: { source: input.history.history_source, complete: input.history.history_source !== "unavailable",
-        disclosures: input.history.history_diagnostic ? [input.history.history_diagnostic.reason] : [] }, aliases },
+        disclosures: input.history.history_diagnostic ? [input.history.history_diagnostic.reason] : [] }, aliases: [] },
     presentation: { verdict_claim: "not_converged", converged_opening: candidateConvergedOpening(input.candidate) } }
 }

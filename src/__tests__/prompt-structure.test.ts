@@ -76,13 +76,13 @@ function requiredSection(text: string, title: string): string {
   expect(substantive(found[0]), title).toBe(true)
   return found[0].replace(/<!--[\s\S]*?-->/g, "")
 }
-const writer = "agent/pr-comment-writer.md", r2 = "skill/corvus-review-r2/SKILL.md", r4 = "skill/corvus-review-r4/SKILL.md", r5 = "skill/corvus-review-r5/SKILL.md"
+const writer = "agent/pr-comment-writer.md", r4 = "skill/corvus-review-r4/SKILL.md", r5 = "skill/corvus-review-r5/SKILL.md"
 const lightOrchestrator = "agent/corvus-review-light.md"
 const fullReviewOrchestrators = ["agent/corvus-review.md", "agent/corvus-review-auto.md"]
 const reviewOrchestrators = [...fullReviewOrchestrators, lightOrchestrator]
 const reviewStateResources = [".corvus/reviews/x/lock.yaml", ".corvus/reviews/x/.lock",
-  `.corvus/reviews/x/${"a".repeat(40)}/REVIEW_DOCUMENT.md`, ".corvus/reviews/x/candidate.json", ".corvus/reviews/x/review-input.json",
-  ".corvus/tasks/topic/reviews/pr1/lock.yaml", ".corvus/tasks/topic/reviews/local-topic/review-input.json"]
+  `.corvus/reviews/x/${"a".repeat(40)}/REVIEW_DOCUMENT.md`, ".corvus/reviews/x/candidate.json",
+  ".corvus/tasks/topic/reviews/pr1/lock.yaml", ".corvus/tasks/topic/reviews/local-topic/candidate.json"]
 const externalSkillReferences = [
   "/cache/opencode/packages/corvus-ai@0.10.0-beta.1/node_modules/corvus-ai/skill/corvus-review-extras/schemas.md",
   "/home/user/.cache/opencode/packages/corvus-ai@0.10.0-beta.2/node_modules/corvus-ai/skill/corvus-review-extras/config.md",
@@ -128,9 +128,6 @@ const permissionEntries = (permission: Record<string, unknown>): [string, unknow
   .flatMap(([action, effect]): [string, unknown][] => record(effect) ? Object.entries(effect).map(([pattern, value]) => [`${action}:${pattern}`, value]) : [[action, effect]])
 type BodyPin = { name: string; required?: RegExp; forbidden?: RegExp; section?: string }
 const bodyPins: Record<string, BodyPin[]> = {
-  [r2]: [
-    { name: "evidence-file", section: "Evidence Envelope", required: /<review_root>\/review-input\.json/ },
-  ],
   [r4]: [
     { name: "authorized-artifact", section: "Exit", required: /For authorized post\/auto_post, hand R5 only the current frozen descriptor with authorization bound to its previewed digest/i },
     { name: "freeze-success", section: "Preflight", required: /Only ok:true supplies the artifact path, digest and measurements for POST_ARTIFACT/i },
@@ -174,7 +171,6 @@ const bodyPins: Record<string, BodyPin[]> = {
   ],
 }
 const safetyFixtureBodies: Corpus = {
-  [r2]: "## Evidence Envelope\n<review_root>/review-input.json",
   [r4]: [
     '## Preflight',
     'stage candidate → measure (size violations are expected input to freeze, not a stop) → freeze → `preview` op → authorization → R5.',
@@ -448,7 +444,6 @@ describe("prompt structure", () => {
     expect(invalidTrigger(corpus[r4] + "\nIf coverage is incomplete, emit local_only.\n")).toBe(true)
     expect(corpus[r4]).toContain("writer_capability_not_exposed")
     for (let phase = 0; phase <= 5; phase++) expect(corpus[`skill/corvus-review-r${phase}/SKILL.md`]).toContain("Delivery Principle")
-    expect(corpus[r2]).toContain('description: {"source": "pr-body"}')
   })
   test("review recovery removes old stop rails and fixed retry limits at every consumer", () => {
     const corpus = readCorpus()
@@ -567,7 +562,7 @@ describe("prompt structure", () => {
         expect(start).toBeGreaterThanOrEqual(0)
         expect(v2Rules.slice(start, start + authored.length)).toEqual(authored)
         if (detectors.includes(`agent/${name}.md`)) {
-          expect(evaluateRules(v2Rules, "read", ".corvus/reviews/x/review-input.json")).toBe("allow")
+          expect(evaluateRules(v2Rules, "read", ".corvus/reviews/x/candidate.json")).toBe("allow")
         }
         for (const tool of reviewTools) {
           const expected = name === "corvus-review-light" && !LIGHT_TOOLS.includes(tool) ? "deny" : "allow"
@@ -691,10 +686,6 @@ describe("prompt structure", () => {
         expect(validate(corpus, contract)).not.toContain(`dispatch:${owner}:${token}`)
       }
     }
-    const { corpus, contract } = fixture()
-    const changed = corpus[r2].replace("review-input.json", "removed")
-    expect(changed).not.toBe(corpus[r2])
-    expect(validate({ ...corpus, [r2]: changed }, contract)).toContain(`safety:${r2}:evidence-file`)
   })
   test("capability widening and eager command mutations fail before rollout", () => {
     for (const path of [...autonomous, ...leafReviewers, ...orchestrators]) {
@@ -929,7 +920,6 @@ describe("prompt structure", () => {
       }
       const command = "gh api --method GET --paginate repos/o/r/pulls/1/files -H Accept:application/vnd.github+json"
       expect(evaluateRules(toV2Permissions(parseFrontmatter(corpus[writer]).frontmatter.permission), "shell", command)).toBe("allow")
-      expect(sections(corpus[r2], "Evidence Envelope").join("\n")).not.toMatch(/in ONE call|whole-JSON retry|never write JSON in two halves/)
     })
 
     test("tool-owned state and PR operations are pinned at each owner with negative controls", () => {
@@ -943,7 +933,6 @@ describe("prompt structure", () => {
         [r0, "Load Config", "corvus_review_pr", ["config"]],
         [r0, "Capture and Workspace", "corvus_review_pr", ["capture"]],
         [`${extras}state.md`, "Workspace Lifecycle", "corvus_review_worktree", ["acquire", "release"]],
-        [r2, "Evidence Envelope", "corvus_review_persist", ["write_input", "begin", "append", "finalize"]],
         [`${extras}schemas.md`, "Frozen Context", "corvus_review_pr", ["metadata"]],
         [`${extras}state.md`, "Resume at R0", "corvus_review_persist", ["read_delivery", "read_generation"]],
         [r3, "Measure Candidate", "corvus_review_payload", ["measure"]],
@@ -1151,8 +1140,6 @@ describe("prompt structure", () => {
         ["skill/corvus-review-r3/SKILL.md", "Render and Persist", /LOCAL mode: save the same candidate-backed round and optionally measure, then hand off to \[R4 Local Summary\].*never freeze, preview or post/, "optionally measure", "skip candidate construction"],
         [`${extras}config.md`, "Defaults and Validation", /post_converged_summary \| false \| Boolean/, "post_converged_summary", "removed_summary"],
         [`${extras}config.md`, "Defaults and Validation", /force_delta \| false \| Boolean, trusted invocation only; ignore base-config values/, "force_delta", "removed_override"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /one closed review-input\/1 reference object/, "closed", "open"],
-        [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /≤65,536 UTF-8 bytes after tool serialization/, "65,536", "unbounded"],
         ["agent/pr-context-gatherer.md", "5. Resolve Prior-Review Delta When Present", /prior_corvus_review\.reviewed_head_sha.*op: "blame".*lineage\.commits_after.*Confirmed no prior review → all pr-code/, 'op: "blame"', "infer from reply text"],
         ["skill/corvus-review-r3/SKILL.md", "Share Across Axes", /Choose the higher-severity original as primary; ties choose Standards/, "ties choose Standards", "ties choose Spec"],
         ["skill/corvus-review-r3/SKILL.md", "Share Across Axes", /Maximum severity, event decision and convergence rules stay unchanged/, "event decision and convergence rules stay unchanged", "event decision and convergence rules change"],
@@ -1199,7 +1186,6 @@ describe("prompt structure", () => {
       const cases: [string, string, RegExp, string, string][] = [
         [r3, "Render and Persist", /facts → candidate → seal once, PR and LOCAL alike, before measurement/, "before measurement", "after measurement"],
         [state, "Saved Rounds", /save no head document, metadata or verdict records.*unit-plan\.yaml, sealed by compute/, "save no head document", "save the head document"],
-        [state, "Stage Candidate", /Every candidate, including concise converged and event-specific bodies, lists every retained unsuppressed finding identity once across body\/comments/, "every retained unsuppressed", "some retained unsuppressed"],
         [state, "Persist at R3", /arguments stay ≤6,000 characters per call; oversized candidate strings use the staged candidate target/, "≤6,000", "≤60,000"],
         [state, "Persist at R3", /When a rejection repeats and progress stalls, call op abort.*checkpoint_failed.*continue from in-memory synthesis/, "continue from in-memory synthesis", "stop all work"],
         [r4, "Check Save Result First", /checkpoint_failed.*Keep the in-memory synthesis and continue Preflight.*never a posting prerequisite/, "continue Preflight", "stop Preflight"],

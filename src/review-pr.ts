@@ -9,7 +9,8 @@ import { captureEvidence, EVIDENCE_COORDINATE_MAX_LENGTH, inventoryEvidence, rea
 import type { RawPrFileRecord } from "./review-evidence-capture"
 import { readContextJson, type ContextJson } from "./review-evidence-context"
 import { validUnit } from "./review-evidence-coverage"
-import { briefUnit, reportUnit, reviewState, type ReportInput, type StateInput } from "./review-detection"
+import { addNotes, briefUnit, decideFindings, reportUnit, reviewState,
+  type DecideInput, type NotesInput, type ReportInput, type StateInput } from "./review-detection"
 import { acceptedPlan } from "./review-unit-plan"
 import { BLAME_MAX_LINES, HISTORY_MAX_COMMITS, readBlame, readContent, readHistory, readLineage, validReadPath, type BlameInput, type BlameSuccess, type ContentInput, type ContentSuccess, type HistoryInput, type HistorySuccess, type LineageInput, type LineageSuccess } from "./review-evidence-reads"
 
@@ -81,7 +82,7 @@ export type PrDisposition = FindingIdentity & {
   thread_url: string; state: "unknown"; evidence: string
 }
 export type PrCheck = { name: string; state: string; link: string }
-export type PrData = Record<"brief" | "report" | "state", Record<string, unknown>> & {
+export type PrData = Record<"brief" | "report" | "state" | "decide" | "notes", Record<string, unknown>> & {
   capture: Omit<CaptureSuccess, "ok">
   inventory: Omit<InventorySuccess, "ok">
   evidence: Omit<EvidenceSuccess, "ok">
@@ -124,11 +125,12 @@ export type PrFailure = {
   complete_pagination?: false; complete_threads?: boolean
 }
 export type PrResult<T> = ({ ok: true } & T | { ok: false } & PrFailure) & { api_calls: number }
+type ReviewInput = ReportInput & StateInput & DecideInput & NotesInput
 export type PrInput =
   | ({ op: "capture" } & CaptureInput)
   | ({ op: "inventory" } & InventoryInput)
   | ({ op: "evidence" } & EvidenceInput)
-  | ({ op: "brief" | "report" | "state" } & ReportInput & StateInput)
+  | ({ op: "brief" | "report" | "state" | "decide" | "notes" } & ReviewInput)
   | ({ op: "content" } & ContentInput)
   | ({ op: "history" } & HistoryInput)
   | ({ op: "blame" } & BlameInput)
@@ -156,8 +158,9 @@ const ACCEPT_JSON = ["-H", "Accept: application/vnd.github+json"]
 const METADATA_FIELDS = "number,url,title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,labels,reviewRequests,isDraft,mergeable,state,mergedAt,additions,deletions,changedFiles,files,closingIssuesReferences,latestReviews,reviewDecision,isCrossRepository"
 const KEYS: Record<PrOperation, readonly string[]> = {
   capture: ["owner", "name", "pr", "runId", "head_sha", "base_sha", "mode", "cwd", "base", "committed_range"],
-  inventory: ["capture", "cursor"], evidence: ["capture", "coordinates", "cursor", "resolve_only", "page", "unit"], brief: ["evidence_id", "unit"],
+  inventory: ["capture", "cursor"], evidence: ["capture", "coordinates", "cursor", "resolve_only", "page", "unit"], brief: ["evidence_id", "unit", "page"],
   report: ["evidence_id", "unit", "findings", "done"], state: ["evidence_id", "page", "retry", "id"],
+  decide: ["evidence_id", "present", "merge", "drop"], notes: ["evidence_id", "notes"],
   content: ["capture", "path", "side", "start_line", "end_line", "cursor"], history: ["capture", "path", "limit"],
   blame: ["capture", "path", "side", "start_line", "end_line"], lineage: ["capture", "reviewed_head", "path", "cursor"],
   metadata: ["owner", "name", "pr"], head: ["owner", "name", "pr"],
@@ -237,11 +240,12 @@ function fileAnchors(value: unknown): PrAnchor[] {
   return anchors
 }
 
-type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[]; captureInput?: CaptureInput; inventoryInput?: InventoryInput; evidenceInput?: EvidenceInput; reviewInput?: ReportInput & StateInput; contentInput?: ContentInput; historyInput?: HistoryInput; blameInput?: BlameInput; lineageInput?: LineageInput }
+type Target = { repo: string; endpoint: string; pr: string; cwd?: string; branch?: string; base?: string; include_corvus?: boolean; names_only?: boolean; paths?: string[]; anchors?: PrAnchor[]; captureInput?: CaptureInput; inventoryInput?: InventoryInput; evidenceInput?: EvidenceInput; reviewInput?: ReviewInput; contentInput?: ContentInput; historyInput?: HistoryInput; blameInput?: BlameInput; lineageInput?: LineageInput }
 function target(op: PrOperation, input: unknown): Target {
   const args = argumentsObject(input)
   if (Object.keys(args).some(key => !KEYS[op].includes(key))) return fail("invalid-arguments")
-  if (op === "brief" || op === "report" || op === "state") return { repo: "", endpoint: "", pr: "", reviewInput: args as unknown as ReportInput & StateInput }
+  if (op === "brief" && args.page !== undefined && !(Number.isSafeInteger(args.page) && Number(args.page) >= 1)) return fail("invalid-input:page")
+  if (["brief", "report", "state", "decide", "notes"].includes(op)) return { repo: "", endpoint: "", pr: "", reviewInput: args as unknown as ReviewInput }
   if (["content", "history", "blame", "lineage"].includes(op)) {
     if (typeof args.capture !== "string" || !args.capture.length || args.capture.length > 256) return fail("capture-unknown")
     if ((op !== "lineage" || args.path !== undefined) && !validReadPath(args.path)) return fail("invalid-input:path")
@@ -1061,6 +1065,8 @@ const handlers: Handlers = {
   async brief(target, context) { return briefUnit(target.reviewInput!, context.evidenceOptions ?? {}) },
   async report(target, context) { return reportUnit(target.reviewInput!, context.evidenceOptions ?? {}) },
   async state(target, context) { return reviewState(target.reviewInput!, context.evidenceOptions ?? {}) },
+  async decide(target, context) { return decideFindings(target.reviewInput!, context.evidenceOptions ?? {}) },
+  async notes(target, context) { return addNotes(target.reviewInput!, context.evidenceOptions ?? {}) },
   async content(target, context) { return readContent(target.contentInput!, context.evidenceOptions ?? {}) },
   async history(target, context) { return readHistory(target.historyInput!, context.evidenceOptions ?? {}) },
   async blame(target, context) { return readBlame(target.blameInput!, context.evidenceOptions ?? {}) },

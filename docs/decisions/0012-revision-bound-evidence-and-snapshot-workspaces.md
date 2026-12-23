@@ -168,6 +168,7 @@ environment (`src/review-git.ts:19-59`, `src/review-shell-profiles.ts:81-108`).
   expansion characters even when quoted, because source text is data, not shell
   authority. Add the gatherer to the protected file-mutation roster for the same
   reason. Amended by [ADR-0019](0019-tool-owned-briefs-reports-and-status.md): the two full detectors may store their own report. Light keeps its separate evidence and shell policy.
+  Amended by [ADR-0020](0020-saved-review-decisions-and-notes.md): the gatherer may store notes for the reviewers.
 - Keep `review-input/1` reference-only with a 65,536-byte serialized ceiling,
   because copied evidence does not belong in a shared dispatch envelope. Validate
   direct writes and staged appends/finalization, rejecting legacy and chunk-key
@@ -175,6 +176,7 @@ environment (`src/review-git.ts:19-59`, `src/review-shell-profiles.ts:81-108`).
   from the live run record, because models must not copy authoritative identities.
   Keep decomposition planning out of common input and briefs controls-only,
   because plain detection must remain independent of module/contract planning.
+  Amended by [ADR-0020](0020-saved-review-decisions-and-notes.md): the input file is gone; `notes` and `brief` carry its content.
 - Default `state_sync` to false and require explicit valid true, because saving
   local state does not authorize Git delivery. Keep resolution and local
   persistence; valid pull/push calls return `isolated-sync-unavailable` with zero
