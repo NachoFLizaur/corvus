@@ -6,6 +6,8 @@ permission:
   "*": "allow"
   edit: "deny"
   write: "deny"
+  question: "deny"
+  websearch: "deny"
 ---
 
 # PR Comment Writer

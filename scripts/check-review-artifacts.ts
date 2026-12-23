@@ -2400,7 +2400,7 @@ export function reviewRoutes(input: Inputs, tools: Tool[], stored: Tool[], allTo
 const EVIDENCE_FILE_MAX_BYTES = 16_777_216
 const EVIDENCE_WORK_MAX = 1_000_000
 const insidePath = (root: string, path: string) => path === root || path.startsWith(root + "/")
-const evidenceBudget = (files = 1) => ({ nodes: 250_000, characters: EVIDENCE_FILE_MAX_BYTES * files })
+const evidenceBudget = (files = 1) => ({ nodes: 250_000 * files, characters: EVIDENCE_FILE_MAX_BYTES * files })
 
 /** Every evidence value spends one node, depth and text budget; a cycle exhausts the depth. */
 function evidenceValueLimit(value: unknown, budget = evidenceBudget()): void {
@@ -2549,6 +2549,12 @@ const labelledEvidence = (child: ChildSession) => child.tools.filter(tool => prC
   && tool.input.resolve_only !== true && text(tool.input.unit) && tool.state.status === "completed"
   && (tool.output.ok === true || record(tool.state.metadata).truncated === true))
 
+/** A read by unit names no coordinates, so they come from what the tool returned; only a whole capture without records returns nothing. */
+function returnedCoordinates(outputs: RecordValue[]): string[] {
+  const rows = outputs.flatMap(output => [output.items, output.errors].flatMap(rows => Array.isArray(rows) ? rows.map(row => text(record(row).coordinate)) : []))
+  return rows.length ? [...new Set(rows)] : ["#*"]
+}
+
 /** Only a detector's own labelled calls and complete spill reads count; missing pages never pool across sessions. */
 function deliveredEvidence(children: ChildSession[], outputs: Map<Tool, EvidenceOutput>): DeliveredRequest[] {
   const requests = new Map<string, { request: DeliveredRequest; pages: number; seen: Map<number, RecordValue>; invalid: boolean }>()
@@ -2556,11 +2562,11 @@ function deliveredEvidence(children: ChildSession[], outputs: Map<Tool, Evidence
     .filter((tool, _, own) => tool.input.unit === own[0].input.unit).map(tool => ({ child, tool })))
   for (const { child, tool } of calls) {
     const { output, visible } = outputs.get(tool) ?? {}, unit = text(tool.input.unit), coordinates = tool.input.coordinates
-    if (!Array.isArray(coordinates) || !coordinates.every(value => typeof value === "string")
+    if (coordinates !== undefined && (!Array.isArray(coordinates) || !coordinates.every(value => typeof value === "string"))
       || !visible || output?.ok !== true || output.capture !== tool.input.capture) continue
     const page = Number(output.page), pages = Number(output.pages)
     const key = JSON.stringify([child.id, unit, tool.input.capture, coordinates])
-    const entry = requests.get(key) ?? { request: { child, unit, capture: text(tool.input.capture), coordinates, outputs: [], completedAt: -Infinity, untimed: false },
+    const entry = requests.get(key) ?? { request: { child, unit, capture: text(tool.input.capture), coordinates: (coordinates ?? []) as string[], outputs: [], completedAt: -Infinity, untimed: false },
       pages, seen: new Map<number, RecordValue>(), invalid: false }
     if (!Number.isSafeInteger(page) || !Number.isSafeInteger(pages) || pages > EVIDENCE_WORK_MAX || page < 1 || page > pages
       || pages !== entry.pages || output.complete !== (page === pages) || tool.input.page !== undefined && tool.input.page !== page) entry.invalid = true
@@ -2573,8 +2579,10 @@ function deliveredEvidence(children: ChildSession[], outputs: Map<Tool, Evidence
     }
     requests.set(key, entry)
   }
-  return [...requests.values()].filter(entry => !entry.invalid && entry.seen.size === entry.pages)
-    .map(entry => ({ ...entry.request, outputs: [...entry.seen.values()] }))
+  return [...requests.values()].filter(entry => !entry.invalid && entry.seen.size === entry.pages).map(({ request, seen }) => {
+    const outputs = [...seen.values()]
+    return { ...request, outputs, coordinates: request.coordinates.length ? request.coordinates : returnedCoordinates(outputs) }
+  })
 }
 
 type CoverageControls = { full: boolean; captures: string[]; degraded: boolean; reviewRoot?: string }
@@ -2624,7 +2632,7 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
     const { op, ...args } = tool.input
     if (!completedOK(tool)) {
       const reason = text(tool.output.reason)
-      rejected.push(reason.length <= 128 && /^(?:coverage-[a-z-]+|capture-unknown|invalid-input:[a-z_-]+)$/.test(reason) ? reason : "tool-refusal")
+      rejected.push(reason.length <= 128 && /^(?:coverage-[a-z-]+|capture-unknown|plan-unavailable|unit-not-planned|invalid-input:[a-z_-]+)$/.test(reason) ? reason : "tool-refusal")
       continue
     }
     if (!validCoverageInput(args)) { errors.push("successful coverage call has invalid assignments"); continue }
@@ -2653,8 +2661,8 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
     if (!totals || units.length !== args.units.length || new Set(units.map(unit => unit.unit)).size !== units.length || totals.units !== units.length
       || totals.covered_units !== count("covered") || totals.units_with_gaps !== count("gaps") || totals.units_without_delivery !== count("no-delivery")) settlement.errors.push("coverage summary totals mismatch")
     for (const assignment of args.units) {
-      const unit = units.find(unit => unit.unit === assignment.unit), count = assignment.assigned.reduce((n, group) => n + group.coordinates.length, 0)
-      if (!unit || !["covered", "gaps", "no-delivery"].includes(unit.status) || unit.assigned !== count || !nonnegative(unit.covered) || unit.covered > count
+      const unit = units.find(unit => unit.unit === assignment.unit), count = assignment.assigned?.reduce((n, group) => n + group.coordinates.length, 0) ?? unit?.assigned
+      if (!unit || !["covered", "gaps", "no-delivery"].includes(unit.status) || !count || unit.assigned !== count || !nonnegative(unit.covered) || unit.covered > count
         || !nonnegative(unit.sessions) || unit.status === "covered" && unit.covered !== count || unit.status === "no-delivery" && unit.covered !== 0
         || !Array.isArray(unit.other_sessions) || !nonnegative(unit.other_sessions_omitted)) settlement.errors.push(`${assignment.unit}: coverage assignment mismatch`)
     }
@@ -2693,7 +2701,7 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
       .filter(request => request.child.id === session && request.unit === label && beforeSettlement(request, settlement.tool, dispatchIndexes))
       .flatMap(request => request.coordinates.map(coordinate => JSON.stringify([request.capture, coordinate]))))
     const corroborated = dispatch!.tool.index < settlement.tool.index
-      && assignment.assigned.every(group => group.coordinates.every(coordinate => selected.has(JSON.stringify([group.capture, coordinate]))))
+      && (assignment.assigned ? assignment.assigned.every(group => group.coordinates.every(coordinate => selected.has(JSON.stringify([group.capture, coordinate])))) : selected.size >= unit.assigned)
     if (corroborated) { coveredUnits++; coveredPlan.add(plannedUnit(label)) }
     else errors.push(`${label}: covered result lacks one child's own complete labelled evidence pages before coverage settlement; incomplete, invisible or late pages`)
   }
@@ -2728,7 +2736,7 @@ export function checkCoverageEvidence(input: Inputs, parent: Tool[], children: C
     if (capture.uncovered_hunks || capture.uncovered_records || capture.source === "api-bracketed" || uncovered.length) gaps.push(
       `${view} view: uncovered hunks=${capture.uncovered_hunks}; records=${capture.uncovered_records}; ${uncovered.join(", ")}`)
   }
-  const assigned = [...logical.values()].flatMap(label => latest.get(label)!.args.units.find(unit => unit.unit === label)!.assigned.map(group => group.capture))
+  const assigned = [...logical.values()].flatMap(label => latest.get(label)!.args.units.find(unit => unit.unit === label)!.assigned?.map(group => group.capture) ?? [])
   if ([...controls.captures, ...assigned].some(id => !captures.has(id))) errors.push("captured or assigned view missing from whole-run summary")
   if (controls.degraded) gaps.push("limitation: degraded capture")
   const unplanned = plan ? [...logical.values()].filter(label => !plan.has(plannedUnit(label))) : []
@@ -2798,8 +2806,11 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
   const detectors = descendants.filter(child => detectorAgent(child.agent)), inventories = new Map<string, RecordValue[]>()
   if (!detectors.length) errors.push("zero executed detector units")
   const outputs = childEvidenceOutputs(input, descendants), requests = deliveredEvidence(detectors, outputs)
-  const inventoryCalls = detectors.flatMap(child => [...Map.groupBy(child.tools.filter(tool => prCall(tool, "inventory")), tool => text(tool.input.capture))]
-    .map(([id, calls]) => ({ child, id, calls })))
+  const inventoryCalls = detectors.flatMap(child => {
+    const all = child.tools.filter(tool => prCall(tool, "inventory")), calls = all.filter(tool => tool.output.ok !== false || tool.output.reason !== "invalid-arguments")
+    const ids = new Set([...(calls.length ? calls : all).map(tool => text(tool.input.capture)), ...requests.filter(request => request.child === child).map(request => request.capture)])
+    return [...ids].map(id => ({ child, id, calls: calls.filter(tool => text(tool.input.capture) === id) }))
+  })
   for (const { child, id, calls } of inventoryCalls) {
     const key = `${child.id}:${id}`, selected = requests.filter(request => request.child.id === child.id && request.capture === id)
     const assigned = [...new Set(selected.flatMap(request => request.coordinates))]

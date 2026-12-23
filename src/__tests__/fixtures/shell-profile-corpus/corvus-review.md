@@ -1,6 +1,7 @@
 ---
 permission:
   "*": "allow"
+  websearch: "deny"
   bash:
     "*": "deny"
     "gh auth status": "allow"

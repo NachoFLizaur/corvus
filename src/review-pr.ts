@@ -9,6 +9,7 @@ import { captureEvidence, EVIDENCE_COORDINATE_MAX_LENGTH, inventoryEvidence, rea
 import type { RawPrFileRecord } from "./review-evidence-capture"
 import { readContextJson, type ContextJson } from "./review-evidence-context"
 import { coverageEvidence, coverageInputReason, validUnit, type CoverageInput, type CoverageSuccess } from "./review-evidence-coverage"
+import { acceptedPlan } from "./review-unit-plan"
 import { BLAME_MAX_LINES, HISTORY_MAX_COMMITS, readBlame, readContent, readHistory, readLineage, validReadPath, type BlameInput, type BlameSuccess, type ContentInput, type ContentSuccess, type HistoryInput, type HistorySuccess, type LineageInput, type LineageSuccess } from "./review-evidence-reads"
 
 export type PrExecResult = { code: number; stdout: string; stderr: string; stdout_truncated?: true }
@@ -155,7 +156,7 @@ const ACCEPT_JSON = ["-H", "Accept: application/vnd.github+json"]
 const METADATA_FIELDS = "number,url,title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,labels,reviewRequests,isDraft,mergeable,state,mergedAt,additions,deletions,changedFiles,files,closingIssuesReferences,latestReviews,reviewDecision,isCrossRepository"
 const KEYS: Record<PrOperation, readonly string[]> = {
   capture: ["owner", "name", "pr", "runId", "head_sha", "base_sha", "mode", "cwd", "base", "committed_range"],
-  inventory: ["capture", "cursor"], evidence: ["capture", "coordinates", "cursor", "resolve_only", "page", "unit"], coverage: ["units", "page"],
+  inventory: ["capture", "cursor"], evidence: ["capture", "coordinates", "cursor", "resolve_only", "page", "unit"], coverage: ["evidence_id", "units", "page"],
   content: ["capture", "path", "side", "start_line", "end_line", "cursor"], history: ["capture", "path", "limit"],
   blame: ["capture", "path", "side", "start_line", "end_line"], lineage: ["capture", "reviewed_head", "path", "cursor"],
   metadata: ["owner", "name", "pr"], head: ["owner", "name", "pr"],
@@ -274,6 +275,7 @@ function target(op: PrOperation, input: unknown): Target {
     if (args.unit !== undefined && !validUnit(args.unit)) return fail("invalid-input:unit")
     const selected: InventoryInput = { capture: args.capture, ...(args.cursor === undefined ? {} : { cursor: args.cursor as string }) }
     if (op === "inventory") return { repo: "", endpoint: "", pr: "", inventoryInput: selected }
+    if (args.coordinates === undefined && args.unit !== undefined && !args.resolve_only) return { repo: "", endpoint: "", pr: "", evidenceInput: { ...args, coordinates: [] } as unknown as EvidenceInput }
     if (!Array.isArray(args.coordinates) || args.coordinates.length < 1 || args.coordinates.length > MAX_FILE_PATHS) return fail("invalid-input:coordinates")
     const coordinates: string[] = []
     for (let index = 0; index < args.coordinates.length; index++) {
@@ -471,6 +473,17 @@ function pages(text: string): Pages {
   }
   return { pages: result, complete: result.length > 0 }
 }
+
+/** Reads by unit and settlement share the checked assignment. Explicit reads keep their coordinates; at settlement the checked assignment wins. The retry suffix is ignored only for this lookup. */
+function plannedAssignment(options: EvidenceOptions | undefined, id: string, unit: string, explicit?: CoverageInput["units"][number]["assigned"]) {
+  const plan = acceptedPlan(options?.stateDirectory ?? "", id), [label] = unit.split("#")
+  const planned = plan?.unit_plan.some(row => `${row[0]}/${row[1]}` === label) ? plan.assigned[label.split("/")[1]] : explicit
+  return planned ?? fail(plan ? "unit-not-planned" : "plan-unavailable")
+}
+const plannedEvidence = (input: EvidenceInput, options?: EvidenceOptions): EvidenceInput => input.coordinates.length ? input : { ...input,
+  coordinates: plannedAssignment(options, input.capture, input.unit!).find(part => part.capture === input.capture)?.coordinates ?? fail("nothing-assigned") }
+const plannedCoverage = (input: CoverageInput, options?: EvidenceOptions): CoverageInput => ({ ...input, units: input.units.map(row => ({ ...row,
+  assigned: plannedAssignment(options, input.evidence_id ?? row.assigned[0].capture, row.unit, row.assigned) })) })
 
 type Context = { calls: number; evidenceOptions?: EvidenceOptions; contextRead?: (argv: string[], timeoutMs: number) => Promise<ContextJson>; run: (argv: string[], stdoutLimit?: number, controls?: { cwd?: string; env: NodeJS.ProcessEnv }) => Promise<PrExecResult> }
 type Listing<T> = { items: T[]; complete: boolean; error?: PrFailure }
@@ -1048,8 +1061,8 @@ function filterDiff(text: string): { text: string; excluded_corvus: number } {
 const handlers: Handlers = {
   async capture(target, context) { return captureEvidence(target.captureInput!, context.evidenceOptions ?? {}, target.captureInput!.mode === "local" ? undefined : captureApi(target, context)) },
   async inventory(target, context) { return inventoryEvidence(target.inventoryInput!, context.evidenceOptions ?? {}) },
-  async evidence(target, context) { return readEvidence(target.evidenceInput!, context.evidenceOptions ?? {}) },
-  async coverage(target, context) { return coverageEvidence(target.coverageInput!, context.evidenceOptions ?? {}) },
+  async evidence(target, context) { return readEvidence(plannedEvidence(target.evidenceInput!, context.evidenceOptions), context.evidenceOptions ?? {}) },
+  async coverage(target, context) { return coverageEvidence(plannedCoverage(target.coverageInput!, context.evidenceOptions), context.evidenceOptions ?? {}) },
   async content(target, context) { return readContent(target.contentInput!, context.evidenceOptions ?? {}) },
   async history(target, context) { return readHistory(target.historyInput!, context.evidenceOptions ?? {}) },
   async blame(target, context) { return readBlame(target.blameInput!, context.evidenceOptions ?? {}) },

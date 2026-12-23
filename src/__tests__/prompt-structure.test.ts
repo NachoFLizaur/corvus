@@ -116,7 +116,8 @@ const reviewShellCorpus = loadAgents(resolve(root, "src/__tests__/fixtures/shell
 const permissionFor = (path: string): Record<string, unknown> => ({
   "*": path === lightOrchestrator ? "deny" : "allow",
   ...(path === lightOrchestrator ? Object.fromEntries(LIGHT_TOOLS.map(tool => [tool, "allow"])) : {}),
-  ...(leafReviewers.includes(path) ? { edit: "deny", write: "deny" } : {}),
+  ...(leafReviewers.includes(path) ? { edit: "deny", write: "deny", question: "deny" } : {}),
+  ...(leafReviewers.includes(path) || fullReviewOrchestrators.includes(path) ? { websearch: "deny" } : {}),
   ...(path === lightOrchestrator ? { edit: "deny", write: "deny", patch: "deny" } : {}),
   ...(autonomous.includes(path) ? { question: "deny" } : {}),
   ...(orchestrators.includes(path) ? { bash: { "*": "allow", ...Object.fromEntries(Object.keys(gitDenies).map(pattern => [pattern, "deny"])) } } : {}),
@@ -284,7 +285,8 @@ function validate(corpus: Corpus, c: Contract, final = false): string[] {
         check(externalSkillResources.every(resource => ["read", "external_directory"].every(action =>
           evaluateRules(rules, action, resource) === (path === lightOrchestrator && action === "external_directory" ? "deny" : "allow"))), `safety:${path}:skill-references`)
         check(evaluateRules(rules, "edit", "src/file.ts") === (leafReviewers.includes(path) || path === lightOrchestrator ? "deny" : "allow")
-          && evaluateRules(rules, "question", "*") === (autonomous.includes(path) ? "deny" : "allow"), `safety:${path}`)
+          && evaluateRules(rules, "question", "*") === (autonomous.includes(path) || leafReviewers.includes(path) ? "deny" : "allow")
+          && evaluateRules(rules, "websearch", "*") === (leafReviewers.includes(path) || reviewOrchestrators.includes(path) ? "deny" : "allow"), `safety:${path}`)
         if (orchestrators.includes(path)) {
           const bash = record(permission.bash) ? permission.bash : {}, rules = toV2Permissions(permission)
           for (const [pattern, commands] of Object.entries(gitDenies)) check(bash[pattern] === "deny"
@@ -776,7 +778,7 @@ describe("prompt structure", () => {
           (p: Record<string, unknown>) => { p.task = "ask" },
         ]) expect(validate(mutatePermission(corpus, path, mutate), contract)).toContain(`safety:${path}`)
         if (!orchestrators.includes(path)) expect(validate(mutatePermission(corpus, path, p => { p.bash = { "*": "allow" } }), contract)).toContain(`safety:${path}`)
-        for (const key of [...(leafReviewers.includes(path) ? ["edit", "write"] : []), ...(path === lightOrchestrator ? ["edit", "write", "patch"] : []), ...(autonomous.includes(path) ? ["question"] : [])]) {
+        for (const key of [...(leafReviewers.includes(path) ? ["edit", "write", "question"] : []), ...(leafReviewers.includes(path) || fullReviewOrchestrators.includes(path) ? ["websearch"] : []), ...(path === lightOrchestrator ? ["edit", "write", "patch"] : []), ...(autonomous.includes(path) ? ["question"] : [])]) {
           for (const effect of [undefined, "allow", "ask"]) expect(validate(mutatePermission(corpus, path, p => {
             if (effect === undefined) delete p[key]
             else p[key] = effect
@@ -1170,13 +1172,9 @@ describe("prompt structure", () => {
         [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /≤65,536 UTF-8 bytes after tool serialization/, "65,536", "unbounded"],
         [`${extras}schemas.md`, "REVIEW_INPUT — R2 Children", /Read the entire tool-produced file, concatenating tool-split long strings losslessly/, "losslessly", "approximately"],
         [r2, "Evidence Envelope", /corvus_review_persist.*op: "write_input".*Require ok:true/, 'op: "write_input"', 'op: "write_meta"'],
-        [r2, "Progress-Based Recovery", /Malformed\/partial reports get the same captured scope\/controls, incremented attempt and measured brief while progress is made.*two identical consecutive results, synthesize available evidence/, "same captured scope/controls", "unrelated scope/controls"],
         ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /concatenate tool-split strings losslessly/, "losslessly", "approximately"],
         ["agent/security-reviewer.md", "Trust and Capability Boundary", /concatenate tool-split strings losslessly/, "losslessly", "approximately"],
         [r2, "Detection and Report Contract", /\borigin: "<pr-code\|review-fix>"/, "origin:", "removed_origin:"],
-        [r2, "Detection and Report Contract", /evidence_status: unreachable means physical unreachability only.*cannot be read.*Evidence outside the PR.*is not a coverage error.*evidence_status: complete\s*, records the gap under summary\.limitations.*calibrates dependent claims to minor with pending verification/, "physical unreachability only", "any missing evidence"],
-        ["agent/pr-code-reviewer.md", "Trust and Capability Boundary", /evidence_status: unreachable marks physical unreachability only.*evidence outside the PR.*keeps evidence_status: complete\s*, is recorded under summary\.limitations.*pending verification/, "physical unreachability only", "any missing evidence"],
-        ["agent/security-reviewer.md", "Trust and Capability Boundary", /evidence_status: unreachable marks physical unreachability only.*evidence outside the PR.*keeps evidence_status: complete\s*, is recorded under summary\.limitations.*pending verification/, "physical unreachability only", "any missing evidence"],
         ["agent/pr-context-gatherer.md", "5. Resolve Prior-Review Delta When Present", /prior_corvus_review\.reviewed_head_sha.*op: "blame".*lineage\.commits_after.*Confirmed no prior review → all pr-code/, 'op: "blame"', "infer from reply text"],
         [r2, "Detection and Report Contract", /limit new findings to delta hunks.*unchanged_code_min_severity/, "limit new findings to delta hunks", "inspect the full PR diff"],
         [r2, "Standards Brief", /skip anything a human reviewer would not block a merge on/, "skip anything a human reviewer would not block a merge on", "report every smell"],
@@ -1379,7 +1377,7 @@ describe("prompt structure", () => {
     test.each(leafReviewers)("%s denies edit aliases and retains its shell capability policy", path => {
       const corpus = readCorpus(), code = `safety:${path}`
       const { frontmatter } = parseFrontmatter(corpus[path]), rules = toV2Permissions(frontmatter.permission)
-      for (const action of ["subagent", "webfetch", "question", "unlisted-tool"]) {
+      for (const action of ["subagent", "webfetch", "unlisted-tool"]) {
         expect(evaluateRules(rules, action, "file.ts")).toBe("allow")
       }
       expect(rules.filter(rule => rule.action === "edit")).toEqual([

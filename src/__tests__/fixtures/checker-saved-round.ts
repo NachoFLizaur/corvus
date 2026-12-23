@@ -9,8 +9,8 @@ import { createPersistExecutor } from "../../review-persist"
 import { acquire, release } from "../../review-lock"
 import { computeHistory, computeRound } from "../../review-round-compute"
 import { createHistoryProvider } from "../../review-history"
-import { captureEvidence, inventoryEvidence, readEvidence, type CaptureApi, type EvidenceOptions } from "../../review-evidence-ops"
-import { coverageEvidence } from "../../review-evidence-coverage"
+import { captureEvidence, type CaptureApi, type EvidenceOptions } from "../../review-evidence-ops"
+import { createPrExecutor } from "../../review-pr"
 import { runWorkspace } from "../../review-workspace"
 import { fingerprintRepository } from "./review-repo-preservation"
 import { execFileSync } from "node:child_process"
@@ -59,12 +59,12 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
     pr_number: local ? null : Number(input.pr), evidence: { evidence_id: captured.evidence_id }, description: { source: local ? "local" : "pr-body" } } }
   const inputResult = JSON.parse(persist(inputArgs)); assert(inputResult.ok)
   const planArgs = { op: "write_meta", reviewRoot: root, headSha: input.head, name: "unit-plan.yaml",
-    meta: { unit_plan: [["plain", "std", "standards", "correctness"], ["plain", "sec", "spec", "security"]] } }
+    meta: { unit_plan: [["plain", "std", "standards", "correctness"], ["plain", "sec", "spec", "security"]], evidence_id: captured.evidence_id, groups: {}, final: true } }
   const planResult = JSON.parse(persist(planArgs)); assert(planResult.ok)
   issued.push(event("corvus_review_persist", inputArgs, inputResult), event("corvus_review_persist", planArgs, planResult))
   const db = new Database(input.db!), assignments = []
-  for (const [index, unit] of ["plain/std", "plain/sec"].entries()) {
-    const id = `ses_saved_detector_${index}`, agent = index ? "security-reviewer" : "pr-code-reviewer"
+  for (const [index, unit] of ["plain/std", "plain/sec", ...planResult.items.map((item: Value) => item.row.slice(0, 2).join("/"))].entries()) {
+    const id = `ses_saved_detector_${index}`, agent = unit === "plain/sec" ? "security-reviewer" : "pr-code-reviewer"
     db.run("insert into session_v2 values (?, 'ses_smoke', ?, 1)", [id, agent])
     let seq = 0
     const store = (tool: Value) => {
@@ -73,23 +73,24 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
         JSON.stringify({ content: [{ type: "tool", name: part.tool, id: part.callID, state: { ...state, output: undefined,
           content: [{ type: "text", text: state.output }] } }] })])
     }
-    const assigned = [captured.capture, ...(captured.staged_capture ? [captured.staged_capture] : [])].map(capture => ({ capture, coordinates: ["#*"] }))
-    for (const group of assigned) {
+    const read = async (args: Value): Promise<Value> => {
+      const call = event("corvus_review_pr", args, JSON.parse(await createPrExecutor({ ...options, sessionId: id, agent })(args)))
+      store(call); return output(call)
+    }
+    for (const capture of [captured.capture, captured.staged_capture].filter(Boolean)) {
       let cursor: string | undefined
       do {
-        const args = { op: "inventory", capture: group.capture, ...(cursor ? { cursor } : {}) }, result = inventoryEvidence(args, options)
-        assert(result.ok); store(event("corvus_review_pr", args, result)); cursor = result.next ?? undefined
+        const result = await read({ op: "inventory", capture, ...(cursor ? { cursor } : {}) })
+        assert(result.ok); cursor = result.next ?? undefined
       } while (cursor)
-      const request = { op: "evidence", ...group, unit, page: 1 }
-      const first = readEvidence(request, { ...options, sessionId: id, agent }); assert(first.ok)
-      store(event("corvus_review_pr", request, first))
-      for (let page = 2; page <= first.pages; page++) store(event("corvus_review_pr", { ...request, page }, readEvidence({ ...request, page }, { ...options, sessionId: id, agent })))
+      const request = { op: "evidence", capture, unit }, first = await read({ ...request, page: 1 })
+      for (let page = 2; page <= first.pages; page++) await read({ ...request, page })
     }
-    assignments.push({ unit, session: id, assigned })
+    assignments.push({ unit, session: id })
     issued.push(event("task", { subagent_type: agent, prompt: `Review frozen evidence labelled ${unit}.` }, { sessionID: id, status: "completed" }))
   }
   db.close()
-  const coverageArgs = { op: "coverage", units: assignments }, coverage = coverageEvidence({ units: assignments }, options)
+  const coverageArgs = { op: "coverage", evidence_id: captured.evidence_id, units: assignments }, coverage = JSON.parse(await createPrExecutor(options)(coverageArgs))
   assert(coverage.ok, JSON.stringify(coverage)); issued.push(event("corvus_review_pr", coverageArgs, coverage))
   }
   const at = events.findIndex(item => args(item).op === "acquire" && item.part?.tool === "corvus_review_lock")

@@ -3,6 +3,7 @@ import * as fs from "node:fs"
 import { dirname, join } from "node:path"
 import { openCapture, type CaptureManifest } from "./review-evidence-capture"
 import { parseCoordinate } from "./review-evidence-coordinates"
+import { DELIVERY_MAX_RECORDS, publish } from "./review-evidence-coverage"
 import type { EvidenceIdentity } from "./review-evidence-identity"
 import { parseRawRecords, quoteGitPath, rawRecordPaths, splitPatchSections } from "./review-evidence-manifest"
 import { captured, cursor, digest, EVIDENCE_CAPTURE_MAX_BYTES, EVIDENCE_RESPONSE_MAX_BYTES, position, size, type EvidenceOptions, type ReadFailure } from "./review-evidence-ops"
@@ -330,6 +331,8 @@ export async function readLineage(input: LineageInput, options: EvidenceOptions)
       result.notes = [LINEAGE_RENAME_BOUNDARY_NOTE]
     }
     changes = changes.filter(file => !excluded(file.path))
+    if (input.path === undefined && !result.truncated) try { publish(join(context.area.root, "lineage"), `${input.reviewed_head}-${head}.json`, changes, DELIVERY_MAX_RECORDS) }
+    catch { /* A delta plan then covers the whole capture. */ }
     if (input.path !== undefined) {
       changes = changes.filter(file => file.path === input.path || file.old_path === input.path)
       if (!changes.length) changes = [{ path: input.path, status: "unchanged", ranges: [], touched: false }]

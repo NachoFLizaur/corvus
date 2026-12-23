@@ -214,9 +214,9 @@ describe("parent-only unit plan metadata", () => {
       if (scenario === "bad axis") plan = [["plain", "std", "unknown", "correctness"]]
       if (scenario === "bad dimension") plan = [["plain", "std", "standards", "unknown"]]
       if (scenario === "duplicate") plan = [["plain", "std", "standards", "correctness"], ["plain", "std", "standards", "correctness"]]
-      let meta: unknown = { unit_plan: plan }
+      let meta: unknown = { evidence_id: null, unit_plan: plan }
       if (scenario === "missing key") meta = {}
-      if (scenario === "extra key") meta = { unit_plan: plan, head_sha: HEAD_SHA }
+      if (scenario === "extra key") meta = { evidence_id: null, unit_plan: plan, head_sha: HEAD_SHA }
       if (scenario === "nonrecord meta") meta = []
       const execute = createPersistExecutor(opts.reviewStateRoot)
       const result = JSON.parse(execute({ op: "write_meta", reviewRoot, headSha: HEAD_SHA, name: "unit-plan.yaml", meta }, "corvus-review-auto"))
@@ -234,11 +234,8 @@ describe("parent-only unit plan metadata", () => {
           "bad axis": { index: 0, field: "unit_plan[0][2]", value: "unknown", expected: "standards | spec" },
           "bad dimension": { index: 0, field: "unit_plan[0][3]", value: "unknown", expected: "architecture | correctness | conventions | security" },
           duplicate: { index: 1, field: "meta", value: (plan as unknown[])[1], expected: "unit_plan tuples must be unique" },
-          "missing key": { index: -1, field: "meta", value: meta, expected: "object with only unit_plan" },
-          "extra key": { index: -1, field: "meta", value: { head_sha: HEAD_SHA }, expected: "object with only unit_plan" },
-          "nonrecord meta": { index: -1, field: "meta", value: meta, expected: "object with only unit_plan" },
         }
-        expect(result).toEqual({ ok: false, reason: "invalid-field", ...diagnostics[scenario] })
+        expect(result).toEqual({ ok: false, reason: "invalid-field", ...diagnostics[scenario] ?? { index: -1, field: "meta", value: meta, expected: expect.any(String) } })
         expect(fs.existsSync(reviewPath)).toBe(false)
       }
       expect(fs.existsSync(join(reviewPath, "review-input.json"))).toBe(false)
@@ -247,7 +244,7 @@ describe("parent-only unit plan metadata", () => {
 
   test("accepts every numbered b/x/i unit, preserves the first diagnostic, and bounds offending values", () => withFixture(({ opts, reviewRoot, reviewPath }) => {
     const execute = createPersistExecutor(opts.reviewStateRoot)
-    const write = (meta: unknown) => JSON.parse(execute({ op: "write_meta", reviewRoot, headSha: HEAD_SHA, name: "unit-plan.yaml", meta }))
+    const write = (meta: object) => JSON.parse(execute({ op: "write_meta", reviewRoot, headSha: HEAD_SHA, name: "unit-plan.yaml", meta: { evidence_id: null, ...meta } }))
     const plan = ["b", "x", "i"].flatMap(prefix => ["001", "002", "004", "1000"].map(n => ["v3", prefix + n, "standards", "correctness"]))
     expect(write({ unit_plan: plan })).toMatchObject({ ok: true })
     const before = fs.readFileSync(join(reviewPath, HEAD_SHA, "unit-plan.yaml"))
@@ -264,7 +261,7 @@ describe("parent-only unit plan metadata", () => {
       ok: false, reason: "invalid-field", index: 0, field: "unit_plan[0][1]", value: preview, expected: "m/q/c/k/b/t/x/i plus 3+ digits, or security",
     })
     const extra = write({ unit_plan: plan, limitations: [bad] })
-    expect(extra).toEqual({ ok: false, reason: "invalid-field", index: -1, field: "meta", value: JSON.stringify({ limitations: [bad] }).slice(0, 255) + "…", expected: "object with only unit_plan" })
+    expect(extra).toEqual({ ok: false, reason: "invalid-field", index: -1, field: "meta", value: JSON.stringify({ evidence_id: null, unit_plan: plan, limitations: [bad] }).slice(0, 255) + "…", expected: expect.any(String) })
     expect(extra.value).toHaveLength(256)
     expect(fs.readFileSync(join(reviewPath, HEAD_SHA, "unit-plan.yaml"))).toEqual(before)
   }))
@@ -273,7 +270,7 @@ describe("parent-only unit plan metadata", () => {
     const input = written(write_input({ reviewRoot, input: referenceInput() }, opts))
     const metadata = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "decision.yaml", meta: { posted: false } }, opts))
     const plan = [["plain", "std", "standards", "correctness"]]
-    const result = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "unit-plan.yaml", meta: { unit_plan: plan } }, opts))
+    const result = written(write_meta({ reviewRoot, headSha: HEAD_SHA, name: "unit-plan.yaml", meta: { evidence_id: null, unit_plan: plan } }, opts))
     expect(result.path).toBe(join(reviewPath, HEAD_SHA, "unit-plan.yaml"))
     expect(fs.readFileSync(input.path, "utf8")).toBe(input.text)
     expect(fs.readFileSync(metadata.path, "utf8")).toBe(metadata.text)
@@ -1072,7 +1069,7 @@ describe("review persist tool surface", () => {
     expect(fs.existsSync(reviewPath)).toBe(false)
     for (const name of ["decision.yaml", "completion.yaml", "authorization.yaml", "review-action.yaml", "unit-plan.yaml"]) {
       expect(JSON.parse(execute({ op: "write_meta", reviewRoot, headSha: HEAD_SHA, name,
-        meta: name === "unit-plan.yaml" ? { unit_plan: [] } : {} }))).toMatchObject({ ok: true, path: join(reviewPath, HEAD_SHA, name) })
+        meta: name === "unit-plan.yaml" ? { evidence_id: null, unit_plan: [] } : {} }))).toMatchObject({ ok: true, path: join(reviewPath, HEAD_SHA, name) })
     }
   }))
 

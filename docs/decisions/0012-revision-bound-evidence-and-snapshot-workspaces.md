@@ -12,6 +12,7 @@ scope:
   - src/review-workspace.ts
   - src/review-worktree.ts
   - src/review-input-schema.ts
+  - src/review-unit-plan.ts
   - src/review-pr.ts
   - src/review-persist.ts
   - src/review-sync.ts
@@ -131,7 +132,9 @@ environment (`src/review-git.ts:19-59`, `src/review-shell-profiles.ts:81-108`).
   observe tool processes. Context reads do not establish hunk coverage; indexed
   evidence pages use a tool-owned ledger for labelled non-resolve detector reads, because
   assignments alone do not prove retrieval. Retrieve page 1 then remaining pages
-  in parallel. The `coverage` operation settles supplied-detector-session delivery and
+  in parallel. Reads by unit label and `coverage` take coordinates from the checked
+  unit plan, because sending them once avoids copying errors. The `coverage` operation
+  settles supplied-detector-session delivery and
   per-capture hunk/side coverage into an immutable record; detector reports describe
   analysis limitations without authoring receipts. Recover host-spilled pages by
   complete reads before relying on them, because generated output may be truncated.

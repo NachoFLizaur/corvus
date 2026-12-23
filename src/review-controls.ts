@@ -8,6 +8,7 @@ import type { ReferenceEvidence } from "./review-evidence-binding"
 import type { CandidateRequest } from "./review-payload"
 import type { HistoryView } from "./review-round-compute"
 import { parseFindingId } from "./review-finding-id"
+import { acceptedPlan, planEvidence } from "./review-unit-plan"
 import { canonicalJsonBytes, isReviewHead as sha, isReviewUuid as uuid, isReviewDigest, STATE_FILE_MAX_BYTES } from "./review-state-io"
 
 export const CONTROLS_MAX_BYTES = STATE_FILE_MAX_BYTES
@@ -221,8 +222,11 @@ export function assembleControls(input: { decisions: FreshDecisions; attempt: st
   const lookup = input.evidence.ok ? readCoverageForSeal(input.stateDirectory, input.evidence.evidence_id, input.coverageSource)
     : { ok: false as const, reason: !input.stateDirectory || input.coverageSource === null ? "coverage-unavailable"
       : input.evidence.reason === "evidence-released" ? "coverage-released" : "coverage-unknown" }
+  const required = input.evidence.ok && planEvidence(input.stateDirectory, input.evidence.evidence_id, input.head)
+  const checked = required ? acceptedPlan(input.stateDirectory, required.identity.evidence_id) : undefined
   const assessment = lookup.ok && input.evidence.ok ? interpretCoverage(lookup.record, input.plan ?? [], input.evidence.identity,
     { stateDirectory: input.stateDirectory, runId: input.runId }) : null
+  if (required && (!checked || JSON.stringify(checked.unit_plan) !== JSON.stringify(input.plan) || checked.delta_base && checked.delta_base !== d.delta_base)) reasons.push("plan-differs-from-check")
   if (!lookup.ok) reasons.push(lookup.reason)
   if (assessment) reasons.push(...assessment.reasons)
   if (input.planReason) reasons.push(input.planReason)

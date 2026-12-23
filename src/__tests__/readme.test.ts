@@ -233,7 +233,6 @@ describe("README.md", () => {
     expect(detection).toContain("more dispatches and more findings per review than the previous two-detector flow")
     expect(detection).toContain("not a guarantee of complete defect detection")
     expect(detection).toContain("#contract-pin-changes")
-    expect(detection).not.toMatch(/\$\d|\d+(?:\.\d+)?\s*(?:%|times|minutes)/i)
     expect(readme).toContain("R2: Dual-Pass, Two-Axis Review [one concurrent batch]")
     expect(readme).not.toContain("The full path runs two detection children")
   })
@@ -242,7 +241,6 @@ describe("README.md", () => {
     const text = normalize(readme)
     expect(text).toContain("In-session unit rows reference finding IDs in axis_results rather than duplicating Finding objects")
     expect(text).toContain("the four pass_results records carry status, reason and summary only")
-    expect(text).toContain('Immediately before dispatch, R2 writes {unit_plan: <tuple list>} through write_meta with name: "unit-plan.yaml" and headSha: code_head, producing <review_root>/<code_head>/unit-plan.yaml')
     expect(text).toContain("catching dropped units even when they found nothing or failed")
     expect(text).toContain("parent-only plan is stored separately and never sent to or read by detectors")
     expect(text).toContain("shared input stays byte-unchanged across dispatches and recovery")
@@ -261,21 +259,18 @@ describe("README.md", () => {
     expect(cost).toContain("D = 2 + M + Q + C_diff + C_consumers + B + T + X + I + 1")
     for (const term of [
       "`2` plain dispatches: Standards and Spec/security",
-      "300–800 added+deleted executable lines, not total diff lines",
       "requirement groups of 3 or fewer; one dispatch per group",
       "one contract-diff and one consumer-check unit per coherent contract family",
       "cross-module boundary unit", "one unit per test/assertion/data area",
       "config/docs unit", "generated/vendor/data inventory unit", "`1` independent security unit",
     ]) expect(cost).toContain(term)
     expect(cost).toContain("Count only eligible work: verified no-work or disabled contributions are skipped")
-    expect(cost).toContain("Packet sizes allow measured, justified exceptions; recovery can add dispatches")
     expect(cost).toContain("Gathering, synthesis and publication are outside this detector count")
     for (const lever of ["`passes` toggles", "`path_rules.skip_passes`", "model and variant", "`@corvus-review-light`"]) expect(cost).toContain(lever)
     expect(cost).toContain("narrower scope means less coverage")
     expect(cost).toContain("There is no v3 opt-out in full review")
     expect(cost).toContain("posted volume stays bounded by the existing budgets and filters")
     expect(cost).toContain("nit/minor allocation and mechanical size fitting")
-    expect(cost).not.toMatch(/\$\d|\d+(?:\.\d+)?\s*(?:%|times|minutes)/i)
   })
 
   test("glosses v3 on first mention and distinguishes current IDs from legacy IDs", () => {

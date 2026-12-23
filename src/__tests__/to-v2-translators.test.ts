@@ -113,6 +113,7 @@ describe("toV2Permissions", () => {
     const rules = toV2Permissions(corpus["corvus-review"].permission)
     expect(rules).toEqual([
       { action: "*", resource: "*", effect: "allow" },
+      { action: "websearch", resource: "*", effect: "deny" },
       { action: "shell", resource: "*", effect: "deny" },
       { action: "shell", resource: "gh auth status", effect: "allow" },
       { action: "shell", resource: "git rev-parse HEAD", effect: "allow" },
@@ -151,9 +152,10 @@ describe("toV2Permissions", () => {
       const profileRules = profiled ? Object.keys(corpus[name].permission!.bash!).length : 0
       const leaf = ["pr-context-gatherer", "pr-comment-writer", "pr-code-reviewer", "security-reviewer", "pr-light-reviewer"].includes(name)
       const autonomous = ["corvus-auto", "corvus-review-auto", "corvus-review-light"].includes(name)
+      const authored = (leaf ? 4 : 0) + (autonomous ? 1 : 0) + (["corvus-review", "corvus-review-auto"].includes(name) ? 1 : 0)
       expect(rules[0]).toEqual({ action: "*", resource: "*", effect: light ? "deny" : "allow" })
-      expect(rules).toHaveLength(1 + profileRules + (orchestrator ? 11 : light ? LIGHT_TOOLS.length + Object.keys(LIGHT_BASH_MAP).length + 4 + Object.keys(LIGHT_TASK_MAP).length : 0) + (leaf ? 2 : 0) + (autonomous ? 1 : 0))
-      expect(rules.filter(rule => rule.effect === "deny")).toHaveLength((profiled ? 1 : 0) + (orchestrator ? 10 : light ? LIGHT_BASH_DENIES.length + 5 : 0) + (leaf ? 2 : 0) + (autonomous ? 1 : 0))
+      expect(rules).toHaveLength(1 + profileRules + (orchestrator ? 11 : light ? LIGHT_TOOLS.length + Object.keys(LIGHT_BASH_MAP).length + 4 + Object.keys(LIGHT_TASK_MAP).length : 0) + authored)
+      expect(rules.filter(rule => rule.effect === "deny")).toHaveLength((profiled ? 1 : 0) + (orchestrator ? 10 : light ? LIGHT_BASH_DENIES.length + 5 : 0) + authored)
       if (!orchestrator && !light && !profiled) {
         expect(shell).toEqual([])
         continue

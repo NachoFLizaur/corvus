@@ -232,7 +232,7 @@ async function functionalProbe(host: string, workspace: string, call: Call): Pro
   const history = await call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "history", runId })
   check(history.ok === true && typeof history.attempt_id === "string" && history.delta_base === null, `${host}: history issues a pending detection attempt without an unbacked delta base`)
   check((await call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: candidate.commit_id, name: "unit-plan.yaml",
-    meta: { unit_plan: [["plain", "std", "standards", "architecture", "correctness", "conventions"]] } })).ok === true,
+    meta: { evidence_id: null, unit_plan: [["plain", "std", "standards", "architecture", "correctness", "conventions"]] } })).ok === true,
     `${host}: saved round accepts grouped unit-plan rows`)
   const storedPlan = yaml.load(readFileSync(join(workspace, reviewRoot, candidate.commit_id, "unit-plan.yaml"), "utf8"), { schema: yaml.JSON_SCHEMA })
   check(JSON.stringify(storedPlan) === JSON.stringify({ unit_plan: ["architecture", "correctness", "conventions"].map(dimension =>

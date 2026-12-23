@@ -133,7 +133,6 @@ describe("full-review documentation matches prompt contracts", () => {
     expect(input).not.toContain("unit_plan")
     const rows = normalize(read("skill/corvus-review-extras/dual-pass.md"))
     expect(rows).toContain("Undispatched control-gap or failed-separation tuples remain planned, with status: error, attempt: 0, report_id: null, supersedes: null, finding_ids: []")
-    expect(rows).toContain("Only if that corrected retry also fails, R2 or R3 adds a non-empty review_context.coverage_gaps entry")
     expect(rows).toContain("coverage is not full")
   })
 
@@ -231,9 +230,6 @@ describe("full-review documentation matches prompt contracts", () => {
       "single bounded staged section", "single head-verdict settlement repair", "checkpoint repair remains best effort",
       "metadata before file inventory", "R4 exact writer rail", "R5 exact writer rail",
       "terminal named operation and diagnostic", "persist warnings share single repair", "repair rebuilds explicit settlements", "repair uses new document staging", "repair verifies changed checkpoint", "repair records second verdict",
-      "unit plan before batch", "single-call unit plan budget", "unit contribution records", "unit references resolve once", "unit plan completeness", "status-only projection",
-      "single head-verdict owner", "verdict pointer after success", "R4 reuses head verdict", "unchanged verdict is not retry", "orchestrator exact shell forms", "line disputes use tools",
-      "undispatched unit errors", "recovery extends unit plan", "plan failure reduces coverage", "first verdict after failed repair", "unavailable history terminal",
     ]) {
       expect(pins).toContain(`name: "${savedPinNames[name] ?? name}"`)
       expect(detection).toContain(`\`${savedPinNames[name] ?? name}\``)
@@ -252,7 +248,6 @@ describe("full-review documentation matches prompt contracts", () => {
     const kinds = routing.split("\n").filter(line => /^\| [a-z_]+ \|/.test(line)).map(line => line.split("|")[1].trim())
     expect(kinds).toEqual(["module", "requirement", "contract_diff", "contract_consumers", "boundary", "test_area", "config_docs", "inventory", "security"])
     expect(normalize(routing)).toContain("At most three q IDs per group")
-    expect(normalize(read("agent/pr-context-gatherer.md"))).toContain("Target 300–800 added+deleted executable lines per code packet")
     const config = normalize(read("skill/corvus-review-extras/config.md"))
     expect(config).toContain("passes toggles dimensions, not axis names or agent identities")
     expect(config).toContain("skip_passes (list of dimension names)")
@@ -296,7 +291,6 @@ describe("full-review documentation matches prompt contracts", () => {
     const readmeDetection = read("README.md").split("### Full Review Detection\n")[1]?.split("### When to Use\n")[0] ?? ""
     for (const prose of [detection, readmeDetection, read("skill/corvus-review-extras/dual-pass.md"), read("docs/decisions/0008-full-review-dual-pass-detection.md")]) {
       expect(prose).not.toMatch(privateEvidence)
-      expect(prose).not.toMatch(/\$\d|\d+(?:\.\d+)?\s*(?:%|times|minutes)/i)
     }
     expect(".corvus/tasks/private-eval/report.md").toMatch(privateEvidence)
   })

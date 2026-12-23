@@ -65,6 +65,8 @@ describe("enforceProtected permission boundary", () => {
       ["grep", "allow"],
       ["edit", "deny"],
       ["write", "deny"],
+      ["question", "deny"],
+      ["websearch", "deny"],
       ["subagent", "allow"],
       ["webfetch", "allow"],
       ["corvus_review_payload", "allow"],
@@ -248,6 +250,12 @@ describe("enforceProtected context guard", () => {
         expect(authored.length).toBeGreaterThan(0)
         expect(rules.slice(-authored.length)).toEqual(authored)
         expect(evaluateRules(rules, "edit", "src/file.ts")).toBe("deny")
+        for (const action of ["question", "websearch"]) {
+          // User configuration is appended after the packaged rules, so the host alone would now allow this.
+          rules.push({ action, resource: "*", effect: "allow" })
+          expect(evaluateRules(rules, action, "*")).toBe("allow")
+          expect((await fake.evaluate({ agent: name, action, resources: ["*"], effect: "allow" })).effect).toBe("deny")
+        }
         const context = await fake.context({ agent: name })
         expect(context.system.map(part => part.text).join("\n")).toContain(body(name))
       }
