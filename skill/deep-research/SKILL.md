@@ -14,11 +14,11 @@ evaluation and complex debugging.
 <!-- adapted from mattpocock/skills (MIT) -->
 1. **Plan** — restate the question, constraints, key dimensions, query strategy, and
    expected source types. Done when each dimension has a research angle.
-2. **Search** — use `web-research_multi_search` with 5-10 queries covering at least
+2. **Search** — run 5-10 queries in parallel with `websearch`, covering at least
    three angles: supporting and contrary evidence, recent developments, and production
    experience. Use the current year where useful. Done when results cover the planned
    angles or a tooling limitation is recorded.
-3. **Read** — use `web-research_fetch_pages` for all unique, relevant URLs, including
+3. **Read** — use `webfetch` (`gh` for GitHub) for all unique, relevant URLs, including
    contrasting viewpoints. Prioritize official docs, technical blogs, Stack Overflow,
    then forums. Done when promising full pages have been read or access gaps recorded.
 4. **Synthesize** — apply Evidence Quality below and the researcher's
@@ -57,7 +57,7 @@ the checklist is met; synthesize the available evidence and make remaining gaps 
 
 ## Fallback Behavior
 
-Follow the researcher's Three-Tier Fallback Chain (owner pointer: `../../agent/researcher.md#three-tier-fallback-chain`; informational, no file read).
+Follow the researcher's Search and Fallback (owner pointer: `../../agent/researcher.md#search-and-fallback`; informational, no file read).
 When tooling limits coverage, explain checklist shortfalls, including fewer sources,
 and mark the resulting gaps as unresolved. Done when the degraded report makes its
 incompleteness explicit.

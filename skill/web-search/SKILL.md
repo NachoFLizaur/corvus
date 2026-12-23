@@ -13,7 +13,7 @@ to select this branch, including focused version/compatibility and error-message
 <!-- adapted from mattpocock/skills (MIT) -->
 ### Step 1: Formulate Queries
 
-Use `web-research_multi_search` for 1-3 targeted queries with specific technical terms,
+Run 1-3 targeted queries in parallel with `websearch`, using specific technical terms,
 relevant versions, and verbatim error messages. Vary the angle only where useful.
 Done when results address the question or a tooling limitation is recorded.
 
@@ -25,7 +25,7 @@ Done when the answer is supported by snippets or promising pages are selected.
 
 ### Step 3: Fetch Top Pages
 
-Use `web-research_fetch_pages` for selected pages where snippets leave gaps; fetch at
+Use `webfetch` (`gh` for GitHub) for selected pages where snippets leave gaps; fetch at
 most 3 pages. Apply the researcher's Evidence Discipline (owner pointer: `../../agent/researcher.md#evidence-discipline`; informational, no file read).
 Done when the direct answer is supported or an Escalation trigger below is reached.
 
@@ -50,5 +50,5 @@ Done when the deep-research skill takes over the unresolved question.
 
 ## Fallback Behavior
 
-Follow the researcher's Three-Tier Fallback Chain (owner pointer: `../../agent/researcher.md#three-tier-fallback-chain`; informational, no file read).
+Follow the researcher's Search and Fallback (owner pointer: `../../agent/researcher.md#search-and-fallback`; informational, no file read).
 Done when the answer or tooling-limited coverage is reported under that contract.

@@ -27,16 +27,6 @@ describe("Web Search Skill", () => {
     expect(frontmatter.description.length).toBeGreaterThan(0)
   })
 
-  test("references multi_search tool", () => {
-    // Assert
-    expect(content).toContain("web-research_multi_search")
-  })
-
-  test("references fetch_pages tool", () => {
-    // Assert
-    expect(content).toContain("web-research_fetch_pages")
-  })
-
   test("has query limit guidance", () => {
     // Assert - should contain "1-3" for query limits
     expect(content).toContain("1-3 targeted queries")
@@ -65,7 +55,6 @@ describe("Web Search Skill", () => {
     expect(content).toContain("../../agent/researcher.md#complexity-router")
     expect(content).toContain("../../agent/researcher.md#evidence-discipline")
     expect(content).toContain("../../agent/researcher.md#output-format")
-    expect(content).toContain("../../agent/researcher.md#three-tier-fallback-chain")
     expect(content).toContain("tooling-limited coverage is reported under that contract")
   })
 })

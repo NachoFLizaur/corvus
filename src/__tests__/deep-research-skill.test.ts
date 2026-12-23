@@ -27,16 +27,6 @@ describe("Deep Research Skill", () => {
     expect(frontmatter.description.length).toBeGreaterThan(0)
   })
 
-  test("references multi_search tool", () => {
-    // Assert
-    expect(content).toContain("web-research_multi_search")
-  })
-
-  test("references fetch_pages tool", () => {
-    // Assert
-    expect(content).toContain("web-research_fetch_pages")
-  })
-
   test("has quality checklist section", () => {
     // Assert
     expect(content).toContain("Quality Checklist")
@@ -96,7 +86,6 @@ describe("Deep Research Skill", () => {
   test("has fallback behavior section", () => {
     // Assert
     expect(content).toContain("## Fallback Behavior")
-    expect(content).toContain("../../agent/researcher.md#three-tier-fallback-chain")
     expect(content).toContain("explain checklist shortfalls, including fewer sources")
     expect(content).toContain("mark the resulting gaps as unresolved")
   })

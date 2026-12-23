@@ -77,6 +77,7 @@ SQL JSON and CLI strings, including tool inputs, results, metadata and raw input
 Checkout/home placeholders are `/fixture/corvus` and `/home/fixture-user` where
 present. Prompt text was redacted: the sample greeting and missing-file name use
 neutral wording throughout paired inputs, outputs, errors and assistant text.
+One tool namespace in the closing assistant text is renamed to `search` in both files.
 The parent system-message text at sequence 29 retains only its first 120
 characters plus an explicit truncation marker.
 
