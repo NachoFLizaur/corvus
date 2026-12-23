@@ -238,9 +238,9 @@ describe("README.md", () => {
     expect(readme).not.toContain("The full path runs two detection children")
   })
 
-  test("documents ID-reference checkpoints, dropped-unit detection and single-owner repair", () => {
+  test("distinguishes in-session unit references from saved controls and bounded sealing repair", () => {
     const text = normalize(readme)
-    expect(text).toContain("Checkpoint unit rows reference finding IDs in axis_results rather than duplicating Finding objects")
+    expect(text).toContain("In-session unit rows reference finding IDs in axis_results rather than duplicating Finding objects")
     expect(text).toContain("the four pass_results records carry status, reason and summary only")
     expect(text).toContain('Immediately before dispatch, R2 writes {unit_plan: <tuple list>} through write_meta with name: "unit-plan.yaml" and headSha: code_head, producing <review_root>/<code_head>/unit-plan.yaml')
     expect(text).toContain("catching dropped units even when they found nothing or failed")
@@ -248,11 +248,11 @@ describe("README.md", () => {
     expect(text).toContain("shared input stays byte-unchanged across dispatches and recovery")
     expect(text).toContain("undispatched control/separation errors also retain planned error rows")
     expect(text).toContain("review_context.coverage_gaps records a non-empty gap, so coverage is not full")
-    expect(text).toContain("R3 owns the head verdict and one checkpoint-repair attempt")
-    expect(text).toContain("changed bytes are established by finalize's SHA-256")
-    expect(text).toContain("R4 reuses the result unless the document changed; bytes with a recorded result are not recomputed")
-    expect(text).toContain("A failed warning-triggered repair still reaches the first compute over current on-disk bytes")
-    expect(text).toContain("Metadata sets verdict_file only after successful compute")
+    expect(text).toContain("R3 owns sealing and bounded corrections")
+    expect(text).toContain("A sealed attempt refuses changed inputs rather than silently publishing new analysis")
+    expect(text).toContain("R4 reuses R3's result or exact diagnostic")
+    expect(text).toContain("The delivery record is written only after successful compute has saved a round")
+    expect(text).toContain("A successful save alone proves none of those conditions")
     expect(text).toContain('Head verdict failed: "<exact diagnostic>"')
   })
 
@@ -299,7 +299,7 @@ describe("README.md", () => {
     expect(history).toContain("LOCAL uses empty history without a PR fetch")
     expect(history).toContain("Unavailable history refuses delta and selects a fresh full review")
     expect(history).toContain("trusted invocation input supplies `force_delta` (the tool argument is `forceDelta`)")
-    expect(history).toContain("shared bug fix that also affects light review's history-only round computation")
+    expect(history).toContain("Shared history admission also affects light review's history-only round computation")
     expect(history).toContain("Light's detection prompts are unchanged")
   })
 })

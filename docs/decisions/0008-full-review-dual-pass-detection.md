@@ -76,23 +76,23 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
 - R3 merges equivalent defects across passes and dimensions within an axis, then shares
   surviving cross-axis equivalents after each axis's filters/suppressions and before budgets,
   under [ADR-0010](0010-full-review-distinct-defect-presentation.md). Only presented findings
-  change; detection, source axis maps and unit references stay lossless and axis-separated,
+  change; detection, source axis maps and unit references stay lossless and axis-separated in-session ([ADR-0013](0013-durable-saved-rounds.md) owns compact persistence),
   because distinct-defect counts should not discard either pass's evidence. Singletons,
   ambiguous pairs and distinct defects remain; filters retain their authority.
 - Full-review candidate production mechanically strips line-start pass/unit and optional tier
   prefixes outside fenced blocks from review and inline bodies before measurement, because posted
-  provenance noise need not duplicate the lossless labelled local findings/checkpoints. Single-call
+  provenance noise need not duplicate the lossless labelled in-session findings; [ADR-0013](0013-durable-saved-rounds.md) saves the projected candidate because resume restores presentation only. Single-call
   and staged production and the offline audit share the projection; identities, anchors, mid-line
   evidence and light bytes stay unchanged. Freeze → preview → authorization remains ADR-0004's flow.
 - There is no repeat setting, finding cap or majority filter, because these lower recall
   without a measured precision need.
-- Checkpoint unit rows reference finding IDs in the source axis maps rather than duplicating
+- In-session unit rows reference finding IDs in the source axis maps rather than duplicating
   Finding objects, and the four-slot projection is status-only. R2 writes `unit_plan` via
   `write_meta` to `<review_root>/<code_head>/unit-plan.yaml` immediately before dispatch;
   detectors never receive or read this parent-only file. Recovery/rerun units extend the plan,
   and undispatched errors retain error rows, because a pre-result inventory catches
   dropped units that self-consistency alone cannot. Failed plan storage records a coverage gap;
-  advisory validation and the single R3 repair remain best effort.
+  advisory validation and R3 save repair remain best effort. [ADR-0013](0013-durable-saved-rounds.md) seals the plan with compact unit-status controls because raw source findings are not persisted.
 
 ## Consequences
 
@@ -100,14 +100,13 @@ ADR-0004); bookkeeping is best-effort (ADR-0006). The plugin ships no model defa
 models stay configurable per identity (for example a different requirement-check model on
 `security-reviewer`).
 
-**Bad**: more detector dispatches and tokens per review, and more checkpoint state: one ID-reference
-row per planned unit plus a parent-only unit plan, with honest coverage accounting and a disclosed
+**Bad**: more detector dispatches and tokens per review, and more in-session state: one ID-reference
+row per planned unit plus a parent-only unit plan ([ADR-0013](0013-durable-saved-rounds.md) saves compact controls because resume does not restore detector objects), with honest coverage accounting and a disclosed
 gap when the plan cannot be stored. A model set on
 `security-reviewer` applies to both its Spec work and independent security, in both passes.
 
 **Neutral**: light detection prompts are unchanged; it keeps its own cross-axis exception
-(ADR-0007). The shared verdict-history fetch fix also affects light's history-only round
-computation, independently of this detection decision.
+(ADR-0007). [ADR-0013](0013-durable-saved-rounds.md) owns shared authenticated last-gap history, including light's round computation, because history admission is independent of this detection decision.
 
 ## Verification
 

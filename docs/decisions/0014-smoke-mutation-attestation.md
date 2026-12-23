@@ -212,7 +212,9 @@ Bookkeeping requires matched production/provenance or diagnosed tool failure wit
 stage/operation record. A diagnosed failed write of that same failure record also qualifies. Incomplete
 staging is `not produced`, never an outage; missing failure records are `unrecorded`. `structured contradiction`
 is reported only when one structured record contradicts another. Rows report their own result first and aggregates name failing
-dependencies; absent document production owns the cause once rather than manufacturing verdict failures.
+dependencies. Saved-round rows use production readers and publication receipts under
+[ADR-0013](0013-durable-saved-rounds.md), not document checkpoints or head metadata;
+a missing seal fails independently of delivery because delivery is not saved analysis.
 
 `child tool evidence` measures what a session's model could see. Report tools-produced, inline-visible,
 later-read-recovered and covered counts, the union over descendants and each descendant's counts. Complete patches from diff and per-file results together must cover the

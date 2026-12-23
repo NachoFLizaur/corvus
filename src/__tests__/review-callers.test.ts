@@ -35,7 +35,7 @@ describe("shared review caller roster", () => {
     for (const { tool, ops } of policies) for (const op of ops) for (const caller of identities) {
       const allowed = tool === "corvus_review_post" ? caller === writer
         : full.includes(caller as string) || (caller === light && (tool !== "corvus_review_sync" || op === "resolve"))
-      expect(isReviewCallerAllowed(tool, caller, { op, agent: writer, caller: light })).toBe(allowed)
+      expect(isReviewCallerAllowed(tool, caller, { op, intent: "history", agent: writer, caller: light })).toBe(allowed)
     }
   })
 
@@ -45,10 +45,12 @@ describe("shared review caller roster", () => {
       ...["append", "finalize", "abort", "status"].map(op => ({ op, staging_id: "candidate:invalid-id" })),
     ]
     const forbidden = [
-      ...["write_document", "write_input", "write_meta", "write_facts", "read_document", "read_facts"].map(op => ({ op })),
-      { op: "begin" }, { op: "begin", target: "document" }, { op: "begin", target: "input" },
+      ...["write_input", "write_meta", "write_facts", "read_facts", "read_generation", "write_delivery", "read_delivery"].map(op => ({ op })),
+      { op: "begin", target: "candidate", base: { round: 1, generation_id: "saved" } },
+      { op: "begin", target: "candidate", base: undefined },
+      { op: "begin" }, { op: "begin", target: "input" },
       ...["append", "finalize", "abort", "status"].flatMap(op => [
-        { op }, { op, staging_id: "input:id" }, { op, staging_id: `document:${"a".repeat(40)}:id` },
+        { op }, { op, staging_id: "input:id" },
       ]),
     ]
     for (const input of [...cases, ...forbidden]) for (const caller of identities) {
@@ -61,6 +63,18 @@ describe("shared review caller roster", () => {
     for (const caller of [...identities, ...workspaceCallers]) for (const op of ["locate", "create", "remove", "acquire", "release", "invalid", undefined])
       expect(isReviewCallerAllowed("corvus_review_worktree", caller, { op, caller: light, agent: light }))
         .toBe(caller === light || workspaceCallers.includes(caller as string) && ["acquire", "release"].includes(op!))
+  })
+  test("light history stays read-only", () => {
+    expect(isReviewCallerAllowed("corvus_review_verdict", light, { op: "compute", intent: "history", runId: "run" })).toBe(false)
+  })
+
+  test("light verdict cannot seal rounds or spoof intent ownership", () => {
+    for (const input of [{ op: "compute", intent: "fresh" }, { op: "compute", intent: "revision" }, { op: "compute", intent: undefined },
+      { op: "compute", get intent() { throw new Error("Intent accessor must not run") } }]) {
+      for (const caller of identities) expect(isReviewCallerAllowed("corvus_review_verdict", caller, input)).toBe(full.includes(caller as string))
+    }
+    expect(isReviewCallerAllowed("corvus_review_verdict", light, { op: "compute" })).toBe(false)
+    expect(isReviewCallerAllowed("corvus_review_verdict", light, { op: "compute", intent: "history" })).toBe(true)
   })
 
   test("restricted gates do not read argument accessors; non-writer post does not inspect arguments", () => {

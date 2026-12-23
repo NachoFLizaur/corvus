@@ -92,7 +92,7 @@ the tool that enforces it; audits anchor ordering on freeze/dispatch/post instea
 (pre-1.0, unreleased beta line); the writer loses an early local diagnostic and learns of bad bytes
 only from `post`'s rejection reason.
 
-**Neutral**: `verify()` library tests (`src/__tests__/review-payload.test.ts:363-423`) are
+**Neutral**: `verify()` library tests (`src/__tests__/review-payload.test.ts:653-722`) are
 unchanged; containment, caller check (`caller-not-allowed`), head-moved and no-alternate-endpoint
 rules are untouched.
 

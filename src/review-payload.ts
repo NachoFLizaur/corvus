@@ -1,11 +1,13 @@
 import { Buffer } from "node:buffer"
-import { isLegacyReviewPath, isReviewPath } from "./review-persist"
-import { isLightClassPath, reviewNamespaceOf } from "./review-storage-class"
+import { classifyReviewPath } from "./review-storage-class"
 import { REVIEW_CALLERS } from "./review-callers"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import * as nodeFs from "node:fs"
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path"
 import { fitReview, type ReviewOmissions } from "./review-fit"
+import { inspectDeliverySeal, type DeliverySeal } from "./review-delivery"
+import type { ReceiptOptions } from "./review-receipts"
+import { reviewFileSize, unexpectedReviewIo } from "./review-state-io"
 
 export type CandidateRequest = {
   commit_id: string
@@ -51,7 +53,9 @@ export type MeasureResult = CandidateRejection | {
 
 export type ReviewPayloadFs = {
   readFileSync(path: string): Buffer
-  writeFileSync(path: string, data: Uint8Array): void
+  writeFileSync(path: string, data: Uint8Array, options?: { flag: "wx"; mode: number }): void
+  renameSync?(from: string, to: string): void
+  unlinkSync?(path: string): void
   realpathSync(path: string): string
   statSync(path: string): Pick<nodeFs.Stats, "isFile" | "isDirectory">
   lstatSync(path: string): Pick<nodeFs.Stats, "isSymbolicLink">
@@ -60,19 +64,22 @@ export type ReviewPayloadOptions = {
   reviewStateRoot: string
   fs?: ReviewPayloadFs
   storageClass?: "light" | "full"
+  sealStatus?: (candidatePath: string, candidate: CandidateRequest, sha256: string) => DeliverySeal
 }
 
 type PathRejection = {
   ok: false
-  reason: "path-outside-root" | "path-resolution-error" | "not-regular-file"
+  reason: "path-outside-root" | "path-resolution-error" | "not-regular-file" | "candidate-path-not-allowed" | "artifact-path-not-allowed" | "local-delivery-refused"
   path: string
 }
 type ParseReason = "parse-error" | "duplicate-key" | "encoding-error"
 export type FreezeResult =
-  | { ok: true; artifactPath: string; sha256: string; measurements: Measurements; fitted: boolean; omitted: ReviewOmissions }
+  | ({ ok: true; artifactPath: string; sha256: string; measurements: Measurements; fitted: boolean; omitted: ReviewOmissions }
+    & Partial<DeliverySeal & { candidate_sha256: string }>)
   | CandidateRejection
   | PathRejection
-  | { ok: false; reason: "candidate-bom" | `candidate-${ParseReason}` | "candidate-read-error" | "artifact-write-error" | "artifact-read-error" | "artifact-event-not-allowed" }
+  | { ok: false; reason: "candidate-bom" | `candidate-${ParseReason}` | "candidate-read-error" | "artifact-write-error" | "artifact-read-error"
+    | "artifact-event-not-allowed" | "atomic-rename-unavailable" | "artifact-rollback-error" }
   | { ok: false; reason: "readback-mismatch"; expectedBytes: number; actualBytes: number }
 
 export type VerifyResult = {
@@ -233,6 +240,7 @@ function checkedPath(
   opts: ReviewPayloadOptions,
   fs: ReviewPayloadFs,
   allowMissing: boolean,
+  role: "candidate" | "artifact",
 ): { ok: true; path: string } | PathRejection {
   const reject = (reason: PathRejection["reason"]): PathRejection => ({ ok: false, reason, path })
   if (path.split(/[\\/]/).includes("..")) return reject("path-outside-root")
@@ -245,22 +253,33 @@ function checkedPath(
     if (!fs.statSync(root).isDirectory()) return reject("path-resolution-error")
     const absolute = resolve(path)
     if (!inside(configuredRoot, absolute) && !inside(root, absolute)) return reject("path-outside-root")
-    const requested = relative(inside(configuredRoot, absolute) ? configuredRoot : root, absolute)
+    const requested = classifyReviewPath(relative(inside(configuredRoot, absolute) ? configuredRoot : root, absolute))
+    const pin = (target: string): PathRejection | undefined => {
+      if (opts.storageClass !== "full") return
+      const actual = classifyReviewPath(relative(inside(configuredRoot, target) ? configuredRoot : root, target))
+      const kind = role === "candidate" ? "root-candidate" : "root-delivery-artifact"
+      if (requested.kind !== kind || actual.kind !== kind || requested.namespace !== actual.namespace) return reject(`${role}-path-not-allowed`)
+      if (allowMissing && actual.namespace?.split("/").at(-1)?.startsWith("local-")) return reject("local-delivery-refused")
+    }
+    const requestedPin = pin(absolute)
+    if (requestedPin) return requestedPin
     const allowed = (target: string) => {
       if (opts.storageClass === undefined) return true
-      const actual = relative(inside(configuredRoot, target) ? configuredRoot : root, target)
+      const actual = classifyReviewPath(relative(inside(configuredRoot, target) ? configuredRoot : root, target))
       return opts.storageClass === "light"
-        ? isLightClassPath(requested) && isLightClassPath(actual) && reviewNamespaceOf(requested) === reviewNamespaceOf(actual)
-        : !isLightClassPath(requested) && !isLightClassPath(actual)
+        ? requested.kind === "light" && actual.kind === "light" && requested.namespace === actual.namespace
+        : requested.kind !== "light" && actual.kind !== "light"
     }
     if (!allowed(absolute)) return reject("path-outside-root")
-     if (basename(configuredRoot) === ".corvus" && (!isReviewPath(relative(inside(configuredRoot, absolute) ? configuredRoot : root, absolute))
-       || (allowMissing && isLegacyReviewPath(absolute)))) return reject("path-outside-root")
+     if (basename(configuredRoot) === ".corvus" && (!requested.reviewPath
+       || (allowMissing && classifyReviewPath(absolute).legacyReviewPath))) return reject("path-outside-root")
     const parent = fs.realpathSync(dirname(absolute))
      if (!inside(root, parent)) return reject("path-outside-root")
-     if (basename(configuredRoot) === ".corvus" && !isReviewPath(relative(root, parent))) return reject("path-outside-root")
+     if (basename(configuredRoot) === ".corvus" && !classifyReviewPath(relative(root, parent)).reviewPath) return reject("path-outside-root")
     if (!fs.statSync(parent).isDirectory()) return reject("path-resolution-error")
     const target = resolve(parent, basename(absolute))
+    const parentPin = pin(target)
+    if (parentPin) return parentPin
     if (!allowed(target)) return reject("path-outside-root")
     let metadata: ReturnType<ReviewPayloadFs["lstatSync"]>
     try {
@@ -270,6 +289,8 @@ function checkedPath(
       return reject("path-resolution-error")
     }
     const realTarget = metadata.isSymbolicLink() ? fs.realpathSync(target) : target
+    const resolvedPin = pin(realTarget)
+    if (resolvedPin) return resolvedPin
     if (!allowed(realTarget)) return reject("path-outside-root")
     if (!inside(root, realTarget)) return reject("path-outside-root")
     if (!fs.statSync(realTarget).isFile()) return reject("not-regular-file")
@@ -310,20 +331,14 @@ function parse(bytes: Buffer): { ok: true; value: unknown } | { ok: false; reaso
   }
 }
 
-/**
- * R4 freezes before preview/authorization, which belong to the caller. Schema and
- * measured canonical bytes are the oracle before writing: oversized candidates
- * are fitted and remeasured, never size-rejected. A failed fit is an internal
- * invariant error before artifact writes, not a budget rejection. Length and byte
- * equality of the full read-back precede returning the written artifact's digest;
- * any integrity failure withholds that descriptor. No option disables these
- * checks, and no failure result contains review text.
- */
+/** Contained role/class paths precede replacement; an inode backup preserves prior bytes without reading them, and expected lengths bound new readback.
+ * Failures restore prior state or retain its backup with a rollback error; full LOCAL/wrong-role paths reject without a bypass.
+ * Seal lookup only reports status; no option disables integrity or fitting. */
 export function freeze(candidatePath: string, artifactPath: string, opts: ReviewPayloadOptions): FreezeResult {
   const fs = opts.fs ?? nodeFs
-  const candidate = checkedPath(candidatePath, opts, fs, false)
+  const candidate = checkedPath(candidatePath, opts, fs, false, "candidate")
   if (!candidate.ok) return candidate
-  const artifact = checkedPath(artifactPath, opts, fs, true)
+  const artifact = checkedPath(artifactPath, opts, fs, true, "artifact")
   if (!artifact.ok) return artifact
   let bytes: Buffer
   try {
@@ -344,7 +359,7 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
     try { classRoot = fs.realpathSync(opts.reviewStateRoot) }
     catch { return { ok: false, reason: "path-resolution-error", path: candidatePath } }
     if (basename(classRoot) === "reviews" && basename(dirname(classRoot)) === ".corvus") classRoot = dirname(classRoot)
-    const lightPath = (path: string) => isLightClassPath(relative(classRoot, path))
+    const lightPath = (path: string) => classifyReviewPath(relative(classRoot, path)).kind === "light"
     if (lightPath(candidate.path) || lightPath(artifact.path)) return { ok: false, reason: "artifact-event-not-allowed" }
   }
   const fitted = !measured.ok
@@ -356,21 +371,94 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
     if ("reason" in measured || !measured.ok) throw new Error("Review fitting invariant violated")
   }
   const expected = Buffer.from(measured.canonical, "utf8")
+  if (!fs.renameSync || !fs.unlinkSync) return { ok: false, reason: "atomic-rename-unavailable" }
+  const temporary = resolve(dirname(artifact.path), `.${basename(artifact.path)}.${randomUUID()}.tmp`)
+  const previous = resolve(dirname(artifact.path), `.${basename(artifact.path)}.${randomUUID()}.previous`)
+  let replacing = false, backup: "none" | "linked" | "moved" = "none"
+  const owned = new Set<string>()
+  const writeTemporary = (path: string, data: Buffer) => {
+    owned.add(path)
+    try { fs.writeFileSync(path, data, { flag: "wx", mode: 0o600 }) }
+    catch (error) { if (isRecord(error) && error.code === "EEXIST") owned.delete(path); throw error }
+  }
+  let failure: FreezeResult = { ok: false, reason: "artifact-write-error" }
+  const readAtomic = (path: string, maximum: number): Buffer => {
+    const size = reviewFileSize(fs.statSync(path))
+    if (size === undefined || size > maximum) throw new Error("Artifact exceeds expected size")
+    return fs.readFileSync(path)
+  }
+  const exists = (path: string): boolean => {
+    try { fs.lstatSync(path); return true } catch (error) { if (isMissing(error)) return false; throw error }
+  }
+  const removeOwned = (path: string): void => {
+    if (!owned.has(path)) return
+    try { fs.unlinkSync!(path) }
+    catch (error) { if (exists(path)) throw error } // Post-error absence confirms completed cleanup, not a failed install.
+    owned.delete(path)
+  }
+  const sameInode = (): boolean => {
+    const left = fs.statSync(previous), right = fs.statSync(artifact.path)
+    return "ino" in left && "ino" in right && "dev" in left && "dev" in right && left.ino === right.ino && left.dev === right.dev
+  }
   try {
-    fs.writeFileSync(artifact.path, Buffer.from(expected))
-  } catch {
-    return { ok: false, reason: "artifact-write-error" }
+    writeTemporary(temporary, expected)
+    failure = { ok: false, reason: "artifact-read-error" }
+    let actual = readAtomic(temporary, expected.length)
+    if (!actual.equals(expected)) {
+      failure = { ok: false, reason: "readback-mismatch", expectedBytes: expected.length, actualBytes: actual.length }
+      throw new Error("Readback mismatch")
+    }
+    failure = { ok: false, reason: "artifact-write-error" }
+    if (exists(artifact.path)) {
+      if ("linkSync" in fs && typeof fs.linkSync === "function") {
+        backup = "linked"; owned.add(previous)
+        try { fs.linkSync(artifact.path, previous) }
+        catch (error) {
+          if (isRecord(error) && error.code === "EEXIST") { owned.delete(previous); backup = "none"; throw error }
+          if (exists(previous)) throw error
+          owned.delete(previous); backup = "none"
+          if (!isRecord(error) || !["EXDEV", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EMLINK"].includes(String(error.code))) throw error
+        }
+      }
+      if (backup === "none") {
+        if (exists(previous)) throw new Error("Backup destination exists")
+        backup = "moved"; owned.add(previous)
+        fs.renameSync(artifact.path, previous)
+      }
+    }
+    replacing = true
+    fs.renameSync(temporary, artifact.path)
+    owned.delete(temporary)
+    failure = { ok: false, reason: "artifact-read-error" }
+    actual = readAtomic(artifact.path, expected.length)
+    if (!actual.equals(expected)) {
+      failure = { ok: false, reason: "readback-mismatch", expectedBytes: expected.length, actualBytes: actual.length }
+      throw new Error("Readback mismatch")
+    }
+    failure = { ok: false, reason: "artifact-write-error" }
+    removeOwned(previous)
+  } catch { // Each I/O boundary sets its truthful operation reason before attempting it.
+    try {
+      removeOwned(temporary)
+      if (owned.has(previous) && exists(previous)) {
+        if (replacing || backup === "moved") {
+          try { fs.renameSync(previous, artifact.path) }
+          catch (error) { if (!exists(artifact.path) || exists(previous) && !sameInode()) throw error }
+        }
+        removeOwned(previous)
+      } else if (replacing && backup === "none") {
+        try { fs.unlinkSync(artifact.path) } catch (error) { if (exists(artifact.path)) throw error }
+      } else if (backup === "moved" && !exists(artifact.path)) throw new Error("Missing rollback backup")
+    } catch { return { ok: false, reason: "artifact-rollback-error" } }
+    return failure
   }
-  let actual: Buffer
-  try {
-    actual = fs.readFileSync(artifact.path)
-  } catch {
-    return { ok: false, reason: "artifact-read-error" }
+  let seal: DeliverySeal = { sealed: "unknown", sealed_reason: "seal-status-unavailable" }
+  if (opts.storageClass === "full" && opts.sealStatus) {
+    try { seal = opts.sealStatus(candidate.path, parsed.value as CandidateRequest, digest(bytes)) }
+    catch (error) { seal = { sealed: "unknown", sealed_reason: unexpectedReviewIo(error) ? "seal-read-error" : "seal-status-unavailable" } }
   }
-  if (actual.length !== expected.length || !actual.equals(expected)) {
-    return { ok: false, reason: "readback-mismatch", expectedBytes: expected.length, actualBytes: actual.length }
-  }
-  return { ok: true, artifactPath: artifact.path, sha256: digest(actual), measurements: measured.measurements, fitted, omitted }
+  return { ok: true, artifactPath: artifact.path, sha256: measured.sha256, measurements: measured.measurements, fitted, omitted,
+    ...(opts.storageClass === "full" ? { candidate_sha256: digest(bytes), ...seal } : {}) }
 }
 
 /**
@@ -382,7 +470,7 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
 export function verify(artifactPath: string, expectedSha256: string, opts: ReviewPayloadOptions): VerifyResult {
   const fs = opts.fs ?? nodeFs
   const failed: VerifyResult = { ok: false, sha256Match: false, canonical: false, violations: [], measurements: null }
-  const artifact = checkedPath(artifactPath, opts, fs, false)
+  const artifact = checkedPath(artifactPath, opts, fs, false, "artifact")
   if (!artifact.ok) return { ...failed, reason: artifact.reason, path: artifact.path }
   let bytes: Buffer
   try {
@@ -445,7 +533,7 @@ export function preview(artifactPath: string, expectedSha256: string, opts: Revi
 /** Measure a contained candidate file without returning its review text or writing it. */
 export function measureFile(candidatePath: string, opts: ReviewPayloadOptions) {
   const fs = opts.fs ?? nodeFs
-  const candidate = checkedPath(candidatePath, opts, fs, false)
+  const candidate = checkedPath(candidatePath, opts, fs, false, "candidate")
   if (!candidate.ok) return candidate
   let bytes: Buffer
   try {
@@ -469,7 +557,7 @@ export function measureFile(candidatePath: string, opts: ReviewPayloadOptions) {
  * a failure for missing host context, invalid args or containment failures. No
  * argument disables containment. Only freeze writes, after the core's preflight checks.
  */
-export function createReviewToolExecutors(directory: string) {
+export function createReviewToolExecutors(directory: string, options: { fs?: ReviewPayloadFs; receipts?: ReceiptOptions } = {}) {
   const opts = typeof directory === "string" && isAbsolute(directory)
      ? { reviewStateRoot: resolve(directory, ".corvus") } : undefined
   const path = (value: string) => isAbsolute(value) ? value : `${directory}${sep}${value}`
@@ -489,7 +577,10 @@ export function createReviewToolExecutors(directory: string) {
       const args = input as { op: "measure"; candidatePath: string }
         | { op: "freeze"; candidatePath: string; artifactPath: string }
         | { op: "preview"; artifactPath: string; expectedSha256: string }
-      const classOptions: ReviewPayloadOptions = { ...opts, storageClass: caller === REVIEW_CALLERS.lightOrchestrator ? "light" : "full" }
+       const classOptions: ReviewPayloadOptions = { ...opts, fs: options.fs, storageClass: caller === REVIEW_CALLERS.lightOrchestrator ? "light" : "full",
+         sealStatus(candidatePath, candidate, sha256) {
+           return inspectDeliverySeal(candidatePath, candidate, sha256, { ...opts, ...options })
+         } }
       return JSON.stringify(args.op === "measure"
         ? measureFile(path(args.candidatePath), classOptions)
         : args.op === "freeze" ? freeze(path(args.candidatePath), path(args.artifactPath), classOptions)

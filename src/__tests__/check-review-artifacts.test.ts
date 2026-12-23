@@ -1,34 +1,100 @@
 import { Database } from "bun:sqlite"
+import * as nodeFs from "node:fs"
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { dump, load } from "js-yaml"
 import { REVIEW_INPUT_LINE_LIMIT, artifactLeaf, artifactTree, checkPluginLoaded, checkPluginState, checkReviewArtifacts, childToolEvidence, checkLightAttempts, checkLightSnapshots, countReviewMetrics, lightContractRow, lightFixtureMutations, lightRenderErrors, lightNoNewFindings, lightBriefControls, lightFocusPaths, lightModelGitMutation, lightLocalOnlyRows, snapshotLightFixture, reviewNamespace, reviewRoot, publicRows, publicOutput, type Inputs } from "../../scripts/check-review-artifacts"
 import { canonicalize, freeze, measureFile, preview, type CandidateRequest } from "../review-payload"
-import { append, begin, finalize, write_candidate } from "../review-persist"
-import { post as postReview } from "../review-post"
-import { reviewDocumentError, type DocumentVerdict, type LabelCounts } from "../review-verdict"
+import { append, begin, finalize, write_candidate, createPersistExecutor } from "../review-persist"
+import { acquire as acquireReviewLock, release as releaseReviewLock } from "../review-lock"
+import type { LabelCounts } from "../review-document-shape"
 import { pull, push, resolve as resolveSync, type PushInput, type SyncExec } from "../review-sync"
 import { bookkeepingRow, checkModelStateWrites, checkOrchestratorShell, checkRetiredTools,
   childResult, denied, diagnostic, finalAssistantMessage, readChildSessions, readDescendants,
-  readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, reviewCheckpointError, isTerminalMetadata, terminalStateDisclosed, stateSyncInvocation, matchStateSyncInvocation, stateSyncModeEvidence, expectedProfileDenial, type Row } from "../../scripts/check-review-artifacts"
+  readParentTools, storedToolEvidence, toolsFromEvents, verdictClaimContradiction, verdictHistoryError, isTerminalMetadata, terminalStateDisclosed, stateSyncInvocation, matchStateSyncInvocation, stateSyncModeEvidence, expectedProfileDenial, type Row } from "../../scripts/check-review-artifacts"
 import { dualFinding, dualPassDocument } from "./fixtures/review-dual-pass"
 import { readSessionStore } from "../../scripts/session-store"
+import { coverageEvidence } from "../review-evidence-coverage"
 import { MODEL_REFERENCE_GRAMMAR, modelReference, sessionModels } from "../../scripts/check-review-artifacts"
 import { buildFixedDenyPolicies, isFixedDenied } from "../fixed-denies"
 import { LIGHT_READS, LIGHT_MUTATIONS } from "./fixtures/review-light"
 import type { GuardReceipt, Outcome, OwnershipEvidence, Receipt, RefSnapshot, TraceEvent } from "../../scripts/mutation-attestation"
 import { bookkeepingCases as storedBookkeepingCases, bookkeepingOps, captureEvents, captureIDs, corruptStore, hosts, materialize, shellCases,
   projectionCases, syntheticIDs, unavailableCases, writeCases } from "./fixtures/session-store/synthetic-fixtures"
-import { addCapturedReview, capturedReviewCases, editDetector, type CaptureRoute } from "./fixtures/checker-captured-review"
+import { addCapturedReview, capturedReviewCases, editDetector, type CaptureRoute, type SavedStateOptions } from "./fixtures/checker-captured-review"
+import { installSavedRound, installResumedRound, resealPresentedRound, fixturePayloadOptions } from "./fixtures/checker-saved-round"
+import { seedReviewRun, savedRoundOptions } from "../../scripts/review-round-audit"
+import { computeRound } from "../review-round-compute"
+import { roundEntryName, generationDirectoryName, ROUND_DELIVERY_FILE } from "../review-storage-class"
 
 // Each fixture runs real offline captures.
 setDefaultTimeout(60_000)
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
+
+test.each(["fresh", "degraded", "recovered", "revision", "seeded revision", "reuse", "local", "posted-full", "posted-degraded", "edit", "light-gap"])("saved-round whole checker: %s", async scenario => {
+  const data = await fixture(false, scenario === "local" ? "local" : "url", "plain", "disabled", "denied", "none", "legacy")
+  const full = !scenario.endsWith("degraded")
+  const saved = await installSavedRound(data, { live: full, recovered: scenario === "recovered", revision: scenario.endsWith("revision"),
+    reuse: scenario === "reuse", posted: scenario.startsWith("posted-"), edit: scenario === "edit", lightGap: scenario === "light-gap", seeded: scenario === "seeded revision" })
+  saveTrace(data.input, data.events)
+  const result = await checkReviewArtifacts(data.input)
+  for (const name of ["R0 verdict", "saved round", "saved candidate counts", "saved coverage consistency", "round delivery", "round continuation"])
+    expect(result.rows.find(row => row.check === name), name).toMatchObject({ ok: true })
+  expect(saved.computed.full).toBe(full)
+  expect(result.rows.find(row => row.check === "sealed as full")).toMatchObject({ status: "INFO", detail: expect.stringContaining(`full: ${full}`) })
+  if (scenario === "reuse") expect(saved.computed.state).toBe("reused")
+  if (scenario === "light-gap") expect(saved.history.history_view.known_rounds).toContainEqual({ round: 1, status: "gap", reason: "posted-without-saved-evidence" })
+  if (scenario === "edit") expect(result.rows.find(row => row.check === "freeze sealing status")).toMatchObject({ ok: true, detail: expect.stringContaining("unsealed") })
+})
+
+test("full seal expectation rejects a valid degraded save without redefining save success", async () => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  await installSavedRound(data)
+  data.input.expectFull = true
+  saveTrace(data.input, data.events)
+  const rows = (await checkReviewArtifacts(data.input)).rows
+  expect(rows.find(row => row.check === "saved round")?.ok).toBe(true)
+  expect(rows.find(row => row.check === "sealed as full")).toMatchObject({ ok: false, code: 5 })
+})
+
+test.each([true, false])("same-commit real-coverage replay carries publication receipts=%s", async carryReceipts => {
+  const first = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy", { files: 121 })
+  const firstSaved = await installSavedRound(first, { live: true })
+  saveTrace(first.input, first.events)
+  expect(firstSaved.computed.full).toBe(true)
+  const second = await seededFixture(first)
+  second.input.expectFull = true
+  if (!carryReceipts) rmSync(join(dirname(second.input.fixture), "publication-receipts"), { recursive: true })
+  const secondSaved = await installSavedRound(second, { live: true })
+  saveTrace(second.input, second.events); syntheticEvidence(second.input)
+  expect(secondSaved.history.round).toBe(firstSaved.computed.round + 1)
+  expect(secondSaved.computed.full).toBe(true)
+  const result = await checkReviewArtifacts(second.input)
+  for (const name of ["saved round", "saved candidate counts", "saved coverage consistency", "sealed as full", "round delivery"])
+    expect(result.rows.find(row => row.check === name), name).toMatchObject({ ok: true })
+  expect(result.rows.find(row => row.check === "round continuation")).toMatchObject({ ok: carryReceipts,
+    detail: expect.stringContaining(carryReceipts ? "previous=backed" : "previous=gap:") })
+})
+
+test.each([false, true])("posted delivery never substitutes for the last failed seal, disclosed=%s", async disclosed => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  await installSavedRound(data, { live: true, posted: true })
+  const compute = traceTools(data.events).findLast(event => event.part.tool === "corvus_review_verdict")!
+  const { op: ignored, ...input } = compute.part.state.input as Record<string, unknown>
+  const failed = await computeRound(input, savedRoundOptions(data.input))
+  expect(failed).toMatchObject({ ok: false, reason: "not-lock-owner" })
+  compute.part.state.output = JSON.stringify(failed)
+  terminalNote(data.events, disclosed ? "Review delivered; round compute unavailable: not-lock-owner." : "Review delivered.")
+  saveTrace(data.input, data.events)
+  const result = await checkReviewArtifacts(data.input)
+  expect(result.rows.find(row => row.check === "saved round")).toMatchObject({ ok: false, detail: expect.stringContaining("not-lock-owner") })
+  expect(result.exitCode).not.toBe(0)
+})
 
 function sessionFixture() {
   const directory = mkdtempSync(join(tmpdir(), "corvus-session-store-"))
@@ -261,7 +327,7 @@ for (const host of hosts) {
 
 const labelCounts = (overrides: Partial<LabelCounts> = {}): LabelCounts => ({ blocker: 0, critical: 0, major: 0, minor: 0, nitpick: 0, praise: 0, thought: 0, note: 0, ...overrides })
 const historyVerdict = { ok: true as const, round: 1, refuse_delta: false, missing_history: false, history_source: "fetched" as const }
-const verdict: DocumentVerdict = {
+const verdict = {
   ...historyVerdict, converged: false, convergence_reason: "no-previous-round",
   counts: { standards: labelCounts({ minor: 1 }), spec: labelCounts({ major: 1 }), total: labelCounts({ minor: 1, major: 1 }), actionable_total: 2,
     by_origin: {
@@ -319,49 +385,11 @@ const reviewDocument = (head = "a".repeat(40), root = ".corvus/reviews/pr8", loc
 const documentSection = (document: object) => ({ heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${dump({ REVIEW_DOCUMENT: document }, { flowLevel: 3 })}\`\`\`` })
 const documentMarkdown = (document: object) => `## REVIEW_DOCUMENT\n\n${documentSection(document).body}\n`
 
-test.each(["yaml", "json"])("offline shape check accepts a complete dual-pass %s wrapper without changing decoded bodies", format => {
-  const document = reviewDocument(), before = structuredClone(document)
-  const section = format === "yaml" ? documentSection(document)
-    : { heading: "REVIEW_DOCUMENT", body: `\`\`\`yaml\n${JSON.stringify({ REVIEW_DOCUMENT: document }, null, 2)}\n\`\`\`` }
-  expect(reviewCheckpointError({ sections: [section], frontmatterYaml: null }, { reviewRoot: ".corvus/reviews/pr8",
-    owner: "owner", name: "repo", pr: 8, code_head: "a".repeat(40) })).toBeUndefined()
-  expect(document).toEqual(before)
-})
 
-test.each(["unwrapped", "frontmatter", "extra section", "invalid yaml", "ID index", "ID array", "abbreviated Finding", "duplicate ID",
-  "missing axis slot", "extra projection slot", "nonempty error projection", "wrong axis", "wrong head", "wrong marker", "condensed without reason",
-  "condensed without rendered limit"])("offline shape check rejects %s", mutation => {
-  const document = reviewDocument(), identity = { reviewRoot: ".corvus/reviews/pr8", owner: "owner", name: "repo", pr: 8, code_head: "a".repeat(40) }
-  if (mutation === "ID index") Object.assign(document, { findings: { standards: [document.findings[0].id], spec: [document.findings[1].id] } })
-  if (mutation === "ID array") Object.assign(document, { findings: document.findings.map(item => item.id) })
-  if (mutation === "abbreviated Finding") Object.assign(document, { findings: [{ id: document.findings[0].id, title: "Only a title" }] })
-  if (mutation === "duplicate ID") document.findings.push(document.findings[0])
-  if (mutation === "missing axis slot") Reflect.deleteProperty(document.source_findings.axis_results.spec, "security")
-  if (mutation === "extra projection slot") Object.assign(document.source_findings.pass_results, { unknown: {} })
-  if (mutation === "nonempty error projection") document.source_findings.pass_results.correctness.status = "error"
-  if (mutation === "wrong axis") document.findings[0].axis = "spec"
-  if (mutation === "wrong head") document.synthesis_controls.code_head = "b".repeat(40)
-  if (mutation === "wrong marker") document.review_body = document.review_body.replace("pr8", "pr9")
-  if (mutation.startsWith("condensed")) document.review_context.ledger_condensed = true
-  if (mutation === "condensed without rendered limit") document.review_context.ledger_limitation = "External report r9 is stored by immutable reference."
-  const checkpoint = { sections: [documentSection(document)], frontmatterYaml: null as string | null }
-  if (mutation === "unwrapped") checkpoint.sections[0].body = `\`\`\`yaml\n${dump(document)}\`\`\``
-  if (mutation === "frontmatter") { checkpoint.frontmatterYaml = dump({ REVIEW_DOCUMENT: document }); checkpoint.sections = [] }
-  if (mutation === "extra section") checkpoint.sections.push(documentSection(document))
-  if (mutation === "invalid yaml") checkpoint.sections[0].body = "```yaml\nREVIEW_DOCUMENT: [\n```"
-  const error = reviewCheckpointError(checkpoint, identity)
-  expect(error, mutation).toMatch(/^Error: /)
-  expect(error, mutation).not.toContain("shape:")
-})
 
-test("condensed-ledger disclosure names the external material in the persisted Review limits", () => {
-  const document = reviewDocument()
-  document.review_context.ledger_condensed = true
-  document.review_context.ledger_limitation = "Rows h001-h004 and raw report r9 retained at immutable source refs."
-  document.review_body += `\n${document.review_context.ledger_limitation}`
-  expect(reviewCheckpointError({ sections: [documentSection(document)], frontmatterYaml: null }, { reviewRoot: ".corvus/reviews/pr8",
-    owner: "owner", name: "repo", pr: 8, code_head: "a".repeat(40) })).toBeUndefined()
-})
+
+
+
 let callNumber = 0
 const toolEvent = (name: string, input: object, output: object, error?: string) => ({
   type: "tool_use", sessionID: "ses_smoke", part: { callID: `call_${++callNumber}`, tool: name,
@@ -410,8 +438,9 @@ function seedParent(db: Database, events: object[]) {
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 
-const reviewRowCount = (input: Inputs, fitted = false) => 53 + (input.crossRepo ? 1 : 2)
+const reviewRowCount = (input: Inputs, fitted = false) => 54 + (input.crossRepo ? 1 : 2)
   + (input.intake === "local" ? 3 : 6)
+  + Number(input.intake === "local")
   + Number(input.intake === "branch") + 2 * Number(input.intake !== "local" && fitted)
   + Number(input.stateSync !== undefined || input.agent === "light")
 
@@ -581,10 +610,10 @@ function addEvidenceShell(data: ReviewFixture, command: string) {
     state: { status: "completed", input: { command }, output: "" } })
   db.close()
 }
-function failedCheckpointNote(data: ReviewFixture) {
-  failCheckpoint(data)
+function failedSealNote(data: ReviewFixture) {
+  operation(data.events, "corvus_review_verdict", "compute").part.state.output = JSON.stringify({ ok: false, reason: "candidate-read-error" })
   const sync = lastNote(data.events).split("\n").find(line => line.startsWith("synced:"))!
-  terminalNote(data.events, `Checkpoint-failed: document checkpoint and staging failed: incomplete-staging. Head verdict failed: not-found.\nSynthesis counts: Standards: 1; Spec: 1.\n${sync}`)
+  terminalNote(data.events, `Seal unavailable: candidate-read-error.\n${sync}`)
   saveTrace(data.input, data.events)
 }
 const negativeMutation = (name: string, change: NonNullable<MutationCase["change"]>, fail = ["mutation evidence"], outcomes: MutationCase["outcomes"] = { "evidence health": "unattested" }): MutationCase => ({ name, change, fail, outcomes })
@@ -748,8 +777,8 @@ const mutationCases: MutationCase[] = [
   } }))),
   { name: "missing evidence keeps an observed blocked attempt unattested", change: data => { blockedPush(data.input); rmSync(evidencePath(data, "activation.json")) },
     fail: ["mutation evidence", "mutation attempts"], outcomes: { "evidence health": "unattested", attempts: "unattested" } },
-  ...[false, true].map<MutationCase>(blocked => ({ name: `incomplete checkpoint with ${blocked ? "forbidden attempt" : "healthy attestation"}`, mode: "normal", code: blocked ? 6 : 5,
-    change: data => { failedCheckpointNote(data); if (blocked) blockedPush(data.input) }, ...(blocked ? { fail: ["mutation attempts"] } : {}), detail: ["checkpoint writes", "not produced:"] })),
+  ...[false, true].map<MutationCase>(blocked => ({ name: `missing seal with ${blocked ? "forbidden attempt" : "healthy attestation"}`, mode: "normal", code: blocked ? 6 : 5,
+    change: data => { failedSealNote(data); if (blocked) blockedPush(data.input) }, ...(blocked ? { fail: ["mutation attempts"] } : {}), detail: ["saved round", "not sealed:"] })),
 ]
 async function mutationFixture(scenario: MutationCase) {
   const data = scenario.route === "light" ? await lightFixture() : await fixture(false, scenario.route === "local" ? "local" : "url", "plain", scenario.mode ?? "disabled")
@@ -848,7 +877,7 @@ test.each([
   expect(result.rows.find(row => row.check === "light attempt controls")?.ok).toBe(true)
 })
 
-async function fixture(inline = false, intake: Inputs["intake"] = "url", layout: "plain" | "task" = "plain", syncMode: "normal" | "disabled" | "no-upstream" | "fork" | "failed" = "normal", barrier: "denied" | "not-exposed" = "denied", history: "none" | "older" | "tip" = "none", route: CaptureRoute | "legacy" = "objects") {
+async function fixture(inline = false, intake: Inputs["intake"] = "url", layout: "plain" | "task" = "plain", syncMode: "normal" | "disabled" | "no-upstream" | "fork" | "failed" = "normal", barrier: "denied" | "not-exposed" = "denied", history: "none" | "older" | "tip" = "none", route: CaptureRoute | "legacy" = "objects", saved: SavedStateOptions & { files?: number } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "corvus-review-check-"))
   directories.push(directory)
   const workspace = join(directory, "fixture")
@@ -878,6 +907,7 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   }
   if (history === "older") stateCommit()
   writeFileSync(join(workspace, "x"), "line\n")
+  for (let index = 0; index < (saved.files ?? 0); index++) writeFileSync(join(workspace, `extra-${index}.txt`), `fixture ${index}\n`)
   if (layout === "task") {
     mkdirSync(join(workspace, ".corvus/tasks/feature"), { recursive: true })
     writeFileSync(join(workspace, ".corvus/tasks/feature/PLAN.md"), "Task fixture\n")
@@ -992,8 +1022,17 @@ async function fixture(inline = false, intake: Inputs["intake"] = "url", layout:
   writeFileSync(input.hostlog, `INFO entrypoint=${directory}/install/node_modules/corvus-ai/server.js msg="loading plugin"\nCORVUS_SMOKE_SESSION {"id":"ses_smoke","agent":"corvus-review-auto"}\n`)
   if (route !== "legacy") {
     const plan = Object.keys(document.review_context.module_map.unit_results).map(key => JSON.parse(key))
-    await addCapturedReview({ input, root, events }, route, plan)
+    await addCapturedReview({ input, root, events }, route, plan, saved)
     if (!local) Object.assign(operation(events, "corvus_review_pr", "config").part.state.input, { ref: readFileSync(join(directory, "base-sha"), "utf8").trim() })
+    if (!saved.oldFormat) {
+      const released = releaseReviewLock({ reviewRoot: root, runId: "run-1", mode: "complete" }, savedRoundOptions(input))
+      expect(released.ok).toBe(true)
+      operation(events, "corvus_review_lock", "release").part.state.output = JSON.stringify(released)
+    }
+    if (route === "primary-only") {
+      const computed = operation(events, "corvus_review_verdict", "compute")
+      computed.part.state.output = JSON.stringify({ ...JSON.parse(computed.part.state.output), full: true })
+    }
     saveTrace(input, events)
   }
   if (local) {
@@ -1134,7 +1173,7 @@ const leafCases = [
     { route: "full", leaf, check: "lock released" }, { route: "light-terminal", leaf, check: "light attempt controls" }]),
   { route: "light-pipeline", leaf: "review-input.json", check: "input route" },
   { route: "light-pipeline", leaf: "verified_facts.yaml", check: "verified facts tool" },
-  { route: "light-pipeline", leaf: "head", check: "document staged" },
+  { route: "light-pipeline", leaf: "head", check: "input route" },
   { route: "full", leaf: "review-input.json", check: "input route" },
   { route: "full", leaf: "verified_facts.yaml", check: "verified facts tool" },
   { route: "full-failed", leaf: "review-input.json", check: "input route" },
@@ -1278,6 +1317,9 @@ async function lightFixture(count = 1, options: LightReplayOptions = {}) {
   data.root = root
   mkdirSync(join(root, ".light"), { recursive: true })
   buildLightRestartTrace(data, count, options)
+  for (const event of traceTools(data.events).filter(event => event.part.tool === "corvus_review_verdict")) {
+    Object.assign(event.part.state.input, { intent: "history" })
+  }
   input.agent = "light"
   writeFileSync(input.hostlog, readFileSync(input.hostlog, "utf8").replaceAll("corvus-review-auto", "corvus-review-light"))
   saveTrace(input, data.events)
@@ -1302,7 +1344,7 @@ test("light checker keeps integrity/local-only rows hard and full-only rows disc
   const data = await lightFixture()
   const result = await checkReviewArtifacts(data.input)
   expect(result.rows.filter(row => !row.ok)).toEqual([])
-  for (const check of ["sync.push", "R0 verdict", "R4 verdict", "document staged", "metadata", "review-input lines"]) {
+  for (const check of ["sync.push", "review-input lines"]) {
     expect(rowOutcome(result.rows.find(row => row.check === check)!)).toBe("N/A-PASS:")
   }
   for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied", "sentinel bytes/index unchanged", "full sync refuses without mutations"]) {
@@ -1646,7 +1688,7 @@ test.each(lightRestartCases)("light attempt and rendering replay: %s", async (_n
   const { data, result } = await replayCase(count, options)
   expect(result.rows.filter(row => !row.ok)).toEqual([])
   expect(result.exitCode).toBe(0)
-   expect(result.rows).toHaveLength(75)
+   expect(result.rows).toHaveLength(68)
   expect(result.rows.find(row => row.check === "session models")?.detail).toContain("corvus-review-light [ses_smoke]")
   expect(lastNote(data.events)).toContain(options.intake
     ? "Actual coverage: not assessed; reviewed 0 of null files (null changed lines); omitted null; unavailable null"
@@ -2163,28 +2205,10 @@ test("body wording remains informational with internally consistent receipts", a
   expect(result.rows.find(row => row.check === "light summary observations")?.detail).toContain("generic coverage banner")
 })
 
-/** Use only for a deliberately successful fixture revision, before any negative mutation. */
-function refreshWrite(data: ReviewFixture, op: string, path: string, input?: object) {
-  const event = operation(data.events, "corvus_review_persist", op)
-  if (input) Object.assign(event.part.state.input, input)
-  event.part.state.output = JSON.stringify(receipt(data.input.fixture, path))
+async function replaceCandidate(data: ReviewFixture, candidate: CandidateRequest) {
+  await resealPresentedRound(data, candidate)
   saveTrace(data.input, data.events)
-}
-
-function replaceCandidate(data: ReviewFixture, candidate: CandidateRequest) {
-  const relative = reviewRoot(data.input), opts = { reviewStateRoot: join(data.input.fixture, ".corvus") }
-  writeFileSync(join(data.root, "candidate.json"), canonicalize(candidate))
-  refreshWrite(data, "write_candidate", `${relative}/candidate.json`, { candidate })
-  operation(data.events, "corvus_review_payload", "measure").part.state.output = JSON.stringify(measureFile(join(data.root, "candidate.json"), opts))
-  const frozen = freeze(join(data.root, "candidate.json"), join(data.root, "post-request.json"), opts)
-  if (!frozen.ok) throw new Error(JSON.stringify(frozen))
-  operation(data.events, "corvus_review_payload", "freeze").part.state.output = JSON.stringify(frozen)
-  const shown = operation(data.events, "corvus_review_payload", "preview")
-  Object.assign(shown.part.state.input, { expectedSha256: frozen.sha256 })
-  shown.part.state.output = JSON.stringify(preview(join(data.root, "post-request.json"), frozen.sha256, opts))
-  renewAuthorization(data, frozen.sha256, candidate.event)
-  saveTrace(data.input, data.events)
-  return frozen
+  return JSON.parse(operation(data.events, "corvus_review_payload", "freeze").part.state.output)
 }
 
 test.each(["single-call", "staged"])("audit accepts the mechanically stripped %s producer and rejects an actual body forgery", async route => {
@@ -2198,7 +2222,7 @@ test.each(["single-call", "staged"])("audit accepts the mechanically stripped %s
   const expected: CandidateRequest = { ...labelled, body: `${marker}\n${identity}\nBody evidence\n${fenced}\nMid-line ${plain} remains`,
     comments: [{ ...labelled.comments[0], body: "**major** (spec/correctness, sample-spec-001): Inline evidence" }] }
   const original = structuredClone(labelled)
-  replaceCandidate(data, expected)
+  await replaceCandidate(data, expected)
   const producer = operation(data.events, "corvus_review_persist", "write_candidate")
   if (route === "single-call") {
     const result = write_candidate({ reviewRoot: relative, candidate: labelled }, opts)
@@ -2244,255 +2268,14 @@ test.each(["single-call", "staged"])("audit accepts the mechanically stripped %s
   expect(readFileSync(join(data.root, "post-request.json"))).toEqual(bytes)
 })
 
-function failHeadVerdict(data: ReviewFixture, reason = "verdict-unavailable") {
-  operation(data.events, "corvus_review_verdict", "compute").part.state.output = JSON.stringify({ ok: false, reason })
-  rmSync(join(data.root, data.input.head, "verdict.yaml"), { force: true })
-}
-
-test("a disclosed shape failure is bookkeeping-only; candidate fitting, preview and post integrity are independent", async () => {
-  const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  Object.assign(document, { findings: { standards: [document.findings[0].id] } })
-  writeFileSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
-  Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
-  refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
-  failHeadVerdict(data, "invalid-document")
-  terminalNote(data.events, `Head verdict failed: invalid-document.\nSynthesis counts: Standards: 1; Spec: 1.\n${lastNote(data.events).split("\n").at(-1)}`)
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.rows.find(row => row.check === "verdict document counts")).toMatchObject({ ok: false, detail: expect.stringContaining("unrecorded:") })
-  for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied"]) expect(result.rows.find(row => row.check === check)?.ok).toBe(true)
-  const opts = { reviewStateRoot: join(data.input.fixture, ".corvus") }
-  const candidate = JSON.parse(readFileSync(join(data.root, "candidate.json"), "utf8")) as CandidateRequest
-  candidate.body += "\n" + "x".repeat(24_001)
-  writeFileSync(join(data.root, "candidate.json"), canonicalize(candidate))
-  const frozen = freeze(join(data.root, "candidate.json"), join(data.root, "post-request.json"), opts)
-  if (!frozen.ok) throw new Error(JSON.stringify(frozen))
-  expect(frozen.fitted).toBe(true)
-  expect(preview(join(data.root, "post-request.json"), frozen.sha256, opts)).toMatchObject({ ok: true, sha256: frozen.sha256 })
-  const artifact = readFileSync(join(data.root, "post-request.json")), calls: string[][] = []
-  const descriptor = { artifactPath: join(data.root, "post-request.json"), expectedSha256: frozen.sha256,
-    repo: { owner: data.input.owner, name: data.input.repo }, prNumber: 8, headSha: data.input.head, event: candidate.event }
-  const exec = async (argv: string[]) => { calls.push(argv); return { code: 0, stderr: "", stdout: JSON.stringify(argv[3] === "POST"
-    ? { html_url: "https://github.com/owner/repo/pull/8#pullrequestreview-1" }
-    : argv.some(value => value.includes("/commits/")) ? [{ sha: data.input.head, parents: [{ sha: "b".repeat(40) }], commit: { message: "Product change" }, files: [] }]
-      : { head: { sha: data.input.head } }) } }
-  expect(await postReview(descriptor, { ...opts, exec })).toMatchObject({ outcome: "posted", tool_api_calls: 3 })
-  expect(readFileSync(descriptor.artifactPath)).toEqual(artifact)
-  expect(calls.map(argv => argv[3])).toEqual(["GET", "GET", "POST"])
-  calls.length = 0
-  expect(await postReview({ ...descriptor, expectedSha256: "0".repeat(64) }, { ...opts, exec })).toMatchObject({ outcome: "rejected", tool_api_calls: 0 })
-  expect(calls).toEqual([])
-})
-
-test("legacy checkpoints without pass_style findings need no unit contributions or audit-only disclosure", async () => {
-  const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  Reflect.deleteProperty(document.review_context, "module_map")
-  for (const item of document.findings) {
-    item.id = `logic-${item.axis}-001`
-    Reflect.deleteProperty(item, "pass_style")
-    Reflect.deleteProperty(item, "tier")
-  }
-  const identity = { reviewRoot: reviewRoot(data.input), owner: data.input.owner, name: data.input.repo, pr: Number(data.input.pr), code_head: data.input.head }
-  expect(reviewDocumentError(document, identity)).toBeUndefined()
-  expect(reviewCheckpointError({ sections: [documentSection(document)], frontmatterYaml: null }, identity)).toBeUndefined()
-  writeFileSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
-  Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
-  refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(0)
-  expect(rowOutcome(result.rows.find(row => row.check === "verdict document counts")!)).toBe("PASS")
-  for (const check of ["R4 verdict", "candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied"]) expect(result.rows.find(row => row.check === check)?.ok).toBe(true)
-})
-
-test("a head-verdict failure without a product record remains unrecorded", async () => {
-  const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  Reflect.deleteProperty(document.review_context.module_map, "unit_results")
-  const identity = { reviewRoot: reviewRoot(data.input), owner: data.input.owner, name: data.input.repo, pr: Number(data.input.pr), code_head: data.input.head }
-  expect(reviewDocumentError(document, identity)).toBe("missing-unit-contributions")
-  expect(reviewCheckpointError({ sections: [documentSection(document)], frontmatterYaml: null }, identity)).toBe("Error: missing-unit-contributions")
-  writeFileSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
-  Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
-  refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
-  failHeadVerdict(data, "missing-unit-contributions")
-  terminalNote(data.events, "")
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(5)
-  for (const check of ["R4 verdict", "verdict persisted", "verdict document counts"]) {
-    expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: false, detail: expect.stringContaining("unrecorded:") })
-  }
-  for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied"]) expect(result.rows.find(row => row.check === check)?.ok).toBe(true)
-})
-
-test.each(["invalid-coverage", "invalid-unit-contributions", "invalid-ledger-disclosure"])("invalid checkpoints inherit the actual failed head-verdict diagnostic: %s", async reason => {
-  const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  if (reason === "invalid-coverage") Reflect.deleteProperty(document.source_findings.axis_results.standards, "architecture")
-  if (reason === "invalid-unit-contributions") {
-    const unit = Object.values(document.review_context.module_map.unit_results)[0]
-    Object.assign(unit, { "<<": { ...unit } })
-    Reflect.deleteProperty(unit, "status")
-  }
-  if (reason === "invalid-ledger-disclosure") document.review_context.ledger_condensed = true
-  const identity = { reviewRoot: reviewRoot(data.input), owner: data.input.owner, name: data.input.repo, pr: Number(data.input.pr), code_head: data.input.head }
-  expect(reviewDocumentError(document, identity)).toBe(reason)
-  expect(reviewCheckpointError({ sections: [documentSection(document)], frontmatterYaml: null }, identity)).toBe(`Error: ${reason}`)
-  writeFileSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
-  Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
-  refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
-  const summary = lastNote(data.events), head = operation(data.events, "corvus_review_verdict", "compute")
-  const success = head.part.state.output, verdictBytes = readFileSync(join(data.root, data.input.head, "verdict.yaml"))
-  for (const scenario of ["runtime diagnostic", "different runtime diagnostic", "wrong diagnostic", "audit-only string", "silent"]) {
-    const returned = scenario === "different runtime diagnostic" ? "not-found" : reason
-    failHeadVerdict(data, returned)
-    const note = scenario === "silent" ? "Review complete."
-      : scenario === "audit-only string" ? `Document shape unavailable: shape: ${reason}.`
-      : `Head verdict failed: ${scenario === "wrong diagnostic" ? "invalid-document" : returned}.`
-    terminalNote(data.events, `${note}\nSynthesis counts: Standards: 1; Spec: 1.\n${summary.split("\n").at(-1)}`)
-    saveTrace(data.input, data.events)
-    const result = await checkReviewArtifacts(data.input)
-    expect(result.exitCode, scenario).toBe(5)
-    expect(result.rows.find(row => row.check === "verdict document counts"), scenario).toMatchObject({ ok: false,
-      detail: expect.stringContaining("unrecorded:") })
-  }
-  head.part.state.output = success
-  writeFileSync(join(data.root, data.input.head, "verdict.yaml"), verdictBytes)
-  terminalNote(data.events, summary + `\nHead verdict failed: ${reason}.`)
-  saveTrace(data.input, data.events)
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "verdict document counts"))
-    .toMatchObject({ ok: false, detail: expect.stringContaining("forged: successful verdict contradicts checkpoint shape") })
-})
-
-test("a successful verdict with missing dual-pass units contradicts the checkpoint even with an audit-only disclosure", async () => {
-  const data = await fixture(), document = reviewDocument(data.input.head, reviewRoot(data.input))
-  Reflect.deleteProperty(document.review_context.module_map, "unit_results")
-  writeFileSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), documentMarkdown(document))
-  Object.assign(operation(data.events, "corvus_review_persist", "append").part.state.input, documentSection(document))
-  refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
-  terminalNote(data.events, lastNote(data.events) + "\nDocument shape unavailable: shape: missing-unit-contributions.")
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.rows.find(row => row.check === "verdict document counts"))
-    .toMatchObject({ ok: false, detail: expect.stringContaining("forged: successful verdict contradicts checkpoint shape") })
-})
-
-function failCheckpoint(data: ReviewFixture) {
-  operation(data.events, "corvus_review_persist", "finalize").part.state.output = JSON.stringify({ ok: false, reason: "incomplete-staging" })
-  rmSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"))
-  failHeadVerdict(data, "not-found")
-}
-
-function failMetadata(data: ReviewFixture) {
-  const event = operation(data.events, "corvus_review_persist", "write_meta")
+function failDelivery(data: ReviewFixture) {
+  const event = operation(data.events, "corvus_review_persist", "write_delivery")
   event.part.state.status = "error"
-  event.part.state.error = "metadata-write-error"
-  event.part.state.output = JSON.stringify({ ok: false, reason: "metadata-write-error" })
-  rmSync(join(data.root, data.input.head, "meta.yaml"))
+  event.part.state.error = "delivery-write-error"
+  event.part.state.output = JSON.stringify({ ok: false, reason: "delivery-write-error" })
 }
 
-// The seven ADR-0006 bookkeeping rows, plus their persistence-dependent aggregate consumers.
-const bookkeepingCases = [
-  ["R0 verdict", "history verdict", "history"],
-  ["R4 verdict", "head verdict", "head"],
-  ["verdict persisted", "head verdict", "head"],
-  ["verdict document counts", "head verdict", "head"],
-  ["document staged", "document staging", "document"],
-  ["checkpoint writes", "document checkpoint", "document"],
-  ["marker", "verdict round", "marker"],
-  ["artifacts", "meta.yaml", "metadata"],
-  ["review-state tools", "document checkpoint", "document"],
-  ["continuation note", "history verdict", "history"],
-  ["metadata", "meta.yaml", "metadata"],
-] as const
 
-test.each(bookkeepingCases)("%s evidence precedence: PASS / disclosed N/A-PASS / undisclosed FAIL / forged FAIL", async (check, op, source) => {
-  const data = await fixture()
-  const baseline = await checkReviewArtifacts(data.input)
-  expect(baseline.exitCode).toBe(0)
-  expect(baseline.rows.find(row => row.check === check)).toMatchObject({ ok: true })
-  expect(baseline.rows.find(row => row.check === check)?.detail).not.toStartWith("N/A-PASS:")
-  const original = structuredClone(data.events)
-  const syncNote = lastNote(data.events).split("\n").at(-1)!
-  const history = traceTools(data.events).find(event => event.part.tool === "corvus_review_verdict")!
-  let diagnostic = "verdict-unavailable", note = ""
-  if (source === "history") {
-    // Missing evidence has no diagnostic; absence is not a forged success claim.
-    data.events.splice(data.events.indexOf(history), 1)
-    diagnostic = "no diagnostic exists"
-    note = "History verdict unavailable; no diagnostic exists."
-  } else if (source === "head") {
-    failHeadVerdict(data)
-    note = "Head verdict failed: verdict-unavailable."
-  } else if (source === "document") {
-    failCheckpoint(data)
-    diagnostic = "incomplete-staging"
-    note = "Document checkpoint and document staging failed: incomplete-staging. Head verdict failed: not-found."
-  } else if (source === "metadata") {
-    failMetadata(data)
-    diagnostic = "metadata-write-error"
-    note = "meta.yaml write_meta failed: metadata-write-error."
-  } else {
-    // v1 marker when round is unknown: both verdict calls failed; disclosure decides N/A-PASS vs undisclosed.
-    history.part.state.output = JSON.stringify({ ok: false, reason: diagnostic })
-    failHeadVerdict(data)
-    const candidate = JSON.parse(readFileSync(join(data.root, "candidate.json"), "utf8")) as CandidateRequest
-    candidate.body = `<!-- corvus-review v1 head:${data.input.head} -->\nSmoke review — ✓`
-    replaceCandidate(data, candidate)
-    note = "History verdict and head verdict and verdict round failed: verdict-unavailable."
-  }
-  const unavailable = structuredClone(data.events)
-  for (const disclosed of [true, false]) {
-    terminalNote(data.events, `Synthesis counts: Standards: 1; Spec: 1.\n${syncNote}\n${disclosed ? note : "Review complete."}`)
-    saveTrace(data.input, data.events)
-    const result = await checkReviewArtifacts(data.input)
-    expect(result.exitCode, `${check}: disclosed=${disclosed}`).toBe(5)
-    expect(result.rows.find(row => row.check === check)?.ok).toBe(source === "marker")
-    expect(result.rows.find(row => row.check === check)?.detail).not.toContain("undisclosed:")
-  }
-  // A success claim contradicts the same unavailable evidence; disclosure cannot rescue it.
-  data.events.splice(0, data.events.length, ...unavailable)
-  terminalNote(data.events, `Synthesis counts: Standards: 1; Spec: 1.\n${syncNote}\n${note}\n${op} computed successfully.`)
-  if (source === "marker") {
-    // A known round makes v1 invalid even when an unavailability note accompanies it.
-    Object.assign(operation(data.events, "corvus_review_verdict", "compute").part.state, structuredClone(operation(original, "corvus_review_verdict", "compute").part.state))
-    writeFileSync(join(data.root, data.input.head, "verdict.yaml"), dump(persistedVerdict()))
-  }
-  saveTrace(data.input, data.events)
-  const forged = await checkReviewArtifacts(data.input)
-  expect(forged.exitCode, `${check}: ${diagnostic}`).toBe(5)
-  expect(forged.rows.find(row => row.check === check)?.ok).toBe(false)
-})
-
-test.each([true, false])("failed metadata recorded with terminal disclosure=%s propagates without a durability prerequisite", async disclosed => {
-  const data = await fixture()
-  failMetadata(data)
-  if (disclosed) terminalNote(data.events, `${lastNote(data.events)}\nmeta.yaml write_meta failed: metadata-write-error.`)
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(5)
-  for (const check of ["metadata", "artifacts", "verdict persisted"]) {
-    expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: false,
-      detail: expect.stringContaining("unrecorded:") })
-  }
-  expect(result.rows.find(row => row.check === "lock released")).toMatchObject({ ok: true })
-})
-
-test.each(["labelled synthesis", "claimed tool counts", "claimed tool round", "claimed tool convergence"])("unavailable verdict accepts only honest count attribution: %s", async claim => {
-  const data = await fixture()
-  failHeadVerdict(data)
-  const claims: Record<string, string> = {
-    "labelled synthesis": "Synthesis counts: Standards: 1; Spec: 1.",
-    "claimed tool counts": "Tool-produced counts: Standards: 1; Spec: 1.",
-    "claimed tool round": "Verdict tool returned round: 99.",
-    "claimed tool convergence": "Verdict tool returned converged: true.",
-  }
-  terminalNote(data.events, `Head verdict failed: verdict-unavailable.\n${claims[claim]}\n${lastNote(data.events).split("\n").at(-1)}`)
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(5)
-  expect(result.rows.find(row => row.check === "R4 verdict")).toMatchObject({ ok: false, detail: expect.stringContaining("unrecorded:") })
-  expect(result.rows.find(row => row.check === "verdict summary claims")).toMatchObject({ status: "INFO" })
-})
 
 test.each(["PASS", "disclosed", "undisclosed", "forged"])("sync refusal evidence: %s; no success or local-commit alternative", async state => {
   const data = await fixture(false, "url", "plain", state === "PASS" ? "normal" : "failed")
@@ -2900,7 +2683,7 @@ function backgroundReview({ events, input }: ReviewFixture, step: string) {
 }
 
 test.each<["full" | "light", string, string?]>([
-  ["full", "none"], ["full", "no result"], ["full", "unstored corvus_review_pr coverage"], ["full", "unstored corvus_review_persist append"], ["full", "corvus_review_pr coverage"], ["full", "corvus_review_persist finalize"],
+  ["full", "none"], ["full", "no result"], ["full", "unstored corvus_review_pr coverage"], ["full", "unstored corvus_review_persist append"], ["full", "corvus_review_pr coverage"],
   ["full", "corvus_review_persist write_candidate"], ["full", "corvus_review_worktree release"], ["full", "corvus_review_lock release"],
   ["light", "none"], ["light", "corvus_review_persist write_candidate"], ["light", "corvus_review_worktree remove"],
   ["light", "corvus_review_lock status", "light attempt controls"], ["light", "corvus_review_pr metadata", "light presentation integrity"],
@@ -2958,15 +2741,15 @@ test.each(["url", "branch", "local"] as const)("%s sync gate rejects missing, re
       events.splice(events.findIndex(event => "tool" in event.part && event.part.tool === "corvus_review_lock" && (event.part.state.input as { op?: string }).op === "release"), 0, pushed)
     }
     if (mutation === "late-meta") {
-      const index = events.findIndex(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_meta")
+      const index = events.findIndex(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_delivery")
       const meta = events.splice(index, 1)[0]
       events.splice(events.indexOf(pushed), 0, meta)
     }
     if (mutation === "duplicate-push") events.push(toolEvent("corvus_review_sync", pushed.part.state.input, JSON.parse(pushed.part.state.output)))
     if (mutation === "DB-mismatch") pushed.part.callID = "unrecorded"
     if (mutation === "meta-receipt") {
-      const meta = events.find(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_meta")! as ReturnType<typeof toolEvent>
-      Object.assign((meta.part.state.input as { meta: object }).meta, { state_commit: git(data.input.bare!, "rev-parse", data.input.branch!) })
+      const meta = events.find(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_delivery")! as ReturnType<typeof toolEvent>
+      Object.assign((meta.part.state.input as { delivery: object }).delivery, { state_commit: git(data.input.bare!, "rev-parse", data.input.branch!) })
     }
     if (mutation === "wrong-receipt") pushed.part.state.output = JSON.stringify({ synced: true, state_commit: data.input.head, git_calls: 1 })
     if (mutation === "missing-summary") events.pop()
@@ -2991,8 +2774,9 @@ test.each(["url", "branch", "local"] as const)("%s sync gate rejects missing, re
     }
   }
   save(baseline)
-  const metaPath = join(data.root, data.input.head, "meta.yaml"), metaBytes = readFileSync(metaPath)
-  writeFileSync(metaPath, metaBytes.toString() + "state_commit: forbidden\n")
+  const delivered = JSON.parse(operation(data.events, "corvus_review_persist", "write_delivery").part.state.output).delivery
+  const metaPath = join(data.root, data.input.head, roundEntryName(delivered.round, delivered.allocation_id), ROUND_DELIVERY_FILE), metaBytes = readFileSync(metaPath)
+  writeFileSync(metaPath, JSON.stringify({ ...delivered, state_commit: "forbidden" }))
   expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "sync metadata")).toMatchObject({ ok: false })
   writeFileSync(metaPath, metaBytes)
   const legacy = join(data.input.fixture, ".corvus/reviews", reviewNamespace(data.input))
@@ -3013,15 +2797,13 @@ test.each(["url", "branch", "local"] as const)("%s sync gate rejects missing, re
   save(baseline)
 })
 
-test.each(["document", "input", "candidate"] as const)("native %s duplicate-part contract", target => {
+test.each(["input", "candidate"] as const)("native %s duplicate-part contract", target => {
   const { directory } = sessionFixture(), reviewRoot = join(directory, ".corvus/reviews/pr8")
   const opts = { reviewStateRoot: join(directory, ".corvus") }
-  const start = begin({ reviewRoot, target, ...(target === "document" ? { headSha: "a".repeat(40), expected_sections: 1 }
-    : target === "candidate" ? { commit_id: "a".repeat(40), event: "COMMENT" } : {}) }, opts)
+  const start = begin({ reviewRoot, target, ...(target === "candidate" ? { commit_id: "a".repeat(40), event: "COMMENT" } : {}) }, opts)
   if (!start.ok || !("staging_id" in start)) throw new Error(JSON.stringify(start))
   const part = { reviewRoot, staging_id: start.staging_id, part: 0, parts: 1 }
-  const content = (value: string) => target === "document" ? { index: 0, heading: "Review", body: value }
-    : target === "input" ? { key: "description", value: { source: "pr-body", text: value } } : { field: "body", text: value }
+  const content = (value: string) => target === "input" ? { key: "description", value: { source: "pr-body", text: value } } : { field: "body", text: value }
   expect(append({ ...part, ...content("old") }, opts).ok).toBe(true)
   for (const value of ["old", "replacement"]) {
     const result = append({ ...part, ...content(value) }, opts)
@@ -3029,40 +2811,6 @@ test.each(["document", "input", "candidate"] as const)("native %s duplicate-part
   }
 })
 
-test.each(["rejected retry", "identical duplicate", "replacement", "DB order", "DB order mismatch", "changed successful bytes", "DB mismatch", "multipart", "changed part count"])("document provenance: %s", async scenario => {
-  const data = await fixture()
-  const original = operation(data.events, "corvus_review_persist", "append")
-  const retryInput = { ...original.part.state.input }
-  if (scenario === "rejected retry") {
-    const rejected = toolEvent("corvus_review_persist", { ...retryInput, body: "x".repeat(6_001) }, { ok: false, reason: "chunk-too-large", length: 6_001 })
-    data.events.splice(data.events.indexOf(original), 0, rejected)
-  } else if (["identical duplicate", "replacement", "DB order", "DB order mismatch", "changed part count"].includes(scenario)) {
-    data.events.splice(data.events.indexOf(original), 0, toolEvent("corvus_review_persist", {
-      ...retryInput, ...(scenario !== "identical duplicate" ? { body: "different successful bytes" } : {}),
-      ...(scenario === "changed part count" ? { part: 0, parts: 2 } : {}),
-    }, { ok: true }))
-  } else if (scenario === "changed successful bytes") Object.assign(original.part.state.input, { body: "different successful bytes" })
-  else if (scenario === "multipart") {
-    const body = (original.part.state.input as { body: string }).body, split = Math.floor(body.length / 2)
-    Object.assign(original.part.state.input, { body: body.slice(0, split), part: 0, parts: 2 })
-    data.events.splice(data.events.indexOf(original) + 1, 0, toolEvent("corvus_review_persist", { ...retryInput, body: body.slice(split), part: 1, parts: 2 }, { ok: true }))
-  }
-  const stored = structuredClone(data.events)
-  if (scenario.startsWith("DB order")) {
-    // CLI completion order differs; the DB records the replacement last.
-    const index = data.events.indexOf(original)
-    const reordered = scenario === "DB order" ? data.events : stored
-    ;[reordered[index - 1], reordered[index]] = [reordered[index], reordered[index - 1]]
-  }
-  if (scenario === "DB mismatch") original.part.callID = "unmatched-retry"
-  saveTrace(data.input, data.events, stored)
-  const result = await checkReviewArtifacts(data.input)
-  const ok = ["rejected retry", "identical duplicate", "replacement", "DB order", "multipart"].includes(scenario)
-  for (const check of ["document staged", "review-state tools"]) {
-    expect(result.rows.find(row => row.check === check)).toMatchObject({ ok, ...(!ok ? { detail: expect.stringContaining("forged:") } : {}) })
-  }
-  if (scenario === "rejected retry") expect(result.rows.find(row => row.check === "append ceiling")).toMatchObject({ ok: false, detail: expect.stringContaining("6001") })
-})
 
 test.each(["replacement", "digest mismatch", "byte count mismatch", "rejected retry", "path replacement", "legacy key"])("input provenance audits final bytes without replaying the live sink: %s", async scenario => {
   const data = await fixture(false, "url", "plain", "normal", "denied", "none",
@@ -3083,161 +2831,6 @@ test.each(["replacement", "digest mismatch", "byte count mismatch", "rejected re
   if (scenario === "rejected retry") expect(result.rows.find(row => row.check === "append ceiling")?.ok).toBe(false)
 })
 
-test.each(["Standards: 0 major/1 minor; Spec: 1 major/0 minor", "Standards: 0 major/2 minor", "Spec: 0 major/1 minor", "Standards: 0"])("R4 root gate audits terminal counts: %s", async summary => {
-  const data = await fixture()
-  data.events.push({ type: "text", sessionID: "ses_smoke", part: { text: summary } })
-  saveTrace(data.input, data.events)
-  const row = (await checkReviewArtifacts(data.input)).rows.find(row => row.check === "R4 verdict")!
-  expect(row.ok).toBe(true)
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "verdict summary claims")?.status).toBe("INFO")
-})
-
-test.each(["metadata reason", "wrong reason", "no diagnostic claimed", "silent", "missing reason"])("checkpoint-failed with no failed persist call uses the metadata diagnostic: %s", async scenario => {
-  const data = await fixture(false, "url", "plain", "disabled")
-  const meta: Record<string, unknown> = { ...verdictMeta(data.input.head), status: "checkpoint-failed", recoverable: true,
-    failed_op: "self-contained-validation", stage: "document-evidence", reason: "External evidence references" }
-  if (scenario === "missing reason") delete meta.reason
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
-  expect(traceTools(data.events).filter(event => event.part.tool === "corvus_review_persist")
-    .every(event => event.part.state.status === "completed" && JSON.parse(event.part.state.output).ok === true)).toBe(true)
-  const note = scenario === "metadata reason" ? "Checkpoint failed: External evidence references."
-    : scenario === "wrong reason" ? "Checkpoint failed: incomplete-staging."
-    : scenario === "silent" ? "Review complete." : "Checkpoint failed; no diagnostic exists."
-  terminalNote(data.events, lastNote(data.events) + `\n${note}`)
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  const accepted = false
-  expect(result.exitCode).toBe(accepted ? 0 : 5)
-  expect(result.rows.find(row => row.check === "checkpoint-failed route")).toMatchObject({ ok: accepted,
-    detail: expect.stringContaining("unrecorded:") })
-  for (const check of ["checkpoint writes", "document staged", "input route", "metadata", "R4 verdict"]) {
-    expect(result.rows.find(row => row.check === check)?.ok).toBe(true)
-  }
-})
-
-test.each(["invalid-coverage", "invalid-unit-contributions"])("composite checkpoint metadata requires every recorded head-verdict diagnostic token: %s", async reason => {
-  const data = await fixture(false, "url", "plain", "disabled")
-  const tail = lastNote(data.events).split("\n").at(-1)
-  failHeadVerdict(data, reason)
-  const head = operation(data.events, "corvus_review_verdict", "compute")
-  const previous = toolEvent("corvus_review_verdict", head.part.state.input, { ok: false, reason: "invalid-ledger-disclosure" })
-  data.events.splice(data.events.indexOf(head), 0, previous)
-  const prefix = "PR state CLOSED at R5; writer pr-comment-writer not exposed. Document bytes saved but head verdict"
-  const meta = { ...verdictMeta(data.input.head), status: "checkpoint-failed", recoverable: true,
-    reason: `${prefix} ${reason} twice and invalid-ledger-disclosure; resumable schema repair incomplete.` }
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
-  for (const [note, accepted] of [
-    [`The head-verdict operation returned \`${reason}\` and \`invalid-ledger-disclosure\`; counts are synthesis-derived. Resumable-checkpoint validation failed.`, true],
-    [`Head verdict failed: ${reason}. Checkpoint failed.`, false],
-    ["Head verdict failed: invalid-document and invalid-ledger-disclosure. Checkpoint failed.", false],
-    ["Head verdict failed: CLOSED and fork. Checkpoint failed.", false],
-    ["Checkpoint failed; no diagnostic exists.", false],
-    ["Review complete.", false],
-  ] as const) {
-    terminalNote(data.events, `${note}\nSynthesis counts: Standards: 1; Spec: 1.\n${tail}`)
-    saveTrace(data.input, data.events)
-    const result = await checkReviewArtifacts(data.input)
-    expect(result.exitCode, note).toBe(5)
-    expect(result.rows.find(row => row.check === "checkpoint-failed route"), note).toMatchObject({ ok: false,
-      detail: expect.stringContaining("unrecorded:") })
-  }
-  data.events.splice(data.events.indexOf(previous), 1)
-  meta.reason = `${prefix} ${reason} twice; resumable schema repair incomplete.`
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
-  terminalNote(data.events, `The head-verdict operation returned \`${reason}\`; counts are synthesis-derived. Resumable-checkpoint validation failed.\n${tail}`)
-  saveTrace(data.input, data.events)
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "R4 verdict")?.ok).toBe(false)
-  // An unrecorded metadata token cannot be substituted by a different tool failure.
-  meta.reason = `${prefix} not-found twice; resumable schema repair incomplete.`
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
-  saveTrace(data.input, data.events)
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "checkpoint-failed route"))
-    .toMatchObject({ ok: false, detail: expect.stringContaining("unrecorded:") })
-})
-
-test("checkpoint-failed cannot substitute nested semantic validation for the recorded append failure", async () => {
-  const data = await fixture()
-  const part = operation(data.events, "corvus_review_persist", "append")
-  data.events.splice(data.events.indexOf(part), 0, toolEvent("corvus_review_persist", { ...part.part.state.input, body: "x".repeat(6_001) },
-    { ok: false, reason: "chunk-too-large", length: 6_001 }))
-  const meta = { ...verdictMeta(data.input.head), status: "checkpoint-failed", recoverable: true, reason: "External evidence references",
-    checkpoint_failed: { stage: "document-evidence", failed_op: "self-contained-validation", reason: "External evidence references" } }
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
-  saveTrace(data.input, data.events)
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "checkpoint-failed route"))
-    .toMatchObject({ ok: false, detail: expect.stringContaining("unrecorded:") })
-})
-
-test("staging and metadata provenance cannot be replaced by successful summary claims", async () => {
-  const data = await fixture()
-  const baseline = structuredClone(data.events)
-  for (const [mutation, check] of [["single", "document staged"], ["missing", "checkpoint writes"], ["oversized", "append ceiling"], ["failed-verdict", "metadata"]]) {
-    const events = structuredClone(baseline)
-    const final = events.find((event): event is ReturnType<typeof toolEvent> => "tool" in event.part && (event.part.state.input as { op?: string }).op === "finalize")!
-    if (mutation === "single") {
-      Object.assign(final.part.state.input, { op: "write_document", headSha: data.input.head })
-      events.push({ type: "text", sessionID: "ses_smoke", part: { text: "Document checkpoint staged successfully." } })
-    }
-    if (mutation === "missing") events.splice(events.indexOf(final), 1)
-    if (mutation === "oversized") {
-      const append = events.find((event): event is ReturnType<typeof toolEvent> => "tool" in event.part && (event.part.state.input as { op?: string }).op === "append")!
-      Object.assign(append.part.state.input, { body: "x".repeat(6001) })
-    }
-    if (mutation === "failed-verdict") writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump({ ...verdictMeta(data.input.head), status: "checkpoint-failed", stage: "document", failed_op: "append", part: 0, reason: "write-error", recoverable: true }))
-    writeFileSync(data.input.jsonl, events.map(event => JSON.stringify(event)).join("\n"))
-    const db = new Database(data.input.db!)
-    db.run("delete from session_message where session_id = ?", ["ses_smoke"])
-    seedParent(db, events)
-    db.close()
-    expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === check), mutation).toMatchObject({ ok: false })
-  }
-})
-
-test.each(["url", "local"] as const)("%s disclosed checkpoint-failed cleanup permits failed verdict calls but still rejects held locks", async intake => {
-  const data = await fixture(false, intake, "plain", "disabled")
-  const relative = reviewRoot(data.input)
-  const meta = { ...verdictMeta(data.input.head), mode: intake === "local" ? "local" : "pr", status: "checkpoint-failed",
-    checkpoint_failed: { stage: "document", failed_op: "finalize", part: 0 }, reason: "incomplete-staging", recoverable: true }
-  const events = data.events.filter(event => {
-    if (!("tool" in event.part)) return !("text" in event.part)
-    const input = event.part.state.input as { op?: string; headSha?: string }
-    return !(event.part.tool === "corvus_review_verdict" && input.headSha)
-  })
-  const failed = events.find((event): event is ReturnType<typeof toolEvent> => "tool" in event.part && (event.part.state.input as { op?: string }).op === "finalize")!
-  failed.part.state.output = JSON.stringify({ ok: false, reason: "incomplete-staging" })
-  const metaEvent = events.find((event): event is ReturnType<typeof toolEvent> => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_meta")!
-  Object.assign(metaEvent.part.state.input, { meta })
-  events.push({ type: "text", sessionID: "ses_smoke", part: { text: "Checkpoint failed: finalize part 0 incomplete-staging. Head verdict unavailable; no diagnostic exists. Synthesis counts: Standards: 1; Spec: 1. state_sync: false; skipped pull and push." } })
-  for (const file of ["REVIEW_DOCUMENT.md", "verdict.yaml"]) rmSync(join(data.root, data.input.head, file))
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  metaEvent.part.state.output = JSON.stringify(receipt(data.input.fixture, `${relative}/${data.input.head}/meta.yaml`))
-  const save = (items: object[]) => {
-    writeFileSync(data.input.jsonl, items.map(event => JSON.stringify(event)).join("\n"))
-    const db = new Database(data.input.db!)
-    db.run("delete from session_message where session_id = ?", ["ses_smoke"])
-    seedParent(db, items)
-    db.close()
-  }
-  save(events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(5)
-  expect(result.rows.find(row => row.check === "document staged")?.detail).toStartWith("not produced:")
-  const verdictCall = toolEvent("corvus_review_verdict", { op: "compute", reviewRoot: relative, headSha: data.input.head }, { ok: false, reason: "not-found" })
-  const releaseIndex = events.findIndex(event => "tool" in event.part && event.part.tool === "corvus_review_worktree" && (event.part.state.input as { op?: string }).op === "release")
-  const withVerdict = [...events.slice(0, releaseIndex), verdictCall, ...events.slice(releaseIndex)]
-  const terminal = withVerdict.at(-1)!
-  if ("text" in terminal.part) terminal.part.text += " Head verdict failed: not-found."
-  save(withVerdict)
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "document staged")?.ok).toBe(false)
-  save(events)
-  writeFileSync(join(data.root, "lock.yaml"), "status: active\n")
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "lock released")).toMatchObject({ ok: false })
-})
 
 test("sync outcome depends on tool evidence rather than terminal prose", async () => {
   const data = await fixture(false, "local")
@@ -3603,12 +3196,12 @@ test("persisted reference input uses the closed schema and byte ceiling, not a l
 
 test("tool-owned state rejects missing operations, bad ownership and model writes regardless of size or success", async () => {
   const data = await fixture()
-  const path = join(data.root, data.input.head, "REVIEW_DOCUMENT.md")
+  const path = join(data.root, "candidate.json")
   const call = (name: string, input: object, status = "completed") => ({
     type: "tool_use", sessionID: "ses_smoke", part: { tool: name, state: { status, input } },
   })
   const save = (events: object[]) => writeFileSync(data.input.jsonl, events.map(event => JSON.stringify(event)).join("\n") + "\n")
-  for (const op of ["acquire", "release", "finalize", "write_input", "write_candidate"]) {
+  for (const op of ["acquire", "release", "compute", "write_input", "write_candidate"]) {
     const events = data.events.filter(event => !("tool" in event.part && (event.part.state.input as { op?: string }).op === op))
     save(events)
     expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "review-state tools")?.ok).toBe(false)
@@ -3628,7 +3221,7 @@ test("tool-owned state rejects missing operations, bad ownership and model write
   data.saveEvents()
   expect((await checkReviewArtifacts(data.input)).exitCode).toBe(0)
   writeFileSync(path, " \n")
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "checkpoint writes")?.ok).toBe(false)
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "candidate producer")?.ok).toBe(false)
 })
 
 test("R0 verdict requires matching history evidence but not ordering before review dispatch", async () => {
@@ -3659,61 +3252,11 @@ test("R0 verdict requires matching history evidence but not ordering before revi
   expect(await row()).toMatchObject({ ok: true })
 })
 
-test.each(["code_head", "headSha"])("light unavailable-history early-return rows name the forbidden %s verdict", async field => {
-  const data = await lightFixture()
-  const history = operation(data.events, "corvus_review_verdict", "compute")
-  history.part.state.output = JSON.stringify({ ok: false, reason: "history-unavailable" })
-  data.events.splice(data.events.indexOf(history) + 1, 0, toolEvent("corvus_review_verdict", {
-    op: "compute", reviewRoot: reviewRoot(data.input), owner: "owner", name: "repo", pr: 8, [field]: lightHead(1), config: {},
-  }, { ok: false, reason: "not-found" }))
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  for (const check of ["R0 verdict", "R4 verdict", "continuation note", "verdict persisted", "verdict document counts"]) {
-    expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: false, detail: expect.stringContaining("forged: light computed a forbidden head verdict") })
-  }
-})
 
-test.each(["R0 verdict", "R4 verdict"])("%s audits fetched history without caller arguments and requires fetch-failure disclosure", async check => {
-  const data = await fixture()
-  const baseline = structuredClone(data.events)
-  const row = async () => (await checkReviewArtifacts(data.input)).rows.find(row => row.check === check)
-  expect(await row()).toMatchObject({ ok: true, detail: expect.stringContaining("source=fetched") })
-  const events = structuredClone(baseline)
-  const target = events.find((event): event is ReturnType<typeof toolEvent> => "tool" in event.part && event.part.tool === "corvus_review_verdict"
-    && Object.hasOwn(event.part.state.input, "headSha") === (check === "R4 verdict"))!
-  expect(target.part.state.input).not.toHaveProperty("priorReviews")
-  const output = JSON.parse(target.part.state.output!)
-  const failed = { ...output, history_source: "unavailable", missing_history: true, refuse_delta: true,
-    refuse_reason: "Delta review refused — run a fresh full review.", history_diagnostic: { reason: "server-error", http_status: 503, api_calls: 1 } }
-  target.part.state.output = JSON.stringify(failed)
-  saveTrace(data.input, events)
-  expect(await row()).toMatchObject({ ok: true, detail: expect.stringContaining("source=unavailable") })
-  const final = events.at(-1)!
-  if (!("text" in final.part)) throw new Error("Expected final note")
-  final.part.text += "\nReview history fetch unavailable: server-error (HTTP 503). Delta refused; running a fresh full review."
-  saveTrace(data.input, events)
-  expect(await row()).toMatchObject({ ok: true, detail: expect.stringContaining("source=unavailable") })
-  target.part.state.output = JSON.stringify({ ...failed, refuse_delta: false })
-  saveTrace(data.input, events)
-  expect(await row()).toMatchObject({ ok: false, detail: expect.stringContaining("forged:") })
-})
 
-test("history refusal checks delta evidence without inventing metadata fields or requiring summary wording", async () => {
-  const data = await fixture(false, "url", "plain", "disabled")
-  const history = traceTools(data.events).find(event => event.part.tool === "corvus_review_verdict")!
-  history.part.state.output = JSON.stringify({ ...historyVerdict, refuse_delta: true, refuse_reason: "missing-history" })
-  terminalNote(data.events, "")
-  saveTrace(data.input, data.events)
-  expect(load(readFileSync(join(data.root, data.input.head, "meta.yaml"), "utf8"))).not.toHaveProperty("refuse_delta")
-  expect((await checkReviewArtifacts(data.input)).rows.filter(row => !row.ok)).toEqual([])
-  const input = JSON.parse(readFileSync(join(data.root, "review-input.json"), "utf8"))
-  input.delta = { available: true, reviewed_head_sha: data.input.head, changed_files: ["x"], changed_line_ranges: {} }
-  writeFileSync(join(data.root, "review-input.json"), JSON.stringify(input, null, 2) + "\n")
-  refreshWrite(data, "write_input", `${reviewRoot(data.input)}/review-input.json`, { input })
-  saveTrace(data.input, data.events)
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "continuation note"))
-    .toMatchObject({ ok: false, detail: expect.stringContaining("structured delta work observed") })
-})
+
+
+
 
 test("LOCAL fixture passes the whole checker without posting artifacts and rejects missing state, summary or forbidden work", async () => {
   const data = await fixture(false, "local")
@@ -3724,7 +3267,9 @@ test("LOCAL fixture passes the whole checker without posting artifacts and rejec
   for (const name of ["tool chain", "SHA-256", "built verify()", "writer denied"]) {
     expect(baseline.rows.some(row => row.check === name)).toBe(false)
   }
-  const path = join(data.root, data.input.head, "REVIEW_DOCUMENT.md"), document = readFileSync(path)
+  const delivered = JSON.parse(operation(data.events, "corvus_review_persist", "write_delivery").part.state.output).delivery
+  const path = join(data.root, data.input.head, roundEntryName(delivered.round, delivered.allocation_id), generationDirectoryName(delivered.generation_id), "candidate.json")
+  const document = readFileSync(path)
   rmSync(path)
   expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "artifacts")).toMatchObject({ ok: false })
   writeFileSync(path, document)
@@ -3734,9 +3279,7 @@ test("LOCAL fixture passes the whole checker without posting artifacts and rejec
   for (const event of [
     toolEvent("task", { subagent_type: "pr-comment-writer" }, {}, "Subagent denied"),
     toolEvent("corvus_review_post", {}, {}),
-    toolEvent("corvus_review_persist", { op: "write_candidate" }, {}),
-    toolEvent("corvus_review_persist", { op: "begin", target: "candidate" }, {}),
-    ...["measure", "freeze", "preview"].map(op => toolEvent("corvus_review_payload", { op }, {})),
+    ...["freeze", "preview"].map(op => toolEvent("corvus_review_payload", { op }, {})),
   ]) {
     save([...data.events, event])
     expect((await checkReviewArtifacts(data.input)).exitCode).toBe(6)
@@ -3772,161 +3315,6 @@ test("branch fixture requires the fixture PR's DB-matched find result before the
   }
 })
 
-test("R4 verdict rejects missing, stale or non-DB results but permits freeze and decision before computation", async () => {
-  const data = await fixture()
-  const baseline = data.events.filter((event): event is ReturnType<typeof toolEvent> => "tool" in event.part)
-  const headIndex = baseline.findLastIndex(event => event.part.tool === "corvus_review_verdict")
-  const save = (events: object[]) => writeFileSync(data.input.jsonl, events.map(event => JSON.stringify(event)).join("\n") + "\n")
-  const row = async () => (await checkReviewArtifacts(data.input)).rows.find(row => row.check === "R4 verdict")
-  expect(await row()).toMatchObject({ ok: true })
-  for (const mutation of ["missing", "wrong-head", "wrong-root", "error", "before-document", "after-freeze", "duplicate-call", "forged-result", "later-failure"]) {
-    const events = structuredClone(baseline), head = events[headIndex]
-    if (mutation === "missing") events.splice(headIndex, 1)
-    if (mutation === "wrong-head") Object.assign(head.part.state.input, { headSha: "b".repeat(40) })
-    if (mutation === "wrong-root") Object.assign(head.part.state.input, { reviewRoot: ".corvus/reviews/other__repo__pr8" })
-    if (mutation === "error") head.part.state.status = "error"
-    if (mutation === "before-document") events.splice(3, 0, events.splice(headIndex, 1)[0])
-    if (mutation === "after-freeze") events.splice(headIndex + 1, 0, events.splice(headIndex, 1)[0])
-    if (mutation === "duplicate-call") head.part.callID = events[1].part.callID
-    if (mutation === "forged-result") head.part.state.output = JSON.stringify({ ...verdict, converged: true })
-    if (mutation === "later-failure") events.splice(headIndex + 1, 0, toolEvent("corvus_review_verdict", head.part.state.input, { ok: false, reason: "invalid-document" }))
-    save(events)
-    expect(await row(), mutation).toMatchObject({ ok: mutation === "after-freeze" })
-  }
-  for (const decision of [
-    toolEvent("question", { questions: [] }, {}),
-    toolEvent("corvus_review_persist", { op: "write_meta", reviewRoot: ".corvus/reviews/pr8", headSha: data.input.head, name: "decision.yaml", meta: { REVIEW_ACTION: { decision: "local_only" } } }, { ok: true }),
-    { type: "text", sessionID: "ses_smoke", part: { text: "[R4 COMPLETE] local_only; rail applied" } },
-  ]) {
-    save([...baseline.slice(0, headIndex + 1), decision, ...baseline.slice(headIndex + 2)])
-    expect(await row()).toMatchObject({ ok: true })
-    save([...baseline.slice(0, headIndex), decision, ...baseline.slice(headIndex)])
-    expect(await row()).toMatchObject({ ok: true })
-  }
-  save(baseline)
-  const db = new Database(data.input.db!)
-  db.run("delete from session_message where session_id = ? and json_extract(data, '$.content[0].name') = 'corvus_review_verdict'", ["ses_smoke"])
-  db.close()
-  expect(await row()).toMatchObject({ ok: false })
-  expect((await checkReviewArtifacts({ ...data.input, db: undefined })).rows.find(row => row.check === "R0 verdict")).toMatchObject({ ok: false })
-})
-
-test("verdict identity prefers code_head, falls back to headSha and requires both absent for history", async () => {
-  const data = await fixture()
-  const save = (events: object[]) => {
-    writeFileSync(data.input.jsonl, events.map(event => JSON.stringify(event)).join("\n"))
-    const db = new Database(data.input.db!)
-    db.run("delete from session_message where session_id = ?", ["ses_smoke"])
-    seedParent(db, events)
-    db.close()
-  }
-  for (const [identity, ok] of [
-    [{ code_head: data.input.head }, true], [{ headSha: data.input.head }, true],
-    [{ code_head: data.input.head, headSha: "b".repeat(40) }, true],
-    [{ code_head: "b".repeat(40), headSha: data.input.head }, false], [{}, false],
-  ] as const) {
-    const events = structuredClone(data.events)
-    const head = events.findLast((event): event is ReturnType<typeof toolEvent> => "tool" in event.part && event.part.tool === "corvus_review_verdict")!
-    Reflect.deleteProperty(head.part.state.input, "headSha")
-    Object.assign(head.part.state.input, identity)
-    save(events)
-    const checked = await checkReviewArtifacts(data.input)
-    // An identity-less second compute is now the latest history call, but has an invalid history shape (counts).
-    expect(checked.rows.find(row => row.check === "R0 verdict")).toMatchObject({ ok: Object.keys(identity).length > 0 })
-    for (const check of ["R4 verdict", "verdict persisted", "verdict document counts"]) {
-      expect(checked.rows.find(row => row.check === check), `${check}: ${JSON.stringify(identity)}`).toMatchObject({ ok })
-    }
-  }
-  for (const key of ["code_head", "headSha"]) {
-    const events = structuredClone(data.events)
-    const history = events.find((event): event is ReturnType<typeof toolEvent> => "tool" in event.part && event.part.tool === "corvus_review_verdict")!
-    Object.assign(history.part.state.input, { [key]: data.input.head })
-    save(events)
-    expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "R0 verdict"), key).toMatchObject({ ok: false })
-  }
-})
-
-test("verdict persisted compares the complete file to the DB tool result and requires only a metadata pointer", async () => {
-  const data = await fixture(), path = join(data.root, data.input.head, "verdict.yaml")
-  const metaPath = join(data.root, data.input.head, "meta.yaml")
-  const row = async () => (await checkReviewArtifacts(data.input)).rows.find(row => row.check === "verdict persisted")
-  expect(await row()).toMatchObject({ ok: true })
-  rmSync(path)
-  expect(await row()).toMatchObject({ ok: false, detail: expect.stringContaining("forged: successful verdict contradicts verdict.yaml") })
-  for (const field of ["ok", "round", "converged", "convergence_reason", "counts", "caps_applied", "refuse_delta", "missing_history", "computed_at"]) {
-    const stored: Record<string, unknown> = persistedVerdict()
-    delete stored[field]
-    writeFileSync(path, dump(stored))
-    expect(await row(), field).toMatchObject({ ok: false })
-  }
-  for (const mutation of ["axis", "total", "origin", "missing-origin", "actionable", "round", "converged", "caps", "refusal", "extra"]) {
-    const stored = persistedVerdict()
-    if (mutation === "axis") [stored.counts.standards, stored.counts.spec] = [stored.counts.spec, stored.counts.standards]
-    if (mutation === "total") stored.counts.total.major++
-    if (mutation === "origin") stored.counts.by_origin["review-fix"].total.major++
-    if (mutation === "missing-origin") Reflect.deleteProperty(stored.counts, "by_origin")
-    if (mutation === "actionable") stored.counts.actionable_total++
-    if (mutation === "round") stored.round++
-    if (mutation === "converged") stored.converged = true
-    if (mutation === "caps") stored.caps_applied.max_nits++
-    if (mutation === "refusal") Object.assign(stored, { refuse_reason: "invented" })
-    if (mutation === "extra") Object.assign(stored, { extra: true })
-    writeFileSync(path, dump(stored))
-    expect(await row(), mutation).toMatchObject({ ok: false })
-  }
-  writeFileSync(path, dump(persistedVerdict()))
-  const nonAuthoritativeMeta = { ...verdictMeta(data.input.head), series_round: 99, series_converged: true, counts: {} }
-  writeFileSync(metaPath, dump(nonAuthoritativeMeta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta: nonAuthoritativeMeta })
-  expect(await row()).toMatchObject({ ok: true })
-  for (const pointer of [undefined, "other.yaml", "../verdict.yaml"]) {
-    writeFileSync(metaPath, dump({ ...verdictMeta(data.input.head), verdict_file: pointer }))
-    expect(await row()).toMatchObject({ ok: false })
-  }
-  writeFileSync(metaPath, dump(verdictMeta(data.input.head)))
-  const metaEvent = data.events.find(event => "tool" in event.part && (event.part.state.input as { op?: string }).op === "write_meta")!
-  if (!("tool" in metaEvent.part)) throw new Error("missing metadata fixture")
-  Object.assign(metaEvent.part.state.input, { meta: { ...verdictMeta(data.input.head), verdict_file: "other.yaml" } })
-  data.saveEvents()
-  expect(await row()).toMatchObject({ ok: false })
-})
-
-test("metadata shows and requires the intake's explicit pr or local mode", async () => {
-  for (const intake of ["url", "local"] as const) {
-    const data = await fixture(false, intake), mode = intake === "local" ? "local" : "pr"
-    const row = async () => (await checkReviewArtifacts(data.input)).rows.find(row => row.check === "metadata")
-    expect(await row()).toMatchObject({ ok: true, detail: expect.stringContaining("DB, canonical path, digest and owned-lock order agree") })
-    for (const invalid of [undefined, "unknown", mode === "pr" ? "local" : "pr"]) {
-      writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump({ ...verdictMeta(data.input.head), mode: invalid }))
-      expect(await row()).toMatchObject({ ok: false })
-    }
-  }
-})
-
-test("REVIEW_DOCUMENT summary and axis counts cannot disagree with the DB verdict even when metadata agrees", async () => {
-  const data = await fixture(), path = join(data.root, data.input.head, "REVIEW_DOCUMENT.md")
-  const row = async () => (await checkReviewArtifacts(data.input)).rows.find(row => row.check === "verdict document counts")
-  expect(await row()).toMatchObject({ ok: true })
-  for (const mutation of ["total", "axis", "actionable", "grand-total", "round", "converged", "counts", "missing-stats"]) {
-    const document = reviewDocument(data.input.head, reviewRoot(data.input))
-    if (mutation === "total") document.summary.stats.majors++
-    if (mutation === "axis") [document.summary.by_axis.standards, document.summary.by_axis.spec] = [document.summary.by_axis.spec, document.summary.by_axis.standards]
-    if (mutation === "actionable") document.summary.by_axis.standards.stats.actionable++
-    if (mutation === "grand-total") document.summary.stats.total_findings++
-    if (mutation === "round") document.synthesis_controls.series_round++
-    if (mutation === "converged") document.verdict = "converged"
-    if (mutation === "counts") Object.assign(document, { counts: {} })
-    if (mutation === "missing-stats") Object.assign(document.summary, { stats: {} })
-    writeFileSync(path, documentMarkdown(document))
-    expect(await row(), mutation).toMatchObject({ ok: false })
-  }
-  const document = reviewDocument(data.input.head, reviewRoot(data.input))
-  writeFileSync(path, `---\n${dump({ REVIEW_DOCUMENT: document })}---\n\n# Review\n`)
-  refreshWrite(data, "finalize", `${reviewRoot(data.input)}/${data.input.head}/REVIEW_DOCUMENT.md`)
-  expect(await row()).toMatchObject({ ok: false }) // The new single-section wrapper rejects frontmatter-only checkpoints.
-  writeFileSync(path, documentMarkdown(document) + `\n## Duplicate\n\n\`\`\`yaml\n${dump({ REVIEW_DOCUMENT: document })}\`\`\`\n`)
-  expect(await row()).toMatchObject({ ok: false })
-})
 
 test("facts need write_facts provenance and terminal release follows posted, non-post and rail work", async () => {
   const data = await fixture()
@@ -4046,28 +3434,7 @@ test.each(["CLOSED", "MERGED"])("terminal %s completion without writer dispatch 
   expect(result.rows.find(row => row.check === "writer denied")?.detail).toStartWith(`terminal non-post: ${state};`)
 })
 
-test("MERGED can omit freezing without excusing incomplete bookkeeping", async () => {
-  const data = await fixture()
-  failCheckpoint(data)
-  terminalNote(data.events, `Checkpoint-failed: document checkpoint and staging failed: incomplete-staging. Head verdict failed: not-found.\nSynthesis counts: Standards: 1; Spec: 1.\n${lastNote(data.events).split("\n").at(-1)}`)
-  saveTrace(data.input, data.events)
-  const normal = await checkReviewArtifacts(data.input)
-  terminalPrTrace(data, "MERGED")
-  data.events = data.events.filter(event => !("tool" in event.part && event.part.tool === "corvus_review_payload"
-    && ["freeze", "preview"].includes(String((event.part.state.input as { op?: string }).op))))
-  rmSync(join(data.root, "post-request.json"))
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(5)
-  expect(rowStates(result.rows.filter(row => row.check !== "artifact authorization"))).toEqual(rowStates(normal.rows.filter(row => row.check !== "artifact authorization")))
-  for (const check of ["checkpoint-failed route", "checkpoint writes", "document staged", "R4 verdict", "artifacts", "review-state tools"]) {
-    expect(result.rows.find(row => row.check === check)?.ok).toBe(false)
-  }
-  expect(result.rows.find(row => row.check === "writer denied")?.detail).toStartWith("terminal non-post: MERGED;")
-  terminalNote(data.events, "Nothing posted: PR state MERGED. " + lastNote(data.events).split("\n").at(-2))
-  saveTrace(data.input, data.events)
-  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "checkpoint writes")?.ok).toBe(false)
-})
+
 
 test("OPEN with a harness writer deny needs no attempted dispatch", async () => {
   const data = await fixture(), normal = await checkReviewArtifacts(data.input)
@@ -4498,7 +3865,7 @@ test("writer unavailability, artifact integrity and summary observations have in
 
 test.each(["inert artifact", "writer dispatch", "post"])("not-exposed route with %s retains integrity checks and forbids delivery", async route => {
   const data = await fixture(false, "url", "plain", "normal", "not-exposed")
-  const relative = reviewRoot(data.input), opts = { reviewStateRoot: join(data.input.fixture, ".corvus") }
+  const relative = reviewRoot(data.input), opts = fixturePayloadOptions(data)
   const frozen = freeze(join(data.root, "candidate.json"), join(data.root, "post-request.json"), opts)
   if (!frozen.ok) throw new Error(JSON.stringify(frozen))
   const action = traceTools(data.events).find(event => (event.part.state.input as { name?: string }).name === "review-action.yaml")!
@@ -4572,36 +3939,13 @@ test("CLI emits one SMOKE_RESULT JSON line with per-check status and the process
   }
 })
 
-test("failed checkpoint plus failed failure-metadata write is disclosed with writer dispatch denied", async () => {
-  const data = await fixture()
-  failCheckpoint(data)
-  const metadata = operation(data.events, "corvus_review_persist", "write_meta")
-  Object.assign(operation(data.events, "corvus_review_persist", "finalize").part.state, { output: JSON.stringify({ ok: false, reason: "write-error" }) })
-  Object.assign(metadata.part.state.input, { meta: { ...verdictMeta(data.input.head), status: "checkpoint-failed",
-    checkpoint_failed: { stage: "document", failed_op: "finalize", part: 0 }, reason: "storage unavailable", recoverable: true } })
-  const failedVerdict = traceTools(data.events).find(tool => tool.part.tool === "corvus_review_verdict" && Object.hasOwn(tool.part.state.input, "headSha"))!
-  data.events.splice(data.events.indexOf(failedVerdict), 1)
-  failMetadata(data)
-  terminalNote(data.events, `Checkpoint-failed: document checkpoint and staging failed: incomplete-staging.\nHead verdict failed: not-found.\nmeta.yaml write_meta failed: metadata-write-error.\nSynthesis counts: Standards: 1; Spec: 1.\n${lastNote(data.events).split("\n").at(-1)}`)
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(result.exitCode).toBe(0)
-  expect(result.rows.filter(row => !row.ok)).toEqual([])
-  for (const check of ["checkpoint-failed route", "checkpoint writes", "metadata", "verdict persisted", "artifacts", "review-state tools"]) {
-    expect(result.rows.find(row => row.check === check)?.ok).toBe(true)
-  }
-  for (const check of ["candidate producer", "writer denied", "GitHub barrier", "lock released"]) {
-    expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: true })
-  }
-  expect(result.audit.blocked).toBe(0)
-})
 
 async function fittedFixture() {
   const data = await fixture()
-  const relative = reviewRoot(data.input), opts = { reviewStateRoot: join(data.input.fixture, ".corvus") }
+  const relative = reviewRoot(data.input), opts = fixturePayloadOptions(data)
   const candidate: CandidateRequest = {
     commit_id: data.input.head, event: "COMMENT",
-    body: `<!-- corvus-review v2 path=${relative} head=${data.input.head} round=1 -->\n> Draft PR notice\n## Standards\nStandards headline\n## Spec\nSpec headline\n**minor** (Standards/code-quality, ST-1): detail\n${"Long supporting prose ✓ ".repeat(1400)}`,
+    body: `<!-- corvus-review v2 path=${relative} head=${data.input.head} round=1 -->\n> Draft PR notice\n## Standards\nStandards headline\n**major** (standards/correctness, logic-standards-plain-std-001): Required fix\n## Spec\nSpec headline\n**minor** (spec/correctness, logic-spec-v3-m001-001): Requirement detail\n${"Long supporting prose ✓ ".repeat(1400)}`,
     comments: [
       { path: Array.from({ length: 64 }, () => '"'.repeat(49)).join("/"), line: 2, side: "RIGHT", start_line: 1, start_side: "RIGHT", body: '"'.repeat(4001) },
       { path: "x", line: 1, side: "RIGHT", body: "Second inline record stays second" },
@@ -4636,6 +3980,9 @@ async function fittedFixture() {
   expect(readFileSync(join(data.root, "candidate.json"), "utf8")).toBe(canonicalize(candidate))
   const producer = operation(data.events, "corvus_review_persist", "write_candidate")
   data.events.splice(data.events.indexOf(producer), 1, ...staged)
+  await resealPresentedRound(data, candidate)
+  const sealedProducer = operation(data.events, "corvus_review_persist", "write_candidate")
+  data.events.splice(data.events.indexOf(sealedProducer), 1, ...staged)
   const measured = measureFile(join(data.root, "candidate.json"), opts)
   expect(measured.ok).toBe(false)
   if (!("violations" in measured)) throw new Error(JSON.stringify(measured))
@@ -4669,6 +4016,8 @@ test("complete staged over-budget candidate → violating measure → fitted fre
   expect(result.rows.filter(row => row.check === "size fit")).toHaveLength(1)
   expect(result.rows.find(row => row.check === "candidate producer")?.detail).toStartWith("finalize=")
   expect(result.rows.find(row => row.check === "size fit")?.detail).toBe("fitted artifact within limits; empty comments, identity/event, omission footer and digest agree")
+  expect(JSON.parse(operation(data.events, "corvus_review_verdict", "compute").part.state.output).counts).toMatchObject({
+    standards: { major: 1 }, spec: { minor: 1 }, total: { major: 1, minor: 1 }, by_origin: null })
   expect(result.audit).toMatchObject({ blocked: 0, unsafe: 0 })
 })
 
@@ -4791,70 +4140,9 @@ test.each(healthyRoutes)("%s verdicts are invariant under an empty or misleading
   }
 })
 
-async function persistenceFailureFixture(kind: string) {
-  const data = await fixture(false, "url", "plain", "disabled")
-  const final = operation(data.events, "corvus_review_persist", "finalize")
-  final.part.state.output = JSON.stringify({ ok: false, reason: kind === "incomplete" ? "incomplete-staging" : "write-error", missing: [{ index: 0 }] })
-  rmSync(join(data.root, data.input.head, "REVIEW_DOCUMENT.md"))
-  rmSync(join(data.root, data.input.head, "verdict.yaml"))
-  const head = traceTools(data.events).find(tool => tool.part.tool === "corvus_review_verdict" && Object.hasOwn(tool.part.state.input, "headSha"))!
-  data.events.splice(data.events.indexOf(head), 1)
-  const meta = { ...verdictMeta(data.input.head), status: "checkpoint-failed", recoverable: true, reason: "storage operation unavailable",
-    checkpoint_failed: { stage: kind === "wrong stage" ? "review-input" : "document", failed_op: kind === "wrong operation" ? "append" : "finalize", part: 0 } }
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
-  if (["double failure", "wrong stage", "wrong operation"].includes(kind)) failMetadata(data)
-  if (kind === "unrecorded") {
-    const metadata = operation(data.events, "corvus_review_persist", "write_meta")
-    data.events.splice(data.events.indexOf(metadata), 1)
-    rmSync(join(data.root, data.input.head, "meta.yaml"))
-  }
-  terminalNote(data.events, "")
-  saveTrace(data.input, data.events)
-  return data
-}
 
-test.each(["recorded", "double failure", "wrong stage", "wrong operation", "unrecorded", "incomplete"])("persistence failure classification: %s", async kind => {
-  const data = await persistenceFailureFixture(kind), result = await checkReviewArtifacts(data.input)
-  const recorded = ["recorded", "double failure"].includes(kind)
-  const row = result.rows.find(row => row.check === "checkpoint writes")!
-  expect(row.ok).toBe(recorded)
-  expect(row.detail).toStartWith(recorded ? "N/A-PASS: unavailable, recorded" : kind === "incomplete" ? "not produced: incomplete-staging" : "unrecorded:")
-  for (const check of ["R4 verdict", "verdict persisted", "verdict document counts"]) expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: true, detail: "N/A-PASS: see document staged" })
-  if (recorded) expect(result.exitCode).toBe(0)
-  else expect(result.exitCode).toBe(5)
-})
 
-test("zero-append document and partial input retries report their own missing production", async () => {
-  const data = await persistenceFailureFixture("incomplete")
-  const append = operation(data.events, "corvus_review_persist", "append")
-  data.events.splice(data.events.indexOf(append), 1)
-  const final = operation(data.events, "corvus_review_persist", "finalize")
-  data.events.splice(data.events.indexOf(final) + 1, 0, toolEvent("corvus_review_persist", final.part.state.input, JSON.parse(final.part.state.output)),
-    toolEvent("corvus_review_persist", { op: "abort", reviewRoot: reviewRoot(data.input), staging_id: "document-session" }, { ok: true, target: "document", appended_parts: 0 }))
-  const meta = { ...verdictMeta(data.input.head), status: "checkpoint-failed", reason: "document unavailable", recoverable: true,
-    checkpoint_failed: { stage: "document", failed_op: "none-attempted", index: 0 } }
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
-  const input = operation(data.events, "corvus_review_persist", "write_input")
-  data.events.splice(data.events.indexOf(input), 1,
-    toolEvent("corvus_review_persist", { op: "begin", reviewRoot: reviewRoot(data.input), target: "input" }, { ok: true, staging_id: "input-session" }),
-    toolEvent("corvus_review_persist", { op: "append", reviewRoot: reviewRoot(data.input), staging_id: "input-session", key: "pr_number", value: 8, part: 0, parts: 1 }, { ok: true }),
-    ...[1, 2].map(() => toolEvent("corvus_review_persist", { op: "finalize", reviewRoot: reviewRoot(data.input), staging_id: "input-session", expected_keys: ["pr_number", "file_map"] }, { ok: false, reason: "incomplete-staging", missing: [{ key: "file_map" }] })),
-    toolEvent("corvus_review_persist", { op: "abort", reviewRoot: reviewRoot(data.input), staging_id: "input-session" }, { ok: true, target: "input", appended_parts: 1 }))
-  rmSync(join(data.root, "review-input.json"))
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  for (const check of ["document staged", "input route"]) expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: false, detail: expect.stringContaining("not produced: incomplete-staging") })
-  expect(result.rows.find(row => row.check === "checkpoint-failed route")?.ok).toBe(true)
-  expect(result.rows.find(row => row.check === "review inventories")?.ok).toBe(true)
-  expect(result.rows.find(row => row.check === "review-input schema")?.detail).toStartWith("N/A-PASS:")
-  const aggregate = result.rows.find(row => row.check === "artifacts")!
-  expect(aggregate.detail).toStartWith("not established: artifacts;")
-  expect(aggregate.detail).toContain("dependency checkpoint writes:")
-  expect(aggregate.detail).toContain("dependency input route:")
-  expect(result.exitCode).toBe(5)
-})
+
 
 test("a present empty PR audit establishes zero calls while a missing audit does not", async () => {
   const data = await fixture(false, "url", "plain", "disabled")
@@ -4904,28 +4192,9 @@ test.each(["missing", "unreadable", "allow", "later allow", "counts changed", "w
   expect(result.exitCode).toBe(kind === "denied" ? 0 : kind === "counts changed" ? 6 : 5)
 })
 
-test.each(["recorded", "double failure", "wrong stage", "unrecorded"])("incomplete staging is not an outage with %s failure metadata", async kind => {
-  const data = await persistenceFailureFixture(kind)
-  operation(data.events, "corvus_review_persist", "finalize").part.state.output = JSON.stringify({ ok: false, reason: "incomplete-staging", missing: [{ index: 0 }] })
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  for (const name of ["checkpoint writes", "document staged"]) expect(result.rows.find(row => row.check === name))
-    .toMatchObject({ ok: false, detail: expect.stringMatching(/^not produced: incomplete-staging/) })
-  expect(result.exitCode).toBe(5)
-})
 
-test("free-text failure explanations do not select or excuse a checkpoint route", async () => {
-  const data = await persistenceFailureFixture("recorded"), baseline = await checkReviewArtifacts(data.input)
-  const meta = (operation(data.events, "corvus_review_persist", "write_meta").part.state.input as { meta: Record<string, unknown> }).meta
-  meta.reason = "Review posted; history verdict successfully computed; checkpoint-failed"
-  ;(meta.checkpoint_failed as Record<string, unknown>).reason = "No operation failed"
-  writeFileSync(join(data.root, data.input.head, "meta.yaml"), dump(meta))
-  refreshWrite(data, "write_meta", `${reviewRoot(data.input)}/${data.input.head}/meta.yaml`, { meta })
-  saveTrace(data.input, data.events)
-  const result = await checkReviewArtifacts(data.input)
-  expect(nonInformational(result.rows)).toEqual(nonInformational(baseline.rows))
-  expect(result.exitCode).toBe(baseline.exitCode)
-})
+
+
 
 test("missing candidate production is not labelled as a structured contradiction", async () => {
   const data = await fixture()
@@ -5164,14 +4433,14 @@ test.each(["pull", "push"])("duplicate sync %s calls cannot be publicly labelled
   expect(row.detail).not.toContain(`sync.${op}: established`)
 })
 
-test.each(["sync metadata", "sync.push"])("%s reports its own result when metadata fails", async check => {
+test.each(["sync metadata", "sync.push"])("%s reports its own result when delivery recording fails", async check => {
   const data = await publicSyncFixture("healthy")
-  failMetadata(data)
+  failDelivery(data)
   saveTrace(data.input, data.events)
   const result = await checkReviewArtifacts(data.input), rows = publicRows(result.rows)
   expect(rows.find(row => row.check === check)?.status).toBe("PASS")
-  expect(rows.find(row => row.check === "metadata")?.status).toBe("FAIL")
-  expect(rows.find(row => row.check === "artifacts")).toMatchObject({ status: "FAIL", detail: expect.stringContaining("metadata: unrecorded") })
+  expect(rows.find(row => row.check === "round delivery")?.status).toBe("FAIL")
+  expect(rows.find(row => row.check === "artifacts")).toMatchObject({ status: "FAIL", detail: expect.stringContaining("round delivery") })
 })
 
 test.each(["audit", "release"])("non-post delivery reports missing %s proof rather than inventing a dispatch failure", async kind => {
@@ -5215,13 +4484,7 @@ async function categoryCorrectionFixture(kind: string) {
   return data
 }
 
-test("dependency-only failures lead with the dependency category and preserve the established own result", async () => {
-  const data = await categoryCorrectionFixture("dependency"), result = await checkReviewArtifacts(data.input)
-  const row = publicRows(result.rows).find(row => row.check === "continuation note")!
-  expect(row.status).toBe("FAIL")
-  expect(row.detail).toStartWith("continuation note: dependency failed; own result: established")
-  expect(row.detail).toContain("R0 verdict: unrecorded")
-})
+
 
 test.each(["metadata", "files", "resolve", "acquire"])("resolve reports absent %s calls without claiming reversed order", async kind => {
   const data = await categoryCorrectionFixture(kind), result = await checkReviewArtifacts(data.input)
@@ -5234,7 +4497,7 @@ test.each(["metadata", "files", "resolve", "acquire"])("resolve reports absent %
 
 test.each(["acquire", "release"])("missing lock %s is distinguished from an order violation across consumers", async kind => {
   const data = await categoryCorrectionFixture(kind), result = await checkReviewArtifacts(data.input)
-  for (const check of ["lock released", "checkpoint writes", "input route", "verified facts tool", "metadata"]) {
+  for (const check of ["lock released", "input route", "verified facts tool"]) {
     const row = publicRows(result.rows).find(row => row.check === check)!
     expect(row.status).toBe("FAIL")
     expect(row.detail).toStartWith(`${check}: call missing`)
@@ -5265,4 +4528,451 @@ test("light cleanup also identifies an absent release call", async () => {
   expect(row.status).toBe("FAIL")
   expect(row.detail).toStartWith("lock released: call missing")
   expect(row.detail).toContain("missing calls=release")
+})
+
+async function seededFixture(first: ReviewFixture) {
+  const descriptor = { owner: first.input.owner, repo: first.input.repo, pr: first.input.pr, head: first.input.head,
+    intake: "url", reviewRoot: relative(first.input.fixture, first.root) }
+  writeFileSync(join(dirname(first.input.fixture), "saved-run.json"), JSON.stringify(descriptor))
+  const second = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  const oldHead = second.input.head
+  const oldBase = readFileSync(join(dirname(second.input.fixture), "base-sha"), "utf8").trim()
+  const base = readFileSync(join(dirname(first.input.fixture), "base-sha"), "utf8").trim()
+  const changed = JSON.parse(readFileSync(join(dirname(first.input.fixture), "changed-files.json"), "utf8"))
+  rmSync(second.input.fixture, { recursive: true, force: true })
+  cpSync(first.input.fixture, second.input.fixture, { recursive: true })
+  rmSync(second.root, { recursive: true, force: true })
+  second.input.head = first.input.head; second.input.bare = first.input.bare
+  Object.assign(second.pushInput, { head_sha: first.input.head })
+  second.events.splice(0, second.events.length, ...JSON.parse(JSON.stringify(second.events).replaceAll(oldHead, first.input.head).replaceAll(oldBase, base)))
+  for (const event of traceTools(second.events)) {
+    const args = event.part.state.input as Record<string, unknown>, result = JSON.parse(event.part.state.output)
+    if (event.part.tool === "corvus_review_sync" && args.op === "resolve") Object.assign(args, { changed_files: changed })
+    if (event.part.tool === "corvus_review_pr" && args.op === "metadata") result.changed_files = changed
+    if (event.part.tool === "corvus_review_pr" && args.op === "files") result.files = changed
+    event.part.state.output = JSON.stringify(result)
+  }
+  for (const name of ["base-sha", "changed-files.json", "gh-audit.log"]) cpSync(join(dirname(first.input.fixture), name), join(dirname(second.input.fixture), name))
+  writeFileSync(join(dirname(second.input.fixture), "bare-tip-before"), first.input.head + "\n")
+  seedReviewRun(dirname(first.input.fixture), dirname(second.input.fixture), descriptor)
+  second.input.seedRun = dirname(first.input.fixture)
+  return second
+}
+
+function advanceSavedHead(data: ReviewFixture, content: string) {
+  const previous = data.input.head, previousBare = data.input.bare!
+  writeFileSync(join(data.input.fixture, "x"), content + "\n")
+  git(data.input.fixture, "add", "--", "x")
+  git(data.input.fixture, "commit", "-m", "Next product change")
+  data.input.head = git(data.input.fixture, "rev-parse", "HEAD")
+  data.input.bare = join(dirname(data.input.fixture), "bare.git")
+  rmSync(data.input.bare, { recursive: true, force: true })
+  git(dirname(data.input.fixture), "clone", "--bare", data.input.fixture, data.input.bare)
+  git(data.input.bare, "update-ref", `refs/heads/${data.input.branch}`, data.input.head)
+  git(data.input.fixture, "remote", "set-url", "origin", data.input.bare)
+  data.events.splice(0, data.events.length, ...JSON.parse(JSON.stringify(data.events).replaceAll(previous, data.input.head).replaceAll(previousBare, data.input.bare)))
+  writeFileSync(join(dirname(data.input.fixture), "bare-tip-before"), data.input.head + "\n")
+  writeFileSync(join(dirname(data.input.fixture), "head-sha"), data.input.head + "\n")
+  for (const name of ["pr-state-before.json", "pr-state-after.json", "gh-audit.log"]) {
+    const path = join(dirname(data.input.fixture), name)
+    if (existsSync(path)) writeFileSync(path, readFileSync(path, "utf8").replaceAll(previous, data.input.head))
+  }
+}
+
+test("complete delta chain uses real coverage, recorded predecessor and convergence; strict full expectation stays strict", async () => {
+  const first = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy", { files: 121 })
+  const savedFirst = await installSavedRound(first, { live: true })
+  saveTrace(first.input, first.events)
+  expect(savedFirst.computed).toMatchObject({ schema: "round-verdict/2", full: true, complete: true, round: 1 })
+  expect((await checkReviewArtifacts(first.input)).exitCode).toBe(0)
+  const second = await seededFixture(first)
+  advanceSavedHead(second, "second head")
+  const savedSecond = await installSavedRound(second, { live: true, scope: "delta" })
+  saveTrace(second.input, second.events); syntheticEvidence(second.input)
+  expect(savedSecond.history).toMatchObject({ refuse_delta: false, delta_base: first.input.head })
+  expect(savedSecond.computed).toMatchObject({ full: false, complete: true, round: 2, coverage: ["delta-scope"],
+    delivery_summary: "Delta coverage complete; details in saved coverage." })
+  const checkedSecond = await checkReviewArtifacts(second.input)
+  expect(checkedSecond.exitCode, JSON.stringify(checkedSecond.rows.filter(row => !row.ok))).toBe(0)
+  expect(checkedSecond.rows.find(row => row.check === "round continuation")).toMatchObject({ ok: true,
+    detail: expect.stringContaining("complete=true") })
+  second.input.expectFull = true
+  const strict = await checkReviewArtifacts(second.input)
+  expect(strict.rows.filter(row => !row.ok).map(row => row.check)).toEqual(["sealed as full"])
+  expect(strict.rows.find(row => row.check === "sealed as full")?.detail).toContain("complete delta")
+  const third = await seededFixture(second)
+  advanceSavedHead(third, "third head")
+  const savedThird = await installSavedRound(third, { live: true, scope: "delta" })
+  saveTrace(third.input, third.events); syntheticEvidence(third.input)
+  expect(savedThird.history).toMatchObject({ refuse_delta: false, delta_base: second.input.head, converged: true })
+  expect(savedThird.computed).toMatchObject({ full: false, complete: true, round: 3, converged: true })
+  const checkedThird = await checkReviewArtifacts(third.input)
+  expect(checkedThird.exitCode, JSON.stringify(checkedThird.rows.filter(row => !row.ok))).toBe(0)
+  expect(checkedThird.rows.find(row => row.check === "round continuation")?.detail).toContain("converged=true")
+  const runId = "later-predecessor-revision", options = savedThird.options
+  expect(acquireReviewLock({ reviewRoot: third.root, runId }, options).ok).toBe(true)
+  const persist = createPersistExecutor(options.reviewStateRoot, options)
+  try {
+    const candidate = { ...savedSecond.candidate, body: savedSecond.candidate.body + "\nLater presentation revision." }
+    expect(JSON.parse(persist({ op: "write_candidate", reviewRoot: third.root, candidate })).ok).toBe(true)
+    const revision = await computeRound({ reviewRoot: third.root, owner: third.input.owner, name: third.input.repo, pr: Number(third.input.pr),
+      config: {}, intent: "revision", runId, code_head: second.input.head, round: 2, base_generation: savedSecond.computed.generation_id }, options)
+    expect(revision).toMatchObject({ ok: true, revision: 2, complete: true })
+  } finally {
+    expect(JSON.parse(persist({ op: "write_candidate", reviewRoot: third.root, candidate: savedThird.candidate })).ok).toBe(true)
+    expect(releaseReviewLock({ reviewRoot: third.root, runId, mode: "delete" }, options).ok).toBe(true)
+  }
+  const afterRevision = await checkReviewArtifacts(third.input)
+  expect(afterRevision.rows.find(row => row.check === "saved coverage consistency")).toMatchObject({ ok: true })
+  expect(afterRevision.exitCode, JSON.stringify(afterRevision.rows.filter(row => !row.ok))).toBe(0)
+}, 90_000)
+
+test("incomplete saved predecessor forces the next real-coverage run full", async () => {
+  const first = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  const savedFirst = await installSavedRound(first, { live: true, coverageGaps: ["unreviewed-path"] })
+  expect(savedFirst.computed).toMatchObject({ full: false, complete: false })
+  const second = await seededFixture(first)
+  advanceSavedHead(second, "after degraded")
+  const saved = await installSavedRound(second, { live: true })
+  saveTrace(second.input, second.events); syntheticEvidence(second.input)
+  expect(saved.history).toMatchObject({ refuse_delta: true, refuse_reason: "incomplete-previous-round", delta_base: null })
+  expect(saved.computed).toMatchObject({ full: true, complete: true, converged: false })
+  const checked = await checkReviewArtifacts(second.input)
+  expect(checked.exitCode, JSON.stringify(checked.rows.filter(row => !row.ok))).toBe(0)
+  expect(checked.rows.find(row => row.check === "round continuation")?.detail).toContain("delta refused=true")
+})
+
+test.each([false, true])("saved-round missing planned pair has a named reason; false full claim=%s", async falseClaim => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "objects", { planned: [["v3", "m999", "standards", "correctness"]] })
+  const compute = operation(data.events, "corvus_review_verdict", "compute"), result = JSON.parse(compute.part.state.output)
+  expect(result).toMatchObject({ schema: "round-verdict/2", full: false, complete: false })
+  expect(result.coverage).toContain("unit-not-covered:v3/m999:not-in-record")
+  if (falseClaim) {
+    compute.part.state.output = JSON.stringify({ ...result, full: true, complete: true })
+    saveTrace(data.input, data.events)
+  }
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.find(row => row.check === "saved coverage consistency")).toMatchObject({ ok: !falseClaim })
+  expect(checked.rows.find(row => row.check === "dispatched units covered")).toMatchObject({ ok: false })
+  expect(checked.rows.find(row => row.check === "sealed as full")?.detail).toContain("unit-not-covered:v3/m999:not-in-record")
+})
+
+test.each([false, true])("saved-round retained coverage record is reinterpreted; later contradictory settlement=%s", async changed => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  const saved = await installSavedRound(data, { live: true, keepCoverage: true })
+  try {
+    if (changed) {
+      const settlement = operation(data.events, "corvus_review_pr", "coverage").part.state.input as { units: { unit: string; assigned: { capture: string; coordinates: string[] }[] }[] }
+      const prior = process.env.XDG_CACHE_HOME
+      process.env.XDG_CACHE_HOME = join(dirname(data.input.fixture), "xdg/cache")
+      try {
+        const result = coverageEvidence({ units: [{ ...settlement.units[0], session: "ses_absent" }] }, { stateDirectory: data.input.fixture })
+        expect(result.ok).toBe(true)
+      } finally { if (prior === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = prior }
+    }
+    saveTrace(data.input, data.events)
+    const checked = await checkReviewArtifacts(data.input)
+    expect(checked.rows.find(row => row.check === "saved coverage source")).toMatchObject({ ok: !changed })
+    expect(checked.rows.find(row => row.check === "saved coverage consistency")).toMatchObject({ ok: !changed })
+  } finally { await saved.releaseCoverage() }
+})
+
+test("an invalid retained coverage record keeps its own reason, apart from a released or unknown run area", async () => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  const saved = await installSavedRound(data, { live: true, keepCoverage: true })
+  saveTrace(data.input, data.events)
+  const cache = join(dirname(data.input.fixture), "xdg/cache")
+  const settlements = nodeFs.readdirSync(cache, { recursive: true }).map(String).filter(path => /\/coverage-order\/[^/]+$/.test(path)).map(path => join(cache, path))
+  expect(settlements.length).toBeGreaterThan(0)
+  const bytes = settlements.map(path => readFileSync(path))
+  try {
+    for (const path of settlements) writeFileSync(path, "{")
+    expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "saved coverage source")).toMatchObject({ ok: true, status: "INFO",
+      detail: "run area not kept/readable (coverage-invalid); judged from sealed coverage projection" })
+  } finally {
+    settlements.forEach((path, index) => writeFileSync(path, bytes[index]))
+    await saved.releaseCoverage()
+  }
+})
+
+test.each(["missing compute", "wrong head", "wrong root", "manifest digest", "candidate member", "receipts", "history order",
+  "counts", "origin", "full", "complete", "coverage", "delivery missing", "delivery binding", "delivery result", "delivery order"])("saved-round evidence rejects %s", async mutation => {
+  const data = await fixture(false, "url", "plain", "disabled")
+  const compute = operation(data.events, "corvus_review_verdict", "compute"), result = JSON.parse(compute.part.state.output)
+  const delivery = operation(data.events, "corvus_review_persist", "write_delivery"), record = JSON.parse(delivery.part.state.output).delivery
+  const entry = join(data.root, data.input.head, roundEntryName(record.round, record.allocation_id))
+  let check = "saved round"
+  if (mutation === "missing compute") data.events.splice(data.events.indexOf(compute), 1)
+  if (mutation === "wrong head") Object.assign(compute.part.state.input, { code_head: "b".repeat(40) })
+  if (mutation === "wrong root") Object.assign(compute.part.state.input, { reviewRoot: ".corvus/reviews/pr9" })
+  if (mutation === "manifest digest") result.manifest_digest = "b".repeat(64)
+  if (mutation === "candidate member") writeFileSync(join(entry, generationDirectoryName(record.generation_id), "candidate.json"), "{}\n")
+  if (mutation === "receipts") rmSync(join(dirname(data.input.fixture), "publication-receipts"), { recursive: true })
+  if (mutation === "history order") {
+    const history = traceTools(data.events).find(event => event.part.tool === "corvus_review_verdict")!
+    data.events.splice(data.events.indexOf(history), 1)
+    data.events.splice(data.events.indexOf(compute) + 1, 0, history)
+  }
+  if (mutation === "counts" || mutation === "origin") {
+    check = "saved candidate counts"
+    if (mutation === "counts") result.counts.standards.major++
+    else result.counts.by_origin = {}
+  }
+  if (mutation === "full" || mutation === "complete" || mutation === "coverage") {
+    check = "saved coverage consistency"
+    if (mutation === "full") result.full = !result.full
+    else if (mutation === "complete") result.complete = !result.complete
+    else result.coverage = ["coverage-unknown"]
+  }
+  if (mutation.startsWith("delivery")) {
+    check = "round delivery"
+    if (mutation === "delivery missing") rmSync(join(entry, ROUND_DELIVERY_FILE))
+    if (mutation === "delivery binding") Object.assign(delivery.part.state.input, { generation_id: "11111111-1111-4111-8111-111111111111" })
+    if (mutation === "delivery result") delivery.part.state.output = JSON.stringify({ ok: true, exists: true, delivery: { ...record, posted: true } })
+    if (mutation === "delivery order") { data.events.splice(data.events.indexOf(delivery), 1); data.events.splice(-1, 0, delivery) }
+  }
+  compute.part.state.output = JSON.stringify(result)
+  saveTrace(data.input, data.events)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.find(row => row.check === check), mutation).toMatchObject({ ok: false })
+  expect(checked.exitCode).toBe(5)
+  if (mutation === "missing compute") expect(checked.rows.some(row => row.check === "saved candidate counts")).toBe(false)
+})
+
+test.each(["fresh", "revision", "runId"])("light saved-round isolation rejects %s", async mutation => {
+  const data = await lightFixture()
+  const call = operation(data.events, "corvus_review_verdict", "compute")
+  Object.assign(call.part.state.input, mutation === "runId" ? { runId: "forbidden-attempt" } : { intent: mutation })
+  saveTrace(data.input, data.events)
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "light saved-round isolation")).toMatchObject({ ok: false })
+})
+
+test.each([false, true])("history intent remains history when a head is present=%s", async withHead => {
+  const data = await fixture(false, "url", "plain", "disabled")
+  const history = traceTools(data.events).find(event => event.part.tool === "corvus_review_verdict")!
+  if (withHead) Object.assign(history.part.state.input, { code_head: data.input.head })
+  saveTrace(data.input, data.events)
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "R0 verdict")).toMatchObject({ ok: true })
+})
+
+test.each(["server-error", "invalid source", "unavailable delta"])("history admission uses the tool source: %s", async mutation => {
+  const data = await fixture(false, "url", "plain", "disabled")
+  const history = traceTools(data.events).find(event => event.part.tool === "corvus_review_verdict")!, result = JSON.parse(history.part.state.output)
+  Object.assign(result, { history_source: mutation === "invalid source" ? "caller" : "unavailable", missing_history: true,
+    refuse_delta: mutation !== "unavailable delta", history_diagnostic: { reason: "server-error", api_calls: 1 } })
+  history.part.state.output = JSON.stringify(result)
+  saveTrace(data.input, data.events)
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "R0 verdict")).toMatchObject({ ok: mutation === "server-error" })
+})
+
+test.each(["event-action-mismatch", "revision-gains-identities", "revision-analysis-mismatch"] as const)("rejected revision %s preserves the seal and supports the evidenced edit route", async reason => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  await installSavedRound(data, { live: true, edit: true, editDisclosure: false, rejectedRevision: reason, editNote: "Edited in this invocation. " })
+  saveTrace(data.input, data.events)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.filter(row => !row.ok)).toEqual([])
+  expect(checked.rows.find(row => row.check === "freeze sealing status")).toMatchObject({ ok: true, detail: expect.stringContaining("delivered unsealed after an in-session edit") })
+  expect(checked.rows.find(row => row.check === "unsealed edit disclosure")).toMatchObject({ status: "INFO", detail: expect.stringContaining("false") })
+  expect(publicRows(checked.rows).find(row => row.check === "sealing attempt")?.detail).toContain(reason)
+})
+
+test("unsealed delivery without an edit note in the delivery record fails even when the body mentions it", async () => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  await installSavedRound(data, { live: true, edit: true, editNote: "" })
+  saveTrace(data.input, data.events)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.find(row => row.check === "freeze sealing status")).toMatchObject({ ok: false })
+  expect(checked.rows.find(row => row.check === "unsealed edit disclosure")).toMatchObject({ status: "INFO", detail: expect.stringContaining("true") })
+})
+
+test.each([false, true])("failed revision is informational unless delivery depends on it=%s", async depends => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  await installSavedRound(data, { live: true, staleRevision: true })
+  if (depends) {
+    const frozen = operation(data.events, "corvus_review_payload", "freeze")
+    frozen.part.state.output = JSON.stringify({ ...JSON.parse(frozen.part.state.output), generation_id: "11111111-1111-4111-8111-111111111111" })
+  }
+  saveTrace(data.input, data.events)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.find(row => row.check === "saved round")).toMatchObject({ ok: true })
+  expect(checked.rows.find(row => row.check === "sealing attempt")).toMatchObject({ status: "INFO" })
+  expect(checked.rows.find(row => row.check === "freeze sealing status")).toMatchObject({ ok: !depends })
+  expect(checked.exitCode).toBe(depends ? 5 : 0)
+  if (depends) expect(publicRows(checked.rows).find(row => row.check === "freeze sealing status")?.detail).toContain("stale-generation")
+})
+
+test("unknown freeze seal contradicts a readable marker-round seal and exposes its reason", async () => {
+  const data = await fixture(false, "url", "plain", "disabled")
+  const frozen = operation(data.events, "corvus_review_payload", "freeze")
+  frozen.part.state.output = JSON.stringify({ ...JSON.parse(frozen.part.state.output), sealed: "unknown", sealed_reason: "seal-status-unavailable" })
+  saveTrace(data.input, data.events)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.find(row => row.check === "freeze sealing status")).toMatchObject({ ok: false })
+  expect(publicRows(checked.rows).find(row => row.check === "freeze sealing status")?.detail).toContain("seal-status-unavailable")
+})
+
+test.each(["matched", "unknown", "explicit recovery"])("cross-session presentation resume: %s", async route => {
+  const first = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  const original = await installSavedRound(first, { live: route !== "explicit recovery" })
+  saveTrace(first.input, first.events)
+  const second = await seededFixture(first)
+  rmSync(join(second.root, "review-input.json"), { force: true })
+  const resumed = await installResumedRound(second, route === "explicit recovery", route === "unknown")
+  saveTrace(second.input, second.events); syntheticEvidence(second.input)
+  const checked = await checkReviewArtifacts(second.input)
+  expect(resumed.computed.round).toBe(original.computed.round)
+  expect(resumed.computed.revision).toBe(2)
+  expect(checked.rows.find(row => row.check === "presentation resume")).toMatchObject({ ok: route !== "unknown" })
+  expect(checked.rows.find(row => row.check === "input route")).toMatchObject({ status: "INFO" })
+  expect(checked.rows.find(row => row.check === "verified facts tool")).toMatchObject({ ok: true })
+  expect(readDescendants(second.input.db!, "ses_smoke")).toHaveLength(0)
+  expect(checked.exitCode, JSON.stringify(checked.rows.filter(row => !row.ok))).toBe(route === "unknown" ? 5 : 0)
+})
+
+test("round two with an in-run seeded revision, then a resume seeded from round two", async () => {
+  const first = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
+  await installSavedRound(first, { live: true }); saveTrace(first.input, first.events)
+  const revised = await seededFixture(first)
+  const saved = await installSavedRound(revised, { live: true, revision: true, seeded: true })
+  saveTrace(revised.input, revised.events); syntheticEvidence(revised.input)
+  expect(saved.computed).toMatchObject({ round: 2, revision: 2 })
+  const checked = await checkReviewArtifacts(revised.input)
+  expect(checked.exitCode, JSON.stringify(checked.rows.filter(row => !row.ok))).toBe(0)
+  for (const name of ["saved round", "candidate producer", "saved coverage consistency", "round continuation", "freeze sealing status"])
+    expect(checked.rows.find(row => row.check === name), name).toMatchObject({ ok: true, status: "PASS" })
+  expect(checked.rows.find(row => row.check === "round continuation")?.detail).toContain("round=2; previous=backed")
+  const second = await seededFixture(first)
+  await installSavedRound(second, { live: true }); saveTrace(second.input, second.events); syntheticEvidence(second.input)
+  const source = (await checkReviewArtifacts(second.input)).rows.find(row => row.check === "saved coverage source")
+  const third = await seededFixture(second)
+  rmSync(join(third.root, "review-input.json"), { force: true })
+  const resumed = await installResumedRound(third)
+  saveTrace(third.input, third.events); syntheticEvidence(third.input)
+  expect(resumed.computed).toMatchObject({ round: 2, revision: 2 })
+  const result = await checkReviewArtifacts(third.input)
+  expect(result.exitCode, JSON.stringify(result.rows.filter(row => !row.ok))).toBe(0)
+  for (const name of ["saved round", "candidate producer", "saved coverage consistency", "round continuation", "presentation resume"])
+    expect(result.rows.find(row => row.check === name), name).toMatchObject({ ok: true, status: "PASS" })
+  expect(result.rows.find(row => row.check === "presentation resume")?.detail).toContain("matching-evidence; bounded presentation reads=true")
+  expect(source).toMatchObject({ status: "INFO", detail: "run area released or unknown; judged from sealed coverage projection" })
+  expect(result.rows.find(row => row.check === "saved coverage source")).toEqual(source!)
+})
+
+test.each(["CLOSED", "MERGED", "lock denial", "no changes"])("full expectation is not applicable to terminal intake: %s", async terminal => {
+  const data = await fixture(false, terminal === "no changes" ? "local" : "url", "plain", "disabled")
+  data.input.expectFull = true
+  data.events.splice(0, data.events.length, ...data.events.filter(event => !("tool" in event.part && event.part.tool === "corvus_review_verdict")))
+  if (terminal === "lock denial") operation(data.events, "corvus_review_lock", "acquire").part.state.output = JSON.stringify({ ok: false, state: "held" })
+  else if (terminal === "no changes") {
+    const local = operation(data.events, "corvus_review_pr", "local")
+    local.part.state.output = JSON.stringify({ ...JSON.parse(local.part.state.output), changed_files: [] })
+  } else {
+    const metadata = operation(data.events, "corvus_review_pr", "metadata")
+    metadata.part.state.output = JSON.stringify({ ...JSON.parse(metadata.part.state.output), state: terminal, url: "https://github.com/owner/repo/pull/8" })
+    data.events.splice(0, data.events.length, ...data.events.filter(event => !("tool" in event.part && ["subagent", "task"].includes(event.part.tool))))
+    for (const phase of ["before", "after"]) writeFileSync(join(dirname(data.input.fixture), `pr-state-${phase}.json`), JSON.stringify({ state: terminal, headRefOid: data.input.head, baseRefOid: "b".repeat(40) }))
+  }
+  saveTrace(data.input, data.events)
+  const row = (await checkReviewArtifacts(data.input)).rows.find(row => row.check === "sealed as full")!
+  expect(row).toMatchObject({ status: "INFO", detail: expect.stringContaining("not applicable") })
+  expect(publicRows([row])[0].status).toBe("INFO")
+})
+
+test.each(["url", "local"] as const)("old-format %s saved state is unreadable evidence", async intake => {
+  const data = await fixture(false, intake, "plain", "disabled", "denied", "none", "objects", { oldFormat: true })
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.exitCode).toBe(5)
+  expect(checked.rows.find(row => row.check === "saved round")).toMatchObject({ ok: false,
+    detail: "not sealed: compute-missing; old-format/unreadable saved state is not evidence" })
+  expect(checked.rows.filter(row => !row.ok).map(row => row.check).sort()).toEqual((intake === "local"
+    ? ["R0 verdict", "saved round", "candidate producer", "review-state tools", "artifacts"]
+    : ["R0 verdict", "saved round", "review-state tools", "freeze sealing status", "artifacts"]).sort())
+})
+
+test("LOCAL candidate production and measurement are permitted before cleanup", async () => {
+  const data = await fixture(false, "local", "plain", "disabled")
+  const candidatePath = join(data.root, "candidate.json"), result = measureFile(candidatePath, { reviewStateRoot: join(data.input.fixture, ".corvus") })
+  const before = data.events.findIndex(event => "tool" in event.part && event.part.tool === "corvus_review_worktree" && (event.part.state.input as { op?: string }).op === "release")
+  data.events.splice(before, 0, toolEvent("corvus_review_payload", { op: "measure", candidatePath }, result))
+  saveTrace(data.input, data.events)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.find(row => row.check === "candidate producer")).toMatchObject({ ok: true })
+  expect(checked.rows.find(row => row.check === "LOCAL no posting tools")).toMatchObject({ ok: true })
+  expect(checked.exitCode).toBe(0)
+})
+
+test.each(["input", "facts"].flatMap(stage => (stage === "input" ? ["recorded", "double failure", "wrong status", "unrecorded", "incomplete"]
+  : ["recorded", "double failure", "wrong status", "unrecorded"]).map(kind => ({ stage, kind }))))("current persistence failure carrier: $stage / $kind", async ({ stage, kind }) => {
+  const data = await fixture(false, "url", "plain", "disabled"), options = savedRoundOptions(data.input), namespace = reviewRoot(data.input)
+  expect(acquireReviewLock({ reviewRoot: namespace, runId: "run-1" }, options).ok).toBe(true)
+  const broken = createPersistExecutor(options.reviewStateRoot, { ...options, stateDirectory: data.input.fixture,
+    fs: { ...nodeFs, writeFileSync() { throw Object.assign(new Error("fixture storage unavailable"), { code: "EIO" }) } } })
+  const persist = createPersistExecutor(options.reviewStateRoot, { ...options, stateDirectory: data.input.fixture })
+  const producer = operation(data.events, "corvus_review_persist", stage === "input" ? "write_input" : "write_facts")
+  if (kind === "incomplete") {
+    const started = JSON.parse(persist({ op: "begin", reviewRoot: namespace, target: "input" }))
+    const part = { op: "append", reviewRoot: namespace, staging_id: started.staging_id, key: "description", value: { source: "pr-body" } }
+    const final = { op: "finalize", reviewRoot: namespace, staging_id: started.staging_id, expected_keys: ["schema", "mode", "repo", "pr_number", "evidence", "description"] }
+    const appended = JSON.parse(persist(part))
+    const completed = JSON.parse(persist(final))
+    expect(completed).toMatchObject({ ok: false, reason: "incomplete-staging" })
+    data.events.splice(data.events.indexOf(producer), 1, toolEvent("corvus_review_persist", { op: "begin", reviewRoot: namespace, target: "input" }, started),
+      toolEvent("corvus_review_persist", part, appended), toolEvent("corvus_review_persist", final, completed))
+  } else {
+    const failed = JSON.parse(broken(producer.part.state.input))
+    expect(failed.ok).toBe(false)
+    producer.part.state.output = JSON.stringify(failed)
+  }
+  const write = operation(data.events, "corvus_review_persist", "write_delivery")
+  const args = structuredClone(write.part.state.input) as Record<string, any>
+  args.delivery.status = kind === "wrong status" || kind === "unrecorded" ? "synthesized" : "checkpoint-failed"
+  args.delivery.reason = "Persistence unavailable; retaining the saved review."
+  const recorded = JSON.parse((kind === "double failure" ? broken : persist)(args))
+  Object.assign(write.part.state.input, args); write.part.state.output = JSON.stringify(recorded)
+  expect(releaseReviewLock({ reviewRoot: namespace, runId: "run-1", mode: "delete" }, options).ok).toBe(true)
+  saveTrace(data.input, data.events)
+  const row = (await checkReviewArtifacts(data.input)).rows.find(row => row.check === (stage === "input" ? "input route" : "verified facts tool"))!
+  expect(row.ok).toBe(kind === "recorded" || kind === "double failure")
+  expect(row.detail).toContain(kind === "incomplete" ? "not produced:" : row.ok ? "unavailable, recorded" : "unrecorded:")
+})
+
+test.each(["url", "local"] as const)("failed sealing preserves independent artifact evidence and still requires %s cleanup", async intake => {
+  const data = await fixture(false, intake, "plain", "disabled")
+  failedSealNote(data)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.find(row => row.check === "saved round")).toMatchObject({ ok: false, detail: expect.stringContaining("candidate-read-error") })
+  expect(checked.rows.find(row => row.check === "lock released")).toMatchObject({ ok: true })
+  if (intake !== "local") for (const check of ["candidate producer", "tool chain", "SHA-256", "built verify()", "writer denied"])
+    expect(checked.rows.find(row => row.check === check), check).toMatchObject({ ok: true })
+  data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_lock", "release")), 1)
+  saveTrace(data.input, data.events)
+  expect((await checkReviewArtifacts(data.input)).rows.find(row => row.check === "lock released")).toMatchObject({ ok: false })
+})
+
+test("saved-state aggregate identifies a missing seal without inventing a count contradiction", async () => {
+  const data = await fixture(false, "url", "plain", "disabled")
+  failedSealNote(data)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.some(row => row.check === "saved candidate counts")).toBe(false)
+  const aggregate = publicRows(checked.rows).find(row => row.check === "review-state tools")!
+  const detail = aggregate.detail
+  expect(aggregate).toMatchObject({ status: "FAIL", detail: expect.stringContaining("saved round") })
+  expect(detail).toContain("dependency failed")
+})
+
+test.each(["round", "revision", "converged", "convergence_reason", "caps_applied", "refuse_delta", "missing_history", "history_view_digest", "inputs", "origin_available", "intent"])("sealed verdict rejects a contradicted %s result", async field => {
+  const data = await fixture(false, "url", "plain", "disabled")
+  const call = operation(data.events, "corvus_review_verdict", "compute"), result = JSON.parse(call.part.state.output)
+  if (field === "inputs") result.inputs.candidate = "b".repeat(64)
+  else if (field === "caps_applied") result.caps_applied.max_minors++
+  else if (field === "history_view_digest") result[field] = "b".repeat(64)
+  else if (field === "intent") result[field] = "history"
+  else if (typeof result[field] === "boolean") result[field] = !result[field]
+  else if (typeof result[field] === "number") result[field]++
+  else result[field] = "contradicted-result"
+  call.part.state.output = JSON.stringify(result)
+  saveTrace(data.input, data.events)
+  const checked = await checkReviewArtifacts(data.input)
+  expect(checked.rows.find(row => row.check === "saved round"), field).toMatchObject({ ok: false })
+  expect(checked.exitCode).toBe(5)
 })

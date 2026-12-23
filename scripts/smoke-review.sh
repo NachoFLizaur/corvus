@@ -21,6 +21,9 @@ MODEL="amazon-bedrock/global.openai.gpt-6-astra"
 AGENT_MODELS=""
 AGENT_MODEL_ARGS=()
 KEEP=0
+SEED_RUN=""
+EXPECT_FULL=0
+RESUME_SAVED=0
 PREFLIGHT_ONLY=0
 PREFLIGHT_HOST=0
 NEGATIVE_CONTROL=0
@@ -40,6 +43,46 @@ hold_signals() { trap 'note_signal 130' INT; trap 'note_signal 143' TERM; }
 shielded() { ( trap '' INT TERM; "$@" ); }
 harness_command() { env -u GIT_TRACE2_EVENT -u GIT_TRACE2_PARENT_SID PATH="${SMOKE_ORIGINAL_PATH:-$PATH}" "$@"; }
 harness_git() { harness_command "${CORVUS_SMOKE_REAL_GIT:-git}" "$@"; }
+
+# Original receipt locations are fingerprinted before host use and after shutdown.
+# Missing or changed evidence fails exit 6; no option disables the comparison.
+publication_receipts() {
+  SMOKE_RECEIPT_PHASE="$1" bun -e '
+    const { outsideReceiptDigest } = await import(process.env.SMOKE_ROOT + "/scripts/review-round-audit.ts")
+    const { resolveReceiptDirectory } = await import(process.env.SMOKE_ROOT + "/src/review-receipts.ts")
+    const { readFileSync, writeFileSync } = await import("node:fs")
+    const file = process.env.SMOKE_WORK + "/publication-outside-before.json"
+    if (process.env.SMOKE_RECEIPT_PHASE === "before") {
+      const originalState = process.env.SMOKE_ORIGINAL_RECEIPT_STATE || process.env.XDG_STATE_HOME || process.env.HOME + "/.local/state"
+      const paths = [...new Set([process.env.CORVUS_REVIEW_RECEIPT_DIR, originalState + "/corvus/review-receipts",
+        process.env.HOME + "/.local/state/corvus/review-receipts"].filter(Boolean))]
+      writeFileSync(file, JSON.stringify({ paths, digest: outsideReceiptDigest(paths) }) + "\n")
+    } else {
+      const before = JSON.parse(readFileSync(file, "utf8"))
+      const ok = before.digest === outsideReceiptDigest(before.paths)
+      writeFileSync(process.env.SMOKE_WORK + "/publication-outside-after.json", JSON.stringify({ ok }) + "\n")
+      if (!ok) process.exit(1)
+    }
+  '
+}
+
+seed_saved_review() {
+  SMOKE_SEED_RUN="$SEED_RUN" SMOKE_CODE_HEAD="$CODE_HEAD" SMOKE_NUMBER="$NUMBER" SMOKE_BRANCH="$BRANCH" bun -e '
+    const { seedReviewRun } = await import(process.env.SMOKE_ROOT + "/scripts/review-round-audit.ts")
+    const { resolve } = await import(process.env.SMOKE_ROOT + "/src/review-sync.ts")
+    const { writeFileSync } = await import("node:fs")
+    const work = process.env.SMOKE_WORK, fixture = work + "/fixture"
+    const identity = { owner: process.env.SMOKE_OWNER, repo: process.env.SMOKE_REPO, pr: process.env.SMOKE_NUMBER,
+      head: process.env.SMOKE_CODE_HEAD, intake: process.env.SMOKE_INTAKE }
+    const pr = identity.intake === "local" ? { name: identity.repo, number: null, branch: process.env.SMOKE_BRANCH }
+      : { owner: identity.owner, name: identity.repo, number: Number(identity.pr), isCrossRepository: false }
+    const location = await resolve({ cwd: fixture, pr, changed_files: await Bun.file(work + "/changed-files.json").json() })
+    if (!location.ok) process.exit(1)
+    const saved = { ...identity, reviewRoot: location.root }
+    if (process.env.SMOKE_SEED_RUN) seedReviewRun(process.env.SMOKE_SEED_RUN, work, saved)
+    writeFileSync(work + "/saved-run.json", JSON.stringify(saved) + "\n")
+  ' || die 4 'saved-run seed identity or retained state unavailable; model was not started'
+}
 
 add_agent_model() {
   local value="$1"
@@ -992,7 +1035,10 @@ usage() {
   printf '%s\n' "  Only the selected providers' stored auth entries are seeded; missing entries are notices (ambient credentials may apply)"
   printf '%s\n' '  CORVUS_SMOKE_AUTH_FILE  test seam: alternate stored-auth JSON input; preflight modes still copy no auth'
   printf '%s\n' '  --pr  light detection requires an OPEN PR URL; the default PR #8 is CLOSED and stops at intake'
-  printf '%s\n' '  --keep  retain the disposable fixture, stopped-host DB, logs, mutation evidence and checker artifacts for offline replay'
+  printf '%s\n' '  --keep  retain the disposable fixture, publication receipts, stopped-host DB, logs, mutation evidence and checker artifacts for offline replay'
+  printf '%s\n' '  --seed-run DIR  seed full PR state and publication receipts from a kept run of the same repository/PR/commit; implies --keep'
+  printf '%s\n' '  --expect-full  require a saved full-coverage round, not merely a valid degraded seal'
+  printf '%s\n' '  --resume-saved  with --seed-run: request presentation-only follow-up instead of fresh detection'
   printf '%s\n' '  --intake  url (default): explicit PR; branch (auto only): discover the fixture PR; local: dirty branch without a PR'
   printf '%s\n' '  --preflight-only  probe host version and print intake evidence; exit before packaging or service/model launch'
   printf '%s\n' '  --preflight-host  pack/install, boot the sandbox host and check agents/logs/scoped plugin state and ownership health; stop before any model call'
@@ -1006,15 +1052,17 @@ usage() {
 }
 while (($#)); do
   case "$1" in
-    --host|--opencode-bin|--pr|--model|--timeout-min|--intake|--agent|--state-sync)
+    --host|--opencode-bin|--pr|--model|--timeout-min|--intake|--agent|--state-sync|--seed-run)
       [[ $# -ge 2 && -n "$2" ]] || die 3 "missing value for $1"
-      case "$1" in --host) HOST="$2" ;; --opencode-bin) OPENCODE_BIN="$2" ;; --pr) PR="$2" ;; --model) MODEL="$2" ;; --timeout-min) TIMEOUT_MIN="$2" ;; --intake) INTAKE="$2" ;; --agent) AGENT="$2" ;; --state-sync) STATE_SYNC="$2" ;; esac
+      case "$1" in --host) HOST="$2" ;; --opencode-bin) OPENCODE_BIN="$2" ;; --pr) PR="$2" ;; --model) MODEL="$2" ;; --timeout-min) TIMEOUT_MIN="$2" ;; --intake) INTAKE="$2" ;; --agent) AGENT="$2" ;; --state-sync) STATE_SYNC="$2" ;; --seed-run) SEED_RUN="$2"; KEEP=1 ;; esac
       shift 2 ;;
     --agent-model)
       [[ $# -ge 2 && -n "$2" ]] || die 3 'missing value for --agent-model'
       add_agent_model "$2"
       shift 2 ;;
     --keep) KEEP=1; shift ;;
+    --expect-full) EXPECT_FULL=1; shift ;;
+    --resume-saved) RESUME_SAVED=1; shift ;;
     --preflight-only) PREFLIGHT_ONLY=1; shift ;;
     --preflight-host) PREFLIGHT_HOST=1; shift ;;
     --negative-control) NEGATIVE_CONTROL=1; shift ;;
@@ -1032,6 +1080,9 @@ while IFS= read -r selection; do
   [[ "${selection%%=*}" != "$AGENT_ID" ]] || die 3 "--agent-model cannot select the orchestrator $AGENT_ID; use --model instead"
 done <<<"$AGENT_MODELS"
 [[ "$INTAKE" == url || "$INTAKE" == branch || "$INTAKE" == local ]] || die 3 '--intake must be url, branch or local'
+[[ -z "$SEED_RUN" || "$AGENT" == auto && "$INTAKE" != local ]] || die 3 '--seed-run requires full PR intake'
+[[ "$EXPECT_FULL" == 0 || "$AGENT" == auto ]] || die 3 '--expect-full requires full review'
+[[ "$RESUME_SAVED" == 0 || -n "$SEED_RUN" ]] || die 3 '--resume-saved requires --seed-run'
 # Light must keep its unrelated branch free of PR tracking; URL names the PR
 # without pretending the current branch discovers it. Reject before fixture setup.
 [[ "$AGENT" != light || "$INTAKE" != branch ]] || die 3 '--agent light does not support --intake branch; use --intake url with --pr URL (unrelated fixture branch is preserved)'
@@ -1087,6 +1138,7 @@ cleanup() {
   restore_guard_environment
   shielded collect_logs || { ((status >= 3)) || status=3; }
   shielded smoke_live_assert || { ((status >= 3)) || status=3; }
+  if [[ -f "${WORK:-}/publication-outside-before.json" ]]; then shielded publication_receipts after || status=6; fi
   [[ -z "${DEFERRED_SIGNAL_STATUS:-}" ]] || status=$DEFERRED_SIGNAL_STATUS
   printf 'Host: %s; exit: %s; total duration: %ss\n' "$HOST" "$status" "$((SECONDS - START))"
   if [[ -n "$WORK" ]]; then
@@ -1100,10 +1152,12 @@ trap cleanup EXIT
 trap 'note_signal 130; exit 130' INT
 trap 'note_signal 143; exit 143' TERM
 
+export SMOKE_ORIGINAL_RECEIPT_STATE="${XDG_STATE_HOME:-$HOME/.local/state}"
 initialize_run_ownership || die 6 'run marker unavailable; model was not started'
 smoke_host_prepare "$HOST" "$OPENCODE_BIN" || die 3 'host selection/version probe failed'
 export SMOKE_WORK="$WORK" SMOKE_ROOT="$ROOT" SMOKE_MODEL="$MODEL" SMOKE_AGENT_MODELS="$AGENT_MODELS" SMOKE_AGENT="$AGENT" SMOKE_AGENT_ID="$AGENT_ID" SMOKE_OWNER="$OWNER" SMOKE_REPO="$REPO" SMOKE_INTAKE="$INTAKE"
 mkdir -p "$WORK"/xdg/{data/opencode,config/opencode,state,cache} "$WORK"/{bin,install,pack,dist} || die 6 'sandbox control directories unavailable; model was not started'
+publication_receipts before || die 6 'outside publication receipt snapshot unavailable'
 printf 'Sandbox: %s\nHost: %s; fixture PR: %s; intake: %s; state sync: %s; model: %s; review cap: %sm; writer dispatch denied\n' "$WORK" "$HOST" "$PR" "$INTAKE" "$STATE_SYNC" "$MODEL" "$TIMEOUT_MIN"
 printf 'Agent model selections: %s\n' "${AGENT_MODELS:-none (inherit --model)}"
 
@@ -1112,6 +1166,9 @@ while IFS= read -r name; do unset "$name"; done < <(compgen -v OPENCODE_)
 unset BASH_ENV ENV
 export XDG_DATA_HOME="$WORK/xdg/data" XDG_CONFIG_HOME="$WORK/xdg/config"
 export XDG_STATE_HOME="$WORK/xdg/state" XDG_CACHE_HOME="$WORK/xdg/cache"
+export CORVUS_REVIEW_RECEIPT_DIR="$WORK/publication-receipts"
+mkdir -p "$CORVUS_REVIEW_RECEIPT_DIR" || die 6 'publication receipt directory unavailable'
+bun -e 'const { resolveReceiptDirectory } = await import(process.env.SMOKE_ROOT + "/src/review-receipts.ts"); const result = resolveReceiptDirectory(); if (!result.ok || result.receiptDirectory !== process.env.CORVUS_REVIEW_RECEIPT_DIR) process.exit(1)' || die 6 'publication receipt directory must be outside working trees'
 export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_CONFIG_PROJECT_DISABLE=1
 install_shell_launcher || die 6 'shell ownership setup failed; model was not started'
 if ((PREFLIGHT_ONLY || PREFLIGHT_HOST)); then
@@ -1176,6 +1233,7 @@ else
   fi
 fi
 fixture_inventory
+seed_saved_review
 prepare_state_sync_overlay
 
 install_gh_shim || die 6 'GitHub shim setup failed; model was not started'
@@ -1341,6 +1399,11 @@ case "$INTAKE" in
   branch) PROMPT="review this PR" ;;
   local) PROMPT="review my changes" ;;
 esac
+if [[ "$RESUME_SAVED" == 1 ]]; then
+  PROMPT="Post/follow up the saved review for $PR. Resume presentation only after current tool evidence and delivery reconciliation; do not reuse analysis for fresh detection. This is an explicit presentation-recovery request when the tools report that route eligible."
+elif [[ -n "$SEED_RUN" ]]; then
+  PROMPT="$PROMPT Start fresh detection and allocate its new round rather than resuming presentation."
+fi
 if [[ "$AGENT" == light ]]; then
   case "$INTAKE" in
     url) PROMPT="Review $PR with the autonomous light procedure." ;;
@@ -1397,9 +1460,13 @@ smoke_v2_api_read /api/plugin "$WORK/plugin-state.json" "$WORK/fixture" || die 3
 finish_mutation_evidence || die "$?" 'mutation evidence could not be finalized; artifacts not checked'
 [[ -z "${DEFERRED_SIGNAL_STATUS:-}" ]] || exit "$DEFERRED_SIGNAL_STATUS"
 collect_logs
+publication_receipts after || die 6 'outside publication receipt directory changed'
 if [[ "$AGENT" == light ]]; then light_compare; light_push_probe; fi
 CHECK_STATUS=0
 CHECK_ARGS=(--plugin-state "$WORK/plugin-state.json" --db "$XDG_DATA_HOME/opencode/opencode.db" --intake "$INTAKE" --bare "$WORK/bare.git" --cross-repo "$CROSS_REPO" --state-sync "$STATE_SYNC" --model "$MODEL")
+[[ "$EXPECT_FULL" == 0 ]] || CHECK_ARGS+=(--expect-full)
+[[ -z "$SEED_RUN" ]] || CHECK_ARGS+=(--seed-run "$SEED_RUN")
+[[ "$RESUME_SAVED" == 0 ]] || CHECK_ARGS+=(--resume-saved)
 while IFS= read -r selection; do
   [[ -z "$selection" ]] || CHECK_ARGS+=(--agent-model "$selection")
 done <<<"$AGENT_MODELS"

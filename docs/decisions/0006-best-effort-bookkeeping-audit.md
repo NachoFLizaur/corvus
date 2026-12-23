@@ -39,7 +39,7 @@ local persistence remain best-effort; keep review roots trackable for the normal
 ## Considered Options
 
 1. **Drop bookkeeping from the pipeline entirely.** Rejected: round numbering, delta sensitivity,
-   convergence and resume all read these files (`src/review-verdict.ts:314-374`); losing them
+   convergence and resume need durable evidence ([ADR-0013](0013-durable-saved-rounds.md) now owns saved-round reads); losing it
    degrades every later round.
 2. **Keep the audit gates and accept red smoke runs as "known".** Rejected: a gate nobody trusts
    is no gate; it also masks real regressions (forged counts, model-written state).
@@ -48,18 +48,17 @@ local persistence remain best-effort; keep review roots trackable for the normal
 
 ## Decision
 
-- The pipeline keeps calling staged persistence, verdict compute and `write_meta` at the points it
+- The pipeline keeps calling staged persistence, verdict compute and delivery writes ([ADR-0013](0013-durable-saved-rounds.md)) at the points it
   does today, because durable files are still wanted whenever the tools succeed. None of them is a
   posting precondition; each failure or absence is disclosed in Review limits and the terminal
   summary with its exact tool diagnostic.
-- The audit adopts a three-state row semantics for every bookkeeping row (history verdict, head
-  verdict, verdict persisted, verdict document counts, document staged, checkpoint writes, marker)
+- The audit adopts a three-state row semantics for every bookkeeping row (history, sealing, saved counts, staged inputs, publication, delivery and marker under [ADR-0013](0013-durable-saved-rounds.md), because head documents are no longer saved)
   **and for every dependent aggregate row that today assumes them** (artifacts, review-state tools,
-  continuation note, metadata, sync metadata and sync receipt), because a dependent row that still
+  continuation note, delivery record and sync evidence), because a dependent row that still
   requires a successful checkpoint would reinstate the prerequisite being removed. Evidence
   precedence, applied in this order:
   1. **Contradicted success** → FAIL `forged:` — a successful tool result whose persisted file, DB
-     record or document counts disagree; a `write_document` where staging was claimed; model-written
+     record or saved-candidate counts disagree; a claimed producer contradicted by its trace; model-written
      state files; a summary that claims **tool-produced** counts, round or convergence that no
      matching tool produced. An accompanying "unavailable" note does not rescue this state.
   2. **Absent or failed evidence without disclosure** → FAIL `undisclosed:` — the row's evidence is
@@ -77,8 +76,7 @@ local persistence remain best-effort; keep review roots trackable for the normal
   4. **Present and consistent** → PASS with the evidence.
   Counts explicitly labelled as synthesis counts with the verdict noted unavailable (as R4 and R5
   permit) are not claims of tool-produced counts and never satisfy state 1 on their own.
-  Ordering is still checked where it is a truth condition (a head verdict must follow the document
-  it summarizes; metadata must precede release), never as a dispatch precondition (no "before any
+  Ordering is still checked where it is a truth condition (sealing follows its staged inputs and delivery writes precede release under [ADR-0013](0013-durable-saved-rounds.md), because counts must bind saved bytes), never as a dispatch precondition (no "before any
   R1/R2 child", no "before the first decision record").
 - The `checkpoint-failed` route stops forbidding writer dispatch, post, freeze and head-verdict
   calls and stops requiring `posted:false`; it requires disclosure only, with failure metadata
@@ -91,7 +89,7 @@ local persistence remain best-effort; keep review roots trackable for the normal
   single-call `write_candidate` or a successful staged-candidate `finalize`; the staged route is
   admitted only when its `begin` names the candidate target, every `append` between that begin and
   the finalize carries the same staging id under the lock, the finalize's returned path is the
-  canonical candidate path, and the file's digest and comment order match what the finalize
+  root canonical candidate path ([ADR-0013](0013-durable-saved-rounds.md)), and the file's digest and comment order match what the finalize
   reported. Measurement is anchored after whichever producer succeeded. A completed, schema-valid
   `measure` carrying size violations (not `ok:true`) is admitted as the predecessor of a fitted
   `freeze`. When freeze reports `fitted`, a conditional `size fit` row checks the artifact's limits,
@@ -99,8 +97,7 @@ local persistence remain best-effort; keep review roots trackable for the normal
   summary and the artifact digest. Read-only `preview` calls between freeze and decision are permitted.
 - On the writer-not-exposed route an inert, validated frozen artifact is permitted (freeze now
   precedes preview); writer dispatch and post remain forbidden there.
-- A v1 marker passes when round is unavailable and disclosed; v2 is required when a verdict round
-  exists.
+- A v1 marker passes when round is unavailable and disclosed; v2 is required when a saved round exists, because [ADR-0013](0013-durable-saved-rounds.md) binds sealing to the allocated round without changing marker grammar.
 - Unchanged hard failures: candidate/artifact integrity, model-write detection, append integrity,
   lock ownership, containment and the mutation barriers.
 - Canonical tokens (owned here): detail prefix `N/A-PASS:` with reason suffix `unavailable, disclosed`;

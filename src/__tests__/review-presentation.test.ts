@@ -26,6 +26,18 @@ describe("full-review presentation", () => {
       .toBe(`\`\`\`text\n${v3} example\n\`\`\`\nprose`)
   })
 
+  test.each([["<!-- hidden", "-->"], ["<script>", "</script>"], ["<div>", ""], ["<custom-element>", ""]])
+    ("preserves provenance in HTML opened by %s until its terminator", (opening, closing) => {
+      const example = `${opening}\n${v3} literal\n${closing}`
+      expect(stripReviewProvenance(`${example}\n${plain} visible`)).toBe(`${example}\nvisible`)
+    })
+
+  test("preserves unclosed HTML comments and provenance-prefixed HTML openers", () => {
+    expect(stripReviewProvenance(`${plain} before\n<!--\n${v3} literal`)).toBe(`before\n<!--\n${v3} literal`)
+    expect(stripReviewProvenance(`${plain} <!--\n${v3} literal\n-->\n${plain} after`))
+      .toBe(`<!--\n${v3} literal\n-->\nafter`)
+  })
+
   test("preserves mid-line, indented, malformed and unrelated labels byte-for-byte", () => {
     const body = [`Evidence ${v3} literal`, ` ${plain} indented`, `[pass:other][unit:whole_diff:std] text`,
       "[pass:plain] text", "[unit:whole_diff:std][pass:plain] text", "[tier:production] text"].join("\n")

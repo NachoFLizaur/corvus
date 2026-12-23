@@ -1,6 +1,6 @@
 import { LIMITS, measure, type CandidateRequest } from "./review-payload"
 import { parseReviewMarker } from "./review-pr"
-import { parseFindingId } from "./review-finding-id"
+import { scanReviewMarkdown } from "./review-markdown"
 
 export type ReviewOmissions = { comments: number; findings: number }
 type FitLimits = Readonly<{ body: number; comment: number; total: number }>
@@ -33,23 +33,8 @@ const notice = (line: string): boolean => line.startsWith(">")
 const prose = (line: string): boolean => line.trim().length > 0
   && !heading(line) && !notice(line) && !line.startsWith(FOOTER_PREFIX)
 
-/**
- * Deliberately narrower than review-pr's thread-ID search: only a column-zero
- * Conventional Comments identity prefix from extras/SKILL.md, with schema label,
- * lowercase axis/dimension and a matching legacy or dual-pass finding ID.
- * A mention in prose, list item, quote, or mismatched tag is not a finding oracle.
- * IDs, not occurrences or titles, identify distinct findings; retaining another
- * complete prefix for the same ID means that identity has not been omitted.
- */
-function findingIdentity(line: string): string | undefined {
-  const match = /^\*\*(?:blocker|critical|major|minor|nitpick|praise|thought|note)\*\* \((standards|spec)\/(architecture|correctness|conventions|security), ([^\s(),]+)\):/.exec(line)
-  if (!match) return undefined
-  const identity = parseFindingId(match[3])
-  return identity?.axis === match[1] && identity.dimension === match[2] ? identity.finding_id : undefined
-}
-
 function identities(lines: string[]): Set<string> {
-  return new Set(lines.map(findingIdentity).filter((id): id is string => id !== undefined))
+  return new Set(scanReviewMarkdown(lines.join("\n"), { unbalanced: "protect-rest" }).identities.map(identity => identity.finding_id))
 }
 
 function shorten(text: string, cap: number): string {

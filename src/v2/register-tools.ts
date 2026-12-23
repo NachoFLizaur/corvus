@@ -11,6 +11,8 @@ import { createPlanReviewModelsExecutor, PLAN_REVIEW_MODELS_OP, PLAN_REVIEW_MODE
 import { createWorktreeExecutor, lightPrDirectory } from "../review-worktree"
 import { isReviewCallerAllowed } from "../review-callers"
 import { reviewStateDirectory, reviewStorageDirectory } from "../review-state-root"
+import { REVIEW_UUID_PATTERN } from "../review-state-io"
+import { UNIT_LABEL_MAX_LENGTH, UNIT_PAIR_PATTERN } from "../review-coverage"
 import type { Registrar, SetupContext } from "./types"
 
 type ToolDraft = Parameters<Parameters<SetupContext["tool"]["transform"]>[0]>[0]
@@ -36,7 +38,16 @@ export const registerTools: Registrar = async (ctx) => {
   const registration = await ctx.tool.transform((draft: ToolDraft) => {
     draft.add({
       name: "corvus_review_payload",
-      description: "Measure, freeze or preview under .corvus/reviews or .corvus/tasks/<task>/reviews. Paths are relative to the main working tree (light: selected repository/session) or absolute. Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256). Freeze fits over-budget candidates mechanically. Read-only preview verifies the digest and returns the JSON-decoded frozen artifact (commit_id, event, body, comments), sha256 and measurements. Only preview returns review text; failures never do. The module validates operation-specific arguments.",
+      description: [
+        "Measure, freeze or preview under .corvus/reviews or .corvus/tasks/<task>/reviews.",
+        "Paths are relative to the main working tree (light: selected repository/session) or absolute.",
+        "Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256).",
+        "Freeze fits over-budget candidates mechanically. Full uses root candidate.json/post-request.json only; LOCAL freeze refuses.",
+        "Full freeze returns candidate_sha256, sealed (sealed/unsealed/unknown), sealed_reason and, when sealed, generation_id/manifest_digest.",
+        "Seal I/O reasons: controls-read-error,receipt-read-error,generation-read-error,seal-read-error; these never imply a sealed candidate.",
+        "Read-only preview verifies the digest and returns the JSON-decoded frozen artifact (commit_id, event, body, comments), sha256 and measurements.",
+        "Only preview returns review text; failures never do. The module validates operation-specific arguments.",
+      ].join(" "),
       input: {
         type: "object",
         properties: {
@@ -88,36 +99,72 @@ export const registerTools: Registrar = async (ctx) => {
     })
     draft.add({
       name: "corvus_review_persist",
-      description: "Write or read review state under .corvus/reviews or .corvus/tasks/<task>/reviews in the main working tree (light keeps located-repo storage). Supply op and reviewRoot plus only that op's fields: write_document(headSha, sections, optional frontmatterYaml), write_input(input: closed review-input/1, <=65,536 serialized UTF-8 bytes, evidence: {evidence_id} resolved from the live run record or {unavailable: reason}), write_meta(headSha, meta, optional name: meta.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml/unit-plan.yaml), write_candidate(candidate), read_document(headSha), write_facts(facts), read_facts(), begin(target: document|input|candidate), append(staging_id; document: index/heading/body; input: key/value; candidate: field/text, optional comment/anchor; part/parts), finalize(staging_id; document: expected_sections; input: ordered expected_keys; candidate: expected_comments), abort(staging_id), status(staging_id). Unit-plan invalid-field returns index (-1 without a row), field, bounded value and expected hint. Abort/status return target, appended_parts (staged receipt count) and missing parts; status also returns received. The module validates operation-specific arguments.",
+      description: [
+        ".corvus/{reviews,tasks/<task>/reviews} (main tree; light: located repo). op,reviewRoot:",
+        "write_input(input: closed review-input/1, <=65,536 serialized UTF-8 bytes, evidence: {evidence_id} resolved from the live run record or {unavailable: reason}),",
+        "write_meta(headSha,meta,name): unit-plan.yaml/decision.yaml/completion.yaml/authorization.yaml/review-action.yaml; write_candidate(candidate), write_facts(facts), read_facts(legacy_root + identity): copy absent facts forward.",
+        "Identity: owner/name/pr or LOCAL name/pr:null/branch. read_generation(code_head,identity,round?,generation_id?,evidence_id?): strings/anchors/digests,full=full-scope,complete=full|admitted-delta, evidence_match same|different|unknown, presentation_recovery:{eligible,reason}, newer_gap_rounds:[{round,reason}].",
+        "Parts: field body/path/controls,comment?,part; <=5,000 JSON-encoded chars. Pass the index generation_id on every part call.",
+        "write_delivery(code_head, round, generation_id, runId,identity,delivery); read_delivery(code_head,identity,round?,generation_id?): ok/exists/delivery|superseded_delivery.",
+        "begin(target: input|candidate), append(staging_id; input:key/value; candidate:field/text,comment?/anchor?; part/parts), finalize(staging_id,ordered expected_keys/expected_comments), abort(staging_id), status(staging_id).",
+        "Seed: base:{round,generation_id},identity,code_head or commit_id; inherits commit_id/event. Saved controls remain readable for aliases.",
+        "base_comments maps output comments to distinct base indexes (drop/reorder only).",
+        "Unit-plan rows: [pass,unit,axis,dimension,...dimensions]; plan-too-large returns count/limit; rejection records require the run's held lock.",
+        "Unit-plan invalid-field: index (-1 without a row),field,bounded value,expected. Abort/status: target,appended_parts,missing; status adds received.",
+        "I/O: seed-read-error,generation-read-error,history-read-error; code?. Gaps: record-read-error,record-over-limit,record-scan-truncated.",
+      ].join(" "),
       input: {
         type: "object",
         properties: {
-          op: { type: "string", enum: ["write_document", "write_input", "write_meta", "write_candidate", "read_document", "write_facts", "read_facts", "begin", "append", "finalize", "abort", "status"] },
+          op: { type: "string", enum: ["write_input", "write_meta", "write_candidate", "write_facts", "read_facts",
+            "read_generation", "write_delivery", "read_delivery", "begin", "append", "finalize", "abort", "status"] },
           reviewRoot: { type: "string" },
           headSha: { type: "string" },
-          sections: { type: "array", items: { type: "object", properties: { heading: { type: "string" }, body: { type: "string" } }, required: ["heading", "body"], additionalProperties: true } },
-          frontmatterYaml: { type: "string" },
           input: { type: "object", additionalProperties: true },
           meta: { type: "object", additionalProperties: true },
           name: { type: "string" },
           facts: { type: "object", additionalProperties: true },
+          legacy_root: { type: "string" },
+          owner: { type: "string" },
+          pr: { type: ["integer", "null"] },
+          branch: { type: "string" },
+          code_head: { type: "string", pattern: "^[a-f0-9]{40}$" },
+          round: { type: "integer", minimum: 1 },
+          generation_id: { type: "string", pattern: REVIEW_UUID_PATTERN, minLength: 36, maxLength: 36 },
+          evidence_id: { type: "string", pattern: "^[a-f0-9]{64}$",
+            description: "read_generation index compares sealed stable evidence to this live capture: evidence_match same|different|unknown; evidence reports available,complete,reason?,stable." },
+          runId: { type: "string", minLength: 1 },
+          delivery: {
+            type: "object", additionalProperties: false,
+            required: ["status", "reason", "recoverable", "posted", "review_url", "posted_at", "artifact_sha256", "history"],
+            properties: {
+              status: { type: "string", enum: ["synthesized", "checkpoint-failed", "posting-validation-failed", "local-only-final", "posted"] },
+              reason: { type: ["string", "null"], maxLength: 240 },
+              recoverable: { type: "boolean" }, posted: { type: "boolean" },
+              review_url: { type: ["string", "null"] }, posted_at: { type: ["string", "null"] },
+              artifact_sha256: { type: ["string", "null"], pattern: "^[a-f0-9]{64}$" },
+              history: { type: "object", additionalProperties: false, required: ["source", "authenticated_author"], properties: {
+                source: { type: "string", enum: ["fetched", "local", "unavailable"] }, authenticated_author: { type: ["string", "null"] },
+              } },
+            },
+          },
+          base: { type: "object", properties: { round: { type: "integer", minimum: 1 },
+            generation_id: { type: "string", pattern: REVIEW_UUID_PATTERN, minLength: 36, maxLength: 36 } },
+            required: ["round", "generation_id"], additionalProperties: false },
+          base_comments: { type: "array", items: { type: "integer", minimum: 0 }, uniqueItems: true },
           candidate: { type: "object", additionalProperties: true },
-          target: { type: "string", enum: ["document", "input", "candidate"], description: "Begin document: headSha, optional expected_sections/frontmatterYaml. Begin candidate: commit_id/event, no document checkpoint needed. Split body and each comment's path/body into zero-based part/parts with a fixed parts count; concatenate text without separators. comment indexes define final order." },
+          target: { type: "string", enum: ["input", "candidate"], description: "Begin candidate: commit_id/event. Split body and each comment's path/body into zero-based part/parts with a fixed parts count; concatenate text without separators. comment indexes define final order." },
           commit_id: { type: "string", pattern: "^[a-f0-9]{40}$" },
           event: { type: "string", enum: ["APPROVE", "REQUEST_CHANGES", "COMMENT"] },
-          staging_id: { type: "string" },
-          expected_sections: { type: "integer", minimum: 1 },
+          staging_id: { type: "string", pattern: `^(?:input|candidate):${REVIEW_UUID_PATTERN.slice(1, -1)}$(?![\\s\\S])` },
           expected_keys: { type: "array", items: { type: "string" } },
           expected_comments: { type: "integer", minimum: 0 },
           comment: { type: "integer", minimum: 0 },
-          field: { type: "string", enum: ["path", "body"] },
+          field: { type: "string", enum: ["path", "body", "controls"] },
           text: { type: "string", description: "Candidate string part. Keep complete JSON-serialized append arguments <=6,000 characters including escaping." },
           anchor: { type: "object", properties: { line: { type: "integer", minimum: 1 }, side: { type: "string", enum: ["LEFT", "RIGHT"] }, start_line: { type: "integer", minimum: 1 }, start_side: { type: "string", enum: ["LEFT", "RIGHT"] } }, required: ["line", "side"], additionalProperties: false, description: "Required exactly on comment path part 0; supply line/side and optional start_line/start_side once." },
-          index: { type: "integer", minimum: 0 },
           part: { type: "integer", minimum: 0 },
           parts: { type: "integer", minimum: 1 },
-          heading: { type: "string" },
-          body: { type: "string" },
           key: { type: "string" },
           value: {},
           chunk: {},
@@ -223,13 +270,23 @@ export const registerTools: Registrar = async (ctx) => {
     })
     draft.add({
       name: "corvus_review_verdict",
-      description: "Compute review counts, round, convergence and delta refusal from persisted state. Supply code_head (or legacy headSha); omit both for history-only admission. New roots require invocation owner/name/pr, or name/pr:null/branch for LOCAL; legacy_root is an optional read-only resume source. PR history is fetched authoritatively; optional priorReviews is ignored, never a fetch-failure fallback. LOCAL uses empty history. Returns history_source (fetched/local/unavailable) and any history_diagnostic; unavailable history refuses delta with a fresh-full-review fallback. Only trusted invocation forceDelta overrides refusal, never config.force_delta.",
+      description: [
+        "Seal the staged candidate with tool-derived controls. Fresh: code_head,runId,attempt_id? (defaults to pending)," +
+        " evidence:{evidence_id}|{unavailable:reason}, scope:full|delta, delta_base (40-hex; delta scope only), sampled,reduced_scope,aliases:[alias,presented][],aliases_omitted," +
+        "incomplete_units,incomplete_units_omitted,coverage_gaps,ledger_limitation. Incomplete labels: <pass_style>/<unit_id>, no axis or retry suffix.",
+        "Bounds: 64 aliases,16 incomplete labels,4 gaps; gaps/ledger <=160 chars. Latest retries derive from live run coverage." +
+        " Missing decisions or excess bounds seal full:false with named coverage reasons, not argument rejection." +
+        " Returns generation_id,manifest_digest,durability,full (full scope),complete (full or admitted delta),coverage,delivery_summary (<=170 chars; delivery reason with edit note <=240).",
+        "Revision inherits analysis and rechecks completeness; also needs round and base_generation, no fresh arguments. History returns the next round,delta_base,gaps,last_gap_round,observations,acknowledgements; with runId and its lock issues attempt_id, without runId writes nothing. No pending attempt: attempt-required. Marker mismatch never publishes.",
+        "Intent is required: history|fresh|revision. New roots require owner/name/pr, or name/pr:null/branch for LOCAL. PR calls authenticate marker authors and fetch complete history; unavailable history refuses delta.",
+        "Only receipted current generations back evidence; priorReviews is ignored. Only invocation forceDelta overrides refusal. Light accepts only intent history.",
+        "I/O: history-read-error,round-read-error or generation/receipt-read-error, with code when available.",
+      ].join(" "),
       input: {
         type: "object",
         properties: {
           op: { type: "string", enum: ["compute"] },
           reviewRoot: { type: "string" },
-          headSha: { type: "string" },
           code_head: { type: "string" },
           owner: { type: "string" },
           name: { type: "string" },
@@ -239,8 +296,25 @@ export const registerTools: Registrar = async (ctx) => {
           priorReviews: { type: "object", additionalProperties: true },
           config: { type: "object", additionalProperties: true },
           forceDelta: { type: "boolean" },
+          intent: { type: "string", enum: ["history", "fresh", "revision"] },
+          runId: { type: "string", minLength: 1 },
+          attempt_id: { type: "string", pattern: REVIEW_UUID_PATTERN, minLength: 36, maxLength: 36 },
+          evidence: { oneOf: [
+            { type: "object", properties: { evidence_id: { type: "string", pattern: "^[a-f0-9]{64}$" } }, required: ["evidence_id"], additionalProperties: false },
+            { type: "object", properties: { unavailable: { type: "string" } }, required: ["unavailable"], additionalProperties: false },
+          ] },
+          scope: { type: "string", enum: ["full", "delta"] }, sampled: { type: "boolean" }, reduced_scope: { type: "boolean" },
+          delta_base: { type: "string", pattern: "^[a-f0-9]{40}$", minLength: 40, maxLength: 40 },
+          aliases: { type: "array", items: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 2 } },
+          aliases_omitted: { type: "integer", minimum: 0 }, incomplete_units: { type: "array", items: {
+            type: "string", pattern: UNIT_PAIR_PATTERN, maxLength: UNIT_LABEL_MAX_LENGTH,
+          } },
+          incomplete_units_omitted: { type: "integer", minimum: 0 },
+          coverage_gaps: { type: "array", items: { type: "string" } }, ledger_limitation: { type: ["string", "null"] },
+          round: { type: "integer", minimum: 1 },
+          base_generation: { type: "string", pattern: REVIEW_UUID_PATTERN, minLength: 36, maxLength: 36 },
         },
-        required: ["op", "reviewRoot", "config"],
+        required: ["op", "reviewRoot", "config", "intent"],
         additionalProperties: false,
       },
       options: { codemode: false },
@@ -249,7 +323,7 @@ export const registerTools: Registrar = async (ctx) => {
         if (!isReviewCallerAllowed("corvus_review_verdict", ctx?.agent, args)) return { content: JSON.stringify({ ok: false, reason: "caller-not-allowed" }) }
         const cwd = reviewStorageDirectory(directory, stateDirectory, args, ctx?.agent)
         const prCwd = lightPrDirectory(directory, args, ctx?.agent)
-        return { content: await (cwd === stateDirectory && prCwd === directory ? verdict : createVerdictExecutor(resolve(cwd, ".corvus"), {}, { cwd: prCwd }))(args) }
+        return { content: await createVerdictExecutor(resolve(cwd, ".corvus"), { round: { stateDirectory: cwd } }, { cwd: prCwd })(args, ctx?.agent) }
       },
     })
     draft.add({

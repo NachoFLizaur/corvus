@@ -116,7 +116,7 @@ describe("durable main-worktree review state", () => {
       const code = f.head, beforeHead = f.git(f.main, "rev-parse", "HEAD"), beforeIndex = fs.readFileSync(join(f.main, ".git/index"))
       expect(await call("corvus_review_sync", { op: "resolve", pr, changed_files: [] })).toMatchObject({ ok: true, root, state_directory: f.main })
       expect(await call("corvus_review_lock", { op: "acquire", reviewRoot: root, runId: "full" })).toMatchObject({ ok: true, path: join(f.main, root, "lock.yaml") })
-      expect(await call("corvus_review_persist", { op: "write_document", reviewRoot: root, headSha: code, sections: [{ heading: "Summary", body: "Durable checkpoint" }] })).toMatchObject({ ok: true, path: join(f.main, root, code, "REVIEW_DOCUMENT.md") })
+      expect(await call("corvus_review_persist", { op: "write_facts", reviewRoot: root, facts: { summary: "Durable checkpoint" } })).toMatchObject({ ok: true, path: join(f.main, root, "verified_facts.yaml") })
       const candidate = { commit_id: code, event: "COMMENT", body: "Durable review", comments: [] }
       expect(await call("corvus_review_persist", { op: "write_candidate", reviewRoot: root, candidate })).toMatchObject({ ok: true, path: join(f.main, root, "candidate.json") })
       const frozen = await call("corvus_review_payload", { op: "freeze", candidatePath: `${root}/candidate.json`, artifactPath: `${root}/post-request.json` })
@@ -124,7 +124,7 @@ describe("durable main-worktree review state", () => {
       expect(await call("corvus_review_payload", { op: "preview", artifactPath: `${root}/post-request.json`, expectedSha256: frozen.sha256 })).toMatchObject({ ok: true, body: candidate.body })
       expect(await call("corvus_review_post", { artifactPath: `${root}/post-request.json`, expectedSha256: "0".repeat(64), repo: { owner: pr.owner, name: pr.name }, prNumber: 42, headSha: code, event: "COMMENT" }, "pr-comment-writer"))
         .toMatchObject({ outcome: "rejected", reason: "artifact-verify-failed:sha256-mismatch", tool_api_calls: 0 })
-      expect(await call("corvus_review_verdict", { op: "compute", reviewRoot: ".corvus/reviews/local-review-temp", name: "project", pr: null, branch: "review-temp", config: {} }))
+      expect(await call("corvus_review_verdict", { op: "compute", intent: "history", reviewRoot: ".corvus/reviews/local-review-temp", name: "project", pr: null, branch: "review-temp", config: {} }))
         .toMatchObject({ ok: true, history_source: "local" })
       const linkedAbsolute = join(f.linked, root)
       expect(await call("corvus_review_persist", { op: "write_input", reviewRoot: linkedAbsolute, input: {} })).toMatchObject({ ok: false, reason: "path-outside-root" })
@@ -142,8 +142,8 @@ describe("durable main-worktree review state", () => {
       // Remove only this fixture-owned tree. Durable state must outlive it.
       fs.rmSync(f.linked, { recursive: true })
       f.git(f.main, "worktree", "prune")
-      expect(await call("corvus_review_persist", { op: "read_document", reviewRoot: root, headSha: code }))
-        .toMatchObject({ ok: true, sections: [{ heading: "Summary", body: "Durable checkpoint" }] })
+      expect(await call("corvus_review_persist", { op: "read_facts", reviewRoot: root }))
+        .toMatchObject({ ok: true, facts: { summary: "Durable checkpoint" } })
       expect(fs.existsSync(join(f.main, root, "post-request.json"))).toBe(true)
     } finally {
       try { await cleanup?.() } finally {

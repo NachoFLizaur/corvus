@@ -37,7 +37,7 @@ retain a source ID and axis/dimension/pass/tier/origin provenance (`:236–241`)
 Posted identity grammar and per-axis count parity remain compatibility constraints:
 `src/review-fit.ts:44–49` recognizes only standards/spec identity prefixes,
 `src/review-pr.ts:556–558` requires exactly one ID per inline root, and
-`scripts/check-review-artifacts.ts:1000–1015` compares document stats to verdict counts.
+[ADR-0013](0013-durable-saved-rounds.md) owns saved-candidate count parity because persisted raw documents are no longer the counting source.
 
 ## Considered Options
 
@@ -52,7 +52,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
 
 ## Decision
 
-- Keep R2, detector prompts, identities and `axis_results` lossless and axis-separated,
+- Keep R2, detector prompts, identities and `axis_results` lossless and axis-separated in-session ([ADR-0013](0013-durable-saved-rounds.md) owns saved presentation),
   because unit-reference checks and detection independence need every original. Merging
   and sharing change only `document.findings`, not source evidence or coverage.
 - Merge across passes and dimensions within an axis before configured filters, because
@@ -81,8 +81,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
   visible representatives after budgets, because local-only overflow is not posted work.
 - Widen the local `cross_pass_merge_log`: replace `axis` with `axes` and add
   `kind: same_axis | cross_axis`, because one audit now covers merging and sharing.
-  Record every merged/shared ID alias there only; resolve earlier-feedback and suppression
-  matches through aliases/originals, because ID changes must not revive suppressed concerns.
+  Resolve earlier-feedback and suppression matches through merge-log aliases/originals in-session; [ADR-0013](0013-durable-saved-rounds.md) persists only alias-to-presented-ID mappings because resume cannot reconstruct originals.
   Keep alias IDs out of posted bodies, because an inline root must expose exactly one ID.
 - Preserve event decision and convergence rules, because the representative retains the
   maximum severity. R5 notes shared counts separately from primary-axis series trends.
@@ -91,7 +90,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
 ## Consequences
 
 **Good**: one defect yields one presented finding and one counted correction; additional
-locations and requirement context remain visible, with complete local provenance.
+locations and requirement context remain visible, with complete in-session provenance; [ADR-0013](0013-durable-saved-rounds.md) limits saved provenance to compact aliases because raw originals are not saved.
 
 **Bad**: evidence-based equivalence remains a synthesis judgment; ambiguous pairs can
 still repeat work, and primary-axis trends can move when the higher-severity axis changes.
@@ -103,6 +102,4 @@ selection, convergence, fitting and freeze → preview → authorization remain 
 
 Contract pins cover same-axis identity, cross-dimension and producer/consumer equivalence,
 non-transitivity, representative preservation, filter/share/budget ordering, primary-axis
-counts, unchanged label grammar and local aliases. Runtime verdict regression coverage
-keeps both source copies with one presented primary and rejects a repeated presented ID
-as `duplicate-finding`; it does not claim to prove model deduplication behavior.
+counts, unchanged label grammar and local aliases. [ADR-0013](0013-durable-saved-rounds.md) moves saved verdict coverage to candidate-derived counts and duplicate-ID rejection because persisted originals are no longer available; these checks do not prove model deduplication behavior.
