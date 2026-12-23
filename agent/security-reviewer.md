@@ -112,7 +112,7 @@ Only `v3/security` searches for secrets; other units report one only when they h
 
 1. Prove that every file was opened: about 50 files or 6,000 characters per call print `path:count`, never a value. A file without a line was not searched: give it to step 2 with `path`.
 ```bash
-grep -caiHF -e AKIA -e ASIA -e ghp_ -e gho_ -e ghu_ -e ghs_ -e ghr_ -e github_pat_ -e xox -e xapp- -e hooks.slack.com -e sk_live_ -e sk_test_ -e rk_live_ -e whsec_ -e SG. -e eyJ -e passw -e passphrase -e pwd -e secret -e token -e api_key -e api-key -e apikey -e access_key -e access-key -e accesskey -e private_key -e private-key -e privatekey -e bearer -e basic -e :// -e 'PRIVATE KEY' -- '<path>' '<path>'
+grep -caiHF -e AKIA -e ASIA -e ghp_ -e gho_ -e ghu_ -e ghs_ -e ghr_ -e github_pat_ -e xox -e xapp- -e hooks.slack.com -e sk_live_ -e sk_test_ -e rk_live_ -e rk_test_ -e whsec_ -e SG. -e eyJ -e passw -e passphrase -e pwd -e secret -e token -e api_key -e api-key -e apikey -e access_key -e access-key -e accesskey -e private_key -e private-key -e privatekey -e aws -e bearer -e basic -e :// -e 'PRIVATE KEY' -- '<path>' '<path>'
 ```
 2. Judge with the host grep tool, one call per expression, `limit: 1000` (split the list at that limit) and `include: "{<path>,<path>}"` naming the files with a non-zero count. Ignore hits in other files: a bare name matches in any folder. Use `path` with one file for paths the shell refuses (such as `[ ] ( ) { } $ ~ !`) and files a `.gitignore` matches, which `include` skips.
 ```text

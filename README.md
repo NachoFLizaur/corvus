@@ -580,7 +580,7 @@ If posting stops halfway, the summary says how far it got, for example `partial:
 - After a clear rejection of a later part Corvus tries once more. If you post the same review again later, only the missing parts are sent.
 - `part 2 unconfirmed` means GitHub gave no clear answer, so the part may be there. Corvus does not send it again; a later attempt continues once GitHub's review list shows it.
 - After an OpenCode restart GitHub's review list decides, so a list that lags could cause one duplicate post.
-- If you edit the review between two attempts, a changed part can appear twice. If the last part is already on GitHub with other text, Corvus says `an earlier version of this review is already posted: <url>` and stops: your edit is not posted.
+- If you edit the review between two attempts, a changed part can appear twice. If the last part is already on GitHub with other text, Corvus says `an earlier version of this review is already posted: <url>` and stops: your edit is not posted. Without review history the posts name only the commit, not the round; the edited review is then sent as a separate one.
 
 ### Verdict History
 

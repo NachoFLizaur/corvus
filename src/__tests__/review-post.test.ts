@@ -409,7 +409,8 @@ describe("a review sent in parts", () => {
     expect([await send(), gh.sent]).toMatchObject([posted, [1, 3]])
   }))
   test("an edited review stops at its earlier version instead of counting that as posted", () => withFixture(async f => {
-    const { gh, parts, send } = prepare(f), stranger = prepare(f), body = parts[2].body.replaceAll("\n", "\r\n")
+    const round = `<!-- corvus-review v2 path=.corvus/reviews/pr42 head=${HEAD_SHA} round=2 -->\n`
+    const { gh, parts, send } = prepare(f, round), body = parts[2].body.replaceAll("\n", "\r\n")
     // What GitHub kept has another verdict and another last text, and none of the earlier parts is listed.
     const version = (text: string, state: string, login = "me") =>
       ({ id: 9, user: { login }, state, commit_id: HEAD_SHA, submitted_at: null, html_url: REVIEW_URL + 9, body: text })
@@ -418,8 +419,11 @@ describe("a review sent in parts", () => {
     expect(gh.sent).toEqual([])
     gh.others.unshift({ ...version(body, "CHANGES_REQUESTED"), html_url: REVIEW_URL + 3 })
     expect([await send(), gh.sent]).toMatchObject([posted, []])
-    stranger.gh.others = [version(`${body}Before the edit.`, "COMMENTED", "someone")]
-    expect([await stranger.send(), stranger.gh.sent]).toMatchObject([posted, [1, 2, 3]])
+    // Neither a stranger's copy nor another review under a marker without a round, which names only the head, is an earlier version or our post.
+    for (const [marker, state, login] of [[round, "COMMENTED", "someone"], [undefined, "COMMENTED"], [undefined, "CHANGES_REQUESTED"]] as const) {
+      const other = prepare(f, marker); other.gh.others = [version(`${other.parts[2].body}Other text.`, state, login)]
+      expect([await other.send(), other.gh.sent]).toMatchObject([posted, [1, 2, 3]])
+    }
   }))
   test.each([undefined, ""].flatMap(marker => ([[{ listed: [1, 2] }, [3], posted], [{ listed: [1, 2, 3] }, [], posted], [{ listed: [1, 2, 3], user: "copied-from" }, [1, 2, 3], posted],
     [{ page: "[" }, [], unverified], [{ listed: [1], user: "" }, [], unverified]] as const).map(row => [marker, ...row] as const)))(

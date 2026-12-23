@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A finished review was saved as not full when a reviewer reported a missing outside fact as unfinished work.
 - A round with more than 64 merged findings was saved as not full.
 - An interrupted run whose reports the seven-day cleanup had deleted still accepted reports, so an empty review could be saved as clean. It now answers `run-closed`, and the review starts again.
-- After a lost response, an edited review in several posts was reported as posted although GitHub had the earlier text. Corvus now stops and names the address of the earlier version.
+- After a lost response, an edited review in several posts was reported as posted although GitHub had the earlier text. Corvus now stops and names the address of the earlier version. It notices a changed text of the last post; an edit that leaves that text as it was, only in an earlier post or an inline comment, is not noticed.
 
 ### Upgrading
 

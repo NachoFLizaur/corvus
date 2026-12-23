@@ -160,7 +160,7 @@ export const DONE_SHAPE = closed({ summary: words(2_000), limitations: list(word
   unfinished: list(closed({ axis: one(AXES), dimension: one(DIMENSIONS), reason: words(500),
     files: { ...list(words(1_024)), minItems: 1, description: UNCHECKED_FILES } })) })
 
-const notesShape = (kinds: readonly string[]) => list(closed({ kind: one(kinds), path: { ...words(1_024), type: ["string", "null"] }, text: words(1_000) }))
+const notesShape = (kinds: readonly string[]) => list(closed({ kind: one(kinds), path: { ...words(1_024), type: ["string", "null"] }, text: words(4_000) }))
 export const NOTES_SHAPE = notesShape(NOTE_KINDS)
 const someIds = { ...list(words(256)), minItems: 1 }
 export const DECIDE_SHAPE = closed({ present: list(words(256)), merge: list(closed({ into: words(256), ids: someIds })),
@@ -268,7 +268,8 @@ export function decideFindings(input: DecideInput, { stateDirectory: state = "" 
   if (unknown.length) return refuse("id-unknown", { ids: unknown, expected: "ids of findings that `state` lists for this evidence_id" })
   const { settled, conflicts } = settleCall(findings, calls, { present, merge, drop }), name = `${evidence_id}-${numbered(calls.length + 1, 6)}.json`
   if (conflicts.length) return refuse("decision-conflict", { ids: conflicts,
-    expected: "one outcome for a finding and its exact copies in a call, and no merge that leads back to its own finding" })
+    expected: "one outcome for a finding and its exact copies in a call, and no merge that leads back to its own finding; "
+      + "a dropped finding stays dropped, or gets a `present` in an earlier call before you merge it" })
   if (settled.length && !publish(join(area.root, "reports/decisions"), name, settled)) return refuse("write-conflict", { expected: "the same call again" })
   const undecided = undecidedIn(resolveDecisions(findings, [...calls, settled]).outcomes)
   return { ok: true as const, undecided: undecided.length, ids: undecided.slice(0, IDS_SHOWN) }

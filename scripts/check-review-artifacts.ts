@@ -2652,7 +2652,7 @@ function auditCapturedEvidence(input: Inputs, tools: Tool[], descendants: ChildS
       || recordedBase(input) !== identity.requested_base)) identityErrors.push("capture requested revisions disagree with the admitted base/head")
     const decisions = tools.filter(tool => tool.name === "corvus_review_verdict" && ["fresh", "revision"].includes(verdictIntent(tool)) || tool.name === "corvus_review_post")
     if (decisions.some(tool => (tool.input.code_head ?? tool.input.headSha) !== identity.code_head)) identityErrors.push("post/verdict reviewed head differs from evidence")
-    if (decisions.some(tool => ![undefined, identity.evidence_id].includes(record(tool.input.evidence).evidence_id)))
+    if (decisions.some(tool => completedOK(tool) && ![undefined, identity.evidence_id].includes(record(tool.input.evidence).evidence_id)))
       identityErrors.push("the seal names other evidence than the capture")
     if (identity.merge_base_source === "api-compare" && !/uniqueness[- ]unverified|uniqueness (?:is |was )?unverified/i.test(JSON.stringify(captured?.output.gaps))) identityErrors.push("API-selected merge base uniqueness is not disclosed")
   } else if (typeof identity.unavailable !== "string") identityErrors.push("invalid captured evidence identity")

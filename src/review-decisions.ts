@@ -35,9 +35,9 @@ export function resolveDecisions(findings: Finding[], calls: SettledCall[]) {
   return { outcomes, cycles, groupOf }
 }
 
-/** Turns a call into its stored form. `conflicts` names findings that no reader could resolve. */
+/** Turns a call into its stored form. `conflicts` names findings that no reader could resolve, and dropped ones that a merge would bring back. */
 export function settleCall(findings: Finding[], calls: SettledCall[], { present, merge, drop }: Required<Decisions>) {
-  const { groupOf } = resolveDecisions(findings, calls), settled = new Map<string, Outcome>(), conflicts: string[] = []
+  const { groupOf, outcomes } = resolveDecisions(findings, calls), settled = new Map<string, Outcome>(), conflicts: string[] = []
   const settle = (id: string, outcome: Outcome) => {
     const group = groupOf(id)
     if (outcome.into === group) return // The tool merged these exact duplicates already.
@@ -50,6 +50,9 @@ export function settleCall(findings: Finding[], calls: SettledCall[], { present,
     if (id === into) conflicts.push(id)
     settle(id, { decision: "merged", into: groupOf(into) })
   }
-  const call = [...settled]
-  return { settled: call, conflicts: [...new Set([...conflicts, ...resolveDecisions(findings, [...calls, call]).cycles])] }
+  const call = [...settled], after = resolveDecisions(findings, [...calls, call])
+  // Only `present` brings a dropped finding back, so a merge that would do it is a conflict.
+  const revived = merge.flatMap(({ ids }) => ids)
+    .filter(id => outcomes.get(id)!.decision === "dropped" && after.outcomes.get(id)!.decision !== "dropped")
+  return { settled: call, conflicts: [...new Set([...conflicts, ...after.cycles, ...revived])] }
 }

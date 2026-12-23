@@ -2753,7 +2753,10 @@ test.each(["write_candidate", "begin candidate", "measure", "freeze", "preview"]
   for (const check of checks) expect(result.rows.find(row => row.check === check)).toMatchObject({ ok: false })
 })
 
-test.each(capturedReviewCases)("captured evidence whole-checker replay: $name", async ({ route = "objects", fail, detail = "", change }) => {
+test.each([...capturedReviewCases, { name: "refused seal of other evidence", change: ({ events }) => {
+  const at = events.findIndex(({ part }) => part?.state?.input.intent === "fresh"), evidence = { evidence_id: "f".repeat(64) }
+  events.splice(at, 0, toolEvent("corvus_review_verdict", { ...events[at].part.state.input, evidence }, { ok: false, reason: "evidence-unknown" }))
+} }] satisfies typeof capturedReviewCases)("captured evidence whole-checker replay: $name", async ({ route = "objects", fail, detail = "", change }) => {
   const data = await fixture(false, route === "two-view" ? "local" : "url", "plain", "disabled", "denied", "none", route)
   change?.(data)
   saveTrace(data.input, data.events)

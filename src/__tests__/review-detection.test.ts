@@ -178,9 +178,10 @@ test("notes are bounded, stored whole or not at all, and file notes leave room f
   expect((await review.pr({ op: "notes", evidence_id: review.evidence_id })).reason).toBe("invalid-field")
   for (const refused of [files(0, 51), [note("fact"), note("unit")]]) expect((await review.notes(refused)).reason).toBe("invalid-field")
   expect((await review.notes(Array(6).fill(note("fact", null, "x".repeat(1_000))))).reason).toBe("notes-too-large")
+  expect((await review.notes([note("rule", null, "x".repeat(4_001))])).reason).toBe("invalid-field")
   for (let from = 0; from < 500; from += 50) await review.notes(files(from, 50))
   expect(await review.notes([note("rule"), ...files(500, 1)])).toMatchObject({ reason: "too-many-notes", field: "file" })
-  expect(await review.notes([note("rule"), ...files(0, 1)])).toMatchObject({ ok: true, added: 1, stored: 501 })
+  expect(await review.notes([note("rule", null, "規".repeat(4_000)), ...files(0, 1)])).toMatchObject({ ok: true, added: 1, stored: 501 })
   expect((await review.pr({ op: "notes", evidence_id: "f".repeat(64), notes: [] })).reason).toBe("evidence-unknown")
 }))
 
@@ -304,6 +305,7 @@ test("a fresh session sees every decision: the newest wins, chains end at one fi
   for (const [args, reason, ids] of [
     [{ merge: [{ into: a, ids: [c] }] }, "decision-conflict", [a, b, c, d]],
     [{ merge: [{ into: e, ids: [e] }] }, "decision-conflict", [e]],
+    [{ merge: [{ into: e, ids: [c, d] }] }, "decision-conflict", [c, d]],
     [{ present: [e], drop: [{ reason: "suppressed", ids: [e] }] }, "decision-conflict", [e]],
     [{ present: [e, "logic-standards-plain-std-099"] }, "id-unknown", ["logic-standards-plain-std-099"]],
   ] as const) expect(await review.decide(args)).toMatchObject({ ok: false, reason, ids })
@@ -314,6 +316,9 @@ test("a fresh session sees every decision: the newest wins, chains end at one fi
   const sized = (note: string) => ({ drop: [...rows, { reason: "suppressed", ids: [d], note }] })
   const room = 6_000 - JSON.stringify({ op: "decide", evidence_id: review.evidence_id, ...sized("") }).length
   expect([(await review.decide(sized("x".repeat(room + 1)))).reason, (await review.decide(sized("x".repeat(room)))).ok]).toEqual(["decide-too-large", true])
+  const merge = (into: string) => review.decide({ merge: [{ into, ids: [e] }] }) // d and e are dropped now, c is shown.
+  expect([(await merge(d)).ok, (await merge(d)).ok, (await merge(c)).ids]).toEqual([true, true, [e]])
+  expect([(await review.decide({ present: [e] })).ok, (await merge(c)).ok, (await fates(review))[e]]).toEqual([true, true, `merged ${c}`])
 }))
 
 test("only findings equal in every field share a decision, also late ones, and a corrected merge reopens its first target", () => withReview(async review => {
