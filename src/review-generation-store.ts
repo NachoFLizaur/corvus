@@ -15,7 +15,7 @@ import {
   type PublicationReceipt, type ReceiptIdentity, type ReceiptOptions, type ReviewReceiptFs,
 } from "./review-receipts"
 import { GENERATION_POINTER_FILE, GENERATION_MANIFEST_FILE, GENERATION_MEMBER_NAMES, ROUND_DELIVERY_FILE, roundEntryName, parseRoundEntryName,
-  generationDirectoryName, generationTemporaryName, type GenerationMemberName } from "./review-storage-class"
+  generationDirectoryName, generationTemporaryName, parseGenerationDirectoryName, type GenerationMemberName } from "./review-storage-class"
 
 export const GENERATION_SCHEMA_VERSION = 1
 export type GenerationMembers = Record<Exclude<GenerationMemberName, "unit-plan.json">, Uint8Array> & { "unit-plan.json"?: Uint8Array }
@@ -27,6 +27,7 @@ export type GenerationOptions = {
   reviewStateRoot: string
   fs?: ReviewGenerationFs
   receipts?: ReceiptOptions
+  postedRounds?: readonly number[] // Round numbers of the own account's posted markers.
   now?: () => Date
 }
 export type GenerationReference = { generation_id: string; manifest_digest: string }
@@ -96,6 +97,7 @@ export type GenerationInventory = {
   receipts: PublicationReceipt[]
   allocations: Array<CurrentGeneration | GenerationGap>
   observedRoundNumbers: number[]
+  outliers?: number[]
   recordLocations: UnattributableLocation[]
 }
 export type GenerationPublication = {
@@ -148,7 +150,7 @@ function containedHead(root: string, codeHead: string, opts: GenerationOptions, 
   if (path !== expected) throw new Error("Invalid head directory")
   return path
 }
-function entryPath(root: string, receipt: PublicationReceipt, opts: GenerationOptions): string {
+function entryPath(root: string, receipt: Pick<PublicationReceipt, "code_head" | "round" | "allocation_id">, opts: GenerationOptions): string {
   const path = resolve(containedHead(root, receipt.code_head, opts, false), roundEntryName(receipt.round, receipt.allocation_id))
   directory(path, opts.fs ?? nodeFs)
   return path
@@ -352,6 +354,37 @@ export function selectGeneration(input: GenerationQuery & { codeHead: string; ro
   } catch (error) { return { ok: false, reason: "generation-read-error", receiptDirectory, ...reviewIoDiagnostic(error) } }
 }
 
+/** Directories without a receipt and own posts form one ordered stream above the receipted rounds. A step of more than 100
+ * makes a number an outlier, so one absurd number cannot move the numbering. */
+export function acceptRounds(receipts: PublicationReceipt[], directories: number[], opts: GenerationOptions) {
+  const accepted = new Set(receipts.map(receipt => receipt.round)), outliers: number[] = []
+  let highest = Math.max(0, ...accepted)
+  for (const round of [...directories, ...(opts.postedRounds ?? [])].sort((a, b) => a - b)) {
+    if (round > highest + 100) outliers.push(round)
+    else { accepted.add(round); highest = Math.max(highest, round) }
+  }
+  return { observedRoundNumbers: [...accepted].sort((a, b) => a - b), outliers }
+}
+
+/** Rebuilds the receipts of the generation that a posted digest names, with its ancestry. The caller has to know who posted the digest,
+ * and readCurrentGeneration has to verify the result; this only reads bounded manifests of one round entry. */
+export function receiptsFromDigest(input: CurrentGenerationQuery, manifestDigest: string, opts: GenerationOptions): PublicationReceipt[] {
+  const fs = opts.fs ?? nodeFs
+  const entry = entryPath(namespaceRoot(input, opts), { code_head: input.codeHead, round: input.round, allocation_id: input.allocationId }, opts)
+  const rows = fs.readdirSync(entry).filter(parseGenerationDirectoryName).slice(0, RECORD_SCAN_LIMIT).map(name => {
+    directory(resolve(entry, name), fs)
+    const bytes = regularBytes(resolve(entry, name, GENERATION_MANIFEST_FILE), fs, 16_384 + RECORD_SCAN_LIMIT * 256)
+    const manifest: unknown = JSON.parse(bytes.toString("utf8"))
+    if (!validManifest(manifest)) throw new GenerationDataError("Invalid generation manifest")
+    return { manifest, manifest_digest: sha256(bytes) }
+  })
+  const ancestry = rows.find(row => row.manifest_digest === manifestDigest)?.manifest.ancestry.map(row => row.manifest_digest) ?? []
+  return rows.filter(row => [...ancestry, manifestDigest].includes(row.manifest_digest)).map(({ manifest, manifest_digest }) => ({
+    schema_version: 1, code_head: manifest.code_head, round: manifest.round, allocation_id: manifest.allocation_id, attempt_id: manifest.attempt_id,
+    generation_id: manifest.generation_id, manifest_digest, revision: manifest.revision, state: "published",
+    created_at: manifest.created_at, updated_at: manifest.created_at }))
+}
+
 /** Contained directories precede reads; receipted generations are always fully verified.
  * Opaque locations let history apply one sorted scan cap without discarding round numbers.
  * No option bypasses trust or permits unreceipted evidence. */
@@ -367,21 +400,19 @@ export function inspectGenerations(input: GenerationQuery, opts: GenerationOptio
     const groups = new Map<string, PublicationReceipt[]>()
     for (const receipt of receipts) groups.set(receipt.allocation_id, [...(groups.get(receipt.allocation_id) ?? []), receipt])
     const allocations = [...groups.values()].map(group => currentAllocation(root, group, input.identity, receiptDirectory, opts))
-    const observed = new Set(receipts.map(receipt => receipt.round))
     const recordLocations: UnattributableLocation[] = []
     for (const codeHead of fs.readdirSync(root).filter(head).sort()) {
       const parent = containedHead(root, codeHead, opts, false)
       for (const name of fs.readdirSync(parent).sort()) {
         const parsed = parseRoundEntryName(name)
         if (!parsed) continue
-        observed.add(parsed.round)
         if (receipts.some(receipt => receipt.code_head === codeHead && receipt.round === parsed.round && receipt.allocation_id === parsed.allocationId)) continue
         recordLocations.push({ kind: "round-entry", path: `${codeHead}/${name}`, round: parsed.round })
       }
     }
     return { ok: true, receiptDirectory, receiptStatus: store.ok ? "available" : "unavailable",
       ...(!store.ok ? { receiptDiagnostic: store.reason, ...(store.code ? { receiptCode: store.code } : {}) } : {}), receipts, allocations,
-      observedRoundNumbers: [...observed].sort((a, b) => a - b), recordLocations }
+      ...acceptRounds(receipts, recordLocations.map(row => row.round), opts), recordLocations }
   } catch (error) { return { ok: false, reason: "generation-read-error", receiptDirectory, ...reviewIoDiagnostic(error) } }
 }
 

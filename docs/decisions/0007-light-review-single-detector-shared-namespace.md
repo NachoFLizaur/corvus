@@ -288,6 +288,7 @@ context/treeEntries/populate/worktree).
   widens only for that class's PR post request. Under ADR-0012, pull/push now refuse with
   zero Git calls because isolated sync is not available yet; the exclusion policy remains
   a requirement for any synchronization implementation, not a claim of a current push.
+  Amended by [ADR-0017](0017-shared-review-state-hidden-ref.md): full review can sync through a hidden ref; light stays local-only.
 - In-place non-fast-forward replay and temporary tracked-lock restoration are removed
   under ADR-0012, because state synchronization must not commit or merge through the
   invoking checkout. Keep local state and disclose the safe refusal instead.
@@ -380,7 +381,7 @@ large-PR semantics. The 21-turn read-through target includes the mandatory skill
   held lock, cleanup-failure disclosure and registration/sibling-directory leak snapshots.
 - Files/writer tests cover selected intact patches, missing/invalid paths, unchanged unfiltered
   output and the oversized-diff fallback, without guessed anchors or writer artifact edits.
-- Sync tests require safe pull/push refusal with zero Git calls; light-class transport
+- Sync tests require safe pull/push refusal with zero Git calls (amended by ADR-0017: for light only); light-class transport
   remains prohibited. Permission probes show user config cannot re-allow the primary's fixed
   denies while a user writer-dispatch deny survives.
 - Caller-policy tests show `pr-light-reviewer` limited to detector read operations,

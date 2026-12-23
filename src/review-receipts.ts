@@ -26,6 +26,7 @@ export type ReceiptOptions = {
   fs?: ReviewReceiptFs
   env?: Readonly<Record<string, string | undefined>>
   homeDirectory?: string
+  proven?: readonly PublicationReceipt[] // Proven from posted reviews for one verdict call; never written.
 }
 export type PublicationReceipt = {
   schema_version: 1
@@ -148,11 +149,13 @@ export function readPublicationReceipts(identity: ReceiptIdentity, opts: Receipt
   const location = resolveReceiptDirectory(opts)
   if (!location.ok) return location
   const fs = opts.fs ?? nodeFs
+  const withProven = (stored: PublicationReceipt[]) => [...stored,
+    ...(opts.proven ?? []).filter(receipt => !stored.some(row => row.allocation_id === receipt.allocation_id))]
   try {
     const key = receiptIdentityKey(identity, opts)
     if (!key) return { ok: false, reason: "invalid-receipt-identity", receiptDirectory: location.receiptDirectory }
     const path = resolve(location.receiptDirectory, key)
-    try { fs.lstatSync(path) } catch (error) { if (missing(error)) return { ...location, receipts: [] }; throw error }
+    try { fs.lstatSync(path) } catch (error) { if (missing(error)) return { ...location, receipts: withProven([]) }; throw error }
     if (fs.lstatSync(path).isSymbolicLink() || !fs.statSync(path).isDirectory()) throw new ReceiptDataError("Invalid receipt directory")
     const receipts = fs.readdirSync(path).filter(name => !name.startsWith(".")).sort().map(name => {
       const bytes = regularBytes(resolve(path, name), fs)
@@ -160,7 +163,7 @@ export function readPublicationReceipts(identity: ReceiptIdentity, opts: Receipt
       if (!validPublicationReceipt(receipt) || receiptName(receipt) !== name) throw new ReceiptDataError("Invalid receipt")
       return receipt
     })
-    return { ...location, receipts }
+    return { ...location, receipts: withProven(receipts) }
   } catch (error) { return { ok: false, reason: corruptReceipt(error) ? "receipt-store-unavailable" : "receipt-read-error",
     receiptDirectory: location.receiptDirectory, ...reviewIoDiagnostic(error) } }
 }

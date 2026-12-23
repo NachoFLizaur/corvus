@@ -1,8 +1,9 @@
 import type { PrOptions } from "./review-pr"
 import { identity as runningIdentity, reviews } from "./review-pr"
 import { ReviewDirectoryError } from "./review-persist"
+import { provenReceipts } from "./review-posted-proof"
 import { computeHistory, computeRound, roundArguments, type RoundComputeOptions } from "./review-round-compute"
-import { createHistoryProvider, historyLocation, validateHistoryIdentity, type AuthenticatedHistory } from "./review-history"
+import { createHistoryProvider, historyLocation, markers, validateHistoryIdentity, type AuthenticatedHistory } from "./review-history"
 import { reviewIoDiagnostic, unexpectedReviewIo } from "./review-state-io"
 import { documentSnapshot as snapshot, VerdictError } from "./review-document-shape"
 
@@ -26,7 +27,7 @@ export function createVerdictExecutor(reviewStateRoot: string, options: VerdictE
       intentDispatch = true
       const validated = roundArguments(args), roundOptions = { ...options.round, reviewStateRoot }
       const identity = validateHistoryIdentity(validated, validated as unknown as RecordValue, roundOptions)
-      historyLocation(validated, identity, roundOptions)
+      const location = historyLocation(validated, identity, roundOptions)
       let remote: AuthenticatedHistory | undefined
       if (identity.mode === "pr") {
         const account = await runningIdentity(fetchOptions)
@@ -40,7 +41,10 @@ export function createVerdictExecutor(reviewStateRoot: string, options: VerdictE
               ...(!fetched.ok && fetched.http_status !== undefined ? { http_status: fetched.http_status } : {}) }
         }
       }
-      const configured = { ...roundOptions, caller, historyProvider: roundOptions.historyProvider ?? createHistoryProvider(remote) }
+      const proven = remote?.ok && validated.runId && validated.config.state_sync === true
+        ? await provenReceipts(validated.reviewRoot, identity, location.identity, remote, roundOptions, fetchOptions).catch(() => []) : []
+      const configured = { ...roundOptions, receipts: { ...roundOptions.receipts, proven }, caller,
+        postedRounds: markers(remote, identity, location.identity.namespace).map(row => row.round), historyProvider: roundOptions.historyProvider ?? createHistoryProvider(remote) }
       return JSON.stringify(validated.intent === "history" ? await computeHistory(validated, configured) : await computeRound(validated, configured))
     } catch (error) {
       if (intentDispatch) return JSON.stringify({ ok: false, reason: unexpectedReviewIo(error) ? "history-read-error"

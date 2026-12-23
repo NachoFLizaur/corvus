@@ -36,6 +36,12 @@ export function githubFetchUrl(url: string, owner: string, name: string): string
   return match && match[0] === url && match[1].toLowerCase() === owner.toLowerCase() && match[2].toLowerCase() === name.toLowerCase() ? url : null
 }
 
+/** Transport limits for one GitHub address; https also gets gh's credential helper. */
+export function transportProfile(profile: GitProfile, url: string): GitProfile {
+  const credential: [string, string][] = /^https:\/\/github\.com\//i.test(url) ? [["credential.https://github.com.helper", "!gh auth git-credential"]] : []
+  return { ...profile, config: [...(profile.config ?? []), ...FETCH_CONFIG, ...credential] }
+}
+
 /** Filesystem hints are read before acquisition; unreadable metadata conservatively disables complete-history assumptions. */
 export function describeSource(commonDir: string | null): { shallow: boolean; partial: boolean } {
   if (commonDir === null) return { shallow: false, partial: false }
@@ -123,11 +129,8 @@ export async function acquirePrObjects(input: AcquireInput, api: PrHeadsApi & Pr
   }
   const fetch = async (revisions: string[], depth = false): Promise<boolean> => {
     if (url === null) { gap("No usable credential-free GitHub fetch URL is available."); return false }
-    const credential: readonly (readonly [string, string])[] = /^https:\/\/github\.com\//i.test(url)
-      ? [["credential.https://github.com.helper", "!gh auth git-credential"]] : []
-    const profile: GitProfile = { ...store.write, config: [...(store.write.config ?? []), ...FETCH_CONFIG, ...credential] }
     try {
-      const result = await runner.run(profile, ["fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-write-commit-graph",
+      const result = await runner.run(transportProfile(store.write, url), ["fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-write-commit-graph",
         "--no-auto-maintenance", "--upload-pack=git-upload-pack", ...(depth ? ["--depth=1"] : []), url, ...new Set(revisions)])
       if (result.code === 0) return true
       gap(fetchFailure(result.stderr))

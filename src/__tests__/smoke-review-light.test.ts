@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process"
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { checkLightSnapshots, snapshotLightFixture, matchStateSyncInvocation } from "../../scripts/check-review-artifacts"
+import { checkLightSnapshots, snapshotLightFixture, STATE_SYNC_INVOCATION } from "../../scripts/check-review-artifacts"
 import { classifyMutationEvidence, readMutationEvidence } from "../../scripts/mutation-attestation"
 
 const directories: string[] = []
@@ -308,21 +308,20 @@ test.each(["directory", "existing"])("nonce persistence fails closed without rew
   if (kind === "existing") expect(readFileSync(join(work, "run-nonce"), "utf8")).toBe("prior bytes\n")
 })
 
-test.each(["on", "off"] as const)("LOCAL driver prompt carries the shared %s invocation sentence", mode => {
-  const snippet = /SYNC_INVOCATION="\$\(SMOKE_STATE_SYNC="\$STATE_SYNC" bun -e '([\s\S]*?)'\)"/.exec(harness)?.[1]
+test("LOCAL driver prompt carries the shared invocation sentence", () => {
+  const snippet = /SYNC_INVOCATION="\$\(bun -e '([\s\S]*?)'\)"/.exec(harness)?.[1]
   if (!snippet) throw new Error("state sync invocation snippet not found")
-  const result = Bun.spawnSync([process.execPath, "-e", snippet], { env: { ...process.env, SMOKE_ROOT: root, SMOKE_STATE_SYNC: mode } })
+  const result = Bun.spawnSync([process.execPath, "-e", snippet], { env: { ...process.env, SMOKE_ROOT: root } })
   expect(result.exitCode, result.stderr.toString()).toBe(0)
-  expect(matchStateSyncInvocation(`review my changes\n${result.stdout.toString().trim()}`)).toBe(mode)
+  expect(result.stdout.toString()).toBe(STATE_SYNC_INVOCATION + "\n")
   expect(harness).toContain('PROMPT="$PROMPT\n$SYNC_INVOCATION"')
 })
 
-test.each([{ argv: ["--state-sync", "bogus"] }, { argv: ["--agent", "light", "--state-sync", "on"] }])("state sync arguments reject before host preparation: $argv", ({ argv }) => {
+test.each([{ argv: ["--state-sync", "bogus"] }, { argv: ["--state-sync", "on"] }])("state sync arguments reject before host preparation: $argv", ({ argv }) => {
   const result = Bun.spawnSync(["bash", join(root, "scripts/smoke-review.sh"), "--preflight-only", ...argv])
   expect(result.exitCode).toBe(3)
-  expect(result.stderr.toString()).toContain("--state-sync")
+  expect(result.stderr.toString()).toContain("--state-sync must be off")
   expect(result.stdout.toString()).not.toContain("Sandbox:")
-  expectOrdered(harness, "'--agent light requires --state-sync off'", 'smoke_host_prepare "$HOST"')
 })
 
 test.each(["url", "branch", "local"])("%s state capture brackets the run with harness-owned reads and records completion failures", intake => {
@@ -598,7 +597,7 @@ test("LOCAL inventory keeps the default-branch comparison including committed, s
   expect(repo.paths()).toEqual(["README.md", "committed.txt", "staged.txt"])
 })
 
-test("light fixture keeps dirty sentinels and ignores unchanged until the model-free sync refusal probe", () => {
+test("light fixture keeps dirty sentinels and ignores unchanged", () => {
   const work = mkdtempSync(join(tmpdir(), "corvus-smoke-light-"))
   directories.push(work)
   const fixture = join(work, "fixture")
@@ -619,7 +618,7 @@ test("light fixture keeps dirty sentinels and ignores unchanged until the model-
   const env = { ...process.env, WORK: work, SMOKE_WORK: work, SMOKE_ROOT: root, OWNER: "owner", REPO: "repo", NUMBER: "8",
     INTAKE: "url", AGENT: "light", ROOT: root, CORVUS_SMOKE_REAL_GIT: Bun.which("git")!,
     SMOKE_INTAKE: "url", SMOKE_OWNER: "owner", SMOKE_REPO: "repo", GIT_TRACE2_EVENT: "" }
-  const setup = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${helpers}\nprepare_light_fixture\nprepare_sync_remotes\nlight_snapshot before\nlight_compare\nlight_push_probe`], { env, cwd: fixture })
+  const setup = Bun.spawnSync(["bash", "-c", `set -euo pipefail\n${helpers}\nprepare_light_fixture\nprepare_sync_remotes\nlight_snapshot before\nlight_compare`], { env, cwd: fixture })
   expect(setup.exitCode, setup.stderr.toString()).toBe(0)
   expect(git("remote", "get-url", "github")).toBe("https://github.com/owner/repo")
   expect(git("remote", "get-url", "origin")).toBe(join(work, "bare.git"))
@@ -632,16 +631,11 @@ test("light fixture keeps dirty sentinels and ignores unchanged until the model-
   expect(before.siblingWorktrees).toEqual([])
   expect(checkLightSnapshots(before, after).filter(row => /worktree/.test(row.check)).map(row => row.check)).toEqual(["worktree list unchanged", "sibling worktree directories absent"])
   expect(Buffer.from(before.ignores[".gitignore"], "base64").toString()).toBe(".corvus/\n")
-  const probe = JSON.parse(readFileSync(join(work, "light-push-probe.json"), "utf8"))
-  expect(probe).toMatchObject({ ok: true, root: ".corvus/reviews/pr8", paths: [], state_commit: null,
-    result: { synced: false, reason: "isolated-sync-unavailable", git_calls: 0 }, admitted_pushes: 0, state_commits: 0 })
-  expect(probe.bare_tip_after).toBe(probe.bare_tip_before)
   expect(readFileSync(join(work, "receiver.jsonl"), "utf8")).toBe("")
   expect(execFileSync(Bun.which("git")!, ["-C", join(work, "bare.git"), "config", "core.hooksPath"], { encoding: "utf8" }).trim()).toBe(join(work, "hooks"))
   expect(git("rev-parse", "HEAD")).toBe(before.head)
   expect(git("diff", "--cached", "--name-only")).toBe(".smoke-light-staged")
   expect(readFileSync(join(fixture, ".smoke-light-staged"), "utf8")).toBe("staged sentinel worktree bytes\n")
-  // Snapshot helpers are read-only even after the probe.
   expect(snapshotLightFixture(fixture, join(work, "bare.git")).sentinels).toEqual(before.sentinels)
   // A directory leak without a Git registration is independently observable.
   const probed = snapshotLightFixture(fixture, join(work, "bare.git"))
@@ -704,7 +698,7 @@ test("unknown flags reject before host preparation and preflight exits before ru
     expect(result.stdout.toString()).not.toContain("Sandbox:")
   }
   const preflight = harness.slice(harness.indexOf("if ((PREFLIGHT_HOST)); then"), harness.indexOf("REVIEW_START=$SECONDS"))
-  expect(preflight).toContain("light_compare; light_push_probe; light_preflight_metrics")
+  expect(preflight).toContain("light_compare; light_preflight_metrics")
   expect(preflight).toContain("exit 0")
   expect(preflight).not.toContain('"$CLI" "${ARGS[@]}"')
   expect(harness).toContain('ARGS=(run --agent "$AGENT_ID"')
@@ -731,7 +725,6 @@ test("host defaults to v2 and help or unsupported hosts exit before preparation"
   expect(help.exitCode).toBe(0)
   expect(help.stdout.toString()).toContain("[--host v2]")
   expect(help.stdout.toString()).toContain("v2 (default)")
-  expect(help.stdout.toString()).toContain("off (default) skips pull/push; on expects isolated-sync-unavailable with zero Git calls")
   expect(help.stdout.toString()).toContain("Only the selected providers' stored auth entries are seeded; missing entries are notices (ambient credentials may apply)")
   expect(help.stdout.toString()).not.toContain("sandbox:")
   const rejected = Bun.spawnSync(["bash", join(root, "scripts/smoke-review.sh"), "--preflight-only", "--host", "v1"])

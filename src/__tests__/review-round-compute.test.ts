@@ -11,10 +11,14 @@ import type { GitRunner } from "../review-git"
 import { canonicalEvidenceJson, IDENTITY_UNAVAILABLE_REASONS, localSnapshotIdOf, PATCH_UNAVAILABLE_REASONS, sealEvidenceIdentity } from "../review-evidence-identity"
 import { inspectGenerations, readCurrentGeneration, type CurrentGeneration, type ReviewGenerationFs } from "../review-generation-store"
 import { acquire, release } from "../review-lock"
-import { canonicalize, type CandidateRequest } from "../review-payload"
+import { canonicalize, createReviewToolExecutors, deliveredReview, type CandidateRequest } from "../review-payload"
+import type { PrExec } from "../review-pr"
 import { createPersistExecutor, UNIT_PLAN_MAX_TUPLES } from "../review-persist"
 import type { ReceiptIdentity } from "../review-receipts"
-import { RECEIPT_DIRECTORY_ENV } from "../review-receipts"
+import { RECEIPT_DIRECTORY_ENV, readPublicationReceipts } from "../review-receipts"
+import { canonicalJsonBytes } from "../review-state-io"
+import { pull, push } from "../review-sync"
+import { localGitHub, sealRound, SYNC_REF, SYNC_ROOT } from "./fixtures/review-sync-remote"
 import { computeHistory, computeRound, historyViewDigest, type HistoryProvider, type HistoryView, type RoundComputeInput, type RoundComputeOptions,
   type RoundComputeResult } from "../review-round-compute"
 import { createVerdictExecutor } from "../review-verdict"
@@ -1336,3 +1340,112 @@ test("a complete delta whose full round became unreadable is no predecessor unti
     expect(await seal()).toMatchObject({ complete: true, converged: true })
   })
 }))
+
+const PULL = { owner: "example", name: "project", number: 42, isCrossRepository: false }
+const roundMarker = (round: number) => `<!-- corvus-review v2 path=${SYNC_ROOT} head=${HEAD} round=${round} -->`
+type Post = { user: string; body: string; edited?: boolean }
+/** Answers only the reads that history and proof make. Anything else throws, such as a post or a question about the PR's base branch. */
+function fakeGitHub(posts: Post[], trusted: readonly string[] = []) {
+  const calls: string[] = []
+  const exec: PrExec = async argv => {
+    const target = argv.find(arg => ["user", "graphql", "repos/example/project/pulls/42/reviews", "repos/example/project/pulls/42/comments"].includes(arg))
+    if (!target || argv.includes("POST")) throw new Error("Unexpected GitHub call")
+    calls.push(target)
+    const value = target === "graphql" ? { data: { viewer: { login: "reviewer" }, repository: { object: { text: JSON.stringify({ trusted_reviewers: trusted }), isTruncated: false },
+      pullRequest: { reviews: { nodes: posts.map((post, index) => ({ fullDatabaseId: String(index + 1), body: post.body, lastEditedAt: post.edited ? NOW : null })) } } } } }
+      : target.endsWith("/reviews") ? posts.map((post, index) => ({ id: index + 1, user: { login: post.user }, state: "COMMENTED", commit_id: HEAD, body: post.body,
+        submitted_at: NOW, html_url: `https://github.com/example/project/pull/42#pullrequestreview-${index + 1}` })) : []
+    return { code: 0, stdout: target === "user" ? "reviewer\n" : JSON.stringify(value), stderr: "" }
+  }
+  return { calls, exec }
+}
+type GitHub = ReturnType<typeof fakeGitHub>
+const verdictOf = async (f: Fixture, gh: GitHub, args: object, state_sync = true) => JSON.parse(await createVerdictExecutor(f.opts.reviewStateRoot, { round: f.opts },
+  { exec: gh.exec })({ op: "compute", ...args, config: { state_sync } }, "corvus-review"))
+const share = (f: Fixture, run: typeof pull, origin: string) => run({ cwd: f.opts.stateDirectory, root: SYNC_ROOT, pr: PULL }, { ...localGitHub(origin).options, receipts: f.opts.receipts })
+const bareGit = (directory: string, args: string[], input?: string) => expect(Bun.spawnSync(["git", ...args], { cwd: directory, stdin: Buffer.from(input ?? "") }).exitCode).toBe(0)
+function bareRepository(f: Fixture): string {
+  bareGit(f.directory, ["init", "--quiet", "--bare", "origin.git"])
+  return join(f.directory, "origin.git")
+}
+/** The first machine saves a full round 1, freezes it and pushes it. */
+async function firstRound(f: Fixture, evidence = "") {
+  f.candidate.body += evidence; f.restageCandidate()
+  expect(await verdictOf(f, fakeGitHub([]), f.args)).toMatchObject({ round: 1, full: true, complete: true })
+  const [candidatePath, artifactPath] = ["candidate.json", "post-request.json"].map(name => join(f.root, name)), origin = bareRepository(f)
+  expect(JSON.parse(createReviewToolExecutors(f.opts.stateDirectory!, { receipts: f.opts.receipts }).payload({ op: "freeze", candidatePath, artifactPath }, "corvus-review")))
+    .toMatchObject({ ok: true, sealed: "sealed" })
+  expect(await share(f, push, origin)).toMatchObject({ synced: true, state_commit: expect.any(String) })
+  return { origin, body: JSON.parse(fs.readFileSync(artifactPath, "utf8")).body as string }
+}
+async function sealNext(f: Fixture, gh: GitHub, round: number, delta = false, state_sync = true) {
+  ancestorLineage(f)
+  f.controls.analysis.scope = delta ? "delta" : "full"
+  await freshAt(f, round, "d".repeat(40))
+  return verdictOf(f, gh, { ...f.args, ...(delta ? { delta_base: HEAD } : {}) }, state_sync)
+}
+
+test("a clean machine continues a pulled round only when an unedited post by a trusted account proves it", () => withFixture(async a => {
+  const evidence = "Long evidence ".repeat(200), { origin, body } = await firstRound(a, `\n${evidence}`)
+  for (const [name, user, trusted, state_sync, backed, reads] of [
+    ["own account", "reviewer", [], true, true, 2], ["listed account", "colleague", ["Colleague"], true, true, 2],
+    ["unlisted account", "colleague", ["somebody-else"], true, false, 2], ["never posted", null, [], true, false, 0], ["sync off", "reviewer", [], false, false, 0],
+  ] as const) await withFixture(async b => {
+    const gh = fakeGitHub(user ? [{ user, body }] : [], trusted)
+    await share(b, pull, origin)
+    const history = await verdictOf(b, gh, historyInput(b, true), state_sync)
+    expect(history, name).toMatchObject({ round: 2, delta_base: backed ? HEAD : null, refuse_delta: !backed,
+      gaps: backed ? [] : expect.arrayContaining([expect.objectContaining({ reason: "saved-elsewhere-no-local-receipt" })]) })
+    if (backed) expect(history.history_view.known_rounds).toMatchObject([{ round: 1, status: "backed", code_head: HEAD }])
+    const sealed = await sealNext(b, gh, 2, backed, state_sync)
+    expect(sealed, name).toMatchObject({ ok: true, round: 2, full: !backed, complete: true })
+    expect(readPublicationReceipts(b.receiptIdentity, b.opts.receipts)).toMatchObject({ receipts: [{ round: 2, generation_id: sealed.generation_id }] })
+    expect(gh.calls.filter(call => call === "graphql"), name).toHaveLength(reads)
+  })
+  const cwd = join(a.directory, "third"), opts = { ...localGitHub(origin).options, receipts: { env: { [RECEIPT_DIRECTORY_ENV]: join(a.directory, "third-receipts") } } }
+  const kept = sealRound(cwd, opts.receipts, 2), added = join(cwd, SYNC_ROOT, kept, "unit-plan.json"), input = { cwd, root: SYNC_ROOT, pr: PULL }
+  await push(input, opts)
+  const incomplete = `${HEAD}/${roundEntryName(3, randomUUID())}/${generationDirectoryName(randomUUID())}` // Without a manifest, so pull must leave it out.
+  bareGit(origin, ["fast-import", "--quiet"], `commit ${SYNC_REF}\ncommitter Other <other@example.invalid> 0 +0000\ndata 0\nfrom ${SYNC_REF}^0\nM 100644 inline ${kept}/unit-plan.json\ndata 2\n{}\nM 100644 inline ${incomplete}/candidate.json\ndata 2\n{}\n`)
+  const { imported, state_commit } = await pull(input, opts)
+  expect(imported).toHaveLength(1)
+  expect(fs.existsSync(join(cwd, SYNC_ROOT, incomplete))).toBe(false)
+  expect(JSON.parse(fs.readFileSync(imported![0], "utf8")).body).toContain(evidence)
+  expect(await push(input, opts)).toMatchObject({ reason: "unchanged", state_commit }) // Only a generation that still verifies reaches the ref.
+  fs.rmSync(dirname(added), { recursive: true }); await pull(input, opts)
+  expect(fs.existsSync(added)).toBe(true)
+}), 60_000)
+
+test("a forged round stays unproven and an absurd number moves no round number", () => withFixture(async a => {
+  const { origin, body } = await firstRound(a)
+  for (const [name, change, backed] of [["exact and unedited", {}, true], ["edited", { edited: true }, false], ["another body", { extra: "\nAnother claim" }, false]] as const) await withFixture(async b => {
+    const source = dirname((await share(b, pull, origin)).imported![0]), read = (file: string) => JSON.parse(fs.readFileSync(join(source, file), "utf8"))
+    const manifest = Object.assign(read(GENERATION_MANIFEST_FILE), { round: 2, allocation_id: randomUUID() })
+    const candidate: CandidateRequest = { ...read("candidate.json"), body: `${roundMarker(2)}\nNothing found` }
+    const forged = join(source, "../..", roundEntryName(2, manifest.allocation_id), basename(source))
+    fs.cpSync(source, forged, { recursive: true })
+    for (const [file, bytes] of [["candidate.json", Buffer.from(canonicalize(candidate))], ["verdict.json", canonicalJsonBytes({ ...read("verdict.json"), round: 2 }, false)]] as const) {
+      fs.writeFileSync(join(forged, file), bytes); manifest.members[file] = { sha256: hash(bytes), bytes: bytes.length }
+    }
+    const bytes = canonicalJsonBytes(manifest, false), post = deliveredReview(candidate, hash(bytes)).request.body
+    fs.writeFileSync(join(forged, GENERATION_MANIFEST_FILE), bytes)
+    const gh = fakeGitHub([{ user: "reviewer", body }, { user: "reviewer", body: post + ("extra" in change ? change.extra : ""), edited: "edited" in change }])
+    const history = await verdictOf(b, gh, historyInput(b, true))
+    expect(history, name).toMatchObject({ round: 3, delta_base: backed ? HEAD : null, refuse_delta: !backed, history_view: { known_rounds: [{ status: "backed" },
+      backed ? { status: "backed" } : { status: "gap", reason: "saved-elsewhere-no-local-receipt" }] } })
+  })
+  const old = `<!-- corvus-review v1 head:${HEAD} -->`
+  for (const [next, earlier] of [[1, []], [101, [roundMarker(100)]], [3, [old, old]]] as const) await withFixture(async b => {
+    const gh = fakeGitHub([...earlier.map(body => ({ user: "reviewer", body })), { user: "reviewer", body: roundMarker(900_000_000), edited: true }]), target = bareRepository(b)
+    fs.mkdirSync(join(b.root, HEAD, roundEntryName(900_000_000, randomUUID())))
+    expect((await verdictOf(b, gh, historyInput(b, true))).round).toBe(next)
+    expect(await sealNext(b, gh, next)).toMatchObject({ ok: true, round: next, full: true })
+    await share(b, push, target)
+    await withFixture(async c => {
+      fs.rmSync(c.root, { recursive: true })
+      expect((await verdictOf(c, gh, historyInput(c))).round).toBe(next)
+      await share(c, pull, target)
+      expect((await verdictOf(c, gh, historyInput(c))).round).toBe(next + 1)
+    })
+  })
+}), 60_000)

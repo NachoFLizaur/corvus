@@ -176,6 +176,7 @@ environment (`src/review-git.ts:19-59`, `src/review-shell-profiles.ts:81-108`).
   Git calls for every checkout shape, because isolated sync is not available yet.
   Remove in-place sync rather than retain an unsafe fallback. This does not change
   planning/implementation project-memory policy or writer authorization.
+  Amended by [ADR-0017](0017-shared-review-state-hidden-ref.md): explicit opt-in now syncs through a hidden ref.
 
 ## Consequences
 
@@ -187,7 +188,7 @@ page reached one detector session's context, not that the model considered every
 
 **Bad**: captures and snapshots cost cache space and object reads. Git 2.29.0 is
 the shared floor; full LOCAL snapshots (disk, staged and untracked content) and in-place workspace verification require 2.36.0, while Git 2.29.0–2.35.x supports an explicit committed-range LOCAL review with omitted staged, unstaged and untracked work disclosed. Light LOCAL retains a bounded live tracked-file diff on these versions, without frozen snapshot guarantees or untracked-file patches.
-Opted-in state sync currently refuses. The [known limits](../../README.md#full-review-known-limits)
+Opted-in state sync currently refuses (amended by ADR-0017). The [known limits](../../README.md#full-review-known-limits)
 include later plugin/shell-hook changes, unrestricted non-shell host tools and
 researcher, device/FIFO reads, ignored global LOCAL attributes, force-pushed object
 availability, API-selected merge-base ambiguity, API listing/patch limits, drift
@@ -205,5 +206,5 @@ writer-only posting retain their existing owners.
 Evidence, input, workspace and shell-profile tests cover frozen reads, two LOCAL
 views, containment-before-content rejection, user-checkout/index preservation,
 ownership-bound release, hostile configuration and tighten-only hook decisions.
-Sync guard tests require refusal with zero Git calls. Documentation/packaging
+Sync guard tests require refusal with zero Git calls (amended by ADR-0017). Documentation/packaging
 checks require this proposed record and linked decision records in the package.

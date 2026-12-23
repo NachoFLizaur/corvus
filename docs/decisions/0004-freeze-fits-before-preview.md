@@ -109,6 +109,7 @@ sections fits while retaining the two selected headlines.
 - `FreezeResult` gains `fitted: boolean` and `omitted: {comments, findings}`; `sha256` and
   `measurements` describe the artifact actually written, because that is the digest R5 dispatches.
   When `fitted` is false the artifact bytes equal the measured candidate's canonical bytes as today.
+  Amended by [ADR-0017](0017-shared-review-state-hidden-ref.md): freeze owns body line 2, so that line can differ.
 - `corvus_review_payload` gains a read-only op **`preview`** `{artifactPath, expectedSha256}`: it
   runs the shared `verify()` and returns the artifact's JSON-decoded `commit_id`, `event`, `body`,
   `comments` and digest. It writes nothing and reconstructs no payload. Measure/freeze/post results

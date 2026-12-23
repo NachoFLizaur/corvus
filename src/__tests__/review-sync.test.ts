@@ -3,31 +3,21 @@ import * as fs from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { files, local } from "../review-pr"
-import { createSyncExecutor, resolve, type PushInput, type SyncExec, type SyncExecResult, type SyncPr } from "../review-sync"
+import { createSyncExecutor, pull, push, resolve, type SyncExec, type SyncExecResult, type SyncPr } from "../review-sync"
+import { RECEIPT_DIRECTORY_ENV } from "../review-receipts"
 import { REVIEW_LOCATION_ARGS } from "../review-state-root"
 import { withLocalEnvironment } from "./fixtures/review-local-states"
+import { localGitHub, sealRound, SYNC_REF, SYNC_ROOT } from "./fixtures/review-sync-remote"
 
 const PR: SyncPr = { owner: "example", name: "project", number: 42, isCrossRepository: false }
 const ROOT = ".corvus/tasks/feature/reviews/pr42"
 const BRANCH = "feature"
 const STATE_BYTES = "Review state\n"
 type Fixture = {
-  workspace: string; head: string; calls: string[][]; exec: SyncExec
+  workspace: string; origin: string; calls: string[][]; exec: SyncExec
   git(cwd: string, ...args: string[]): string
   runGit(cwd: string, args: string[]): SyncExecResult
   write(cwd: string, path: string, bytes: string): void
-}
-
-function assertAllowed(argv: string[]): void {
-  expect(argv[0]).toBe("git")
-  const args = argv.slice(1)
-  if (args[0] === "rev-parse") expect(args).toEqual(REVIEW_LOCATION_ARGS)
-  else if (args.length === 1) expect(args).toEqual(["remote"])
-  else {
-    expect(args.slice(0, 4)).toEqual(["remote", "get-url", "--push", "--all"])
-    expect(args).toHaveLength(5)
-    expect(args[4]).toMatch(/^(origin|github)$/)
-  }
 }
 
 async function withRepo(run: (fixture: Fixture) => Promise<void>): Promise<void> {
@@ -55,7 +45,7 @@ async function withRepo(run: (fixture: Fixture) => Promise<void>): Promise<void>
     fs.writeFileSync(target, bytes)
   }
   const exec: SyncExec = async (argv, options) => {
-    assertAllowed(argv)
+    expect(argv).toEqual(["git", ...REVIEW_LOCATION_ARGS])
     expect(options.cwd).toBe(workspace)
     calls.push([...argv])
     return runGit(options.cwd, argv.slice(1))
@@ -74,14 +64,11 @@ async function withRepo(run: (fixture: Fixture) => Promise<void>): Promise<void>
     write(workspace, "product.txt", "Feature product\n")
     git(workspace, "add", "--", "product.txt")
     git(workspace, "commit", "-m", "Product change")
-    const head = git(workspace, "rev-parse", "HEAD")
-    await run({ workspace, head, calls, exec, git, runGit, write })
+    await run({ workspace, origin, calls, exec, git, runGit, write })
   } finally {
     fs.rmSync(directory, { recursive: true, force: true })
   }
 }
-
-const pushInput = (f: Fixture): PushInput => ({ cwd: f.workspace, root: ROOT, head_sha: f.head, pr: PR, branch: BRANCH })
 
 describe("review sync layout", () => {
   test.each([
@@ -90,7 +77,7 @@ describe("review sync layout", () => {
     { names: [".corvus/tasks/feature/PLAN.md", ".corvus/tasks/other/PLAN.md"], root: ".corvus/reviews/pr42", task: null },
   ])("resolves the changed-task inventory $names", row => withRepo(async f => {
     expect(await resolve({ cwd: f.workspace, pr: PR, changed_files: [...row.names] }, { exec: f.exec }))
-      .toEqual({ ok: true, root: row.root, state_directory: f.workspace, task: row.task, remote: "origin", git_calls: 3 })
+      .toEqual({ ok: true, root: row.root, state_directory: f.workspace, task: row.task, git_calls: 1 })
     expect(fs.existsSync(join(f.workspace, ".corvus"))).toBe(false)
   }))
 
@@ -101,24 +88,9 @@ describe("review sync layout", () => {
     for (const task of [null, "feature"]) {
       const root = `.corvus/${task ? `tasks/${task}/` : ""}reviews/local-feat-x-y-z`
       expect(await resolve({ cwd: f.workspace, pr, changed_files: task ? [`.corvus/tasks/${task}/PLAN.md`] : [] }, { exec: f.exec }))
-        .toEqual({ ok: true, root, state_directory: f.workspace, task, legacy_root, remote: "origin", git_calls: 1 })
+        .toEqual({ ok: true, root, state_directory: f.workspace, task, legacy_root, git_calls: 1 })
       expect(fs.existsSync(join(f.workspace, root))).toBe(false)
     }
-    expect(fs.readFileSync(join(f.workspace, legacy_root, "input.md"), "utf8")).toBe(STATE_BYTES)
-  }))
-
-  test("matches GitHub push URLs, not fetch URLs, and keeps PR legacy roots read-only", () => withRepo(async f => {
-    f.git(f.workspace, "remote", "add", "github", "https://github.com/example/project.git")
-    f.git(f.workspace, "remote", "set-url", "--push", "github", "READ_ONLY_SENTINEL")
-    const legacy_root = ".corvus/reviews/example__project__pr42"
-    f.write(f.workspace, `${legacy_root}/input.md`, STATE_BYTES)
-    const input = { cwd: f.workspace, pr: PR, changed_files: [] }
-    expect(await resolve(input, { exec: f.exec })).toMatchObject({ ok: true, remote: "origin", legacy_root })
-    for (const url of ["git@github.com:Example/Project.git", "ssh://git@github.com/example/project.git", "https://github.com/example/project"]) {
-      f.git(f.workspace, "remote", "set-url", "--push", "github", url)
-      expect(await resolve(input, { exec: f.exec })).toMatchObject({ ok: true, remote: "github", legacy_root })
-    }
-    expect(fs.readdirSync(join(f.workspace, ".corvus/reviews"))).toEqual(["example__project__pr42"])
     expect(fs.readFileSync(join(f.workspace, legacy_root, "input.md"), "utf8")).toBe(STATE_BYTES)
   }))
 
@@ -155,23 +127,59 @@ describe("review sync layout", () => {
   }))
 })
 
-describe("review sync refusal", () => {
-  test("argument errors precede refusal without spawning Git", () => withRepo(async f => {
-    const execute = createSyncExecutor({ cwd: f.workspace, exec: f.exec })
-    const rows: { args: Record<string, unknown>; reason: string }[] = [
-      { args: { force: true }, reason: "invalid-arguments" }, { args: { cwd: "relative" }, reason: "invalid-cwd" },
-      { args: { remote: "--force" }, reason: "invalid-ref" }, { args: { branch: "-option" }, reason: "invalid-ref" },
-      ...["feature/.hidden", "a..b", "a.lock", "a@{b", "a:b"].map(branch => ({ args: { branch }, reason: "invalid-branch" })),
-    ]
-    for (const { args, reason } of rows) for (const op of ["pull", "push"]) {
-      const valid = op === "push" ? pushInput(f) : { branch: BRANCH }
-      expect(JSON.parse(await execute({ ...valid, op, ...args }))).toEqual({ synced: false, reason, git_calls: 0 })
+describe("review sync transport", () => {
+  test.each(["creating", "updating"])("a competing writer while %s the ref loses nothing, also with the same round number", action => withRepo(async f => {
+    const machines = ["first", "second"].map(name => {
+      const cwd = join(dirname(f.workspace), name), receipts = { env: { [RECEIPT_DIRECTORY_ENV]: `${cwd}-receipts` } }
+      return { cwd, receipts, generations: [sealRound(cwd, receipts)] }
+    })
+    const [ours, theirs] = machines, other = localGitHub(f.origin)
+    const save = ({ cwd, receipts }: typeof ours, options = other.options) => push({ cwd, root: SYNC_ROOT, pr: PR }, { receipts, ...options })
+    if (action === "updating") {
+      expect(await save(theirs)).toMatchObject({ synced: true })
+      theirs.generations.push(sealRound(theirs.cwd, theirs.receipts, 2))
     }
+    const { calls, options } = localGitHub(f.origin, () => calls.includes("wait") || save(theirs))
+    expect(await save(ours, options)).toMatchObject({ synced: true })
+    expect(calls).toEqual(["fetch", "push", "wait", "fetch", "push"])
+    const files = machines.flatMap(({ cwd, generations }) => generations.flatMap(path => fs.readdirSync(join(cwd, SYNC_ROOT, path)).map(name => ({ cwd, path: `${path}/${name}` }))))
+    expect(f.git(f.origin, "ls-tree", "-r", "--name-only", SYNC_REF).split("\n")).toEqual(files.map(file => file.path).sort())
+    for (const { cwd, path } of files) expect(f.runGit(f.origin, ["show", `${SYNC_REF}:${path}`]).stdout).toBe(fs.readFileSync(join(cwd, SYNC_ROOT, path), "utf8"))
+  }), 30_000)
+
+  test("a competitor on every attempt ends in ref-keeps-moving after ten", () => withRepo(async f => {
+    const receipts = { env: { [RECEIPT_DIRECTORY_ENV]: join(dirname(f.workspace), "receipts") } }, tree = f.git(f.origin, "hash-object", "-w", "-t", "tree", "/dev/null")
+    sealRound(f.workspace, receipts)
+    let moves = 0
+    const move = () => f.git(f.origin, "-c", "user.name=Other", "-c", "user.email=other@example.invalid", "commit-tree", tree, "-m", `Move ${++moves}`)
+    const { calls, options } = localGitHub(f.origin, () => f.git(f.origin, "update-ref", SYNC_REF, move()))
+    expect(await push({ cwd: f.workspace, root: SYNC_ROOT, pr: PR }, { receipts, ...options })).toMatchObject({ synced: false, reason: "ref-keeps-moving" })
+    expect(calls).toEqual([...Array(10).fill(["fetch", "push", "wait"]).flat(), "fetch"])
+    expect(f.git(f.origin, "log", "-1", "--format=%s", SYNC_REF)).toBe("Move 10")
+  }), 30_000)
+
+  test("LOCAL runs no Git, another repository sends nothing and a rejecting hook stops after one push", () => withRepo(async f => {
+    const input = { cwd: f.workspace, root: SYNC_ROOT, pr: PR }, { calls, options } = localGitHub(f.origin)
+    const opts = { ...options, exec: f.exec, receipts: { env: { [RECEIPT_DIRECTORY_ENV]: join(dirname(f.workspace), "receipts") } } }
+    sealRound(f.workspace, opts.receipts)
+    f.write(f.origin, "hooks/pre-receive", "#!/bin/sh\nexit 1\n"); fs.chmodSync(join(f.origin, "hooks/pre-receive"), 0o755)
+    for (const run of [pull, push]) expect(await run({ ...input, root: ".corvus/reviews/local-feature", pr: { name: "project", number: null, branch: BRANCH } }, opts))
+      .toEqual({ synced: false, reason: "local-review-not-synced", git_calls: 0 })
+    expect(f.calls).toEqual([])
+    expect(await push({ ...input, pr: { ...PR, name: "other" } }, opts)).toEqual({ synced: true, reason: "unchanged", git_calls: 1 })
+    expect(calls).toEqual([])
+    expect(await push(input, opts)).toMatchObject({ synced: false, reason: "push-refused" })
+    expect(calls).toEqual(["fetch", "push", "wait", "fetch"])
+  }))
+
+  test("argument errors never spawn Git", () => withRepo(async f => {
+    const execute = createSyncExecutor({ cwd: f.workspace, exec: f.exec })
     for (const [args, reason] of [
+      [{ force: true }, "invalid-arguments"], [{ cwd: "relative" }, "invalid-cwd"],
       [{ root: ".corvus/reviews/example__project__pr42" }, "invalid-root"], [{ root: ".corvus/tasks/../reviews/pr42" }, "invalid-root"],
-      [{ root: join(f.workspace, ROOT) }, "invalid-root"], [{ head_sha: "invalid" }, "invalid-arguments"], [{ pr: { ...PR, number: 0 } }, "invalid-pr"],
-    ] as const) expect(JSON.parse(await execute({ op: "push", ...pushInput(f), ...args }))).toEqual({ synced: false, reason, git_calls: 0 })
-    const accessor = { op: "pull", get branch() { throw new Error("Accessor evaluated") } }
+      [{ root: join(f.workspace, ROOT) }, "invalid-root"], [{ pr: { ...PR, number: 0 } }, "invalid-pr"],
+    ] as const) for (const op of ["pull", "push"]) expect(JSON.parse(await execute({ op, root: ROOT, pr: PR, ...args }))).toEqual({ synced: false, reason, git_calls: 0 })
+    const accessor = { op: "pull", get root() { throw new Error("Accessor evaluated") } }
     for (const input of [null, accessor]) expect(JSON.parse(await execute(input))).toEqual({ synced: false, reason: "invalid-arguments", git_calls: 0 })
     expect(f.calls).toEqual([])
   }))

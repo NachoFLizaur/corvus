@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { createPrExecutor, type PrExecResult, type PrInput } from "../review-pr"
-import { push, resolve as resolveSync } from "../review-sync"
+import { resolve as resolveSync } from "../review-sync"
 import { load } from "js-yaml"
 import { createPrRemoteFixture } from "./fixtures/review-pr-remotes"
 import { releaseRunArea } from "../review-run-area"
@@ -140,14 +140,7 @@ test.each([
   }
   const pr = intake === "local" ? { name: "corvus", number: null, branch } : { owner: "NachoFLizaur", name: "corvus", number: 8, isCrossRepository: crossRepo }
   const resolved = await resolveSync({ cwd: workspace, pr, changed_files: ["README.md"] })
-  expect(resolved).toMatchObject({ ok: true, remote: "origin" })
-  if (!resolved.ok) throw new Error(resolved.reason)
-  if (intake === "url") git("checkout", "--detach", head)
-  mkdirSync(join(workspace, resolved.root), { recursive: true })
-  writeFileSync(join(workspace, resolved.root, "meta.yaml"), `code_head: ${head}\n`)
-  git("config", "commit.gpgsign", "false")
-  const synced = await push({ cwd: workspace, root: resolved.root, head_sha: head, branch, remote: resolved.remote, pr })
-  expect(synced).toEqual({ synced: false, reason: "isolated-sync-unavailable", git_calls: 0 })
+  expect(resolved).toMatchObject({ ok: true, root: intake === "local" ? ".corvus/reviews/local-smoke-local-fixture" : ".corvus/reviews/pr8" })
   expect(git("rev-parse", "HEAD")).toBe(head)
   expect(git("diff", "--cached", "--name-only")).toBe("")
   expect(git("--git-dir", join(directory, "bare.git"), "rev-parse", branch)).toBe(head)
@@ -631,10 +624,10 @@ test.each(["url", "branch"] as const)("%s overlay preserves valid base keys and 
   for (const mode of ["on", "off"] as const) {
     const present = run(mode, "state_sync: true\nmax_nits: 4\ncustom_rules:\n  - text: Keep this\n")
     expect(present.exitCode, present.stderr.toString()).toBe(0)
-    expect(load(readFileSync(join(directory, "review-config-overlay.yaml"), "utf8"))).toEqual({ state_sync: mode === "on", max_nits: 4, custom_rules: [{ text: "Keep this" }] })
+    expect(load(readFileSync(join(directory, "review-config-overlay.yaml"), "utf8"))).toEqual({ state_sync: false, max_nits: 4, custom_rules: [{ text: "Keep this" }] })
     const absent = run(mode, "", "1", "gh: Not Found (HTTP 404)")
     expect(absent.exitCode, absent.stderr.toString()).toBe(0)
-    expect(load(readFileSync(join(directory, "review-config-overlay.yaml"), "utf8"))).toEqual({ state_sync: mode === "on" })
+    expect(load(readFileSync(join(directory, "review-config-overlay.yaml"), "utf8"))).toEqual({ state_sync: false })
   }
   for (const [value, status, error] of [["", "1", "HTTP 403"], ["", "1", "network error"], ["[]", "0", ""], ["null", "0", ""], ["state_sync: [", "0", ""], ["state_sync: yes", "0", ""]]) {
     for (const mode of ["on", "off"] as const) {
