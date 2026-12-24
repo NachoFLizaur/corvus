@@ -150,8 +150,37 @@ describe("run-scoped read-only workspaces", () => {
       const call = toolFor(repo, { exec: (argv, options) => argv.includes("--git-common-dir")
         ? Promise.resolve({ code: 128, stdout: Buffer.alloc(0), stderr: "fatal: bad config line 1 in file .git/config\n" }) : realExec(argv, options) })
       expect(await call({ op: "acquire", runId: "discovery-failure", evidence_id: evidence.evidence_id })).toEqual({ ok: false, reason: "git-failed" })
+      const message = "fatal: unsafe repository ('/work' is owned by someone else)"
+      const older = toolFor(repo, { exec: async (argv, options) => argv.includes("--version") ? realExec(argv, options)
+        : { code: 128, stdout: Buffer.alloc(0), stderr: `${message}\nTo add an exception for this directory, call:\n` } })
+      expect(await older({ op: "acquire", runId: "discovery-failure", evidence_id: evidence.evidence_id })).toEqual({ ok: false, reason: "repository-ownership", message })
+      const late = toolFor(repo, { exec: async (argv, options) => argv.includes("--version") ? realExec(argv, options) : Promise.reject(new GitFailure("timeout", argv, message)) })
+      expect(await late({ op: "acquire", runId: "discovery-failure", evidence_id: evidence.evidence_id })).toEqual({ ok: false, reason: "timeout" })
       expect((await toolFor(repo)({ op: "release", runId: "discovery-failure" })).ok).toBe(true)
     }))
+  })
+
+  test("a repository of another owner is used only while the user's own configuration trusts it", async () => {
+    await withState("clean", async repo => {
+      const config = join(dirname(repo.root), "user.config")
+      const trust = (path?: string) => fs.writeFileSync(config, path ? `[safe]\n\tdirectory = ${JSON.stringify(path)}\n` : "")
+      const call = toolFor(repo, { exec: (argv, options) => realExec(argv, { ...options, env: { ...options.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" } }) })
+      await withLocalEnvironment({ ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config }, async () => {
+        trust()
+        const evidence = await capture(repo, "owner"), input = { op: "acquire", runId: "owner", evidence_id: evidence.evidence_id }, release = { op: "release", runId: "owner" }
+        const refused = { ok: false, reason: "repository-ownership", message: `fatal: detected dubious ownership in repository at '${repo.root}'` }
+        expect(await call(input)).toEqual(refused)
+        repo.git(["config", "safe.directory", repo.root])
+        expect(await call(input)).toEqual(refused)
+        trust(repo.root)
+        expect(await call(input)).toMatchObject({ ok: true, kind: "in-place", path: repo.root })
+        expect(await call({ ...input, mode: "isolated" })).toMatchObject({ ok: true, kind: "snapshot" })
+        trust()
+        expect(await call(release)).toEqual(refused)
+        trust(repo.root)
+        expect(await call(release)).toMatchObject({ ok: true, state: "released" })
+      })
+    })
   })
 
   test("in-place results disclose visible ignored files and forced isolation never reuses them", async () => {

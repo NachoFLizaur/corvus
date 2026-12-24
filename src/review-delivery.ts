@@ -12,7 +12,7 @@ import type { CandidateRequest, ReviewPayloadFs } from "./review-payload"
 import { resolveReviewDirectory, type PersistOptions } from "./review-persist"
 import type { ReceiptOptions } from "./review-receipts"
 import { isReviewUuid as uuid, regularFileBytes, reviewIoCode, reviewIoDiagnostic, unexpectedReviewIo } from "./review-state-io"
-export { makeDeliveryRecord, validateDeliveryRecord, type DeliverySeal, type DeliveryStatus,
+export { keyProblem, makeDeliveryRecord, validateDeliveryRecord, type DeliverySeal, type DeliveryStatus,
   type DeliveryFields, type DeliveryRecord, type DeliveryResult } from "./review-generation-contract"
 
 function controlsLocator(reviewRoot: string, head: string, round: number, opts: GenerationOptions): ReviewControls | undefined {

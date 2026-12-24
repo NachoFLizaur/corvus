@@ -17,8 +17,8 @@ import {
   publishGeneration, readCurrentGeneration, recoverGenerations, requireGenerationLock,
   type CurrentGeneration, type GenerationInventory, type GenerationMembers, type GenerationOptions, type GenerationPublication,
 } from "./review-generation-store"
-import { candidateFindingIdentities } from "./review-markdown"
-import { measure, type CandidateRequest } from "./review-payload"
+import { addReported, candidateFindingIdentities } from "./review-markdown"
+import { canonicalize, measure, type CandidateRequest } from "./review-payload"
 import { hasUnitPlanRejection, resolveReviewDirectory, ReviewDirectoryError } from "./review-persist"
 import { parseReviewMarker } from "./review-pr"
 import type { ReceiptIdentity } from "./review-receipts"
@@ -76,8 +76,9 @@ export type RoundComputeResult = (RoundVerdict & {
   intent: RoundComputeInput["intent"]; state: "published" | "recovered" | "reused"; generation_id: string; manifest_digest: string
   durability: "flushed" | "published-with-indeterminate-durability"; receipt_directory: string; warnings: string[]
   delivery_summary: string
-}) | { ok: false; reason: string; expected?: string; code?: string; round?: number; generation_id?: string; ids?: string[]; total?: number
-  receipt_directory?: string; number_consumed?: boolean }
+} & CandidateRefresh) | { ok: false; reason: string; expected?: string; code?: string; round?: number; generation_id?: string; ids?: string[]; total?: number
+  receipt_directory?: string; number_consumed?: boolean } & CandidateRefresh
+type CandidateRefresh = { candidate_refreshed?: { from: string; to: string } }
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
 const integer = (value: unknown, min = 0): value is number => Number.isSafeInteger(value) && (value as number) >= min
 const digest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex")
@@ -135,10 +136,13 @@ function issueAttempt(reviewRoot: string, runId: string, opts: GenerationOptions
   const round = floor ? Math.max(next, row?.round ?? 1) : next
   if (row) { row.pending = attempt; row.issued.push(attempt); row.round = round }
   else state.runs.push({ run_key, pending: attempt, issued: [attempt], round })
-  const path = attemptsLocation(reviewRoot, opts, true), temporary = `${path}.${randomUUID()}.tmp`, fs = opts.fs ?? nodeFs
-  try { writeFlushed(temporary, canonical(state), fs); renameFlushed(temporary, path, fs) }
-  finally { try { fs.unlinkSync(temporary) } catch (error) { if (reviewIoCode(error) !== "ENOENT") throw error } }
+  replaceFile(attemptsLocation(reviewRoot, opts, true), canonical(state), opts)
   return { attempt_id: attempt, round }
+}
+function replaceFile(path: string, bytes: Buffer, opts: GenerationOptions, afterRename?: () => void): void {
+  const temporary = `${path}.${randomUUID()}.tmp`, fs = opts.fs ?? nodeFs
+  try { writeFlushed(temporary, bytes, fs); renameFlushed(temporary, path, fs, afterRename) }
+  finally { try { fs.unlinkSync(temporary) } catch (error) { if (reviewIoCode(error) !== "ENOENT") throw error } }
 }
 export async function computeHistory(input: unknown, opts: RoundComputeOptions) {
   const args = roundArguments(input)
@@ -225,6 +229,7 @@ function resultOf(verdict: RoundVerdict, args: RoundComputeInput,
 
 /** Candidate, lock and attempt ownership precede publication; missing coverage degrades the seal, while invalid candidates and unsafe writes reject. */
 export async function computeRound(input: unknown, opts: RoundComputeOptions): Promise<RoundComputeResult> {
+  const refresh: CandidateRefresh = {}
   try {
     const parsed = roundArguments(input)
     if (parsed.intent === "history") return fail("invalid-arguments")
@@ -264,7 +269,8 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       if (attempts.length > 1) return fail("attempt-already-published")
       base = attempts[0]
     }
-    const candidateBytes = regularBytes(resolve(location.path, "candidate.json"), opts), candidate = candidateFrom(candidateBytes)
+    const candidatePath = resolve(location.path, "candidate.json"), stagedBytes = regularBytes(candidatePath, opts)
+    let candidateBytes = stagedBytes, candidate = candidateFrom(stagedBytes)
     let controls: ReviewControls, controlsBytes: Buffer, plan: UnitTuple[] | undefined, planBytes: Uint8Array | undefined, evidence: ReferenceEvidence
     let priorVerdict: RoundVerdict | undefined
     let freshHistory: HistoryView | undefined, round = args.round!
@@ -328,6 +334,10 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         const decided = (opts.decisionSource ?? decisionsForSeal)(opts.stateDirectory ?? "", evidence.evidence_id, shown.identities.map(row => row.finding_id))
         if (!decided.ok) return decided
         controls.analysis.aliases = decided.aliases
+        const listed = <T extends { body: string }>(document: T): T => ({ ...document, body: addReported(document.body, decided.reported) })
+        const before = canonicalize(candidate)
+        candidate = { ...listed(candidate), comments: candidate.comments.map(listed) }
+        if (canonicalize(candidate) !== before) candidateBytes = Buffer.from(canonicalize(candidate))
       }
       freshHistory = view
     }
@@ -371,17 +381,23 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       acknowledgements: history.acknowledgements, presentation_agreement }
     const members: GenerationMembers = { "candidate.json": candidateBytes, "controls.json": controlsBytes, "evidence.json": evidence.member, "verdict.json": canonical(verdict),
       ...(planBytes ? { "unit-plan.json": planBytes } : {}) }
+    // The file comes first: a repeated save compares it with the saved copy.
+    if (candidateBytes !== stagedBytes) {
+      requireGenerationLock(args.reviewRoot, args.runId, opts)
+      if (!regularBytes(candidatePath, opts).equals(stagedBytes)) return fail("candidate-changed")
+      replaceFile(candidatePath, candidateBytes, opts, () => { refresh.candidate_refreshed = { from: digest(stagedBytes), to: inputs.candidate } })
+    }
     const published = publishGeneration({ ...query, codeHead: args.code_head, runId: args.runId, round, revision, attemptId: args.attempt_id,
       evidenceIdentityDigest: evidence.digest, authenticatedAuthor: history.authenticated_author, createdAt: (opts.now ?? (() => new Date()))().toISOString(), members,
       intent: args.intent === "fresh" ? { kind: "fresh" } : { kind: "revision", allocationId: base!.allocationId, baseGenerationId: args.base_generation! } }, opts)
     if (!published.ok) return { ok: false, reason: published.reason === "attempt-conflict" ? "attempt-already-published" : published.reason,
       ...(base && published.reason === "attempt-conflict" ? { round: base.round, generation_id: base.generationId } : published.round ? { round: published.round } : {}),
       receipt_directory: published.receiptDirectory, ...reviewIoDiagnostic(published),
-      ...(published.numberConsumed !== undefined ? { number_consumed: published.numberConsumed } : {}) }
+      ...(published.numberConsumed !== undefined ? { number_consumed: published.numberConsumed } : {}), ...refresh }
     if (evidence.ok) noteSeal(opts.stateDirectory ?? "", evidence.evidence_id, { round, revision, generation_id: published.generationId }, args.intent === "fresh")
-    return resultOf(verdict, args, published)
+    return { ...resultOf(verdict, args, published), ...refresh }
   } catch (error) {
     return { ok: false, reason: unexpectedReviewIo(error) ? "round-read-error" : error instanceof ReviewDirectoryError ? error.reason : error instanceof VerdictError ? error.message
-        : error instanceof Error && error.message === "not-lock-owner" ? error.message : "round-compute-error", ...reviewIoDiagnostic(error) }
+        : error instanceof Error && error.message === "not-lock-owner" ? error.message : "round-compute-error", ...reviewIoDiagnostic(error), ...refresh }
   }
 }

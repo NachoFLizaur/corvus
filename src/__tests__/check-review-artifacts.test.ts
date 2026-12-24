@@ -54,6 +54,23 @@ test.each(["fresh", "degraded", "recovered", "revision", "seeded revision", "reu
   if (scenario === "edit") expect(result.rows.find(row => row.check === "freeze sealing status")).toMatchObject({ ok: true, detail: expect.stringContaining("unsealed") })
 })
 
+test.each(["healthy", "failed publishing", "changed line", "put back", "foreign start", "measured before"])("a candidate that the save added merged findings to: %s", async variant => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy"), path = join(data.root, "candidate.json"), id = "logic-standards-plain-std-001"
+  const candidate: CandidateRequest = { commit_id: data.input.head, event: "COMMENT", comments: [],
+    body: `<!-- corvus-review v2 path=${reviewRoot(data.input)} head=${data.input.head} round=1 -->\n**major** (standards/correctness, ${id}): Shown finding` }
+  await installSavedRound(data, { live: true, candidate, reported: new Map([[id, [{ finding: { file: "x", line_start: 1, title: "Other cause" } }]]]) })
+  const compute = traceTools(data.events).findLast(event => event.part.tool === "corvus_review_verdict")!, result = JSON.parse(compute.part.state.output)
+  if (variant === "failed publishing") compute.part.state.output = JSON.stringify({ ok: false, reason: "publication-outcome-unknown", candidate_refreshed: result.candidate_refreshed })
+  if (variant === "changed line") writeFileSync(path, readFileSync(path, "utf8").replace("Other cause", "No cause"))
+  if (variant === "put back") writeFileSync(path, canonicalize({ ...candidate }))
+  if (variant === "foreign start") compute.part.state.output = JSON.stringify({ ...result, candidate_refreshed: { ...result.candidate_refreshed, from: "f".repeat(64) } })
+  if (variant === "measured before") data.events.splice(data.events.indexOf(compute), 0, ...data.events.splice(data.events.indexOf(operation(data.events, "corvus_review_payload", "measure")), 1))
+  saveTrace(data.input, data.events)
+  const { rows, exitCode } = await checkReviewArtifacts(data.input)
+  expect(rows.find(row => row.check === "candidate producer")?.ok).toBe(!["changed line", "put back", "foreign start"].includes(variant))
+  expect([rows.find(row => row.check === "tool chain")?.ok, exitCode]).toEqual(["healthy", "failed publishing"].includes(variant) ? [true, variant === "healthy" ? 0 : 5] : [false, 5])
+})
+
 test("full seal expectation rejects a valid degraded save without redefining save success", async () => {
   const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
   await installSavedRound(data)

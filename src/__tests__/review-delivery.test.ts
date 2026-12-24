@@ -354,8 +354,18 @@ describe("delivery persistence operations", () => {
     expect(JSON.parse(f.persist({ ...write, runId: "other" }))).toMatchObject({ ok: false, reason: "not-lock-owner" })
     for (const field of ["code_head", "round", "generation_id", "runId", "delivery"]) {
       const args: Record<string, unknown> = { ...write }; delete args[field]
-      expect(JSON.parse(f.persist(args))).toMatchObject({ ok: false, reason: "invalid-arguments" })
+      expect(JSON.parse(f.persist(args))).toEqual({ ok: false, reason: "invalid-arguments", field, expected: "required" })
     }
+    const { runId, ...misspelt } = write, { posted_at, ...unposted } = status(), { source, ...history } = status().history
+    expect(JSON.parse(f.persist({ ...misspelt, run_id: runId }))).toEqual({ ok: false, reason: "invalid-arguments", field: "run_id",
+      expected: "only reviewRoot, code_head, round, generation_id, runId, owner, name, pr, branch, delivery" })
+    const only = "only status, reason, recoverable, posted, review_url, posted_at, artifact_sha256, history"
+    for (const [delivery, field, expected] of [[unposted, "posted_at", "required"], [{ ...unposted, postedAt: posted_at }, "postedAt", only],
+      [{ ...status(), history }, "history.source", "required"], [{ ...status(), history: { ...history, from: source } }, "history.from", "only source, authenticated_author"]] as const) {
+      expect(JSON.parse(f.persist({ ...write, delivery }))).toEqual({ ok: false, reason: "invalid-delivery", field: `delivery.${field}`, expected })
+    }
+    expect(JSON.parse(f.persist({ ...write, round: "1" }))).toEqual({ ok: false, reason: "invalid-arguments" })
+    expect(JSON.parse(f.persist({ op: "read_delivery", ...query, extra: 1 }))).toEqual({ ok: false, reason: "invalid-arguments" })
     expect(JSON.parse(f.persist({ op: "read_delivery", ...query, owner: "bad owner" }))).toMatchObject({ ok: false })
     const remote = createPersistExecutor(f.options.reviewStateRoot, { receipts: { env: { [RECEIPT_DIRECTORY_ENV]: join(f.directory, "other-receipts") } } })
     expect(JSON.parse(remote(write))).toMatchObject({ ok: false, reason: "saved-elsewhere-no-local-receipt" })

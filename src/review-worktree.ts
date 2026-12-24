@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import { basename, dirname, isAbsolute, resolve } from "node:path"
 import { isReviewCallerAllowed } from "./review-callers"
+import { gitEnvironment, gitFailureReason } from "./review-git"
 import { isLightClassPath } from "./review-storage-class"
 import type { WorkspaceInput } from "./review-workspace"
 
@@ -153,14 +154,13 @@ function execute(argv: string[], options: Parameters<WorktreeExec>[1], injected?
 
 /** Host cwd resolves relative spellings; canonical Git top-level is the sibling
  * oracle before any mutation. All commands disable hooks, fsmonitor, replacement
- * objects and optional locks, scrub inherited Git control variables, and avoid
- * global/system config. Repository config is still read by Git for repository
+ * objects and optional locks, scrub inherited Git control variables, and take only
+ * safe.directory from global/system config. Repository config is still read by Git for repository
  * discovery, but no checkout/attribute/textconv/filter command consumes PR files.
  * Index writes explicitly select ONLY the new worktree index. No bypass exists. */
 function context(opts: WorktreeOptions) {
   const deadline = Date.now() + (opts.timeoutMs ?? TIMEOUT_MS)
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
-  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" })
+  const env = gitEnvironment(process.env, opts.timeoutMs)
   const checkTime = () => { if (Date.now() >= deadline) fail("timeout") }
   const run = async (cwd: string, args: string[], input?: Buffer, index?: string) => {
     checkTime()
@@ -171,7 +171,7 @@ function context(opts: WorktreeOptions) {
   }
   const read = async (cwd: string, args: string[], input?: Buffer, index?: string): Promise<Buffer> => {
     const result = await run(cwd, args, input, index)
-    if (result.code !== 0) fail("git-failed", { command: result.command, message: result.stderr })
+    if (result.code !== 0) fail(gitFailureReason(result.stderr), { command: result.command, message: result.stderr })
     return result.stdout
   }
   return { run, read, checkTime }

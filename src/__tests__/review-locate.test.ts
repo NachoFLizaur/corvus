@@ -75,7 +75,7 @@ describe("tool-side GitHub repository location", () => {
     try {
       const exec: WorktreeExec = async (argv, options) => {
         calls.push(argv)
-        expect(Object.keys(options.env).filter(key => key.startsWith("GIT_") && !["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_NO_REPLACE_OBJECTS", "GIT_NO_LAZY_FETCH", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_INDEX_FILE"].includes(key))).toEqual([])
+        expect(Object.keys(options.env).filter(key => key.startsWith("GIT_") && !["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_NO_REPLACE_OBJECTS", "GIT_NO_LAZY_FETCH", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_ATTR_NOSYSTEM", "GIT_INDEX_FILE"].includes(key))).toEqual([])
         return argv.includes("fetch") ? { code: 0, stdout: Buffer.alloc(0), stderr: "" } : realExec(argv, options)
       }
       const tool = createWorktreeExecutor({ cwd: f.workspace, exec }), input = { op: "create", ...identity, repo_root: f.repo, code_head: f.head, runId: "probe" }

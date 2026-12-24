@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
-import { join } from "node:path"
+import { dirname, join, relative } from "node:path"
 import {
   GIT_MAX_BYTES, HARDENED_CONFIG, checkGitFloor, createGitRunner, gitEnvironment, mergeBaseOutcome, type GitExec,
 } from "../review-git"
@@ -12,7 +12,7 @@ const success = (stdout = Buffer.alloc(0)) => ({ code: 0, stdout, stderr: "" })
 
 describe("Git execution controls", () => {
   test("scrubs inherited Git settings without losing caller environment", () => {
-    const env = gitEnvironment({ PATH: "caller-path", HOME: "caller-home", XDG_CACHE_HOME: "caller-cache", HARNESS_SENTINEL: "present", GIT_DIR: "hostile", GIT_CONFIG_COUNT: "9", GIT_DIFF_OPTS: "hostile", LC_ALL: "other" })
+    const env = gitEnvironment({ PATH: "caller-path", HOME: "caller-home", XDG_CACHE_HOME: "caller-cache", HARNESS_SENTINEL: "present", GIT_DIR: "hostile", GIT_CONFIG_COUNT: "9", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_DIFF_OPTS: "hostile", LC_ALL: "other" })
     expect(env).toMatchObject({ PATH: "caller-path", HOME: "caller-home", XDG_CACHE_HOME: "caller-cache", HARNESS_SENTINEL: "present", LC_ALL: "C" })
     expect(env.GIT_DIR).toBeUndefined()
     expect(env.GIT_CONFIG_COUNT).toBeUndefined()
@@ -43,7 +43,7 @@ describe("Git execution controls", () => {
       await runner.read({ cwd: directory }, ["--version"])
       await runner.stream({ cwd: directory }, ["--version"], { path: sink, ceilingBytes: 1024 })
       const calls = recording.readGitCalls()
-      expect(calls).toHaveLength(3)
+      expect(calls.map(call => call.argv.at(-1))).toEqual(["safe.directory", "--version", "--version", "--version"])
       expect(calls.every(call => call.envNames.includes("RECORDING_SENTINEL") && !call.envNames.includes("GIT_EXEC_PATH"))).toBe(true)
     })
   })
@@ -79,6 +79,8 @@ describe("Git execution controls", () => {
     const runner = createGitRunner({ exec: async () => ({ code: 128, stdout: Buffer.alloc(0), stderr: "missing object" }) })
     expect((await runner.run({ cwd: "." }, ["cat-file", "-e", "missing"])).code).toBe(128)
     await expect(runner.read({ cwd: "." }, ["cat-file", "-e", "missing"])).rejects.toMatchObject({ reason: "git-failed", stderr: "missing object" })
+    const foreign = createGitRunner({ exec: async () => ({ code: 128, stdout: Buffer.alloc(0), stderr: "fatal: detected dubious ownership in repository at '/work'\n" }) })
+    await expect(foreign.read({ cwd: "." }, ["status"])).rejects.toMatchObject({ reason: "repository-ownership" })
   })
 
   test("streams exact binary bytes into a private new file and hashes them", async () => {
@@ -122,6 +124,42 @@ describe("Git execution controls", () => {
       expect((await createGitRunner().read({ cwd: directory }, ["hash-object", "--no-filters", "--stdin"], { inputFile: path, maxBytes: 64 })).toString().trim()).toBe(expected)
     })
   })
+})
+
+describe("directories the user trusts", () => {
+  test("reach the hardened call in order and byte for byte, without the user's other settings", () => withTemporaryDirectory(async directory => {
+    const system = join(directory, "system"), global = join(directory, "global"), read = (path?: string) => fs.readFileSync(path!, "latin1")
+    const other = '[core]\n\thooksPath = /hooks\n[filter "user"]\n\tclean = run\n[alias]\n\tst = status\n'
+    fs.writeFileSync(system, `[safe]\n\tdirectory = /system\n${other}`)
+    fs.writeFileSync(global, `${other}[safe]\n\tdirectory =\n\tdirectory = "/a \\"b\\\\c "\n\tdirectory = "/new\\nline"\n\tdirectory = /byte\xff\n`, "latin1")
+    const env = { PATH: process.env.PATH, HOME: directory, GIT_CONFIG_SYSTEM: system, GIT_CONFIG_GLOBAL: relative(process.cwd(), global) }
+    const listed = await createGitRunner({ env }).read({ cwd: directory, env: { GIT_CONFIG_GLOBAL: global } }, ["config", "-z", "--show-scope", "--list"])
+    const fields = listed.toString("latin1").split("\0"), seen = fields.filter((_, i) => i % 2 && fields[i - 1] !== "command")
+    expect(seen).toEqual(["/system", "", '/a "b\\c ', "/new\nline", "/byte\xff"].map(value => `safe.directory\n${value}`))
+    const path = gitEnvironment(env).GIT_CONFIG_GLOBAL!, before = read(path)
+    expect([path, dirname(path)].map(item => fs.statSync(item).mode & 0o777)).toEqual([0o600, 0o700])
+    fs.writeFileSync(global, "[safe]\n\tdirectory = /later\n")
+    expect(read(gitEnvironment(env).GIT_CONFIG_GLOBAL)).toBe('[safe]\n\tdirectory = "/system"\n\tdirectory = "/later"\n')
+    expect(read(path)).toBe(before)
+    fs.rmSync(dirname(path), { recursive: true })
+    expect(read(gitEnvironment(env).GIT_CONFIG_GLOBAL)).toContain("/later")
+  }))
+
+  test("never include a value of the repository or of the command line", () => withTemporaryDirectory(directory => {
+    const repo = createFixtureRepository(), global = join(directory, "global"), gitDir = join(repo.root, ".git")
+    try {
+      repo.git(["config", "safe.directory", "/repository"])
+      // This git reports the repository's values even though the caller's GIT_DIR is dropped.
+      fs.writeFileSync(join(directory, "git"), `#!/bin/sh\nGIT_DIR='${gitDir}' exec '${Bun.which("git")}' -c safe.directory='*' "$@"\n`, { mode: 0o700 })
+      for (const PATH of [process.env.PATH, `${directory}:${process.env.PATH}`]) {
+        const env = { PATH, HOME: directory, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: global, GIT_DIR: gitDir, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" }
+        fs.writeFileSync(global, "")
+        expect(gitEnvironment(env).GIT_CONFIG_GLOBAL).toBe("/dev/null")
+        fs.writeFileSync(global, "[safe]\n\tdirectory = /user\n")
+        expect(fs.readFileSync(gitEnvironment(env).GIT_CONFIG_GLOBAL!, "utf8")).toBe('[safe]\n\tdirectory = "/user"\n')
+      }
+    } finally { repo.cleanup() }
+  }))
 })
 
 describe("Git version compatibility", () => {

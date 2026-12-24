@@ -411,7 +411,8 @@ describe("review PR tool-verified RIGHT anchors", () => {
 
   test.each(["modified", "patch omitted"])("API %s without a patch verifies local object hunks with literal paths and scrubbed env", async status => {
     const { exec, calls } = localExec("success", status)
-    const result = await files({ ...locator, paginate: true, anchors: [{ path: ":(glob)*.ts", line: 2 }] }, { exec, cwd: "/session/repo/subdir" })
+    const result = await (await import("./fixtures/review-local-states")).withLocalEnvironment({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }, () =>
+      files({ ...locator, paginate: true, anchors: [{ path: ":(glob)*.ts", line: 2 }] }, { exec, cwd: "/session/repo/subdir" }))
     expect(result).toMatchObject({ ok: true, anchors: [{ path: ":(glob)*.ts", line: 2, postable: true, source: "local" }], complete_pagination: true, api_calls: 4 })
     expect(result).not.toHaveProperty("files")
     const git = calls.filter(call => call.argv[0] === "git")
@@ -419,7 +420,7 @@ describe("review PR tool-verified RIGHT anchors", () => {
     expect(git.slice(1).every(call => call.options?.cwd === "/session/repo")).toBe(true)
     expect(git.at(-1)?.argv).toEqual(["git", "-c", "core.fsmonitor=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U3", `${merge}...${HEAD_SHA}`, "--", ":(glob)*.ts"])
     for (const call of git) expect(call.options?.env).toMatchObject({ GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_LITERAL_PATHSPECS: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" })
+      GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_LITERAL_PATHSPECS: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ATTR_NOSYSTEM: "1", LC_ALL: "C" })
   })
 
   test.each(["missing", "sha-mismatch", "head-moved", "base-moved", "wrong-pr", "truncated", "listing-moved"])("local fallback %s fails closed to no-patch", async mode => {

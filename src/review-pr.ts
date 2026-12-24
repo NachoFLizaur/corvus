@@ -676,9 +676,7 @@ async function localAnchorPatches(target: Target, context: Context, items: PrFil
     if (!fresh.complete || missing.some(item => !fresh.items.some(current => current.filename === item.filename
       && current.status === item.status && current.additions === item.additions && current.deletions === item.deletions
       && needsLocalPatch(current) && current.status !== "renamed" && !renamedFiles.has(current)))) return patches
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
-    Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1",
-      GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_LITERAL_PATHSPECS: "1" })
+    const env = { ...(await import("./review-git")).gitEnvironment(), GIT_LITERAL_PATHSPECS: "1" }
     const git = async (args: string[], cwd?: string) => {
       const result = await context.run(["git", "-c", "core.fsmonitor=false", ...args], 64 * 1024 * 1024, { ...(cwd ? { cwd } : {}), env })
       if (result.code !== 0 || result.stdout_truncated) return fail("git-read-failed")

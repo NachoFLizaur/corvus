@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
-import { delimiter } from "node:path"
+import { tmpdir } from "node:os"
+import { delimiter, join, resolve } from "node:path"
 
 export type GitProfile = {
   cwd: string; gitDir?: string; workTree?: string; indexFile?: string; objectDirectory?: string
@@ -32,7 +33,7 @@ export const CANONICAL_DIFF_FLAGS: readonly string[] = [
 export const GIT_FLOOR: readonly [number, number, number] = [2, 29, 0]
 
 const CONTROLS = {
-  GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_CONFIG_NOSYSTEM: "1", GIT_NO_REPLACE_OBJECTS: "1",
   GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ATTR_NOSYSTEM: "1", LC_ALL: "C",
 }
 export const GIT_MAX_BYTES = 64 * 1024 * 1024
@@ -45,12 +46,44 @@ export class GitFailure extends Error {
   }
 }
 
-export function gitEnvironment(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return { ...Object.fromEntries(Object.entries(base).filter(([key]) => !key.startsWith("GIT_"))), ...CONTROLS }
+export const ownershipError = (stderr: string) => /^fatal: (?:detected dubious ownership in repository|unsafe repository \(').*/m.exec(stderr)?.[0]
+export const gitFailureReason = (stderr: string) => ownershipError(stderr) ? "repository-ownership" : "git-failed"
+
+let trustDirectory = ""
+function trustFile(text: string): string {
+  const stat = fs.lstatSync(trustDirectory, { throwIfNoEntry: false })
+  if (!stat?.isDirectory() || stat.mode & 0o077 || stat.uid !== process.getuid?.()) {
+    const created = trustDirectory = fs.mkdtempSync(join(tmpdir(), "corvus-git-"))
+    process.once("exit", () => { try { fs.rmSync(created, { recursive: true, force: true }) } catch {} })
+  }
+  const path = join(trustDirectory, createHash("sha256").update(text).digest("hex"))
+  fs.writeFileSync(`${path}.tmp`, text, { encoding: "latin1", mode: 0o600 })
+  fs.renameSync(`${path}.tmp`, path)
+  return path
+}
+
+function trustedDirectories(base: NodeJS.ProcessEnv, scrubbed: NodeJS.ProcessEnv, timeoutMs: number): string {
+  try {
+    const absolute = (path?: string) => path && resolve(path)
+    const env = { ...scrubbed, GIT_CONFIG_NOSYSTEM: base.GIT_CONFIG_NOSYSTEM,
+      GIT_CONFIG_SYSTEM: absolute(base.GIT_CONFIG_SYSTEM), GIT_CONFIG_GLOBAL: absolute(base.GIT_CONFIG_GLOBAL) }
+    const { status, stdout } = spawnSync("git", ["config", "-z", "--show-scope", "--get-all", "safe.directory"],
+      { cwd: "/", env, timeout: Math.max(1, Math.floor(Math.min(timeoutMs, 5_000))), killSignal: "SIGKILL" })
+    const fields = stdout.toString("latin1").split("\0")
+    // Only the user's own files count: a repository must never vouch for itself.
+    const values = fields.filter((_, i) => i % 2 && ["system", "global"].includes(fields[i - 1]))
+    if (status !== 0 || !values.length) return "/dev/null"
+    return trustFile("[safe]\n" + values.map(value => `\tdirectory = "${value.replace(/[\\"]/g, "\\$&").replaceAll("\n", "\\n")}"\n`).join(""))
+  } catch { return "/dev/null" }
+}
+
+export function gitEnvironment(base: NodeJS.ProcessEnv = process.env, timeoutMs = Infinity): NodeJS.ProcessEnv {
+  const scrubbed = Object.fromEntries(Object.entries(base).filter(([key]) => !key.startsWith("GIT_")))
+  return { ...scrubbed, ...CONTROLS, GIT_CONFIG_GLOBAL: trustedDirectories(base, scrubbed, timeoutMs) }
 }
 
 function profileEnvironment(base: NodeJS.ProcessEnv, p: GitProfile): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base, ...p.env, ...CONTROLS }
+  const env: NodeJS.ProcessEnv = { ...base, ...p.env, ...CONTROLS, GIT_CONFIG_GLOBAL: base.GIT_CONFIG_GLOBAL }
   for (const [key, value] of [
     ["GIT_DIR", p.gitDir], ["GIT_WORK_TREE", p.workTree], ["GIT_INDEX_FILE", p.indexFile],
     ["GIT_OBJECT_DIRECTORY", p.objectDirectory],
@@ -126,10 +159,12 @@ function execute(argv: string[], options: Parameters<GitExec>[1], onOutput?: (ch
 export function createGitRunner(o: { timeoutMs?: number; exec?: GitExec; env?: NodeJS.ProcessEnv } = {}): GitRunner {
   const timeout = o.timeoutMs ?? 60_000
   if (!Number.isFinite(timeout) || timeout <= 0) throw new GitFailure("invalid-timeout")
-  const deadline = Date.now() + timeout, base = gitEnvironment(o.env)
+  const deadline = Date.now() + timeout, caller = { ...(o.env ?? process.env) }
+  let base: NodeJS.ProcessEnv | undefined
   const remainingMs = () => Math.max(0, deadline - Date.now())
   const prepare = (p: GitProfile, args: string[], maxBytes: number, input?: Buffer, inputFile?: string) => {
     const argv = ["--no-pager", ...[...HARDENED_CONFIG, ...(p.config ?? [])].flatMap(([key, value]) => ["-c", `${key}=${value}`]), ...args]
+    base ??= gitEnvironment(caller, remainingMs())
     const timeoutMs = remainingMs()
     if (!timeoutMs) throw new GitFailure("timeout", argv)
     if (input !== undefined && inputFile !== undefined) throw new GitFailure("invalid-input", argv)
@@ -150,7 +185,7 @@ export function createGitRunner(o: { timeoutMs?: number; exec?: GitExec; env?: N
     run, remainingMs,
     read: async (p, args, io) => {
       const result = await run(p, args, io)
-      if (result.code !== 0) throw new GitFailure("git-failed", result.argv, result.stderr)
+      if (result.code !== 0) throw new GitFailure(gitFailureReason(result.stderr), result.argv, result.stderr)
       return result.stdout
     },
     stream: async (p, args, sink) => {

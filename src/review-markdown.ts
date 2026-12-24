@@ -1,4 +1,4 @@
-import { parseFindingIdentityPrefix } from "./review-finding-id"
+import { findingIdsInText, parseFindingIdentityPrefix } from "./review-finding-id"
 
 export type MarkdownBlockIssue = { kind: "fence" | "html-comment" | "html-block"; line: number }
 export type PresentedFindingIdentity = NonNullable<ReturnType<typeof parseFindingIdentityPrefix>> & { line: number }
@@ -102,7 +102,7 @@ export function scanReviewMarkdown(body: string, options: MarkdownScanOptions = 
   const lines = body.split("\n").map((original, index) => {
     const number = index + 1
     let text = original, line = text.replace(/\r$/, "")
-    if (consumeBlock(root, line)) return { text, line: number, eligible: false }
+    if (consumeBlock(root, line)) return { text, line: number, eligible: false, block: true }
     if (container && !quotedContainer && (blank(line) || (containerIndent > 0 && line.startsWith(" ".repeat(containerIndent))))) {
       const content = line.slice(containerIndent)
       if (!consumeBlock(container, content)) startBlock(container, content, number)
@@ -142,6 +142,32 @@ export function scanReviewMarkdown(body: string, options: MarkdownScanOptions = 
   unbalanced.push(...unfinished(root), ...(container ? unfinished(container) : []))
   return { ok: unbalanced.length === 0, lines, identities: unbalanced.length && options.unbalanced !== "protect-rest" ? [] : found,
     duplicates: duplicates(found), unbalanced }
+}
+
+/** The path stays as it is. In a title an id would count as a finding of its own, and a bare `<` could hide words as HTML. */
+function reportedLine({ finding: { file, line_start, line_end, title } }: { finding: Record<string, unknown> }): string {
+  const place = `${file}:${line_start}${line_end && line_end !== line_start ? `-${line_end}` : ""}`, space = place.startsWith("`") ? " " : ""
+  const fence = "`".repeat(1 + Math.max(0, ...(place.match(/`+/g) ?? []).map(run => run.length)))
+  const words = String(title).replace(/\s+/g, " ").trim(), code = /\\.|(`+)(?!`).*?(?<!`)\1(?!`)|`+|</g
+  const plain = findingIdsInText(words).reduce((text, id) => text.replaceAll(id, "another finding"), words)
+  return `- ${fence}${space}${place}${space}${fence}: ${plain.replace(code, part => part === "<" ? "&lt;" : part)}`
+}
+
+/** Lists the merged findings at the end of each finding's own text, which the next finding, heading or rule ends. Existing text stays as it is. */
+export function addReported(body: string, reported?: ReadonlyMap<string, { finding: Record<string, unknown> }[]>): string {
+  const { lines, identities } = scanReviewMarkdown(body), text = lines.map(line => line.text), plain = text.map(line => line.replace(/\r$/, ""))
+  const ends = plain.flatMap((line, index) => identities.some(row => row.line === index + 1)
+    || lines[index].eligible && (heading(line) || thematic(line)) ? [index] : [])
+  for (const { finding_id, line } of identities.toReversed()) {
+    const next = ends.find(index => index >= line)
+    let end = next ?? plain.length
+    while (blank(plain[end - 1])) end--
+    // Readers do not see a row in a comment, HTML block or fence as part of the text.
+    const own = plain.filter((_, index) => index >= line && index < end && !lines[index].block)
+    const added = [...new Set(reported?.get(finding_id)?.map(reportedLine))].filter(row => !own.includes(row))
+    if (added.length) text.splice(end, 0, "", "Also reported:", ...added, ...(end === next ? [""] : []))
+  }
+  return text.join("\n")
 }
 
 /** Document zero is the review body; subsequent documents are inline bodies, scanned independently before counting. */

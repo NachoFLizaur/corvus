@@ -68,6 +68,10 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
   Keep the highest-severity original, then stable R2 order, because severity must survive.
   Preserve its fields except append an `Also at: path:line, …` body line with plain-text
   merged locations and no finding IDs, because authors need locations, not alias noise.
+  Amended 2026-12-24: the tool writes this list, with place and title, at the first save.
+  A list of places alone lost causes that only the merged finding named, and what the tool
+  knows is not left to the model. Exact duplicates are left out. Not covered: a text that
+  is sent again after the save, and a review posted without a successful save.
 - After each axis's filters/suppressions, share surviving Standards/Spec
   equivalents under that same rule, because suppressed copies must not revive and one
   defect should be reported once. Choose higher severity, with Standards winning ties.
