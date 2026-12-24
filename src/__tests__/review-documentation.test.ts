@@ -24,8 +24,8 @@ describe("full-review documentation matches prompt contracts", () => {
   })
 
   test("0.11.2 records the numbered-unit, diagnostics, staging and durable-worktree patch", () => {
-    expect(read("CHANGELOG.md").match(/^## (\d.+)$/m)?.[1]).toMatch(/^0\.12\.0 — /)
-    expect(JSON.parse(read("package.json")).version).toBe("0.12.0")
+    expect(read("CHANGELOG.md").match(/^## (\d.+)$/m)?.[1]).toMatch(/^0\.13\.0 — /)
+    expect(JSON.parse(read("package.json")).version).toBe("0.13.0")
     const entry = releaseEntry("0.11.2")
     expect(entry).toContain("### Fixed")
     for (const phrase of ["`bNNN`", "`xNNN`", "`iNNN`", "`invalid-field`", "retries once", "`none-attempted`", "main working tree", "LOCAL evidence", "light keeps its located-repo storage"]) expect(entry).toContain(phrase)

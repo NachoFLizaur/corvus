@@ -99,7 +99,7 @@ The package declares `"engines": { "opencode": ">=2.0.20" }`. OpenCode 2 ignores
 **OpenCode 1 users: do not run this installer.** Keep the exact [0.11.2 pin](#upgrading-from-opencode-1). OpenCode 1.18.15 and older reject a config containing `plugins`, and later 1.x ignore it. Unless you set a separate config directory for OpenCode 2 (for example with `OPENCODE_CONFIG_DIR`), the installer writes `plugins` into the directory OpenCode 1 also reads; it never edits the `plugin` key OpenCode 1 uses.
 
 ```bash
-npx corvus-ai@0.12.0
+npx corvus-ai@0.13.0
 ```
 
 The installer saves the pin `corvus-ai@<installer version>` in the `plugins` array of your global OpenCode config. The explicit version runs this release's installer rather than an older copy that an unqualified `npx corvus-ai` can select from the current project.
@@ -109,7 +109,7 @@ Once the pin loads, agents, commands, skills and review tools load automatically
 #### What The Installer Writes
 
 - Each valid Corvus package entry (`corvus-ai`, or `corvus-ai@…` unless it aliases another npm package, as a string or an object's `package`) in the `plugins` arrays of the two global files, `opencode.json` and `opencode.jsonc`, is set to the pin in place; an object entry keeps its options. With none to set, one is added: to `opencode.jsonc` if both files exist, otherwise to the existing file, otherwise to a new `opencode.json`. Install removes no entry, and the legacy `plugin` key and project files are never edited.
-- The directory is `OPENCODE_CONFIG_DIR` when set, otherwise `$XDG_CONFIG_HOME/opencode`, otherwise `~/.config/opencode`: use the values OpenCode runs with, for example `XDG_CONFIG_HOME=… npx corvus-ai@0.12.0`.
+- The directory is `OPENCODE_CONFIG_DIR` when set, otherwise `$XDG_CONFIG_HOME/opencode`, otherwise `~/.config/opencode`: use the values OpenCode runs with, for example `XDG_CONFIG_HOME=… npx corvus-ai@0.13.0`.
 - Only the top-level `plugins` property changes; every other property, and every comment outside an entry uninstall removes, is kept byte for byte, though an added entry or key goes before a comment that trailed the last one.
 - An existing file is rewritten in place behind a backup, `<file name>.corvus-backup` beside it (for a symlinked config, beside the link's target, under the target's file name), deleted once the new content is read back. This keeps ownership, permissions, ACLs, extended attributes and links, and it is not atomic: a reader, or a run killed mid-write, can find a partly written config with the backup beside it.
 - While a leftover backup exists, install and uninstall (dry-runs included) report it and refuse: delete it to keep the current config, or copy it back over the config and then delete it. The report prints the commands it safely can (for an empty backup, only the first).
@@ -117,7 +117,7 @@ Once the pin loads, agents, commands, skills and review tools load automatically
 
 #### Options, Uninstall And Limits
 
-`--dry-run` shows what would change and writes nothing; `--force` answers the uninstall confirmation; `npx corvus-ai@0.12.0 --help` lists all options.
+`--dry-run` shows what would change and writes nothing; `--force` answers the uninstall confirmation; `npx corvus-ai@0.13.0 --help` lists all options.
 
 `--uninstall` removes Corvus package entries from `plugins` in the two global files only; an emptied `plugins` key is removed unless a comment is left inside the property. Corvus entries in the legacy `plugin` key and in project config files are listed, not edited, and it inspects and deletes no package.
 
@@ -808,7 +808,7 @@ Without the pin, what you see depends on the OpenCode 1 version and install type
 
 1. Install OpenCode 2.0.20 or later.
 2. Remove older Corvus entries yourself, from the global config and from project configs (`opencode.json` or `opencode.jsonc`, in the project directory or its `.opencode/` directory); the installer never edits the legacy `plugin` key. OpenCode 2 keeps the first Corvus entry it loads — global config before project config, and within one file the legacy `plugin` key before `plugins` — and marks any later, different Corvus spec failed with `Duplicate plugin ID: corvus`. A legacy entry in the same file as the pinned entry therefore loads instead of it, even when it is older; a legacy entry left in a project file fails behind a pinned global entry. The error appears as `state.error` in `opencode api GET /api/plugin`; `opencode plugin list` only shows two Corvus rows. Identical specs are deduplicated.
-3. Run `npx corvus-ai@0.12.0` to pin that version in global `plugins`; an unqualified `npx corvus-ai` can run an older copy installed in the current project. `--v2` is accepted only as a deprecated no-op; no host flag is needed.
+3. Run `npx corvus-ai@0.13.0` to pin that version in global `plugins`; an unqualified `npx corvus-ai` can run an older copy installed in the current project. `--v2` is accepted only as a deprecated no-op; no host flag is needed.
 4. Move overrides to the native keys below and restart OpenCode. The legacy `agent` key is still normalized into `agents`; native `agents` values win on conflict in the same file, and a later config file overrides an earlier one.
 
 ### Config Key Renames
