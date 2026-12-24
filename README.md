@@ -102,6 +102,8 @@ The package declares `"engines": { "opencode": ">=2.0.20" }`. OpenCode 2 ignores
 npx corvus-ai@0.13.0
 ```
 
+Updating from an earlier version? Finish running full reviews first; the [changelog](CHANGELOG.md) lists what else to know under Upgrading.
+
 The installer saves the pin `corvus-ai@<installer version>` in the `plugins` array of your global OpenCode config. The explicit version runs this release's installer rather than an older copy that an unqualified `npx corvus-ai` can select from the current project.
 
 Once the pin loads, agents, commands, skills and review tools load automatically. Your settings remain authoritative within the [protected boundaries](#protected-agents); see [Configuration Precedence](#configuration-precedence). Quit and restart OpenCode after changing the config.
