@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { candidateFindingIdentities, candidateMarkdownWarnings, scanReviewMarkdown } from "../review-markdown"
+import { addReported, candidateFindingIdentities, candidateMarkdownWarnings, scanReviewMarkdown } from "../review-markdown"
 
 const finding = (id = "logic-standards-001") => `**major** (standards/correctness, ${id}): Validate input`
 const ids = (body: string) => scanReviewMarkdown(body).identities.map(identity => identity.finding_id)
@@ -92,6 +92,13 @@ describe("review Markdown blocks", () => {
       expect(scanReviewMarkdown(body, { unbalanced: "protect-rest" }).identities.map(identity => identity.finding_id))
         .toEqual(["logic-standards-001", "logic-standards-001"])
     })
+
+  test.each(["F@\n\nReview limits\n---\nNone.", "F@\n\nReview\n    limits\n===\nNone.", "F\ntext\n---\nmore@\n\n## Next",
+    "F\n===@\n\nNext\n---", "F@\n\n---\nmore", "F@\n\ntext\nG\n---"])("lists merged findings at @, never inside an underlined heading: %j", template => {
+    const reported = new Map([["logic-standards-001", [{ finding: { file: "a.ts", line_start: 1, title: "Cause" } }]]])
+    const body = (list: string) => template.replace("F", finding()).replace("G", finding("logic-standards-002")).replace("@", list)
+    expect(addReported(body(""), reported)).toBe(body("\n\nAlso reported:\n- `a.ts:1`: Cause"))
+  })
 
   test("HTML blocks ending at a blank line may also end at the document boundary", () => {
     expect(scanReviewMarkdown(`<div>\n${finding()}`)).toMatchObject({ ok: true, identities: [], unbalanced: [] })

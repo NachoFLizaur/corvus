@@ -202,8 +202,8 @@ describe("tool-owned review worktree", () => {
       expect(result).toMatchObject({ ok: false, reason: "invalid-blob", path: f.path,
         cleanup: { ok: false, reason: "git-failed", message: "fixture remove failure" } })
       expect(result.cleanup.command.at(-1)).toBe(f.path)
-      removal = "fatal: detected dubious ownership in repository at '/work'\n"
-      expect(await run(tool, { ...f.input, op: "remove" })).toMatchObject({ ok: false, reason: "repository-ownership", message: removal })
+      removal = "fatal: detected dubious ownership in repository at '/work'\nTo add an exception\n"
+      expect(await run(tool, { ...f.input, op: "remove" })).toMatchObject({ ok: false, reason: "repository-ownership", message: removal.split("\n")[0] })
       expect(existsSync(f.path)).toBe(true)
       expect((await run(createWorktreeExecutor({ cwd: f.repo }), { ...f.input, op: "remove" })).ok).toBe(true)
       expect(f.snapshot()).toEqual(before)

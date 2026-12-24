@@ -137,7 +137,7 @@ export function scanReviewMarkdown(body: string, options: MarkdownScanOptions = 
     const eligible = !startBlock(root, line, number)
     const identity = eligible ? parseFindingIdentityPrefix(line) : undefined
     if (identity) found.push({ ...identity, line: number })
-    return { text, line: number, eligible }
+    return { text, line: number, eligible, paragraph: root.paragraph }
   })
   unbalanced.push(...unfinished(root), ...(container ? unfinished(container) : []))
   return { ok: unbalanced.length === 0, lines, identities: unbalanced.length && options.unbalanced !== "protect-rest" ? [] : found,
@@ -155,16 +155,20 @@ function reportedLine({ finding: { file, line_start, line_end, title } }: { find
 
 /** Lists the merged findings at the end of each finding's own text, which the next finding, heading or rule ends. Existing text stays as it is. */
 export function addReported(body: string, reported?: ReadonlyMap<string, { finding: Record<string, unknown> }[]>): string {
+  if (!reported?.size) return body
   const { lines, identities } = scanReviewMarkdown(body), text = lines.map(line => line.text), plain = text.map(line => line.replace(/\r$/, ""))
-  const ends = plain.flatMap((line, index) => identities.some(row => row.line === index + 1)
-    || lines[index].eligible && (heading(line) || thematic(line)) ? [index] : [])
-  for (const { finding_id, line } of identities.toReversed()) {
+  const ends = plain.flatMap((line, index) => {
+    let start = index
+    if (setext(line)) while (lines[start - 1]?.paragraph) start--
+    return start < index || lines[index].eligible && (heading(line) || thematic(line)) ? [start] : []
+  }).concat(identities.map(row => row.line - 1)).sort((a, b) => a - b)
+  for (const { finding_id, line } of identities.filter(row => reported.has(row.finding_id)).toReversed()) {
     const next = ends.find(index => index >= line)
     let end = next ?? plain.length
     while (blank(plain[end - 1])) end--
     // Readers do not see a row in a comment, HTML block or fence as part of the text.
-    const own = plain.filter((_, index) => index >= line && index < end && !lines[index].block)
-    const added = [...new Set(reported?.get(finding_id)?.map(reportedLine))].filter(row => !own.includes(row))
+    const own = plain.slice(line, end).filter((_, offset) => !lines[line + offset].block)
+    const added = [...new Set(reported.get(finding_id)!.map(reportedLine))].filter(row => !own.includes(row))
     if (added.length) text.splice(end, 0, "", "Also reported:", ...added, ...(end === next ? [""] : []))
   }
   return text.join("\n")
