@@ -131,8 +131,7 @@ describe("README.md", () => {
     expect(upgrade).toContain("To remove Corvus from OpenCode 1, delete its entry from `plugin` yourself; this installer never edits that key")
     expect(upgrade).toContain("the reliable remedy is the exact 0.11.2 pin")
     expect(upgrade).toContain("2. Remove older Corvus entries yourself, from the global config and from project configs (`opencode.json` or `opencode.jsonc`, in the project directory or its `.opencode/` directory); the installer never edits the legacy `plugin` key")
-    const { version } = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf-8")) as { version: string }
-    expect(upgrade).toContain(`3. Run \`npx corvus-ai@${version}\` to pin that version in global \`plugins\``)
+    expect(upgrade).toContain("3. Run `npx corvus-ai@latest` to pin the newest version in global `plugins`")
     expect(upgrade).toContain("OpenCode 2 keeps the first Corvus entry it loads — global config before project config, and within one file the legacy `plugin` key before `plugins` — and marks any later, different Corvus spec failed with `Duplicate plugin ID: corvus`.")
     expect(upgrade).toContain("A legacy entry in the same file as the pinned entry therefore loads instead of it, even when it is older; a legacy entry left in a project file fails behind a pinned global entry.")
     expect(upgrade).toContain("Duplicate plugin ID: corvus")

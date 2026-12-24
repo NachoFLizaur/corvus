@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.13.0 — 2026-12-24
 
 ### Changed
 
@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
-- Finish running full reviews before you upgrade. A review that began under 0.12.0 needs a `notes` call before another reviewer can start or the review can be saved.
+- Finish running full reviews before you upgrade. A review that began under 0.12.0 needs a `notes` call before another reviewer can start or the review can be saved, and a `decide` call for the findings already reported.
 - A leftover `review-input.json` is ignored but not deleted; you can remove it by hand.
 - Rounds saved by 0.12.0 stay readable and can be continued.
 
