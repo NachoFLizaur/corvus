@@ -75,7 +75,7 @@ describe("tool-side GitHub repository location", () => {
     try {
       const exec: WorktreeExec = async (argv, options) => {
         calls.push(argv)
-        expect(Object.keys(options.env).filter(key => key.startsWith("GIT_") && !["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_NO_REPLACE_OBJECTS", "GIT_NO_LAZY_FETCH", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_INDEX_FILE"].includes(key))).toEqual([])
+        expect(Object.keys(options.env).filter(key => key.startsWith("GIT_") && !["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_NO_REPLACE_OBJECTS", "GIT_NO_LAZY_FETCH", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_ATTR_NOSYSTEM", "GIT_INDEX_FILE"].includes(key))).toEqual([])
         return argv.includes("fetch") ? { code: 0, stdout: Buffer.alloc(0), stderr: "" } : realExec(argv, options)
       }
       const tool = createWorktreeExecutor({ cwd: f.workspace, exec }), input = { op: "create", ...identity, repo_root: f.repo, code_head: f.head, runId: "probe" }
@@ -96,7 +96,7 @@ describe("tool-side GitHub repository location", () => {
       expect(await run(tool, input)).toMatchObject({ ok: false, reason: "remote-mismatch" })
     } finally { f.dispose() }
   })
-  test("fetch failure is precise and creates no worktree", async () => {
+  test("fetch and ownership failures are precise and create no worktree", async () => {
     const f = fixture()
     try {
       const exec: WorktreeExec = (argv, options) => argv.includes("fetch") ? Promise.resolve({ code: 1, stdout: Buffer.alloc(0), stderr: "network unavailable" }) : realExec(argv, options)
@@ -104,6 +104,11 @@ describe("tool-side GitHub repository location", () => {
       await run(tool, { op: "locate", ...identity })
       expect(await run(tool, { op: "create", ...identity, repo_root: f.repo, code_head: f.head, runId: "probe" })).toMatchObject({ ok: false, reason: "fetch-failed", message: "network unavailable" })
       expect(git(f.repo, "worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1)
+      const message = "fatal: detected dubious ownership in repository at '/work'", refused = { code: 128, stdout: Buffer.alloc(0), stderr: `${message}\nTo add an exception\n` }
+      const foreign = (path: string) => createWorktreeExecutor({ cwd: f.workspace, exec: async (argv, options) => options.cwd === path ? refused : realExec(argv, options) })
+      expect(await run(foreign(f.workspace), { op: "locate", ...identity })).toMatchObject({ ok: true, repo_root: f.repo })
+      expect(await run(foreign(f.repo), { op: "locate", ...identity })).toEqual({ ok: false, reason: "repository-ownership", message, candidates_considered: 2 })
+      expect(await run(foreign(f.repo), { op: "create", ...identity, repo_root: f.repo, code_head: f.head, runId: "probe" })).toMatchObject({ reason: "repository-ownership", message })
     } finally { f.dispose() }
   })
 })

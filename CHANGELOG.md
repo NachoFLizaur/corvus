@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- A cause that a reviewer reported could disappear when its finding was merged into another one. The first save of a full review now adds an `Also reported:` list under the presented finding, with the place and title of every finding merged into it except exact duplicates. Later saves of that round leave the text alone, so your edits stand; after a rerun, a line you removed can come back. A review without a successful save, or saved without readable evidence, may have no list.
+- Workspace operations failed with `git-failed` in a repository whose directory belongs to another user, although you trust it. Corvus now hands Git the `safe.directory` values from your system and global configuration, and nothing else from it. Without that trust the reason is `repository-ownership`, with Git's first error line (#41). Handing the values over needs Git 2.32; older versions read your global configuration as before.
+- A refused `write_delivery` did not say which key was wrong. It now names the missing or unknown key in `field` and `expected`.
+
 ## 0.13.0 — 2026-12-24
 
 ### Changed

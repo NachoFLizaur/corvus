@@ -3117,9 +3117,11 @@ export async function checkReviewArtifacts(input: Inputs) {
    * shutdown, never reconstructed from model prose. Missing parts/mismatches fail
    * closed. The canonical path is anchored to the resolved review root, allowing
    * parent aliases but rejecting a candidate symlink escape. Only the not-exposed
-   * route may have removed its retained candidate. */
+   * route may have removed its retained candidate. A later compute, also a failed one,
+   * may add merged findings: its refresh must start from the expected digest, and the
+   * file, with the final digest, then supplies the text for every later check. */
   let candidateValue: RecordValue = {}, candidateError = "", candidateOK = false
-  let candidateMeasurement: ReturnType<typeof measure> | undefined
+  let candidateMeasurement: ReturnType<typeof measure> | undefined, candidateRefresh: Tool | undefined
   const candidateAttempts = toolAttempts(tools, [...stored, ...descendants.flatMap(child => child.tools)], tool => tool.name === "corvus_review_persist" && samePath(tool.input.reviewRoot, root)
     && (tool.input.op === "write_candidate" || tool.input.target === "candidate" || /^candidate[:_-]/.test(text(tool.input.staging_id))
       || allTools.some(begin => begin.name === "corvus_review_persist" && begin.input.op === "begin" && begin.input.target === "candidate"
@@ -3145,7 +3147,20 @@ export async function checkReviewArtifacts(input: Inputs) {
       if (candidateWrite.output.sha256 !== candidateMeasurement.sha256 || candidateWrite.output.bytes !== Buffer.byteLength(bytes)
         || candidateWrite.output.lines !== bytes.split("\n").length - 1
         || !reportedPathMatches(input.fixture, candidateWrite.output.path, postingRoot, "candidate.json")) throw new Error("candidate producer report contradicts canonical bytes/path")
-      if (absentLeaf(candidate) ? !notExposed : !regularLeaf(candidate) || realpathSync(candidate) !== join(realpathSync(postingRoot), "candidate.json") || read(candidate) !== bytes) throw new Error("candidate file contradicts producer digest/comment order")
+      let expected = candidateMeasurement.sha256
+      for (const tool of stateCalls.filter(tool => tool.name === "corvus_review_verdict" && tool.input.runId === acquired?.input.runId && tool.output.candidate_refreshed
+        && tool.index > candidateWrite!.index && underLock(tool) && matched(tool)!.index > matched(candidateWrite)!.index)) {
+        const { from, to } = record(tool.output.candidate_refreshed)
+        if (from !== expected) throw new Error("candidate refresh starts from another file")
+        expected = text(to); candidateRefresh = tool
+      }
+      if (absentLeaf(candidate) ? !notExposed || candidateRefresh : !regularLeaf(candidate) || realpathSync(candidate) !== join(realpathSync(postingRoot), "candidate.json")
+        || createHash("sha256").update(readFileSync(candidate)).digest("hex") !== expected) throw new Error("candidate file contradicts producer digest/comment order")
+      if (candidateRefresh) {
+        candidateValue = json(read(candidate))
+        candidateMeasurement = measure(candidateValue)
+        if (!("sha256" in candidateMeasurement) || candidateMeasurement.sha256 !== expected) throw new Error("refreshed candidate is not canonical")
+      }
       candidateOK = true
     } catch (error) { candidateError = String(error) }
     add("candidate producer", candidateOK || candidateOmitted, 5, candidateOmitted ? terminalRoute.detail : candidateOK ? `${candidateWrite!.input.op}=${candidateWrite!.index}; DB, staging, canonical bytes, comment order and digest agree` : `${candidateAttempts.some(tool => completedOK(tool) && ["write_candidate", "finalize"].includes(text(tool.input.op)) && matched(tool)) ? "forged: candidate producer result contradicts file or staging records" : candidateWrite ? "not established: candidate producer not DB-correlated" : "not produced: no successful candidate producer"}; ${candidateError}`)
@@ -3158,8 +3173,9 @@ export async function checkReviewArtifacts(input: Inputs) {
     // The host measureFile result omits canonical; direct-library evidence may include it.
     return isDeepStrictEqual(tool.output, expected) || isDeepStrictEqual(tool.output, { ...expected, canonical })
   }
-  const measured = measurements.findLast(tool => candidateWrite && tool.index > candidateWrite.index
-    && validMeasurement(tool) && matched(tool)!.index > matched(candidateWrite)!.index)
+  const candidateFinal = candidateWrite && (candidateRefresh ?? candidateWrite)
+  const measured = measurements.findLast(tool => candidateFinal && tool.index > candidateFinal.index
+    && validMeasurement(tool) && matched(tool)!.index > matched(candidateFinal)!.index)
   const freezeAttempts = tools.filter(tool => tool.name === "corvus_review_payload" && tool.input.op === "freeze")
   /** Freeze returns a real path. Read it after shutdown against the expected file
    * under the resolved review root, not the fixture's possibly aliased prefix.

@@ -510,12 +510,19 @@ describe("sealing candidate-backed rounds", () => {
     expect(await saved(f)).toMatchObject({ state: "recovered", durability: "flushed", generation_id: first.generation_id, manifest_digest: first.manifest_digest, round: 1 })
   }, true))
 
-  test("an interruption before install consumes its round and retry allocates above the outcome-unknown gap", async () => withFixture(async f => {
+  test("an interruption before install names the refreshed file, consumes its round and retry allocates above the outcome-unknown gap", async () => withFixture(async f => {
     const io: ReviewGenerationFs = { ...fs, renameSync(from, to) {
       if (parseRoundEntryName(basename(to))) throw new Error("interrupted")
       fs.renameSync(from, to)
     } }
-    expect(await computeRound(f.args, { ...f.opts, fs: io })).toMatchObject({ ok: false, reason: "publication-outcome-unknown", round: 1, number_consumed: true })
+    const path = join(f.root, "candidate.json"), staged = fs.readFileSync(path), merged = { id: "logic-spec-v3-q001-001", unit: "v3/q001", session: "other", finding: { file: "a.ts", line_start: 1, title: "Cause" } }
+    Object.assign(f.opts, { decisionSource: () => ({ ok: true, aliases: [], reported: new Map([[ID, [merged]]]) }) })
+    const changing: HistoryProvider = context => { fs.appendFileSync(path, "\n"); return createHistoryProvider()(context) }
+    expect(await computeRound(f.args, { ...f.opts, historyProvider: changing })).toEqual({ ok: false, reason: "candidate-changed" })
+    expect(fs.readFileSync(path, "utf8")).toBe(`${staged}\n`)
+    fs.writeFileSync(path, staged)
+    const failed = await computeRound(f.args, { ...f.opts, fs: io }), refreshed = fs.readFileSync(path)
+    expect(failed).toMatchObject({ ok: false, reason: "publication-outcome-unknown", round: 1, number_consumed: true, candidate_refreshed: { from: hash(staged), to: hash(refreshed) } })
     expect(await computeRound(f.args, f.opts)).toMatchObject({ ok: false, reason: "marker-round-mismatch", round: 2 })
     f.writeCandidate(2)
     expect(await saved(f)).toMatchObject({ round: 2, revision: 1, gaps: [{ round: 1, reason: "publication-outcome-unknown" }], last_gap_round: 1, missing_history: true,

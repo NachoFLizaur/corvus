@@ -187,10 +187,10 @@ describe("tool-owned review worktree", () => {
     const f = fixture()
     try {
       const before = f.snapshot()
-      let blockCleanup = false
+      let blockCleanup = false, removal = "fixture remove failure"
       const exec: WorktreeExec = async (argv, options) => {
         if (argv.includes("--batch")) return { code: 0, stdout: Buffer.from("malformed\n"), stderr: "" }
-        if (blockCleanup && argv.includes("remove")) return { code: 1, stdout: Buffer.alloc(0), stderr: "fixture remove failure" }
+        if (blockCleanup && argv.includes("remove")) return { code: 1, stdout: Buffer.alloc(0), stderr: removal }
         const result = spawnSync(argv[0], argv.slice(1), { cwd: options.cwd, env: options.env, input: options.input })
         return { code: result.status ?? 1, stdout: result.stdout, stderr: result.stderr.toString() }
       }
@@ -202,6 +202,8 @@ describe("tool-owned review worktree", () => {
       expect(result).toMatchObject({ ok: false, reason: "invalid-blob", path: f.path,
         cleanup: { ok: false, reason: "git-failed", message: "fixture remove failure" } })
       expect(result.cleanup.command.at(-1)).toBe(f.path)
+      removal = "fatal: detected dubious ownership in repository at '/work'\nTo add an exception\n"
+      expect(await run(tool, { ...f.input, op: "remove" })).toMatchObject({ ok: false, reason: "repository-ownership", message: removal.split("\n")[0] })
       expect(existsSync(f.path)).toBe(true)
       expect((await run(createWorktreeExecutor({ cwd: f.repo }), { ...f.input, op: "remove" })).ok).toBe(true)
       expect(f.snapshot()).toEqual(before)

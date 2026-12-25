@@ -61,12 +61,20 @@ export type DeliveryRecord = DeliveryFields & {
   manifest_digest: string
   updated_at: string
 }
-export type DeliveryResult = { ok: false; reason: string; code?: string } | { ok: true; exists: false; superseded_delivery?: DeliveryRecord }
+export type DeliveryResult = { ok: false; reason: string; code?: string; field?: string; expected?: string } | { ok: true; exists: false; superseded_delivery?: DeliveryRecord }
   | { ok: true; exists: true; delivery: DeliveryRecord }
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value)
 const keys = (value: Record<string, unknown>, names: string[]) => Object.keys(value).sort().join(",") === names.sort().join(",")
 const fields = ["status", "reason", "recoverable", "posted", "review_url", "posted_at", "artifact_sha256", "history"]
+const historyFields = ["source", "authenticated_author"]
 const binding = ["schema_version", "code_head", "round", "allocation_id", "generation_id", "manifest_digest", "updated_at"]
+
+export function keyProblem(value: Record<string, unknown>, names: readonly string[], prefix = "", optional: readonly string[] = []) {
+  const unknown = Object.keys(value).find(key => !names.includes(key))
+  if (unknown !== undefined) return { field: prefix + unknown, expected: `only ${names.join(", ")}` }
+  const absent = names.find(key => !optional.includes(key) && !Object.hasOwn(value, key))
+  return absent === undefined ? undefined : { field: prefix + absent, expected: "required" }
+}
 
 function reviewUrl(value: unknown, identity: ReceiptIdentity): boolean {
   if (typeof value !== "string" || identity.mode !== "pr") return false
@@ -84,7 +92,7 @@ function validFields(value: Record<string, unknown>, identity: ReceiptIdentity):
       || /[\u0000-\u001f\u007f\u2028\u2029]/.test(value.reason)))
     || typeof value.recoverable !== "boolean" || typeof value.posted !== "boolean"
     || (value.artifact_sha256 !== null && !sha(value.artifact_sha256, 64)) || !object(value.history)
-    || !keys(value.history, ["source", "authenticated_author"]) || !["fetched", "local", "unavailable"].includes(value.history.source as string)
+    || !keys(value.history, [...historyFields]) || !["fetched", "local", "unavailable"].includes(value.history.source as string)
     || (value.history.authenticated_author !== null && (typeof value.history.authenticated_author !== "string"
       || /^[A-Za-z0-9][A-Za-z0-9\[\]-]{0,99}$/.exec(value.history.authenticated_author)?.[0] !== value.history.authenticated_author))) return false
   const posted = value.status === "posted"
@@ -101,7 +109,9 @@ export function validateDeliveryRecord(value: unknown, identity: ReceiptIdentity
 
 /** Closed status fields and canonical posting time precede tool-owned binding assembly; invalid input or caller-supplied bindings reject without a bypass. */
 export function makeDeliveryRecord(value: unknown, current: CurrentGeneration, identity: ReceiptIdentity, now: Date): DeliveryRecord {
-  if (!object(value) || !keys(value, [...fields])) throw new Error("invalid-delivery")
+  if (!object(value)) throw new Error("invalid-delivery")
+  const problem = keyProblem(value, fields, "delivery.") ?? (object(value.history) && keyProblem(value.history, historyFields, "delivery.history."))
+  if (problem) throw Object.assign(new Error("invalid-delivery"), { problem })
   const normalized = { ...value, posted_at: value.posted_at === null ? null : normalizeReviewPostedAt(value.posted_at) }
   if (!validFields(normalized, identity)) throw new Error("invalid-delivery")
   const record = { ...normalized, schema_version: 1, code_head: current.manifest.code_head, round: current.round,

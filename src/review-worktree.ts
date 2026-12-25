@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import { basename, dirname, isAbsolute, resolve } from "node:path"
 import { isReviewCallerAllowed } from "./review-callers"
+import { gitEnvironment, gitFailureReason, ownershipError } from "./review-git"
 import { isLightClassPath } from "./review-storage-class"
 import type { WorkspaceInput } from "./review-workspace"
 
@@ -153,14 +154,13 @@ function execute(argv: string[], options: Parameters<WorktreeExec>[1], injected?
 
 /** Host cwd resolves relative spellings; canonical Git top-level is the sibling
  * oracle before any mutation. All commands disable hooks, fsmonitor, replacement
- * objects and optional locks, scrub inherited Git control variables, and avoid
- * global/system config. Repository config is still read by Git for repository
+ * objects and optional locks, scrub inherited Git control variables, and take only
+ * safe.directory from global/system config. Repository config is still read by Git for repository
  * discovery, but no checkout/attribute/textconv/filter command consumes PR files.
  * Index writes explicitly select ONLY the new worktree index. No bypass exists. */
 function context(opts: WorktreeOptions) {
   const deadline = Date.now() + (opts.timeoutMs ?? TIMEOUT_MS)
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
-  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" })
+  const env = gitEnvironment(process.env, opts.timeoutMs)
   const checkTime = () => { if (Date.now() >= deadline) fail("timeout") }
   const run = async (cwd: string, args: string[], input?: Buffer, index?: string) => {
     checkTime()
@@ -171,7 +171,7 @@ function context(opts: WorktreeOptions) {
   }
   const read = async (cwd: string, args: string[], input?: Buffer, index?: string): Promise<Buffer> => {
     const result = await run(cwd, args, input, index)
-    if (result.code !== 0) fail("git-failed", { command: result.command, message: result.stderr })
+    if (result.code !== 0) fail(gitFailureReason(result.stderr), { command: result.command, message: ownershipError(result.stderr) ?? result.stderr })
     return result.stdout
   }
   return { run, read, checkTime }
@@ -202,6 +202,7 @@ async function matchingRemote(root: string, args: LocateInput | WorktreeInput, c
  * choosing an arbitrary clone. Deadline/count cannot be disabled by tool input. */
 async function locate(session: string, args: LocateInput, ctx: Context): Promise<WorktreeResult> {
   const top = await ctx.run(session, ["rev-parse", "--show-toplevel"])
+  let ownership = ownershipError(top.stderr)
   const queue: { path: string; depth: number }[] = [{ path: session, depth: 0 }]
   if (top.code === 0 && top.stdout.length) {
     const root = fs.realpathSync(top.stdout.toString("utf8").trim())
@@ -217,6 +218,7 @@ async function locate(session: string, args: LocateInput, ctx: Context): Promise
     seen.add(path); considered++
     if (exists(resolve(path, ".git"))) {
       const result = await ctx.run(path, ["rev-parse", "--show-toplevel"])
+      ownership ??= ownershipError(result.stderr)
       if (result.code === 0 && fs.realpathSync(result.stdout.toString("utf8").trim()) === path) {
         const remote = await matchingRemote(path, args, ctx)
         if (remote) matches.set(path, remote)
@@ -232,7 +234,7 @@ async function locate(session: string, args: LocateInput, ctx: Context): Promise
       }
     }
   }
-  if (!matches.size) fail("repository-not-found", { candidates_considered: considered })
+  if (!matches.size) fail(ownership ? "repository-ownership" : "repository-not-found", { candidates_considered: considered, message: ownership })
   if (matches.size > 1) fail("ambiguous-repositories", { candidates_considered: considered, message: [...matches.keys()].join("; ") })
   const [repo_root, remote] = [...matches][0]
   const registry = locations.get(session) ?? new Map<string, Located>()
@@ -357,7 +359,8 @@ async function worktree(args: WorktreeInput | LocateInput, opts: WorktreeOptions
   if (args.op === "locate") return locate(session, args, ctx)
   const cwd = fs.realpathSync(args.repo_root)
   const top = await ctx.run(cwd, ["rev-parse", "--show-toplevel"])
-  if (top.code !== 0 || !top.stdout.length) fail("not-a-repository", { command: top.command, message: top.stderr })
+  const ownership = ownershipError(top.stderr)
+  if (top.code !== 0 || !top.stdout.length) fail(ownership ? "repository-ownership" : "not-a-repository", { command: top.command, message: ownership ?? top.stderr })
   const root = fs.realpathSync(top.stdout.toString("utf8").replace(/\r?\n$/, ""))
   const located = locations.get(session)?.get(root)
   if (root !== cwd || !located || located.owner.toLowerCase() !== args.owner.toLowerCase() || located.name.toLowerCase() !== args.name.toLowerCase()) fail("repo-not-located")

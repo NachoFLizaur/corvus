@@ -105,12 +105,12 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
 }
 
 export async function installSavedRound(data: Fixture, settings: { live?: boolean; degraded?: boolean; recovered?: boolean; revision?: boolean;
-  reuse?: boolean; posted?: boolean; edit?: boolean; lightGap?: boolean; seeded?: boolean; candidate?: CandidateRequest;
+  reuse?: boolean; posted?: boolean; edit?: boolean; lightGap?: boolean; seeded?: boolean; candidate?: CandidateRequest; reported?: Map<string, { finding: Value }[]>;
   editDisclosure?: boolean; editNote?: string; rejectedRevision?: "event-action-mismatch" | "revision-gains-identities"; staleRevision?: boolean;
   keepLock?: boolean; keepCoverage?: boolean; scope?: "full" | "delta"; deltaBase?: string; done?: Value } = {}) {
   const { input, root, events } = data, local = input.intake === "local", namespace = relative(input.fixture, root), runId = "run-1"
   const options = { ...savedRoundOptions(input), stateDirectory: input.fixture, caller: "corvus-review-auto",
-    ...(settings.candidate ? { decisionSource: () => ({ ok: true as const, aliases: [] }) } : {}), // These cases test presentation, not decisions.
+    ...(settings.candidate ? { decisionSource: () => ({ ok: true as const, aliases: [], reported: settings.reported }) as never } : {}), // These cases test presentation, not decisions.
     historyProvider: createHistoryProvider(local ? undefined : { ok: true, author: "reviewer", reviews: settings.lightGap ? [{ id: 1, user: "reviewer",
       state: "COMMENTED", commit_id: input.head, submitted_at: "2026-12-22T00:00:00Z", html_url: "https://github.com/owner/repo/pull/8#pullrequestreview-1",
       body: `<!-- corvus-review v2 path=${namespace} head=${input.head} round=1 -->\nLight review` }] : [], api_calls: 1 }) }

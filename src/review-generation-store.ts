@@ -514,10 +514,10 @@ function deliveryCurrent(input: CurrentGenerationQuery, opts: GenerationOptions)
 function deliveryPath(input: CurrentGenerationQuery, current: CurrentGeneration, opts: GenerationOptions): string {
   return resolve(entryPath(namespaceRoot(input, opts), current.receipt, opts), ROUND_DELIVERY_FILE)
 }
-function deliveryFailure(error: unknown, operation = "read"): { ok: false; reason: string; code?: string } {
+function deliveryFailure(error: unknown, operation = "read"): Extract<DeliveryResult, { ok: false }> {
   return { ok: false, reason: error instanceof Error && /^[a-z]+(?:-[a-z]+)*$/.test(error.message)
     && (!unexpectedReviewIo(error) || /-(?:read|write)-error$/.test(error.message)) ? error.message
-    : `delivery-${operation}-error`, ...reviewIoDiagnostic(error) }
+    : `delivery-${operation}-error`, ...reviewIoDiagnostic(error), ...(object(error) && object(error.problem) ? error.problem : {}) }
 }
 
 /** Receipt-current selection precedes a contained regular-file read; invalid bindings withhold the record, with no fallback or bypass. */

@@ -291,7 +291,7 @@ export function decisionsForSeal(state: string, evidence_id: string, shown: stri
   if (!area || runClosed(area.root)) return refuse("run-closed", { expected: RUN_CLOSED })
   if (!notesHandedOver(area.root, evidence_id)) return refuse("notes-missing", { expected: NOTES_FIRST })
   const findings = findingsInOrder(area, evidence_id, acceptedPlan(state, evidence_id))
-  const { outcomes } = resolveDecisions(findings, decisionCalls(area, evidence_id))
+  const { outcomes, groupOf } = resolveDecisions(findings, decisionCalls(area, evidence_id))
   const wrong = Map.groupBy(new Set([...outcomes.keys(), ...shown]), id => {
     const decision = outcomes.get(id)?.decision
     if (!decision) return "unreported-finding-shown"
@@ -304,7 +304,9 @@ export function decisionsForSeal(state: string, evidence_id: string, shown: stri
     if (ids) return { ok: false as const, reason, total: ids.length, ids: ids.slice(0, IDS_SHOWN), expected: `${repair}; then repeat this call as it is` }
   }
   const merged = [...outcomes].filter(([, row]) => row.decision === "merged")
-  return { ok: true as const, aliases: merged.map(([alias_id, { into }]) => ({ alias_id, presented_id: into!,
+  // What the text of each shown finding must name. Exact duplicates say nothing new.
+  const reported = Map.groupBy(findings.filter(({ id }) => outcomes.get(id)!.decision === "merged" && groupOf(id) === id), ({ id }) => outcomes.get(id)!.into!)
+  return { ok: true as const, reported, aliases: merged.map(([alias_id, { into }]) => ({ alias_id, presented_id: into!,
     kind: parseFindingId(alias_id)!.axis === parseFindingId(into!)!.axis ? "same_axis" as const : "cross_axis" as const })) }
 }
 

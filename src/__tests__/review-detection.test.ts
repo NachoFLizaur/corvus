@@ -3,8 +3,9 @@ import * as fs from "node:fs"
 import { join } from "node:path"
 import { acquire } from "../review-lock"
 import { createPersistExecutor } from "../review-persist"
+import { splitReview } from "../review-split"
 import { cacheRoot, locateIdentityArea, repositoryKey } from "../review-run-area"
-import { done, finding, unfinished, withReview, type Value } from "./fixtures/review-reviewer"
+import { done, finding, presented, unfinished, withReview, type Value } from "./fixtures/review-reviewer"
 
 test("a review of two LOCAL views seals full from briefs, reads and reports alone", () => withReview(async review => {
   expect(await review.state()).toMatchObject({ phase: "planning", run_id: review.runId, evidence_id: review.evidence_id, rows: [] })
@@ -153,7 +154,9 @@ test("a run begun by 0.12.0 goes on after a notes call, and its leftover file do
   expect(sealing.reason).toBe("notes-missing")
   await review.notes(); await review.decide({ present: [id] })
   expect((await brief()).handed_in).toEqual([{ id, title: finding.title }])
-  expect(await sealing.again()).toMatchObject({ full: true, round: 1 })
+  const path = join(review.repo.root, ".corvus", review.reviewRoot, "candidate.json"), staged = fs.readFileSync(path), saved = await sealing.again()
+  expect(saved).toMatchObject({ full: true, round: 1 })
+  expect([saved.candidate_refreshed, fs.readFileSync(path)]).toEqual([undefined, staged])
 }))
 
 test("a brief comes in pages, only its first page gives the unit to a session, and a late note voids nothing", () => withReview(async review => {
@@ -368,4 +371,36 @@ test("a seal names each disagreement in turn, then takes more than 64 aliases, a
   expect(JSON.parse(controls).analysis.aliases).toHaveLength(68)
   await review.decide({ drop: [{ reason: "removed-by-user", ids: [shown] }] })
   expect([(await review.state()).phase, await sealing.again()]).toMatchObject(["sealed", { state: "recovered", generation_id: full.generation_id }])
+}), 30_000)
+
+test("the first save lists every merged finding under the shown one, and a later save keeps the user's text", () => withReview(async review => {
+  await review.plan()
+  const cause = { ...finding, file: "b.ts", line_start: 4, line_end: 9, title: "Empty  input\nfails" }, id = "logic-standards-plain-std-001"
+  const [shown, inline, next, linked, merged, special, other, again] = await review.finish("plain/std", [...distinct(3), cause, { ...finding, line_start: 2, line_end: 2, title: "Second cause" },
+    { ...finding, line_start: 3, title: `Read \`<input>\` as <input>, see ${id}` }, { ...finding, file: "a`b.ts", title: "Odd path" }, { ...finding, file: "a`b.ts", title: "Odd path", label: "minor" }])
+  const [spec] = await review.finish("plain/sec", [{ ...finding, axis: "spec", title: "Requirement lost" }])
+  await review.finish("v3/m001", [cause]) // An exact duplicate adds no line.
+  await review.decide({ present: [shown, inline, next], merge: [{ into: merged, ids: [linked] }, { into: shown, ids: [merged, spec] }, { into: inline, ids: [special, other, again] }] })
+  const start = `${"text\n\n".repeat(8_000)}${presented(shown)}\nIt also breaks b.ts:4-9.\nAlso at: a.ts:2\n<!--\n- \`a.ts:2\`: Second cause\n-->\n\`\`\`suggestion\n- \`a.ts:1\`: Requirement lost\n\`\`\`\n<details>\nMore\n</details>\n`
+  const end = `\n${presented(next)}\n- \`b.ts:4-9\`: Empty input fails\n\n## Review limits\nNone.`
+  const list = "\nAlso reported:\n- `b.ts:4-9`: Empty input fails\n- `a.ts:2`: Second cause\n- `a.ts:1`: Requirement lost\n"
+  const comment = (body: string) => [{ path: "a.ts", line: 1, side: "RIGHT", body: `${presented(inline)}${body}` }]
+  const inlineList = "\n\nAlso reported:\n- `a.ts:3`: Read `<input>` as &lt;input>, see another finding\n- ``a`b.ts:1``: Odd path"
+  const root = join(review.repo.root, ".corvus", review.reviewRoot), staged = () => fs.readFileSync(join(root, "candidate.json"), "utf8")
+  const saved = ({ generation_id }: Value) => fs.readFileSync(join(root, fs.readdirSync(root, { recursive: true }).map(String).find(path => path.endsWith(`${generation_id}/candidate.json`))!), "utf8")
+  const sealing = await review.seal()
+  await review.candidate(1, start + end, comment(""))
+  const first = await sealing.again(), text = staged(), { body, comments } = JSON.parse(text)
+  expect(body.slice(body.indexOf("\n\n") + 2)).toBe(start + list + end)
+  expect(comments).toEqual(comment(inlineList))
+  expect([first.counts.standards.major, first.counts.spec.major]).toEqual([3, 0])
+  expect([saved(first), first.candidate_refreshed.to]).toEqual([text, first.inputs.candidate])
+  const parts = splitReview(JSON.parse(text)), posted = parts.flatMap(part => [part.body, ...part.comments.map(row => row.body)]).join("\n")
+  expect([parts.length > 1, `${list}${inlineList}`.split("\n").every(line => posted.includes(line))]).toEqual([true, true])
+  const repeated = await sealing.again()
+  expect([repeated.state, repeated.candidate_refreshed, staged()]).toEqual(["recovered", undefined, text])
+  const edited = list.replace("- `a.ts:2`: Second cause\n", "").replace("Requirement lost", "Reworded"), revised = await review.revise(first, start + edited + end, comment(""))
+  const user = JSON.parse(staged())
+  expect([revised.revision, revised.candidate_refreshed, saved(revised)]).toEqual([2, undefined, staged()])
+  expect([user.body.endsWith(start + edited + end), user.comments]).toEqual([true, comment("")])
 }), 30_000)

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
-import { checkGitFloor, createGitRunner, GitFailure, type GitProfile, type GitRunner, type GitRunResult } from "./review-git"
+import { checkGitFloor, createGitRunner, GitFailure, gitFailureReason, ownershipError, type GitProfile, type GitRunner, type GitRunResult } from "./review-git"
 import { canonicalEvidenceJson } from "./review-evidence-identity"
 import { closeReports } from "./review-detection"
 import { quoteGitPath } from "./review-evidence-manifest"
@@ -10,7 +10,7 @@ import { createRunArea, findIdentityRecord, locateCapture, openEvidenceStore, op
 import { blobBatches, treeEntries, type WorktreeOptions } from "./review-worktree"
 
 export type WorkspaceInput = { op: "release"; runId: string } | { op: "acquire"; runId: string; evidence_id?: string; commit?: string; mode?: "auto" | "isolated"; registered?: true }
-type Failure = { ok: false; reason: string; path?: string; cleanup?: Failure | { ok: true; state: "removed" } }
+type Failure = { ok: false; reason: string; message?: string; path?: string; cleanup?: Failure | { ok: true; state: "removed" } }
 export type WorkspaceResult = Failure | { ok: true; state: "released" | "absent"; removed: string[] }
   | { ok: true; kind: "none"; reason: string; mode: "auto" | "isolated" }
   | { ok: true; kind: "in-place" | "snapshot"; workspace: string; path: string; head: string; store: string; mode: "auto" | "isolated";
@@ -50,7 +50,7 @@ async function location(runner: GitRunner, cwd: string, area: RunArea): Promise<
   if (result.code !== 0) {
     if (/^fatal: not a git repository \(or any of the parent directories\): \.git\s*$/.test(result.stderr)
       || /^fatal: not a git repository \(or any parent up to mount point [^\r\n]+\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.\s*$/.test(result.stderr)) return null
-    throw new GitFailure("git-failed", result.argv, result.stderr)
+    throw new GitFailure(gitFailureReason(result.stderr), result.argv, result.stderr)
   }
   const paths = result.stdout.toString("utf8").trimEnd().split("\n")
   if (paths.length !== 3 || paths.some(path => !path || /[\0\r]/.test(path))) fail("repository-unavailable")
@@ -336,7 +336,8 @@ export async function runWorkspace(input: WorkspaceInput, options: WorktreeOptio
   if (!state || !isAbsolute(state) || /[\0\r\n]/.test(state)) return { ok: false, reason: "state-directory-unavailable" }
   const key = `${fs.realpathSync(state)}\0${input.runId}`, previous = operations.get(key) ?? Promise.resolve()
   const operation = previous.then(() => input.op === "release" ? release(state, input, options) : acquire(state, input, options))
-    .catch((error): WorkspaceResult => ({ ok: false, reason: reasonOf(error), ...(error instanceof WorkspaceFailure && error.result.path ? { path: error.result.path } : {}) }))
+    .catch((error): WorkspaceResult => ({ ok: false, reason: reasonOf(error), message: error instanceof GitFailure && error.reason === "repository-ownership" ? ownershipError(error.stderr) : undefined,
+      ...(error instanceof WorkspaceFailure && error.result.path ? { path: error.result.path } : {}) }))
   const settled = operation.then(() => {})
   operations.set(key, settled)
   try { return await operation }

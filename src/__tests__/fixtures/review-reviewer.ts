@@ -68,9 +68,9 @@ async function open(repo: ReturnType<typeof createFixtureRepository>, staged: bo
   if (notesHandedOver) assert((await notes()).ok)
   const plan = (extra: Value = {}) => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: head, name: "unit-plan.yaml", meta: { evidence_id, final: true,
     groups: { m001: ["a.ts#*", "b.ts#*"], q001: ["a.ts#*"] }, focus: { q001: "R1: the value must be kept." }, ...extra } })
-  const candidate = (round: number, text: string) => call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: { commit_id: head, event: "COMMENT", comments: [], body: `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${head} round=${round} -->\n\n${text}` } })
-  const revise = async ({ round, generation_id }: Value, text: string) => {
-    await candidate(round, text)
+  const candidate = (round: number, text: string, comments: Value[] = []) => call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: { commit_id: head, event: "COMMENT", comments, body: `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${head} round=${round} -->\n\n${text}` } })
+  const revise = async ({ round, generation_id }: Value, text: string, comments: Value[] = []) => {
+    await candidate(round, text, comments)
     return call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "revision", runId, code_head: head, round, base_generation: generation_id })
   }
   const decide = (args: Value) => pr({ op: "decide", evidence_id, ...args })
@@ -91,6 +91,6 @@ async function open(repo: ReturnType<typeof createFixtureRepository>, staged: bo
     await report({ done })
     return ids
   }
-  return { repo, captured, evidence_id, runId, reviewRoot, call, pr, notes, decide, finish, plan, seal, revise, state, unit, reviewer, cleanups,
+  return { repo, captured, evidence_id, runId, reviewRoot, call, pr, notes, decide, finish, plan, candidate, seal, revise, state, unit, reviewer, cleanups,
     workspace: (op: string, mode?: string) => call("corvus_review_worktree", { op, runId, ...(op === "acquire" ? { evidence_id, mode } : {}) }) }
 }

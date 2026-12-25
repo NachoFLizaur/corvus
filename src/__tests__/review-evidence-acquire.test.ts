@@ -35,7 +35,7 @@ async function withAcquisition(options: Options, verify: (result: AcquireResult,
       })
       expect(diffFingerprints(before, fingerprintRepository(fixture.user.root), { objectMtimes: "ignore" })).toEqual([])
       expect(readMarkers(fixture.user)).toEqual([])
-      expect(harness.recorder.readGitCalls()).toHaveLength(harness.productionCalls.length)
+      expect(harness.recorder.readGitCalls().filter(call => call.argv.at(-1) !== "safe.directory")).toHaveLength(harness.productionCalls.length)
       expect(harness.secretForwarded()).toBe(false)
       expect(JSON.stringify({ calls: harness.productionCalls, recorded: harness.recorder.readGitCalls(), result })).not.toContain(CREDENTIAL_SENTINEL)
       if ("merge_base_source" in result) {

@@ -14,7 +14,7 @@ import { runClosed } from "./review-run-area"
 import { capturedByRun, checkPlan, planEvidence, type PlanReport, type PlanRequest } from "./review-unit-plan"
 import { candidateMarkdownWarnings, type ReviewCandidateWarning } from "./review-markdown"
 import type { ReceiptOptions } from "./review-receipts"
-import { executeDelivery, type DeliveryResult } from "./review-delivery"
+import { executeDelivery, keyProblem, type DeliveryResult } from "./review-delivery"
 import { assembleSeededCandidate, beginCandidateSeed, readCandidateSeed, readSavedCandidate, savedCandidateErrorReason, SavedCandidateError,
   seededCommentOrder, validCandidateSeed, type CandidateSeed, type SavedCandidateResult } from "./review-saved-candidate"
 import { canonicalJsonBytes, isReviewDigest, isReviewHead, isReviewUuid, regularFileBytes,
@@ -519,9 +519,10 @@ function execute(op: Operation, input: unknown, opts: PersistOptions):
     if (!opts || typeof opts.reviewStateRoot !== "string" || !isAbsolute(opts.reviewStateRoot)) fail("invalid-review-state-root")
     const args = snapshot(input)
     if (op === "write_meta" && isRecord(args) && !Object.hasOwn(args, "name")) fail("missing-field", { field: "name" })
+    const problem = op === "write_delivery" && isRecord(args) && keyProblem(args, KEYS[op], "", ["owner", "name", "pr", "branch"])
+    if (problem) return { ok: false, reason: "invalid-arguments", ...problem }
     if (!isRecord(args) || Object.keys(args).some(key => !KEYS[op].includes(key))
-      || KEYS[op].some(key => !(op === "read_facts" || op === "read_generation" || op === "read_delivery" ? key !== "reviewRoot"
-        : op === "write_delivery" ? ["owner", "name", "pr", "branch"].includes(key) : false) && !Object.hasOwn(args, key))
+      || !["read_facts", "read_generation", "read_delivery", "write_delivery"].includes(op) && KEYS[op].some(key => !Object.hasOwn(args, key))
       || typeof args.reviewRoot !== "string") fail("invalid-arguments")
     if (KEYS[op].includes("headSha") && (typeof args.headSha !== "string" || args.headSha.length !== 40
       || !/^[a-f0-9]{40}$/.test(args.headSha))) fail("invalid-head-sha")

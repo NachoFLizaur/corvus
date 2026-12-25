@@ -265,7 +265,8 @@ export const registerTools: Registrar = async (ctx) => {
         " evidence:{evidence_id}|{unavailable:reason}, scope:full|delta, delta_base (40-hex; delta scope only).",
         "Unit status, coverage and reduced scope come from the accepted plan, the reviewers' reads and their reports." +
         " Every finding needs its `decide`, and the candidate shows exactly the presented ones; a refusal names total,ids,expected and keeps the attempt."
-        + " Missing evidence or scope seals full:false with named coverage reasons." +
+        + " The first save lists merged findings under the presented one in candidate.json; candidate_refreshed:{from,to} then names its old and new sha256." +
+        " Missing evidence or scope seals full:false with named coverage reasons." +
         " Returns generation_id,manifest_digest,durability,full (full scope),complete (full or admitted delta),coverage,delivery_summary (<=170 chars; delivery reason with edit note <=240).",
         "Revision inherits analysis and rechecks completeness; also needs round and base_generation, no fresh arguments. History returns the next round,delta_base,gaps,last_gap_round,observations,acknowledgements; with runId and its lock issues attempt_id, without runId writes nothing. No pending attempt: attempt-required. Marker mismatch never publishes.",
         "Intent is required: history|fresh|revision. New roots require owner/name/pr, or name/pr:null/branch for LOCAL. PR calls authenticate marker authors and fetch complete history; unavailable history refuses delta.",
