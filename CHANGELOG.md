@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- A full review finishes faster after the reviewers are done. The main session now requests the reported findings and the reviewers' reports in full pages, instead of one call for every finding and every unit. `state` in `corvus_review_pr` gains the ids `findings` and `reports` for this.
+- Context gathering before the reviewers start is faster. `pr-context-gatherer` no longer collects commit frequency, a dependency graph, a test overview, import and export lists or the lines that can take a comment, because nothing used them or another check covers them. Reviewers still get the same notes about callers, tests, conventions and earlier findings.
+
+### Fixed
+
+- The general and security reviewers of a large change could get almost nothing to read when most of its code was in a test folder. Helpers, fakes and other code in test folders now count as code; named tests, fixtures and most files directly in `__tests__/` stay tests. This can cost a little more, as more is read. On a large change these reviewers get only the code when there is enough or data makes up most of the change, and otherwise everything. That also applies to changes whose files all counted as tests before; their tests go to the detailed reviewers.
+
 ## 0.13.1 — 2026-12-25
 
 ### Fixed

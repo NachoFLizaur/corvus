@@ -101,10 +101,11 @@ const pins: Pin[] = [
   { name: "no repository workspace route", path: r0, heading: "Capture and Workspace", pattern: /Without a local repository, use a store-backed snapshot or kind none, never unrelated disk context/ },
   { name: "paged capture inventory", path: gatherer, heading: "1. Fetch Captured Evidence", pattern: /op: "inventory", capture.*opaque next as cursor.*complete: true.*reviewable_files.*exclusions with reasons.*excluded review-state records without mapping them/ },
   { name: "capture-qualified map references", path: gatherer, heading: "1. Fetch Captured Evidence", pattern: /Build selectors under \[Coordinate Selectors\].*op: "evidence", capture, coordinates:.*resolve_only: true.*32,768 bytes.*capture-qualified coordinates \{capture, coordinates: \[\.\.\.\]\} groups, not pasted hunks/ },
-  { name: "bounded history frequency", path: gatherer, heading: "3. Trace the Dependency Neighborhood", pattern: /op: "history", capture, path, limit: 20.*30-day frequency: 0 low, 1–5 medium, ≥6 high.*history-shallow\/limit-reached.*otherwise unknown/ },
+  { name: "traced callers and tests", path: gatherer, heading: "3. Trace the Dependency Neighborhood", pattern: /callers of changed public symbols, associated tests \(callers and tests go into its file note\), and dependency edges both among changed files and from unchanged callers.*explicitly not found/ },
+  { name: "findings and reports in pages", path: r3, heading: "Read the Findings", pattern: /also with units still open after retry-limit.*op: "state", evidence_id, id, page: 1.*findings.*reports.*notes.*If total differs between pages, read that id again from page 1\. Decide nothing before every page is read/ },
   { name: "lineage owns delta ancestry", path: gatherer, heading: "5. Resolve Prior-Review Delta When Present", pattern: /op: "lineage", capture, reviewed_head:.*relation same\/ancestor, commits_after and changed ranges.*delta\.available:false.*Ancestry is never inferred from dates, subjects or API listings/ },
   { name: "context unavailable outcomes remain gaps", path: gatherer, heading: "5. Resolve Prior-Review Delta When Present", pattern: /Report every unavailable outcome verbatim, including reviewed-object-unavailable, history-incomplete, history-shallow, limit-reached, api-bracketed, read-limit and line-exceeds-limit.*coverage_gaps/ },
-  { name: "independent anchor eligibility", path: r3, heading: "Render and Persist", pattern: /Inline eligibility stays the existing files \+ anchors check, never derived from capture coordinates/ },
+  { name: "independent anchor eligibility", path: r3, heading: "Render and Persist", pattern: /inline comments only for spans that corvus_review_pr \{op: "files".*with postable: true and complete_pagination: true.*Inline eligibility stays the existing files \+ anchors check, never derived from capture coordinates/ },
   { name: "R1 context precedes unit planning", path: r1, heading: "Dispatch in Parallel", pattern: /Before requirement and decomposition work, read the artifact at capture's context.path, pass it as context_path to the gatherer, and take linked-issue requirements from it.*unavailable issue sections are requirement gaps/ },
   { name: "researcher external-only brief", path: r1, heading: "Researcher Brief", pattern: /Run no shell or Git command in the reviewed checkout and read no repository files: use web tools for external research only, because the checkout must stay untouched/ },
   { name: "LOCAL disclosures prevent no-work exit", path: r0, heading: "Validate the Locator", pattern: /Never take this no-work exit while disclosures is non-empty or dirty is true; show the disclosed paths/ },
@@ -182,6 +183,7 @@ describe("full review dual-pass contract", () => {
     expect(probes).toEqual(["Contract completeness", "Temporal and causal order", "One-sided and absent inputs"])
     const names = Object.values(shipped).map(normalize).join("\n")
     expect([...names.matchAll(/Mysterious Name → clarify\/rename/g)]).toHaveLength(1)
+    expect(names).not.toMatch(/\b(?:git_history|dependency_graph|test_coverage|postable_line_ranges)\b/)
   })
 
   test("Finding fields agree between the schema and the report tool", () => {
