@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The general and security reviewers of a large change could get almost nothing to read when most of its code was in a test folder. Helpers, fakes and other code in test folders now count as code, while named tests and fixtures stay tests. Such a review can cost a little more, because more is read. On a large change these reviewers get only the code when there is enough of it, and otherwise everything. That now also applies to changes whose files were all counted as tests before, so there they read the code and leave the named tests to the detailed reviewers.
+- The general and security reviewers of a large change could get almost nothing to read when most of its code was in a test folder. Helpers, fakes and other code in test folders now count as code; named tests, fixtures and most files directly in `__tests__/` stay tests. This can cost a little more, as more is read. On a large change these reviewers get only the code when there is enough or data makes up most of the change, and otherwise everything. That also applies to changes whose files all counted as tests before; their tests go to the detailed reviewers.
 
 ## 0.13.1 — 2026-12-25
 

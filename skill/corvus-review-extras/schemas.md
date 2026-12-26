@@ -87,7 +87,7 @@ Notes tell the reviewers what the change alone does not show. Send `corvus_revie
 REVIEW_DOCUMENT:
   synthesis_controls: <in-session R0 identity including code_head and observed head_sha, config and provenance snapshot; tool-derived saved controls follow state.md>
   checks: <per dimension: completed | error | skipped, from `state`>
-  review_context: <REVIEW_CONTEXT needed for anchors, evidence, dispositions, reruns>
+  review_context: <REVIEW_CONTEXT needed for evidence, dispositions, reruns>
   reviewability: "complete | partial | skipped | failed"
   verdict: "converged | not_converged"
   coverage_warning: <derived string or null>

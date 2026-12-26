@@ -93,7 +93,8 @@ test("on a large change the whole-scope units read the code below a test folder 
 }))
 
 test.each<[string, Record<string, number>, "code" | undefined]>([
-  ["data does not count", { "a.ts": 500, "a.test.ts": 1500, "pnpm-lock.yaml": 4000 }, "code"],
+  ["data does not count", { "a.ts": 500, "a.test.ts": 1500, "pnpm-lock.yaml": 1500 }, "code"],
+  ["mostly data", { "a.ts": 100, "a.test.ts": 500, "pnpm-lock.yaml": 50_000 }, "code"],
   ["enough code of its own", { "a.ts": 600, "a.test.ts": 3000 }, "code"],
   ["too little code", { "a.ts": 599, "a.test.ts": 3000 }, undefined],
 ])("the whole-scope units get only the code of a large change if that is enough: %s", (_, files, whole_scope) =>
@@ -102,12 +103,18 @@ test.each<[string, Record<string, number>, "code" | undefined]>([
   }))
 
 const KINDS = {
-  m900: "src/latest.java src/Contest.cs src/PodSpec.java src/test/java/TestUtils.java src/verdict-specs.ts src/audit.kt src/a.vue ci/unit-tests.yml test/helper.ts test/types.d.ts tests/common/mod.rs __tests__/util/page.tsx spec/spec_helper.rb test/test_helper.rb tests/test_utils.py tests/test_helpers.py src/test/java/FakeClock.java app/Tests/Builder.swift test/seed.sql test/run.sh",
-  t900: "a.test.ts a.spec.mjs a.cy.ts a.e2e.ts a_test.go a-test.js a_spec.rb a_tests.cpp test_a.py test_a.rb test_a.c conftest.py app/tests.py app/test.py t/a.t src/OrderTest.java src/JSONTest.java src/OrderTest.cpp src/OrderTests.m src/OrderTests.cs src/OrderSpec.scala src/HTTPSpec.kt src/OrderIT.kt src/Http2Test.php tests/api.rs __tests__/page.tsx test/fixtures/app.ts testdata/main.go __fixtures__/a.js test/page.html test/README.md test/Dockerfile",
+  m900: "src/latest.java src/Contest.cs src/PodSpec.java src/verdict-specs.ts src/a.vue ci/unit-tests.yml scripts/test_deploy.sh scripts/run-tests.sh src/ABTest.kt src/OrderTest.java app/tests.py a.cy.ts testdata/main.go __fixtures__/a.js .github/workflows/integration-test.yml"
+    + " test/helper.ts test/types.d.ts test/fixtures.ts test/setup.ps1 test/fake.clj test/seed.sql test/run.sh docs/test/helper.ts src/test/java/FakeClock.java src/test/java/TestUtils.java ios/Tests/Builder.swift spec/spec_helper.rb test/test_helper.rb tests/test_utils.py"
+    + " tests/common/mod.rs tests/support.rs __tests__/util/page.tsx src/__tests__/fake-context.ts __tests__/mockServer.ts __tests__/renderHelpers.tsx __tests__/test-utils.tsx",
+  t900: "a.test.ts a.spec.mjs a_test.go a-test.js a_spec.rb test_a.py conftest.py test/a.cy.ts test/a.e2e.ts test/a_tests.cpp test/test_a.rb test/test_a.c tests/test_string_utils.py app/tests/tests.py test/a.t test/OrderTest.java test/JSONTest.java test/OrderTest.cpp test/OrderTests.cs test/OrderSpec.scala test/OrderIT.kt"
+    + " tests/api.rs __tests__/page.tsx __tests__/contextual.ts __tests__/fake-context.test.ts test/fixtures/app.ts test/__fixtures__/a.js test/testdata/main.go test/parser.fixture.ts test/parser_fixture.py test/x-fixtures.ts test/page.html test/README.md test/Dockerfile",
   x900: "docs/build.ts README.md bun.lock",
 }
-test("a file's name decides before its kind, and its kind before its folder", () => withCapture(
+const TEST_BEFORE = /(^|\/)(__tests__|tests?|spec|fixtures|test-utils)\/|[._-](test|spec)\.[^/]+$|(^|\/)(test_[^/]*|conftest)\.py$/i, DATA_BEFORE = /(^|\/)docs\/|\.(mdx?|txt|rst|lock|snap|csv|svg|example)$|lock\.(json|ya?ml)$/i
+test("only code in a test place without a test's name becomes code, and no other file changes its kind", () => withCapture(
   Object.fromEntries(Object.values(KINDS).join(" ").split(" ").map(path => [path, path])), async (write, _planPath, read) => {
     await write({ groups: {}, final: true })
-    for (const [unit, paths] of Object.entries(KINDS)) expect((await coordinates(read, `v3/${unit}`)).map(pathOf).sort()).toEqual(paths.split(" ").sort())
+    const kinds = await Promise.all(Object.keys(KINDS).map(async unit => [unit, (await coordinates(read, `v3/${unit}`)).map(pathOf).sort()] as const))
+    expect(kinds.flatMap(([unit, paths]) => paths.filter(path => !(TEST_BEFORE.test(path) ? "mt" : DATA_BEFORE.test(path) ? "x" : "m").includes(unit[0])))).toEqual([])
+    for (const [unit, paths] of kinds) expect(paths).toEqual(KINDS[unit as keyof typeof KINDS].split(" ").sort())
   }))
