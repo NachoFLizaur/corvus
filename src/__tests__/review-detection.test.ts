@@ -106,10 +106,40 @@ test("an interrupted reviewer keeps its findings, the newest finished one counts
   await third.brief(); await third.report({ done })
   expect((await review.unit("plain/std")).status).toBe("completed")
   const extra = review.reviewer("v3/m001")
-  await extra.brief(); await extra.report({ findings: [finding] })
+  await extra.read(); await extra.report({ findings: [finding], done: { ...done, summary: "Earlier." } }); await extra.report({ done })
   await review.plan({ groups: { q001: ["a.ts#*"] } })
   expect((await review.state()).rows.at(-1)).toMatchObject({ id: "logic-standards-v3-m001-001", unit: "v3/m001", unit_removed: true })
+  expect((await review.state({ id: "reports" })).reports.slice(3)).toEqual([{ unit: "v3/m001", session: "child-v3/m001", settled: false, done }])
   expect(await review.state({ id: "logic-standards-v3-m001-001" })).toMatchObject({ ok: true, finding })
+}))
+
+test("findings and reports come in full pages, each row once, also in long text and with a unit open after its last retry", () => withReview(async review => {
+  await review.plan()
+  const pagesOf = async (id: string) => {
+    const { pages } = await review.state({ id })
+    expect((await review.state({ id, page: pages + 1 })).reason).toBe("page-out-of-range")
+    return Promise.all(Array.from({ length: pages }, (_, index) => review.state({ id, page: index + 1 })))
+  }
+  for (const id of ["findings", "reports"]) expect(await pagesOf(id)).toMatchObject([{ ok: true, total: 0, [id]: [], page: 1, pages: 1 }])
+  const [first, second, third] = ["first", "second", "third"].map(session => review.reviewer("plain/std", session))
+  // As long as one `report` call may be.
+  const longest = (make: (text: string) => Value) => make("規".repeat(6_000 - JSON.stringify({ op: "report", unit: "plain/std", evidence_id: review.evidence_id, ...make("") }).length))
+  await first.read()
+  for (const line_start of [1, 2, 3]) expect((await first.report(longest(text => ({ findings: [{ ...finding, line_start, body: text.slice(0, 3_000), suggestion: text.slice(3_000) }] })))).ok).toBe(true)
+  await review.state({ retry: ["plain/std"] })
+  const last = longest(text => ({ done: { ...unfinished("conventions", "b.ts").done, summary: text.slice(0, 2_000), limitations: [text.slice(2_000, 3_000), text.slice(3_000, 4_000)], probes: [text.slice(4_000, 5_000), text.slice(5_000)] } }))
+  await second.read(); await second.report({ findings: [finding] }); expect((await second.report(last)).ok).toBe(true)
+  await review.state({ retry: ["plain/std"] }); await third.read(); await third.report({ findings: [finding] })
+  expect((await review.state({ retry: ["plain/std"] })).reason).toBe("retry-limit")
+  await review.decide({ drop: [{ reason: "not-confirmed", ids: ["logic-standards-plain-std-001"], note: "Kept elsewhere." }] })
+  const { phase, rows } = await review.state(), pages = await pagesOf("findings"), found = pages.flatMap(page => page.findings), index = rows.filter((row: Value) => row.id)
+  expect([phase, pages.length > 1, pages.every(page => page.total === 5 && page.undecided === 3)]).toEqual(["reviewing", true, true])
+  expect(found.map(row => row.id)).toEqual(index.map((row: Value) => row.id))
+  for (const [at, { label, confidence, place, title, origin, ...marks }] of index.entries()) {
+    const { ok, run_id, evidence_id, untrusted, api_calls, ...single } = await review.state({ id: marks.id })
+    expect(found[at]).toEqual({ ...single, ...marks })
+  }
+  expect((await pagesOf("reports")).flatMap(page => page.reports)).toEqual([["first", null], ["second", last.done], ["third", null]].map(([session, done]) => ({ unit: "plain/std", session, settled: session === "second", done })))
 }))
 
 const note = (kind: string, path: string | null = null, text = `${kind} of ${path}`) => ({ kind, path, text })
@@ -272,7 +302,7 @@ test.each([true, false])("the cleanup closes an old run whose folder a snapshot 
   await review.pr({ op: "capture", mode: "local", name: "project", runId: "later" })
   expect([fs.existsSync(root), fs.existsSync(join(root, "reports"))]).toEqual([true, false])
   for (const refused of [report({ done }), brief(), review.notes(), review.decide({ present: ["logic-standards-plain-std-001"] }), review.plan(),
-    state({ retry: ["plain/std"] }), state({ id: "notes" })]) expect((await refused).reason).toBe("run-closed")
+    state({ retry: ["plain/std"] }), state({ id: "notes" }), state({ id: "findings" }), state({ id: "reports" })]) expect((await refused).reason).toBe("run-closed")
   expect(await state()).toMatchObject(seal ? { phase: "sealed", sealed: { generation_id: seal.generation_id } } : { ok: false, reason: "run-closed" })
   if (seal) expect(await seal.again()).toMatchObject({ state: "recovered", generation_id: seal.generation_id })
   expect((await review.seal()).reason).toBe("run-closed")

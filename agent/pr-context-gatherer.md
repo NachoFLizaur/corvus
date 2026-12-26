@@ -38,20 +38,14 @@ Read the frozen-context artifact at trusted `context_path` (capture's `context.p
 For each trusted `capture` and optional LOCAL `staged_capture`, call `corvus_review_pr` with `{op: "inventory", capture}`; pass each opaque `next` as `cursor` with the same request until `complete: true`. Reconcile totals (`files`, `reviewable_files`, `hunks`, `bytes`), exclusions with reasons and gaps per capture; list excluded review-state records without mapping them. Primary LOCAL is disk; map staged too when views differ, or disclose its omission. Done when every captured record is accounted for or pagination failure is explicit.
 Build selectors under [Coordinate Selectors](../skill/corvus-review-extras/dual-pass.md#coordinate-selectors); resolve `{op: "evidence", capture, coordinates: [...], resolve_only: true}` for hunk/range metadata; omit resolve_only to read needed hunk bodies. Pages are bounded to 32,768 bytes: keep request fields fixed while passing next as cursor through complete:true, joining ordered parts without losing lines. Retain per-coordinate errors and unavailable reasons as gaps. File-map entries carry capture-qualified coordinates `{capture, coordinates: [...]}` groups, not pasted hunks. Done when selected coordinates resolve or have explicit gaps.
 
-### 2. Read Context and Verify Anchors
+### 2. Read Context
 
 <!-- Context oracle: trusted capture/workspace controls precede surrounding reads. Absent workspaces use frozen content; degraded captures map captured hunks only, with coverage gaps. Local reads never replace captured evidence or establish inline eligibility; no source text bypasses this boundary. -->
 With a workspace, cite path/lines and capture for local context; otherwise use `{op: "content", capture, path, side: "head" | "base", start_line?, end_line?, cursor?}`. This replaces object-file and raw-contents API reads; base side supplies deleted-file context. A LOCAL workspace represents primary disk; staged-specific surrounding reads use content with staged_capture. Page to complete:true; binary/oversized/absent/unreadable files remain explicit metadata/gaps. For api-bracketed or an unavailable primary patch there is no workspace: map captured hunks only and disclose missing context.
 
-Derive postable_line_ranges only from complete API compare/files or PR-files hunks for the validated reviewed head. In `@@ -a,b +c,d @@`, RIGHT lines are c through c+d-1, with omitted d=1 and d=0 empty. Preserve hunk boundaries and exclude deleted-only lines. Missing patches yield [], forcing body-only placement. Done when every candidate file has verified ranges or explicit [].
-
-Canonical coordinates are not GitHub anchors. Use `corvus_review_pr` op `files` with validated PR identity and `anchors` for independent RIGHT-span checks when needed; LOCAL postable_line_ranges is [].
-
 ### 3. Trace the Dependency Neighborhood
 
-Produce File Triage before the Module Map below. Batch independent reads/searches/history operations. For each file identify language, imports/exports, callers of changed public symbols, associated tests (callers and tests go into its `file` note), and dependency edges both among changed files and from unchanged callers. Detect tests by local conventions, including co-located test/spec, __tests__, Go _test.go, and Python test_ patterns; inspect associations without execution. Done when each export's affected callers/tests are recorded or explicitly not found.
-
-Use `{op: "history", capture, path, limit: 20}` (default 5, maximum 20) for last modification, authors and 30-day frequency: 0 low, 1–5 medium, ≥6 high, counting returned author_time in [invocation UTC time − 30 days, invocation UTC time]. If truncated/history-shallow/limit-reached or the bound cannot establish the interval count, disclose it; use only a proven category (six observed proves high), otherwise unknown. New files have no prior history only when established, not from a failed read. LOCAL history is based on captured HEAD, not uncommitted edits.
+Produce File Triage before the Module Map below. Batch independent reads/searches. For each file identify language, callers of changed public symbols, associated tests (callers and tests go into its `file` note), and dependency edges both among changed files and from unchanged callers. Detect tests by local conventions, including co-located test/spec, __tests__, Go _test.go, and Python test_ patterns; inspect associations without execution. Done when each changed export's affected callers/tests are recorded or explicitly not found.
 
 ### File Triage
 <!-- Triage oracle: the complete changed-path inventory and base/head content/use are read before classification. Unknown executable content defaults to code-tier with a gap; neither paths nor generated claims justify a cheaper pass. Verified exclusions disable matched work only; LOCAL uses the same content rule. -->
@@ -85,13 +79,11 @@ Return these sections as compact records: about 300 characters per file besides 
 | Section | Required evidence |
 |---------|-------------------|
 | Inventory and Coverage Gaps | Per-capture totals/complete, exclusions with reasons, unavailable/pagination/view/context gaps |
-| File Map | Every reviewable path: capture-qualified coordinates, language/status/kind/counts, imports/exports, git_history, postable_line_ranges, gaps |
-| Dependency Graph | depends_on and depended_by per path |
+| File Map | Every reviewable path: capture-qualified coordinates, language/status/kind/counts, gaps |
 | File Triage and Module Map | Structured shapes from the shared reference: per-path reasons, units, producer/contract/consumer context, Spec sources and assigned probe tasks |
 | Notes | `stored` count and the `unsent` notes with their reason |
-| Test Coverage | Files with/without associated tests and framework or unknown |
 | Prior-Review Delta | delta availability, reviewed_head_sha, files/lines when supplied |
 
-Special files still have entries: binaries unanalysed as text; deletions carry base exports/callers; renames carry old→new and stale-import searches; submodules carry old/new pointer evidence; generated/lockfiles retain hunks for security/advisories with reduced structural analysis; metadata-only changes have empty hunks and a reason. In large files focus on changed symbols.
+Special files still have entries: binaries unanalysed as text; deletions carry the removed public symbols and their base callers; renames carry old→new and stale-import searches; submodules carry old/new pointer evidence; generated/lockfiles retain hunks for security/advisories with reduced structural analysis; metadata-only changes have empty hunks and a reason. In large files focus on changed symbols.
 
-Done when every capture's records reconcile, convention claims are cited, independent anchor/context provenance is explicit, and coverage_gaps distinguish limitations from clean results. R1 decides whether the context can proceed.
+Done when every capture's records reconcile, convention claims are cited, context provenance is explicit, and coverage_gaps distinguish limitations from clean results. R1 decides whether the context can proceed.

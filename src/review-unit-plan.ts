@@ -10,7 +10,11 @@ import { cacheRoot, locateCaptureArea, locateIdentityArea, repositoryKey } from 
 
 const GROUP_MAX_CODE_LINES = 800, GROUP_MAX_LINES = 3_200, GROUP_FULL_CODE_LINES = 600, GROUP_FULL_LINES = 2_000
 const WHOLE_SCOPE = ["std", "sec", "security"]
-const TEST_PATH = /(^|\/)(__tests__|tests?|spec|fixtures|test-utils)\/|[._-](test|spec)\.[^/]+$|(^|\/)(test_[^/]*|conftest)\.py$/i
+const TEST_PATH = /(^|\/)(__tests__|tests?|spec|(__)?fixtures(__)?|testdata|test-utils)\/|[._-](test|spec)\.[^/]+$/i
+const CODE_PATH = /\.([cm]?[jt]sx?|vue|svelte|py|rb|go|rs|java|kts?|scala|groovy|cs|fs|vb|swift|php|c(c|pp|xx)?|h(h|pp|xx)?|mm?|dart|exs?|lua|p[lm]|t|(ba|z)?sh|sql)$/i
+// A helper in a test folder is code: a wrong one lets tests pass that should fail. Only a test's own name, a fixture folder or a place where the runner takes every file makes it a test.
+const TEST_CODE = /([._-](tests?|spec)|\.(cy|e2e))\.[^/]+$|(^|\/)(test_(?!(helper|util)s?\.)[^/]*\.(py|rb|sh|lua|c(c|pp|xx)?)|(conf)?tests?\.py)$|\.t$|(^|\/)((__)?fixtures(__)?|testdata)\/|(^|\/)(__tests__\/[^/]+|tests\/[^/]+\.rs)$/i
+const TEST_CLASS = /([A-Za-z\d]Tests?|[a-z\d]IT)\.(java|kt|scala|groovy|cs|fs|vb|swift|php|c(c|pp|xx)|mm?)$|[A-Za-z\d]Spec\.(kt|scala|groovy|swift|php)$/
 const DATA_PATH = /(^|\/)docs\/|\.(mdx?|txt|rst|lock|snap|csv|svg|example)$|lock\.(json|ya?ml)$/i
 export type PlanRequest = { unit_plan: UnitTuple[]; passes?: Record<string, boolean>; groups?: Record<string, string[]>; final?: boolean; delta_base?: string; focus?: Record<string, string>; exclusions?: PlanExclusion[] }
 export type PlanExclusion = { pattern: string; dimensions: string[] }
@@ -18,7 +22,7 @@ export type PlanReport = { delta_base: string | null; items: Record<string, unkn
 export type CheckedPlan = { evidence_id: string; captures: string[]; unit_plan: UnitTuple[]; delta_base: string | null; assigned: Record<string, { capture: string; coordinates: string[] }[]>; whole_scope?: "code"; review_root: string } & Pick<PlanRequest, "focus" | "exclusions">
 type Part = { capture: string; coordinate: string; path: string; lines: number }
 
-const kindOf = (path: string) => TEST_PATH.test(path) ? "t" : DATA_PATH.test(path) ? "x" : "m"
+const kindOf = (path: string) => (CODE_PATH.test(path) ? TEST_CODE.test(path) || TEST_CLASS.test(path) : TEST_PATH.test(path)) ? "t" : DATA_PATH.test(path) ? "x" : "m"
 export const pathOf = (selector: string) => selector.slice(0, selector.lastIndexOf("#"))
 const version = (file?: CaptureFile) => JSON.stringify([file?.old_path, file?.new_mode, file?.new_oid])
 const weight = (hunks: readonly CaptureHunk[]) => hunks.reduce((lines, hunk) => lines + hunk.old_count + hunk.new_count, 0)
@@ -72,8 +76,9 @@ export function checkPlan({ identity, root, scopes, spec }: NonNullable<ReturnTy
   }
   const inView = new Map([...scopes].flatMap(([capture, { view }]) => view.manifest.files.filter(file => !file.excluded && !file.unavailable
     && (view === primary.view || version(file) !== version(primary.view.get(file.path)))).map(file => [capture + file.path, partOf(capture, `${file.path}#*`)!] as const)))
-  // A reviewer given more than GROUP_MAX_LINES loses evidence to compaction. On a larger change the whole-scope units read the code, unless that list is too long to record; every other file then needs a detailed group, also in a delta round.
-  const every = [...inView.values()], code = codeOf(every), large = sizeOf(every).lines > GROUP_MAX_LINES, reduced = large && checks.length > 0 && canNarrow(code, every)
+  // A reviewer given more than GROUP_MAX_LINES loses evidence to compaction. On a larger change the whole-scope units read the code, unless that is a small part of code and tests or a list too long to record; every other file then needs a detailed group, also in a delta round.
+  const every = [...inView.values()], code = codeOf(every), large = sizeOf(every).lines > GROUP_MAX_LINES, both = sizeOf(every.filter(part => kindOf(part.path) !== "x"))
+  const reduced = large && checks.length > 0 && canNarrow(code, every) && both.code_lines >= Math.min(GROUP_FULL_CODE_LINES, both.lines / 4)
   for (const [capture, scope] of scopes) {
     scopes.set(capture, { ...scope, view: { ...scope.view, manifest: { ...scope.view.manifest, source: "git-objects" } } })
     for (const row of selectors) if (row.selector === "#*" && row.known && !scope.unavailableReason) assigned.get(row.unit)?.push({ capture, coordinate: "#*", path: "", lines: 0 })

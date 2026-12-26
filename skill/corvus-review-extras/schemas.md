@@ -18,7 +18,7 @@ suggestion: <code string or null>
 confidence: <finite number 0-1>
 related_to: ["<finding id>"] # set by R3
 ```
-Reviewers send every field except id, severity and related_to. The originals and your decisions about them stay with the tool until release: `state` lists them page by page, and `state {id}` returns one in full. [Origin](reviewing.md#origin) `unclear` changes neither severity nor action and is no gap. Additions by the user use the same shape, with their own fresh ID. Label semantics live in [the entry](SKILL.md#conventional-comments).
+Reviewers send every field except id, severity and related_to. The originals and your decisions about them stay with the tool until release: `state` with `id: "findings"` returns all of them in full, page by page, and with a finding's own ID only that one. [Origin](reviewing.md#origin) `unclear` changes neither severity nor action and is no gap. Additions by the user use the same shape, with their own fresh ID. Label semantics live in [the entry](SKILL.md#conventional-comments).
 
 ## PR_CONTEXT — R0
 | Fields | Shape |
@@ -48,14 +48,11 @@ R0 takes the array from `corvus_review_pr` op `reviews`: projected thread metada
 
 | Field | Shape |
 |-------|-------|
-| file_map | Path-keyed records with coordinates: [{capture, coordinates: ["<path>#<selector>"]}], independently API-verified RIGHT-side postable_line_ranges, language, imports, exports, git_history; status/old_path/kind/deleted/generated/large_file and gaps when applicable |
-| git_history | `{last_modified, recent_authors, change_frequency: high|medium|low}`; unavailable values explicit |
+| file_map | Path-keyed records with coordinates: [{capture, coordinates: ["<path>#<selector>"]}], language; status/old_path/kind/deleted/generated/large_file and gaps when applicable |
 | evidence; workspace | Trusted intake `{evidence_id, capture, staged_capture?, source, code_head, observed_head, merge_base, merge_base_source, gaps}` plus capture's `context` summary or null; `{kind: in-place\|snapshot\|none, path, reason, notice, drift}` under [Workspace Lifecycle](state.md#workspace-lifecycle) |
 | inventory; coverage_gaps | Per-capture `{capture, totals, exclusions, gaps, complete}` accounting; evidence that could not be read or mapped, with verbatim reasons, for Review limits |
 | delta | Optional `{available, reviewed_head_sha, changed_files, changed_line_ranges}`; applies only when delta scope is selected |
 | notes | `{stored, unsent}`: what the gatherer handed over under [Notes](#notes--r1-and-r2-to-the-reviewers), and the notes it could not store. Read the stored ones with `state {id: "notes"}` |
-| dependency_graph | Path map of `{depends_on: [], depended_by: []}` |
-| test_coverage | files_with_tests, files_without_tests, detected framework |
 | linked_issues_detail | Issue identity, summary, labels, exact requirement/acceptance quotes and sources |
 | dependency_advisories | Package/version, advisory, impact and source; unavailable distinct from none found |
 | ci_failure_analysis, related_prs | Check/error/related-file records; PR identity/title/relevance records |
@@ -79,7 +76,7 @@ Notes tell the reviewers what the change alone does not show. Send `corvus_revie
 | `advisory` | main session | Package, version, affected range, impact and source |
 | `fact` | main session | One outside fact with its source |
 
-- `path` names a changed file, a rename by its new path; then only the units with that file get the note. Null reaches every unit whose checks fit the kind. The reply lists as `unmatched` the paths that no file has: send those notes again with null. On a large change `v3/security` gets only code, so send an advisory about a lock or data file with null too.
+- `path` names a changed file, a rename by its new path; then only the units with that file get the note. Null reaches every unit whose checks fit the kind. The reply lists as `unmatched` the paths that no file has: send those notes again with null. On a large change `v3/security` may get only code, so send an advisory about a lock or data file with null too.
 - Leave out units, groups and probes, because the plain reviewers must stay independent of your plan. Never copy hunks.
 - A refusal stores nothing and says in `expected` what to change: `invalid-field`, `notes-too-large`, `too-many-notes`, `evidence-unknown` or `write-conflict`. The gatherer may send only its three kinds; the main session may send all.
 - Notes belong to one `evidence_id`. After a second capture send them again, the gatherer's too: `{op: "state", evidence_id: <old>, id: "notes"}` returns them.
