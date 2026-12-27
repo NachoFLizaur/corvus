@@ -160,7 +160,7 @@ export function findingsShownOnBase({ body, comments }: { body: string; comments
     return identities.filter(({ line }) => {
       let start = line - 1
       while (lines[start - 1]?.paragraph) start--
-      if (/`|<[a-z/!?]/i.test(lines.slice(start, line).map(row => row.text).join("\n").replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/gs, ""))) return false
+      if (/`|<[a-z/!?]/i.test(lines.slice(start, line).map(row => row.text).join("\n").replace(/\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/gs, ""))) return false
       const next = lines.slice(line).find(row => !blank(row.text.replace(/\r$/, "")))
       return next?.eligible && /^ {0,3}Origin: already on the base[ \t]*\r?$/.test(next.text)
     }).map(({ finding_id }) => finding_id)

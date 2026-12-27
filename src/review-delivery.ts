@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import * as nodeFs from "node:fs"
 import { dirname, resolve } from "node:path"
 import { CONTROLS_MAX_BYTES, validateControls, type ReviewControls } from "./review-controls"
-import { validateHistoryIdentity } from "./review-history"
+import { readRoundVerdict, validateHistoryIdentity } from "./review-history"
 import { deriveReceiptIdentity, savedRoundGapReason, type DeliveryResult, type DeliverySeal } from "./review-generation-contract"
 import { selectGeneration, readDeliveryRecord, writeDeliveryRecord, RECORD_SCAN_LIMIT, type GenerationOptions } from "./review-generation-store"
 import { parseRoundEntryName, parseGenerationDirectoryName } from "./review-storage-class"
@@ -31,7 +31,7 @@ function controlsLocator(reviewRoot: string, head: string, round: number, opts: 
   }
 }
 
-/** Saved controls locate the receipt key after candidate parsing; only receipt-selected generations establish sealing, never the locator itself. */
+/** Saved controls locate the receipt key after candidate parsing; only receipt-selected generations establish sealing, never the locator itself. An approval counts as sealed only after the check that its save has today. */
 export function inspectDeliverySeal(candidatePath: string, candidate: CandidateRequest, candidateDigest: string,
   opts: { reviewStateRoot: string; fs?: ReviewPayloadFs; receipts?: ReceiptOptions }): DeliverySeal {
   try {
@@ -54,6 +54,7 @@ export function inspectDeliverySeal(candidatePath: string, candidate: CandidateR
     if (createHash("sha256").update(current.members["candidate.json"]).digest("hex") !== candidateDigest) {
       return { sealed: "unsealed", sealed_reason: "candidate-digest-mismatch" }
     }
+    if (candidate.event === "APPROVE" && readRoundVerdict(current).approval_checked !== true) return { sealed: "unsealed", sealed_reason: "approval-not-checked" }
     return { sealed: "sealed", sealed_reason: "candidate-matches-generation", generation_id: current.generationId, manifest_digest: current.manifestDigest }
   } catch (error) { return { sealed: "unknown", sealed_reason: unexpectedReviewIo(error) ? "seal-read-error"
     : reviewIoCode(error) === "ENOENT" ? "controls-unavailable" : "seal-status-unavailable" } }

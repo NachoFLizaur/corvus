@@ -9,7 +9,7 @@ import { frozenContextSummary, readFrozenContext } from "./review-evidence-conte
 import { sliceHunk } from "./review-evidence-manifest"
 import { aggregateCaptures, entries, forgetRequests, handIn, hash, identityCaptures, indexedPages, plannedPages, publish, readJson, recordSession, sessionGaps, sessionRecord, type CoverageRecord } from "./review-evidence-coverage"
 import { resolveEvidenceRecord, size, type EvidenceOptions, type ReadFailure } from "./review-evidence-ops"
-import { validReadPath } from "./review-evidence-reads"
+import { readContent, validReadPath } from "./review-evidence-reads"
 import { FINDING_LABELS, FINDING_PREFIXES, parseFindingId } from "./review-finding-id"
 import { closeRun, locateIdentityArea, locateSessionArea, runClosed, type RunArea } from "./review-run-area"
 import { acceptedPlan, pathOf, type CheckedPlan } from "./review-unit-plan"
@@ -291,15 +291,26 @@ function maybeNew({ view, unavailableReason }: NonNullable<ReturnType<Scopes["ge
     || entry.hunks.some((hunk, index) => hunk.new_start <= end && start < hunk.new_start + hunk.new_count
       && /^\+/m.test(sliceHunk(view.read(entry.hunk_spans[index]).toString("utf8"), hunk, "R", start, end)))
 }
-/** The shown findings that were there before the change: every reviewer said so, and no place of theirs may be new. An unreadable view settles nothing. */
-function onBase(state: string, area: RunArea, evidence_id: string, families: Map<string, StoredFinding[]>): string[] {
+type Claims = Map<string, { capture: string; path: string; line: number }[]>
+/** The shown findings that every reviewer called older than the change, if no place of theirs may be new, with the last line of each place in every view. An unreadable view settles nothing. */
+function baseClaims(state: string, area: RunArea, evidence_id: string, families: Map<string, StoredFinding[]>): Claims {
   try {
-    const scopes = [...scopesOf(state, area, evidence_id).values()]
-    return [...families].filter(([, rows]) => scopes.length && rows.every(({ finding }) => finding.origin === "pre-existing" && !scopes.some(scope => maybeNew(scope, finding)))).map(([id]) => id)
-  } catch { return [] }
+    const captures = scopesOf(state, area, evidence_id), scopes = [...captures.values()]
+    return new Map([...families].filter(([, rows]) => scopes.length && rows.every(({ finding }) => finding.origin === "pre-existing" && !scopes.some(scope => maybeNew(scope, finding))))
+      .map(([id, rows]) => [id, rows.flatMap(({ finding }) => [...captures.keys()].map(capture => ({ capture, path: finding.file as string, line: (finding.line_end ?? finding.line_start) as number })))]))
+  } catch { return new Map() }
+}
+/** Keeps the claims whose places all exist in the frozen files. One read after another, because each starts Git. */
+export async function existingClaims(claims: Claims, stateDirectory: string): Promise<string[]> {
+  const kept = new Set(claims.keys())
+  for (const [id, places] of claims) for (const { capture, path, line } of places) if (kept.has(id)) {
+    const found = await readContent({ capture, path, side: "head", start_line: line, end_line: line }, { stateDirectory }).catch(() => undefined)
+    if (!found?.ok || (found.total_lines ?? 0) < line) kept.delete(id)
+  }
+  return [...kept]
 }
 /**
- * For the saved round the merged originals, the highest rating and what was on the base; or the first kind of disagreement between the review and the decisions.
+ * For the saved round the merged originals, the highest rating, the claims to be on the base and the state of the detection; or the first kind of disagreement between the review and the decisions.
  * The findings of a closed or released run are gone, so what is left would look like a clean review.
  */
 export function decisionsForSeal(state: string, evidence_id: string, shown: string[]) {
@@ -324,7 +335,7 @@ export function decisionsForSeal(state: string, evidence_id: string, shown: stri
   const reported = Map.groupBy(findings.filter(({ id }) => outcomes.get(id)!.decision === "merged" && groupOf(id) === id), ({ id }) => outcomes.get(id)!.into!)
   const families = Map.groupBy(findings.filter(({ id }) => outcomes.get(id)!.decision !== "dropped"), ({ id }) => outcomes.get(id)!.into ?? id)
   const rated = Object.fromEntries([...families].map(([id, rows]) => [id, Math.max(...rows.map(({ finding }) => FINDING_LABELS[finding.label as keyof typeof FINDING_LABELS]))]))
-  return { ok: true as const, reported, rated, on_base: onBase(state, area, evidence_id, families), aliases: merged.map(([alias_id, { into }]) => ({ alias_id, presented_id: into!,
+  return { ok: true as const, reported, rated, claims: baseClaims(state, area, evidence_id, families), key: detectionKey(state, evidence_id), aliases: merged.map(([alias_id, { into }]) => ({ alias_id, presented_id: into!,
     kind: parseFindingId(alias_id)!.axis === parseFindingId(into!)!.axis ? "same_axis" as const : "cross_axis" as const })) }
 }
 
@@ -356,9 +367,9 @@ export const completedRow = (unit: CoverageRecord["units"][number] | undefined, 
 /** Only a changed plan or a granted retry reopens detection; late briefs, reads and reports do not. */
 const detectionKey = (state: string, evidence_id: string) => hash([acceptedPlan(state, evidence_id), named(locateIdentityArea(state, evidence_id)!, "retries", evidence_id).length])
 /** Named by round and revision: the newest seal is last, and noting one again changes nothing. A revision holds no new detection, so it has no key of its own. False: the round belongs to an earlier detection. */
-export function noteSeal(state: string, evidence_id: string, seal: { round: number; revision: number; generation_id: string }, fresh: boolean): boolean {
+export function noteSeal(state: string, evidence_id: string, seal: { round: number; revision: number; generation_id: string }, fresh: boolean, sealedKey?: string): boolean {
   try {
-    const area = locateIdentityArea(state, evidence_id)!, key = detectionKey(state, evidence_id), round = `${evidence_id}-${numbered(seal.round)}-`
+    const area = locateIdentityArea(state, evidence_id)!, key = sealedKey ?? detectionKey(state, evidence_id), round = `${evidence_id}-${numbered(seal.round)}-`
     if (fresh && named<{ key?: string }>(area, "sealed", round).some(row => row.key && row.key !== key)) return false
     publish(join(area.root, "sealed"), `${round}${numbered(seal.revision)}.json`, { ...seal, ...(fresh ? { key } : {}) })
   } catch { /* Without the note `state` only asks for the seal again. */ }

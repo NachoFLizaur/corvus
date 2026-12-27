@@ -593,13 +593,13 @@ Corvus approves only with `default_action: auto` or an `action_override: APPROVE
 | Major, introduced here or origin not determined | prevents both | COMMENT |
 | Blocker or critical, introduced here or origin not determined | prevents both | REQUEST_CHANGES, or COMMENT below `confidence_floor` |
 
-- **The tool decides what was on the base.** Every reviewer who reported the problem must have marked it as already there, none of its places may be on a line that the change added, and the review must say so. Otherwise the problem counts as introduced. What the pull request says about itself is no proof.
+- **The tool decides what was on the base.** Every reviewer who reported the problem must have marked it as already there, each of its places must exist and none may be on a line that the change added, and the review must say so. Otherwise the problem counts as introduced. The main session can only make this stricter, except when it wrongly drops a report, because the tool compares only merged reports. What the pull request says about itself is no proof.
 - **An approval says what is left.** If problems on the base remain, the opening gives their number.
 - **An open question is not an approval.** When a reviewer rated an introduced problem as major, or any problem as critical or blocker, a lower label in the review does not make room for an approval: `auto` gives COMMENT. This happens, for example, when an outside fact is unproven. It also holds when you edit the review after it was saved.
 - **No check, no approval.** The tool refuses to save an approval that these rules do not allow, or when the round is not complete, and it does not prepare one for posting that was not saved. Your review still arrives, with all findings, as a COMMENT that names the reason.
 - **Your override** lifts the severity rules, but never approves a round that is not complete.
 
-Rounds saved by older versions keep their counts and their result; an approval among them is checked before it is posted, with every problem counted as introduced.
+Rounds saved by older versions keep their counts and their result; an approval among them must be saved again before it is posted, and that save checks it with every problem counted as introduced. These rounds carry no reviewer ratings, so the check uses the labels that the review shows.
 
 ### Verdict History
 

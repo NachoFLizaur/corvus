@@ -439,7 +439,7 @@ const APPROVED = { config: { action_override: "APPROVE" } }, was = (file: string
 // Title, stored findings with the shown one first, shown label, origin line shown; then expected: on the base, clean, approved.
 const ORIGINS: [string, Value[], string, boolean, boolean, boolean, boolean][] = [
   ["base minor", [was("old.ts", 1, { label: "minor" })], "minor", true, true, true, true],
-  ["base major", [was("c.ts", 1), was("old.ts", 2)], "major", true, true, true, true],
+  ["base major", [was("c.ts", 1), was("old.ts", 3)], "major", true, true, true, true],
   ["base critical", [was("old.ts", 1, { label: "critical" })], "critical", true, true, false, false],
   ["unclear major", [was("old.ts", 1, { origin: "unclear" })], "major", true, false, false, false],
   ["introduced major on an unchanged line", [was("old.ts", 1, { origin: "pr-code" })], "major", true, false, false, false],
@@ -447,14 +447,15 @@ const ORIGINS: [string, Value[], string, boolean, boolean, boolean, boolean][] =
   ["merged pair with different origins", [was("old.ts", 1), was("old.ts", 1, { origin: "review-fix" })], "major", true, false, false, false],
   ["merged copy on an added line", [was("old.ts", 1), was("c.ts", 2)], "major", true, false, false, false],
   ["base major without the line", [was("old.ts", 1)], "major", false, false, false, false],
-  ...["gone.ts", "from.ts", "data.bin", "to.bin", "b.ts"].map((file): typeof ORIGINS[number] => [`unsettled in ${file}`, [was(file, 9_000)], "major", true, false, false, false]),
+  ...([["gone.ts", 1], ["from.ts", 1], ["data.bin", 1], ["to.bin", 1], ["b.ts", 9_000], ["dir", 1], ["dir/typo.ts", 1], ["old.ts", 4], ["c.ts", 3]] as const).map(([file, line]): typeof ORIGINS[number] => [`unsettled at ${file}:${line}`, [was(file, line)], "major", true, false, false, false]),
+  ["merged copy at a place that is nowhere", [was("old.ts", 1), was("old.ts", 1, { line_end: 4 })], "major", true, false, false, false],
   ["major shown as minor", [was("old.ts", 1, { origin: "pr-code" })], "minor", false, false, true, false],
   ["minor with a merged major", [was("old.ts", 1, { label: "minor" }), was("old.ts", 1, { origin: "pr-code" })], "minor", true, false, true, false],
   ["base critical shown as minor", [was("old.ts", 1, { label: "critical" })], "minor", true, true, true, false],
   ["base major shown as minor", [was("old.ts", 1)], "minor", true, true, true, true],
 ]
 const MOVED = "same line\n".repeat(20), withOrigins = (use: Parameters<typeof withReview>[0], staged = false) => withReview(use, staged, true,
-  { "c.ts": "one\ntwo\n", "old.ts": "old\n", "gone.ts": "gone\n", "from.ts": MOVED, "data.bin": "\0a", "from.bin": `\0${MOVED}` }, { "c.ts": "one\nTWO\n", "gone.ts": null, "from.ts": null, "to.ts": MOVED, "data.bin": "\0b", "from.bin": null, "to.bin": `\0${MOVED}` })
+  { "c.ts": "one\ntwo\n", "old.ts": "old\nolder\nlast", "dir/file.ts": "old\n", "gone.ts": "gone\n", "from.ts": MOVED, "data.bin": "\0a", "from.bin": `\0${MOVED}` }, { "c.ts": "one\nTWO\n", "gone.ts": null, "from.ts": null, "to.ts": MOVED, "data.bin": "\0b", "from.bin": null, "to.bin": `\0${MOVED}` })
 async function reviewed(review: Parameters<Parameters<typeof withReview>[0]>[0], findings: Value[]) {
   const ids: string[] = []
   for (const { unit } of (await review.plan({ groups: { m001: ["#*"], q001: ["a.ts#*"] } })).dispatch) ids.push(...await review.finish(unit, unit === "plain/std" ? findings : []))

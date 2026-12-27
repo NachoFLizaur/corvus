@@ -101,7 +101,7 @@ describe("review Markdown blocks", () => {
   })
 
   test.each([["\n@", "1"], ["\r\n\n  @ \r", "1"], [" of `<a>` at a < 1\n@", "1"], [`\n${finding("logic-standards-002")}\n@`, "2"], ["\n> @", ""], ["\n```\n@\n```", ""], ["\n<!--\n@\n-->", ""], ["\nText\n@", ""], ["\n@!", ""],
-    [" <!--\n@\n-->", ""], [" <i\n@\n>", ""], [" `open\n@\n`", ""], [` <!--\n${finding("logic-standards-002")}\n@\n-->`, ""]])("the origin line counts only where readers see it right below its finding: %j", (text, id) => {
+    [" <!--\n@\n-->", ""], [" <i\n@\n>", ""], [" `open\n@\n`", ""], [" \\` <!-- \\`\n@\n-->", ""], [" \\<b \\`x\\`\n@", "1"], [` <!--\n${finding("logic-standards-002")}\n@\n-->`, ""]])("the origin line counts only where readers see it right below its finding: %j", (text, id) => {
     const body = finding() + text.replace("@", "Origin: already on the base")
     for (const candidate of [{ body, comments: [] }, { body: "", comments: [{ body }] }]) expect([...findingsShownOnBase(candidate)].join()).toBe(id && `logic-standards-00${id}`)
   })

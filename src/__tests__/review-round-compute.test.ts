@@ -1088,14 +1088,19 @@ describe("registered tool-derived sealing", () => {
     f.candidate.body = f.candidate.body.replace("**minor**", `**${label}**`); f.restageCandidate()
     const first = await saved(f), { manifest, members, allocationId } = selected(f, first), edit = (name: "controls.json" | "verdict.json", change: (value: any) => object) => canonicalJsonBytes(change(JSON.parse(Buffer.from(members[name]!).toString())))
     f.candidate.event = "APPROVE"; f.restageCandidate()
+    const approve = edit("controls.json", value => ({ ...value, analysis: { ...value.analysis, event: "APPROVE", action: "APPROVE" } })), resumes = label === "minor" && complete
+    const freeze = () => JSON.parse(createReviewToolExecutors(f.opts.stateDirectory!, { receipts: f.opts.receipts }).payload({ op: "freeze", candidatePath: join(f.root, "candidate.json"), artifactPath: join(f.root, "post-request.json") }, "corvus-review"))
     const older = publishGeneration({ reviewRoot: f.args.reviewRoot, identity: f.receiptIdentity, codeHead: HEAD, runId: f.args.runId, round: 1, revision: 2, attemptId: manifest.attempt_id,
       evidenceIdentityDigest: manifest.evidence_identity_digest, authenticatedAuthor: manifest.authenticated_author, createdAt: NOW, intent: { kind: "revision", allocationId, baseGenerationId: first.generation_id },
-      members: { ...members, "candidate.json": Buffer.from(canonicalize(f.candidate)), "controls.json": edit("controls.json", value => ({ ...value, analysis: { ...value.analysis, event: "APPROVE", action: "APPROVE" } })),
-        "verdict.json": edit("verdict.json", value => ({ ...value, revision: 2, on_base: [1], rated: { [ID]: "major" }, ...(complete ? {} : { full: false, complete: false, coverage: ["reduced-scope"] }) })) } }, f.opts)
+      members: { ...members, "candidate.json": Buffer.from(canonicalize(f.candidate)), "controls.json": approve,
+        "verdict.json": edit("verdict.json", value => ({ ...value, revision: 2, inputs: { ...value.inputs, candidate: hash(Buffer.from(canonicalize(f.candidate))), controls: hash(approve) }, on_base: [1], rated: { [ID]: "major" }, ...(complete ? {} : { full: false, complete: false, coverage: ["reduced-scope"] }) })) } }, f.opts)
+    const unchecked = { ok: false, reason: "approval-not-saved", sealed: "unsealed", sealed_reason: "approval-not-checked" }
+    expect(freeze()).toMatchObject(unchecked)
     for (const [base_generation, state] of [[first.generation_id, "published"], [older.ok ? older.generationId : older.reason, "reused"]]) {
       const result = await computeRound({ ...revision(f, first), base_generation }, f.opts)
-      expect(result).toMatchObject(label === "minor" && complete ? { ok: true, state, clean: true, counts: first.counts, origin_available: false } : { ok: false, reason: "approval-not-justified" })
+      expect(result).toMatchObject(resumes ? { ok: true, state, approval_checked: true, clean: true, counts: first.counts, origin_available: false } : { ok: false, reason: "approval-not-justified" })
       expect(Object.keys(result).filter(key => ["on_base", "rated"].includes(key))).toEqual([])
+      expect(freeze()).toMatchObject(resumes ? { ok: true, sealed: "sealed" } : unchecked)
     }
   }))
 
