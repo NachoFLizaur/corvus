@@ -44,6 +44,7 @@ export const registerTools: Registrar = async (ctx) => {
         "Supply only the op's fields: measure(candidatePath), freeze(candidatePath, artifactPath), preview(artifactPath, expectedSha256, part?).",
         "Freeze writes the whole review and drops nothing. Above 48,000 characters or bytes in total it needs several posts: parts says how many, measure returns ok:false. Full uses root candidate.json/post-request.json only; LOCAL freeze refuses.",
         "Full freeze returns candidate_sha256, sealed (sealed/unsealed/unknown), sealed_reason and, when sealed, generation_id/manifest_digest.",
+        "An APPROVE freezes only when sealed (approval-not-saved).",
         "Seal I/O reasons: controls-read-error,receipt-read-error,generation-read-error,seal-read-error; these never imply a sealed candidate.",
         "Read-only preview verifies the digest and returns one post of the JSON-decoded frozen artifact (commit_id, event, body, comments; part defaults to 1), part, parts, sha256 and whole-artifact measurements.",
         "Only preview returns review text; failures never do. The module validates operation-specific arguments.",
@@ -267,8 +268,9 @@ export const registerTools: Registrar = async (ctx) => {
         " Every finding needs its `decide`, and the candidate shows exactly the presented ones; a refusal names total,ids,expected and keeps the attempt."
         + " The first save lists merged findings under the presented one in candidate.json; candidate_refreshed:{from,to} then names its old and new sha256." +
         " Missing evidence or scope seals full:false with named coverage reasons." +
+        " An APPROVE needs a complete round without blocker, critical or introduced major (approval-not-justified); on_base lists what was there before." +
         " Returns generation_id,manifest_digest,durability,full (full scope),complete (full or admitted delta),coverage,delivery_summary (<=170 chars; delivery reason with edit note <=240).",
-        "Revision inherits analysis and rechecks completeness; also needs round and base_generation, no fresh arguments. History returns the next round,delta_base,gaps,last_gap_round,observations,acknowledgements; with runId and its lock issues attempt_id, without runId writes nothing. No pending attempt: attempt-required. Marker mismatch never publishes.",
+        "Revision inherits analysis, rechecks completeness and changes the event only to COMMENT or config.action_override; also needs round and base_generation, no fresh arguments. History returns the next round,delta_base,gaps,last_gap_round,observations,acknowledgements; with runId and its lock issues attempt_id, without runId writes nothing. No pending attempt: attempt-required. Marker mismatch never publishes.",
         "Intent is required: history|fresh|revision. New roots require owner/name/pr, or name/pr:null/branch for LOCAL. PR calls authenticate marker authors and fetch complete history; unavailable history refuses delta.",
         "Only receipted current generations back evidence; priorReviews is ignored. Only invocation forceDelta overrides refusal. Light accepts only intent history.",
         "I/O: history-read-error,round-read-error or generation/receipt-read-error, with code when available.",

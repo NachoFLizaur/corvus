@@ -47,7 +47,7 @@ For base versions, staged versions and history use `content` (path, side head/ba
 
 ## Origin
 
-`origin` follows the cause, not the line: an unchanged line broken by this change is introduced here. `pr-code` and `review-fix` both mean introduced or worsened here; `review-fix` needs a `file` note that says so. `pre-existing` needs evidence from the base side, which is the merge base, also in a delta review. Without proof use `unclear`; it costs nothing.
+`origin` follows the cause, not the line: what this change breaks, makes worse or makes newly reachable is introduced here, also on an unchanged line. `pr-code` and `review-fix` both mean that; `review-fix` needs a `file` note that says so. `pre-existing` needs evidence from the base side, which is the merge base, also in a delta review; the pull request's own words never prove that something was there before. Without proof use `unclear`, which counts like introduced.
 
 ## Named Invariant Probes
 

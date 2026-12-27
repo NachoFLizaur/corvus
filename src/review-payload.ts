@@ -80,6 +80,7 @@ export type FreezeResult =
   | PathRejection
   | { ok: false; reason: "candidate-bom" | `candidate-${ParseReason}` | "candidate-read-error" | "artifact-write-error" | "artifact-read-error"
     | "artifact-event-not-allowed" | "atomic-rename-unavailable" | "artifact-rollback-error" }
+  | (DeliverySeal & { ok: false; reason: "approval-not-saved"; expected: string })
   | { ok: false; reason: "readback-mismatch"; expectedBytes: number; actualBytes: number }
 
 export type VerifyResult = {
@@ -340,7 +341,7 @@ export function deliveredReview(candidate: CandidateRequest, roundDigest?: strin
 
 /** Contained role/class paths precede replacement; an inode backup preserves prior bytes without reading them, and expected lengths bound new readback.
  * Failures restore prior state or retain its backup with a rollback error; full LOCAL/wrong-role paths reject without a bypass.
- * Seal lookup reports status and names the saved round on line 2, never refuses; no option disables integrity. The artifact is always the whole review, whatever its size. */
+ * Seal lookup reports status and names the saved round on line 2; a full review refuses only an APPROVE that is not sealed. No option disables integrity. The artifact is always the whole review, whatever its size. */
 export function freeze(candidatePath: string, artifactPath: string, opts: ReviewPayloadOptions): FreezeResult {
   const fs = opts.fs ?? nodeFs
   const candidate = checkedPath(candidatePath, opts, fs, false, "candidate")
@@ -374,6 +375,8 @@ export function freeze(candidatePath: string, artifactPath: string, opts: Review
     try { seal = opts.sealStatus(candidate.path, parsed.value as CandidateRequest, digest(bytes)) }
     catch (error) { seal = { sealed: "unknown", sealed_reason: unexpectedReviewIo(error) ? "seal-read-error" : "seal-status-unavailable" } }
   }
+  if (opts.storageClass === "full" && (parsed.value as CandidateRequest).event === "APPROVE" && seal.sealed !== "sealed") return { ok: false, reason: "approval-not-saved", ...seal,
+    expected: "an APPROVE that corvus_review_verdict saved as it stands; if the save refuses or fails, send COMMENT, which needs no save" }
   const { request } = deliveredReview(parsed.value as CandidateRequest, seal.sealed === "sealed" ? seal.manifest_digest : undefined)
   measured = measure(request)
   if ("reason" in measured) throw new Error("Delivered review schema invariant violated")

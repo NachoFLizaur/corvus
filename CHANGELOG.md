@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- With `default_action: auto`, a full review now approves more of the pull requests that deserve it. Minor and major problems that were already on the base no longer prevent an approval or convergence. They stay in the review with their severity, in their own group, and the opening of an approval gives their number. A blocker or critical problem on the base still prevents both, but Corvus answers with COMMENT and no longer requests changes for it. The tool decides what was on the base: every reviewer who reported the problem must have marked it as already there, and its place must exist and not be on a line that the change added. See [When Corvus Approves](README.md#when-corvus-approves) and ADR-0021 (Proposed).
+- The code reviewer rates by harm. A major now means noticeable harm in normal use, or rare but serious harm such as lost data or a broken build. A real defect that is rare or does little harm is a minor. The security reviewer and light review rate as before.
+- An approval must be checked and saved. The tool refuses one that the findings do not allow (`approval-not-justified`) and does not prepare an unsaved one for posting (`approval-not-saved`). The review then goes out as a COMMENT with all findings and the reason. If saving fails, you therefore get a COMMENT where earlier versions could approve.
+- When a reviewer rated an introduced problem as major, or any problem as critical or blocker, it still prevents an automatic approval if the review shows it lower, for example because an outside fact is unproven. Editing the saved review does not change that. `action_override: APPROVE` lifts this and the other severity rules, but never approves an incomplete round.
+- When you choose another action in the interactive review, the saved round now gets it too.
+- Minors with a confidence of 0.5 or more stay in the review; until now they needed 0.7 or a concrete fix. "Unconfirmed" now lists the minors that the confidence filter removes one by one instead of only counting them.
+
+Rounds saved by 0.12 and 0.13 stay readable and keep their counts and their result. A saved approval of these versions must be saved again before you can post it; that save checks it and counts every problem as introduced.
+
 ## 0.13.2 — 2026-12-26
 
 ### Changed

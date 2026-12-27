@@ -478,8 +478,8 @@ describe("review tool hooks", () => {
           expect(existsSync(join(bin, "gh.calls"))).toBe(namespace !== "reviews/pr1")
           expect(await call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate }, full)).toMatchObject({ ok: true })
           const fullCandidate = join(reviewRoot, "candidate.json"), fullArtifact = join(reviewRoot, "post-request.json")
-          const frozen = await call("corvus_review_payload", { op: "freeze", candidatePath: fullCandidate, artifactPath: fullArtifact }, full)
-          expect(frozen).toMatchObject({ ok: true })
+          expect(await call("corvus_review_payload", { op: "freeze", candidatePath: fullCandidate, artifactPath: fullArtifact }, full)).toMatchObject({ ok: false, reason: "approval-not-saved" })
+          const frozen = freeze(fullCandidate, fullArtifact, { reviewStateRoot: join(directory, ".corvus") }) as { sha256: string }
           expect(await call("corvus_review_post", { artifactPath: fullArtifact, expectedSha256: frozen.sha256, repo: { owner: "o", name: "r" },
             prNumber: 1, headSha: head, event: "APPROVE" }, "pr-comment-writer"))
             .toMatchObject({ outcome: "posted", tool_api_calls: 3 })
@@ -499,7 +499,7 @@ describe("review tool hooks", () => {
       writeFileSync(join(directory, candidatePath), canonicalize(candidate))
       writeFileSync(gh, `#!/bin/sh\ncase "$*" in *POST*) /bin/cat >> "$0.posts"; echo '{"html_url":"https://github.com/o/r/pull/1#last"}';; */reviews*|*/comments*) echo '[]';;
         */commits/*) echo '[{"sha":"${headSha}","parents":[],"commit":{"message":"Change"},"files":[]}]';; *) echo '{"head":{"sha":"${headSha}"}}';; esac\n`, { mode: 0o755 })
-      const frozen = await call("corvus_review_payload", { op: "freeze", candidatePath, artifactPath }, "corvus-review")
+      const frozen = freeze(join(directory, candidatePath), join(directory, artifactPath), { reviewStateRoot: join(directory, ".corvus") }) as { sha256: string }
       const timer = globalThis.setTimeout, pause = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number) => timer(run, ms === 1_000 ? 0 : ms)) as typeof setTimeout)
       process.env.PATH = `${directory}:${path}`
       try {

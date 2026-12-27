@@ -186,6 +186,12 @@ describe("full-review documentation matches prompt contracts", () => {
   })
 })
 
+test("public approval rules match the prompt owner, and ADR-0021 is linked from what it amends", () => {
+  const readme = normalize(read("README.md").split("### When Corvus Approves\n")[1]?.split("### Verdict History\n")[0] ?? "")
+  for (const phrase of ["Minor or major, already on the base | does not count | as if it were not there", "Blocker or critical, already on the base | prevents both | COMMENT", "never approves a round that is not complete"]) expect(readme).toContain(phrase)
+  for (const id of ["0005-state-signals-are-notices", "0010-full-review-distinct-defect-presentation", "0013-durable-saved-rounds", "0020-saved-review-decisions-and-notes"]) expect(read(`docs/decisions/${id}.md`)).toContain("Amended by [ADR-0021](0021-base-problems-do-not-block.md)")
+})
+
 describe("v2-only support keeps partial supersession scoped", () => {
   test("ADR-0011 preserves the accepted structural contract outside host parity", () => {
     const adr = read("docs/decisions/0011-opencode-v2-only.md")

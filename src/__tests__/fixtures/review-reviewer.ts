@@ -14,7 +14,8 @@ export const done = { summary: "Reviewed.", limitations: ["Runtime not executed.
 export const unfinished = (dimension: string, file: string) =>
   ({ done: { ...done, unfinished: [{ axis: "standards", dimension, files: [file], reason: "No time." }] } })
 export const finding = { axis: "standards", dimension: "correctness", label: "major", origin: "pr-code", file: "a.ts", line_start: 1, title: "Keep the value", body: "The value is lost.", confidence: 0.9 }
-export const presented = (id: string) => `**major** (${parseFindingId(id)!.axis}/${parseFindingId(id)!.dimension}, ${id}): Shown finding`
+export const presented = (id: string) => shownAs(id, "major", false)
+export const shownAs = (id: string, label: string, onBase: boolean) => `**${label}** (${parseFindingId(id)!.axis}/${parseFindingId(id)!.dimension}, ${id}): Shown finding${onBase ? "\n\nOrigin: already on the base\nIt fails." : ""}`
 let calls = 0
 
 /** Plays one reviewer session: every turn starts with the model request that shows its earlier results, as on the host. */
@@ -43,17 +44,17 @@ export const createReviewer = (fake: Pick<FakeContext, "context">, run: Run, evi
   return { turn, page, brief, read, report, compact: () => { results = [] } }
 }
 
-/** A real LOCAL capture behind the registered tools and hooks. */
-export async function withReview(use: (review: Awaited<ReturnType<typeof open>>) => Promise<void>, staged = false, notesHandedOver = true) {
-  const repo = createFixtureRepository({ files: { "a.ts": "before\n" } })
+/** A real LOCAL capture behind the registered tools and hooks. `before` and `after` add files to the two commits. */
+export async function withReview(use: (review: Awaited<ReturnType<typeof open>>) => Promise<void>, staged = false, notesHandedOver = true, before = {}, after = {}) {
+  const repo = createFixtureRepository({ files: { "a.ts": "before\n", ...before } })
   try { await withTemporaryDirectory(directory => withLocalEnvironment({ ...repo.env, XDG_CACHE_HOME: join(directory, "cache"), CORVUS_REVIEW_RECEIPT_DIR: join(directory, "receipts") }, async () => {
-    const review = await open(repo, staged, notesHandedOver)
+    const review = await open(repo, staged, notesHandedOver, after)
     try { await use(review) } finally { for (const cleanup of review.cleanups) await cleanup?.() }
   })) } finally { repo.cleanup() }
 }
 
-async function open(repo: ReturnType<typeof createFixtureRepository>, staged: boolean, notesHandedOver: boolean) {
-  const base = repo.git(["rev-parse", "HEAD"]).toString().trim(), head = commitFiles(repo, { "a.ts": "after\n", "b.ts": "line of code\n".repeat(3000) })
+async function open(repo: ReturnType<typeof createFixtureRepository>, staged: boolean, notesHandedOver: boolean, after: object) {
+  const base = repo.git(["rev-parse", "HEAD"]).toString().trim(), head = commitFiles(repo, { "a.ts": "after\n", "b.ts": "line of code\n".repeat(3000), ...after })
   if (staged) { fs.writeFileSync(join(repo.root, "a.ts"), "staged\n"); repo.git(["add", "a.ts"]); fs.writeFileSync(join(repo.root, "a.ts"), "disk\n") }
   const fake = createFakeContext(repo.root), cleanups = [await registerTools(fake.ctx), await registerHooks(fake.ctx)], runId = "run", reviewRoot = "reviews/local-main", identity = { name: "project", pr: null, branch: "main" }
   const run: Run = async (name, args, agent, sessionID, id) => {
@@ -68,10 +69,10 @@ async function open(repo: ReturnType<typeof createFixtureRepository>, staged: bo
   if (notesHandedOver) assert((await notes()).ok)
   const plan = (extra: Value = {}) => call("corvus_review_persist", { op: "write_meta", reviewRoot, headSha: head, name: "unit-plan.yaml", meta: { evidence_id, final: true,
     groups: { m001: ["a.ts#*", "b.ts#*"], q001: ["a.ts#*"] }, focus: { q001: "R1: the value must be kept." }, ...extra } })
-  const candidate = (round: number, text: string, comments: Value[] = []) => call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: { commit_id: head, event: "COMMENT", comments, body: `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${head} round=${round} -->\n\n${text}` } })
-  const revise = async ({ round, generation_id }: Value, text: string, comments: Value[] = []) => {
-    await candidate(round, text, comments)
-    return call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config: {}, intent: "revision", runId, code_head: head, round, base_generation: generation_id })
+  const candidate = (round: number, text: string, comments: Value[] = [], event = "COMMENT") => call("corvus_review_persist", { op: "write_candidate", reviewRoot, candidate: { commit_id: head, event, comments, body: `<!-- corvus-review v2 path=.corvus/${reviewRoot} head=${head} round=${round} -->\n\n${text}` } })
+  const revise = async ({ round, generation_id }: Value, text: string, comments: Value[] = [], event = "COMMENT", config = {}) => {
+    await candidate(round, text, comments, event)
+    return call("corvus_review_verdict", { op: "compute", reviewRoot, ...identity, config, intent: "revision", runId, code_head: head, round, base_generation: generation_id })
   }
   const decide = (args: Value) => pr({ op: "decide", evidence_id, ...args })
   const seal = async (extra: Value = {}, shown: string[] = []) => {

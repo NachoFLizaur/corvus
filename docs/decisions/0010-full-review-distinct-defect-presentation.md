@@ -92,6 +92,7 @@ Posted identity grammar and per-axis count parity remain compatibility constrain
 - Preserve event decision and convergence rules, because the representative retains the
   maximum severity. R5 notes shared counts separately from primary-axis series trends.
   Light's behavior stays unchanged, because its own label/count contract is not this decision.
+  Amended by [ADR-0021](0021-base-problems-do-not-block.md): a merge now matters for the event and convergence, because one copy with another origin makes the finding count as introduced, and approval looks at the highest reported label.
 
 ## Consequences
 

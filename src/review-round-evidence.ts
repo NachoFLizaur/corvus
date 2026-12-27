@@ -2,7 +2,7 @@ import type { ReviewControls } from "./review-controls"
 import { isUnitPlan, type LabelCounts, type UnitTuple } from "./review-document-shape"
 import type { ReferenceEvidence } from "./review-evidence-binding"
 import { parsePassFindingId } from "./review-finding-id"
-import { candidateFindingIdentities } from "./review-markdown"
+import { candidateFindingIdentities, findingsShownOnBase } from "./review-markdown"
 import type { CandidateRequest } from "./review-payload"
 
 export type RoundCounts = {
@@ -11,13 +11,14 @@ export type RoundCounts = {
   total: LabelCounts
   actionable_total: number
   by_dimension: Record<UnitTuple[3], LabelCounts>
-  origin_available: false
-  by_origin: null
+  origin_available: boolean
+  by_origin: { on_base: LabelCounts } | null
 }
 export type RoundEvidence = {
   ok: true
   identities: ReturnType<typeof candidateFindingIdentities>["identities"]
   counts: RoundCounts
+  on_base?: string[]
   full: boolean
   coverage: string[]
 }
@@ -27,7 +28,7 @@ const tupleKey = (tuple: UnitTuple) => JSON.stringify(tuple)
 
 /** Presented identities and completed planned tuples are the coverage oracle; hidden/unbalanced text cannot establish a clean full round; edits cannot clear prior reasons except re-derived delta ones. */
 export function deriveRoundEvidence(input: {
-  candidate: CandidateRequest; controls: ReviewControls; plan?: UnitTuple[]; evidence: ReferenceEvidence; round: number; priorCoverage?: string[]
+  candidate: CandidateRequest; controls: ReviewControls; plan?: UnitTuple[]; evidence: ReferenceEvidence; round: number; priorCoverage?: string[]; on_base?: string[]
 }): RoundEvidence | RoundEvidenceFailure {
   const { candidate, controls, plan, evidence, round } = input, a = controls.analysis
   if (candidate.event !== a.event || candidate.event !== (a.action === "COMMENT_ONLY" ? "COMMENT" : a.action)) {
@@ -37,8 +38,10 @@ export function deriveRoundEvidence(input: {
   if (!scanned.ok) return { ok: false, reason: "unbalanced-markdown" }
   if (scanned.duplicates.length) return { ok: false, reason: "duplicate-finding", ids: scanned.duplicates }
   const counts: RoundCounts = { standards: zero(), spec: zero(), total: zero(), actionable_total: 0,
-    by_dimension: { architecture: zero(), correctness: zero(), conventions: zero(), security: zero() }, origin_available: false, by_origin: null }
+    by_dimension: { architecture: zero(), correctness: zero(), conventions: zero(), security: zero() }, origin_available: !!input.on_base, by_origin: input.on_base ? { on_base: zero() } : null }
+  const marked = input.on_base && findingsShownOnBase(candidate), on_base = input.on_base?.filter(id => marked!.has(id))
   for (const identity of scanned.identities) {
+    if (on_base?.includes(identity.finding_id)) counts.by_origin!.on_base[identity.label]++
     counts[identity.axis][identity.label]++
     counts.total[identity.label]++
     counts.by_dimension[identity.dimension][identity.label]++
@@ -71,13 +74,14 @@ export function deriveRoundEvidence(input: {
       coverage.push(`unmapped-finding:${identity.finding_id}${key && !planned.has(key) ? `:missing-tuple:${key}` : ""}`)
     }
   }
-   return { ok: true, identities: scanned.identities, counts, full: coverage.length === 0, coverage: [...new Set(coverage)] }
+   return { ok: true, identities: scanned.identities, counts, ...(on_base ? { on_base } : {}), full: coverage.length === 0, coverage: [...new Set(coverage)] }
  }
 
 export const DELIVERY_SUMMARY_MAX_LENGTH = 170
 export const DELTA_INCOMPLETE_REASONS = ["delta-not-admitted", "delta-base-mismatch", "delta-scope-changed", "delta-same-head"] as const
 export type DeltaPredecessor = { code_head: string; merge_base: string | null; plan?: UnitTuple[] }
-export const roundCountsClean = (counts: RoundCounts): boolean => [counts.total.blocker, counts.total.critical, counts.total.major].every(count => count === 0)
+/** A major that was on the base does not count; without a known origin every finding does. */
+export const roundCountsClean = ({ total, by_origin }: RoundCounts): boolean => [total.blocker, total.critical, total.major - (by_origin?.on_base.major ?? 0)].every(count => count === 0)
 
 /** Sealed predecessor scope, current certification and analyzed-base lineage precede publication; any missing chain proof withholds completeness, even under forceDelta. */
 export function deriveRoundCompletion(input: { full: boolean; coverage: string[]; controls: ReviewControls; evidence: ReferenceEvidence;

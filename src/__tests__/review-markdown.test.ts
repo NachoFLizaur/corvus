@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { addReported, candidateFindingIdentities, candidateMarkdownWarnings, scanReviewMarkdown } from "../review-markdown"
+import { addReported, candidateFindingIdentities, candidateMarkdownWarnings, findingsShownOnBase, scanReviewMarkdown } from "../review-markdown"
 
 const finding = (id = "logic-standards-001") => `**major** (standards/correctness, ${id}): Validate input`
 const ids = (body: string) => scanReviewMarkdown(body).identities.map(identity => identity.finding_id)
@@ -98,6 +98,12 @@ describe("review Markdown blocks", () => {
     const reported = new Map([["logic-standards-001", [{ finding: { file: "a.ts", line_start: 1, title: "Cause" } }]]])
     const body = (list: string) => template.replace("F", finding()).replace("G", finding("logic-standards-002")).replace("@", list)
     expect(addReported(body(""), reported)).toBe(body("\n\nAlso reported:\n- `a.ts:1`: Cause"))
+  })
+
+  test.each([["\n@", "1"], ["\r\n\n  @ \r", "1"], [" of `<a>` at a < 1\n@", "1"], [`\n${finding("logic-standards-002")}\n@`, "2"], ["\n> @", ""], ["\n```\n@\n```", ""], ["\n<!--\n@\n-->", ""], ["\nText\n@", ""], ["\n@!", ""],
+    [" <!--\n@\n-->", ""], [" <i\n@\n>", ""], [" `open\n@\n`", ""], [" \\` <!-- \\`\n@\n-->", ""], [" \\<b \\`x\\`\n@", "1"], [` <!--\n${finding("logic-standards-002")}\n@\n-->`, ""]])("the origin line counts only where readers see it right below its finding: %j", (text, id) => {
+    const body = finding() + text.replace("@", "Origin: already on the base")
+    for (const candidate of [{ body, comments: [] }, { body: "", comments: [{ body }] }]) expect([...findingsShownOnBase(candidate)].join()).toBe(id && `logic-standards-00${id}`)
   })
 
   test("HTML blocks ending at a blank line may also end at the document boundary", () => {

@@ -359,7 +359,7 @@ describe("saved candidate parts and seeded revisions", () => {
       call({ op: "append", staging_id, field: "body", text: `${text("body")}\nClarified.`, part: 0, parts: 1 })
       expect(call({ op: "finalize", staging_id, expected_comments: 0 }).ok).toBe(true)
       const revised = await computeRound({ ...identity, config: {}, runId, intent: "revision", code_head, round, base_generation: generation_id }, opts)
-      expect(revised).toMatchObject({ ok: true, revision: 2, full: !coverage.length, coverage })
+      expect(revised).toMatchObject({ ok: true, revision: 2, full: !coverage.length, coverage, origin_available: false, counts: JSON.parse(Object.entries(released).find(([path]) => path.includes(generation_id) && path.endsWith("verdict.json"))![1]).counts })
     }
     const next = await computeHistory({ ...identity, config: {}, intent: "history", runId }, opts)
     expect(next).toMatchObject({ ok: true, round: 3, delta_base: second, refuse_delta: false })

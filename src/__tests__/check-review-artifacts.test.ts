@@ -4346,6 +4346,17 @@ test.each(["event-action-mismatch", "revision-gains-identities"] as const)("reje
   expect(publicRows(checked.rows).find(row => row.check === "sealing attempt")?.detail).toContain(reason)
 })
 
+test.each(["fresh", "revision", "resume"] as const)("a refused approval goes out as a sealed comment: %s", async route => {
+  const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy"), body = `<!-- corvus-review v2 path=${reviewRoot(data.input)} head=${data.input.head} round=1 -->\n**minor** (standards/correctness, logic-standards-plain-std-001): Shown finding\nOrigin: already on the base`
+  const saved = await installSavedRound(data, { live: true, revision: route === "revision", refused: route === "resume" ? undefined : route, candidate: { commit_id: data.input.head, event: route === "fresh" ? "COMMENT" : "APPROVE", body, comments: [] } })
+  const last = route === "resume" ? await seededFixture(data) : data, { computed } = route === "resume" ? await installResumedRound(last, false, false, true) : saved
+  saveTrace(last.input, last.events); if (route === "resume") syntheticEvidence(last.input)
+  const { rows } = await checkReviewArtifacts(last.input)
+  expect(computed).toMatchObject({ ok: true, on_base: ["logic-standards-plain-std-001"], ...(route === "fresh" ? { revision: 1, clean: true, rated: { "logic-standards-plain-std-001": 4 } } : { revision: 2, clean: false, counts: { by_origin: { on_base: { critical: 1 } } } }) })
+  for (const check of ["saved round", "saved candidate counts", "saved coverage consistency", "round continuation", "round delivery", "freeze sealing status", ...(route === "resume" ? ["presentation resume"] : [])])
+    expect(rows.find(row => row.check === check), check).toMatchObject({ ok: true, ...(check === "freeze sealing status" ? { detail: expect.stringContaining("sealed: sealed") } : {}) })
+})
+
 test("unsealed delivery without an edit note in the delivery record fails even when the body mentions it", async () => {
   const data = await fixture(false, "url", "plain", "disabled", "denied", "none", "legacy")
   await installSavedRound(data, { live: true, edit: true, editNote: "" })
