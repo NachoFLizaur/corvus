@@ -46,6 +46,7 @@ signals are notices, including unknown identity.
   coverage is about the review's own evidence, whereas PR state and identity are context.
 - `default_action: COMMENT_ONLY` (the shipped default) still yields COMMENT everywhere; `auto` and a
   trusted `action_override` now apply on drafts and self-reviews exactly as on any other PR.
+  Amended by [ADR-0021](0021-base-problems-do-not-block.md): in full review, problems already on the base select the event only as blocker or critical, and `APPROVE` must be justified and saved.
 - Out of scope and unchanged: CLOSED/MERGED at R5 revalidation stays a Delivery Principle
   exception; `is_merged` at R0 stays an informational mapping; LOCAL mode never posts; the
   interactive route still requires explicit authorization.

@@ -153,6 +153,20 @@ function reportedLine({ finding: { file, line_start, line_end, title } }: { find
   return `- ${fence}${space}${place}${space}${fence}: ${plain.replace(code, part => part === "<" ? "&lt;" : part)}`
 }
 
+/** The findings that the text marks as older than the change: the origin line is the first text below the identity line, and no HTML or open code span up to there can hide it. */
+export function findingsShownOnBase({ body, comments }: { body: string; comments: readonly { body: string }[] }): Set<string> {
+  return new Set([body, ...comments.map(comment => comment.body)].flatMap(text => {
+    const { lines, identities } = scanReviewMarkdown(text)
+    return identities.filter(({ line }) => {
+      let start = line - 1
+      while (lines[start - 1]?.paragraph) start--
+      if (/`|<[a-z/!?]/i.test(lines.slice(start, line).map(row => row.text).join("\n").replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/gs, ""))) return false
+      const next = lines.slice(line).find(row => !blank(row.text.replace(/\r$/, "")))
+      return next?.eligible && /^ {0,3}Origin: already on the base[ \t]*\r?$/.test(next.text)
+    }).map(({ finding_id }) => finding_id)
+  }))
+}
+
 /** Lists the merged findings at the end of each finding's own text, which the next finding, heading or rule ends. Existing text stays as it is. */
 export function addReported(body: string, reported?: ReadonlyMap<string, { finding: Record<string, unknown> }[]>): string {
   if (!reported?.size) return body

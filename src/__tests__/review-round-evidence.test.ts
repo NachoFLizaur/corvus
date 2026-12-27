@@ -9,7 +9,7 @@ import { deriveRoundEvidence } from "../review-round-evidence"
 const HEAD = "a".repeat(40)
 const ID = "logic-standards-plain-std-001"
 const line = (id = ID, label = "minor", axis = "standards", dimension = "correctness") => `**${label}** (${axis}/${dimension}, ${id}): Finding`
-function fixture(): Required<Omit<Parameters<typeof deriveRoundEvidence>[0], "priorCoverage">> {
+function fixture(): Required<Omit<Parameters<typeof deriveRoundEvidence>[0], "priorCoverage" | "on_base">> {
   const controls: ReviewControls = { schema: "controls/5", attempt_id: "11111111-1111-4111-8111-111111111111", intent: "fresh", code_head: HEAD,
     analysis: { delta_base: null, coverage_record: null, degradation: [], omissions: { aliases: 0, incomplete_units: 0, coverage_gaps: 0 }, local_snapshot_id: null,
       evidence_id: null, mode: "pr", owner: "example", repo: "project", pr_number: 42, branch: null,

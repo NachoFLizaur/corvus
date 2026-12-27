@@ -5,7 +5,7 @@ import { acquire } from "../review-lock"
 import { createPersistExecutor } from "../review-persist"
 import { splitReview } from "../review-split"
 import { cacheRoot, locateIdentityArea, repositoryKey } from "../review-run-area"
-import { done, finding, presented, unfinished, withReview, type Value } from "./fixtures/review-reviewer"
+import { done, finding, presented, shownAs, unfinished, withReview, type Value } from "./fixtures/review-reviewer"
 
 test("a review of two LOCAL views seals full from briefs, reads and reports alone", () => withReview(async review => {
   expect(await review.state()).toMatchObject({ phase: "planning", run_id: review.runId, evidence_id: review.evidence_id, rows: [] })
@@ -434,3 +434,73 @@ test("the first save lists every merged finding under the shown one, and a later
   expect([revised.revision, revised.candidate_refreshed, saved(revised)]).toEqual([2, undefined, staged()])
   expect([user.body.endsWith(start + edited + end), user.comments]).toEqual([true, comment("")])
 }), 30_000)
+
+const APPROVED = { config: { action_override: "APPROVE" } }, was = (file: string, line_start: number, extra: Value = {}) => ({ ...finding, origin: "pre-existing", file, line_start, ...extra })
+// Title, stored findings with the shown one first, shown label, origin line shown; then expected: on the base, clean, approved.
+const ORIGINS: [string, Value[], string, boolean, boolean, boolean, boolean][] = [
+  ["base minor", [was("old.ts", 1, { label: "minor" })], "minor", true, true, true, true],
+  ["base major", [was("c.ts", 1), was("old.ts", 2)], "major", true, true, true, true],
+  ["base critical", [was("old.ts", 1, { label: "critical" })], "critical", true, true, false, false],
+  ["unclear major", [was("old.ts", 1, { origin: "unclear" })], "major", true, false, false, false],
+  ["introduced major on an unchanged line", [was("old.ts", 1, { origin: "pr-code" })], "major", true, false, false, false],
+  ["false claim on an added line", [was("c.ts", 1, { line_end: 2 })], "major", true, false, false, false],
+  ["merged pair with different origins", [was("old.ts", 1), was("old.ts", 1, { origin: "review-fix" })], "major", true, false, false, false],
+  ["merged copy on an added line", [was("old.ts", 1), was("c.ts", 2)], "major", true, false, false, false],
+  ["base major without the line", [was("old.ts", 1)], "major", false, false, false, false],
+  ...["gone.ts", "from.ts", "data.bin", "to.bin", "b.ts"].map((file): typeof ORIGINS[number] => [`unsettled in ${file}`, [was(file, 9_000)], "major", true, false, false, false]),
+  ["major shown as minor", [was("old.ts", 1, { origin: "pr-code" })], "minor", false, false, true, false],
+  ["minor with a merged major", [was("old.ts", 1, { label: "minor" }), was("old.ts", 1, { origin: "pr-code" })], "minor", true, false, true, false],
+  ["base critical shown as minor", [was("old.ts", 1, { label: "critical" })], "minor", true, true, true, false],
+  ["base major shown as minor", [was("old.ts", 1)], "minor", true, true, true, true],
+]
+const MOVED = "same line\n".repeat(20), withOrigins = (use: Parameters<typeof withReview>[0], staged = false) => withReview(use, staged, true,
+  { "c.ts": "one\ntwo\n", "old.ts": "old\n", "gone.ts": "gone\n", "from.ts": MOVED, "data.bin": "\0a", "from.bin": `\0${MOVED}` }, { "c.ts": "one\nTWO\n", "gone.ts": null, "from.ts": null, "to.ts": MOVED, "data.bin": "\0b", "from.bin": null, "to.bin": `\0${MOVED}` })
+async function reviewed(review: Parameters<Parameters<typeof withReview>[0]>[0], findings: Value[]) {
+  const ids: string[] = []
+  for (const { unit } of (await review.plan({ groups: { m001: ["#*"], q001: ["a.ts#*"] } })).dispatch) ids.push(...await review.finish(unit, unit === "plain/std" ? findings : []))
+  return ids
+}
+
+test("what was on the base neither blocks convergence nor an approval, and only the tool says what was", () => withOrigins(async review => {
+  const ids = await reviewed(review, ORIGINS.flatMap(([title, findings]) => findings.map((row, index) => ({ ...row, title: `${title} ${index}` }))))
+  await review.decide({ drop: [{ reason: "suppressed", ids }] })
+  let before = false
+  for (const [index, [title, findings, label, line, onBase, clean, approved]] of ORIGINS.entries()) {
+    const [shown, ...merged] = ids.splice(0, findings.length)
+    await review.decide({ present: [shown, ...merged] }); if (merged.length) await review.decide({ merge: [{ into: shown, ids: merged }] })
+    const sealing = await review.seal()
+    const { path } = await review.candidate(index + 1, shownAs(shown, label, line), [], "APPROVE"), text = fs.readFileSync(path, "utf8")
+    let saved = await sealing.again()
+    if (!approved) {
+      const refused = { ok: false, reason: "approval-not-justified", total: 1, ids: [shown], expected: expect.stringContaining("COMMENT") }
+      expect([saved, fs.readFileSync(path, "utf8")], title).toMatchObject([refused, text])
+      saved = await sealing.again(APPROVED)
+      const again = await sealing.again(), revise = (base: Value, config = {}) => review.revise(base, `Edited.\n\n${shownAs(shown, label, line)}`, [], "APPROVE", config), edited = await revise(saved, APPROVED.config)
+      expect([edited.revision, again, await revise(saved), await revise(edited)], title).toMatchObject([2, ...[saved, edited, edited].map(({ generation_id }) => ({ ...refused, round: index + 1, generation_id }))])
+    }
+    expect(saved, title).toMatchObject({ ok: true, state: "published", round: index + 1, complete: true, clean, on_base: onBase ? [shown] : [], converged: before && clean,
+      origin_available: true, counts: { total: { [label]: 1 }, by_origin: { on_base: { [label]: Number(onBase) } } } })
+    before = clean
+    await review.decide({ drop: [{ reason: "suppressed", ids: [shown] }] })
+  }
+}), 60_000)
+
+test("a revision only loses base findings, is checked again and takes another event only by the override; an unreadable view settles nothing", () => withOrigins(async review => {
+  const [id] = await reviewed(review, [was("old.ts", 1)]), text = shownAs(id, "major", true), refused = { ok: false, reason: "approval-not-justified", ids: [id] }
+  await review.decide({ present: [id] }); const sealing = await review.seal(); await review.candidate(1, text, [], "APPROVE")
+  const first = await review.revise(await sealing.again(), `Edited.\n\n${text}`, [], "APPROVE")
+  expect(first).toMatchObject({ revision: 2, on_base: [id], clean: true })
+  expect(await review.revise(first, presented(id), [], "APPROVE")).toMatchObject(refused)
+  const lost = await review.revise(first, presented(id))
+  expect(lost).toMatchObject({ revision: 3, on_base: [], clean: false })
+  for (const [event, config] of [["APPROVE", {}], ["REQUEST_CHANGES", APPROVED.config]] as const) expect((await review.revise(lost, text, [], event, config)).reason).toBe("event-action-mismatch")
+  const approved = await review.revise(lost, text, [], "APPROVE", APPROVED.config), relabelled = await review.revise(approved, shownAs(id, "minor", true), [], "APPROVE")
+  expect([approved, relabelled]).toMatchObject([{ revision: 4, on_base: [], clean: false }, refused])
+  const next = await review.seal(), incomplete = { reason: "approval-not-justified", total: 0, ids: [], expected: expect.stringContaining("coverage-invalid") }
+  fs.appendFileSync(join(locateIdentityArea(review.repo.root, review.evidence_id)!.root, "captures", review.captured.staged_capture.slice(-32), "patch"), "x")
+  await review.candidate(2, text, [], "APPROVE")
+  expect(await next.again(APPROVED)).toMatchObject(incomplete)
+  await review.candidate(2, text); const saved = await next.again()
+  expect(saved).toMatchObject({ ok: true, on_base: [], complete: false, clean: false })
+  expect(await review.revise(saved, text, [], "APPROVE", APPROVED.config)).toMatchObject(incomplete)
+}, true), 30_000)

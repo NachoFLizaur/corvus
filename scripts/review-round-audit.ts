@@ -163,10 +163,11 @@ export function auditSavedRound(input: Inputs, root: string, tools: Tool[], matc
   const base = current.manifest.base_generation && readPublishedAncestor({ reviewRoot: root, identity, codeHead: input.head,
     round: current.round, generationId: current.manifest.base_generation.generation_id }, options)
   const derived = evidence && deriveRoundEvidence({ candidate, controls, plan, evidence, round: current.round,
-    priorCoverage: base?.ok ? readRoundVerdict(base).coverage : undefined })
+    priorCoverage: base?.ok ? readRoundVerdict(base).coverage : undefined, on_base: verdict.on_base })
   rows.push(row("saved candidate counts", Boolean(derived?.ok && isDeepStrictEqual(derived.counts, verdict.counts)
-    && isDeepStrictEqual(verdict.counts, compute!.output.counts) && verdict.counts.by_origin === null && verdict.counts.origin_available === false),
-  "production recount of sealed candidate equals saved and tool counts; origin breakdown unavailable"))
+    && isDeepStrictEqual(verdict.counts, compute!.output.counts) && isDeepStrictEqual(derived.on_base, verdict.on_base)
+    && verdict.origin_available === verdict.counts.origin_available),
+  "production recount of sealed candidate, with the findings saved as on the base, equals saved and tool counts"))
   const full = Boolean(derived?.ok && derived.full && controls.analysis.scope === "full")
   let completion: ReturnType<typeof deriveRoundCompletion> | undefined
   let completionError = ""

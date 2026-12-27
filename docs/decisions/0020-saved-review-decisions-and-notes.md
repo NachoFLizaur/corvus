@@ -19,6 +19,7 @@ scope:
 # ADR-0020: The Tool Keeps Review Decisions and Reviewer Context, and Sealing Refuses Open Findings
 
 Amends proposed ADR-0008 (shared reference input), ADR-0010 (merge log), ADR-0012 (input file, gatherer permission), ADR-0013 (missing decisions, alias arguments and cap) and ADR-0019 (what stayed in the file and in the conversation, cleanup of old runs). Their other decisions stay.
+Amended by [ADR-0021](0021-base-problems-do-not-block.md): sealing also refuses an unjustified `APPROVE`, stored origins and labels take part in that check, and the event decision and the confidence filter for minors changed.
 
 ## Context and Problem
 

@@ -9,7 +9,7 @@ import { unitLabel, type CoverageRecord } from "../review-coverage"
 import { captureTrees } from "../review-evidence-capture"
 import type { GitRunner } from "../review-git"
 import { canonicalEvidenceJson, IDENTITY_UNAVAILABLE_REASONS, localSnapshotIdOf, PATCH_UNAVAILABLE_REASONS, sealEvidenceIdentity } from "../review-evidence-identity"
-import { inspectGenerations, readCurrentGeneration, type CurrentGeneration, type ReviewGenerationFs } from "../review-generation-store"
+import { inspectGenerations, publishGeneration, readCurrentGeneration, type CurrentGeneration, type ReviewGenerationFs } from "../review-generation-store"
 import { acquire, release } from "../review-lock"
 import { canonicalize, createReviewToolExecutors, deliveredReview, type CandidateRequest } from "../review-payload"
 import type { PrExec } from "../review-pr"
@@ -297,17 +297,20 @@ describe("complete delta round continuity", () => {
     await registered(f, async call => {
       await call("corvus_review_verdict", { op: "compute", ...f.args })
       await beginDetection(f, call, 2, "d".repeat(40), HEAD)
+      f.candidate.event = "APPROVE"; f.restageCandidate()
       const first = await call("corvus_review_verdict", { op: "compute", ...f.args })
       f.candidate.body += "\nPresentation clarified."; f.restageCandidate()
       const revised = await call("corvus_review_verdict", { op: "compute", ...revision(f, first) })
       expect(revised).toMatchObject({ state: "published", revision: 2, full: false, complete: true, coverage: ["delta-scope"] })
       const before = JSON.parse(Buffer.from(selected(f, revised).members["controls.json"]).toString()).analysis
       fs.writeFileSync(join(f.root, HEAD, "verdict.yaml"), "torn: [")
+      expect(await call("corvus_review_verdict", { op: "compute", ...revision(f, first) })).toMatchObject({ reason: "approval-not-justified", round: 2, generation_id: revised.generation_id, expected: expect.stringContaining("delta-not-admitted") })
+      f.candidate.event = "COMMENT"; f.restageCandidate()
       const lost = await call("corvus_review_verdict", { op: "compute", ...revision(f, revised) })
       expect(lost).toMatchObject({ revision: 3, full: false, complete: false, acknowledgements: [], converged: false })
       expect(lost.coverage).toContain("delta-not-admitted")
       expect(lost.last_gap_round).toBe(1.5)
-      expect(JSON.parse(Buffer.from(selected(f, lost).members["controls.json"]).toString()).analysis).toEqual(before)
+      expect(JSON.parse(Buffer.from(selected(f, lost).members["controls.json"]).toString()).analysis).toEqual({ ...before, event: "COMMENT", action: "COMMENT_ONLY" })
       expect(await call("corvus_review_verdict", { op: "compute", ...revision(f, lost) })).toMatchObject({ state: "reused", complete: false })
     })
   }))
@@ -1079,6 +1082,21 @@ describe("registered tool-derived sealing", () => {
     f.candidate.event = "COMMENT"; f.candidate.body += "\n" + finding("logic-standards-plain-std-002"); f.restageCandidate()
     expect(await computeRound(revision(f, first), f.opts)).toMatchObject({ ok: false, reason: "revision-gains-identities" })
     expect(selected(f, first).generationId).toBe(first.generation_id)
+  }))
+
+  test.each([["minor", true], ["major", true], ["critical", true], ["minor", false]])("an approval saved without a usable base list resumes only when eligible: %s, complete=%s", (label, complete) => withFixture(async f => {
+    f.candidate.body = f.candidate.body.replace("**minor**", `**${label}**`); f.restageCandidate()
+    const first = await saved(f), { manifest, members, allocationId } = selected(f, first), edit = (name: "controls.json" | "verdict.json", change: (value: any) => object) => canonicalJsonBytes(change(JSON.parse(Buffer.from(members[name]!).toString())))
+    f.candidate.event = "APPROVE"; f.restageCandidate()
+    const older = publishGeneration({ reviewRoot: f.args.reviewRoot, identity: f.receiptIdentity, codeHead: HEAD, runId: f.args.runId, round: 1, revision: 2, attemptId: manifest.attempt_id,
+      evidenceIdentityDigest: manifest.evidence_identity_digest, authenticatedAuthor: manifest.authenticated_author, createdAt: NOW, intent: { kind: "revision", allocationId, baseGenerationId: first.generation_id },
+      members: { ...members, "candidate.json": Buffer.from(canonicalize(f.candidate)), "controls.json": edit("controls.json", value => ({ ...value, analysis: { ...value.analysis, event: "APPROVE", action: "APPROVE" } })),
+        "verdict.json": edit("verdict.json", value => ({ ...value, revision: 2, on_base: [1], rated: { [ID]: "major" }, ...(complete ? {} : { full: false, complete: false, coverage: ["reduced-scope"] }) })) } }, f.opts)
+    for (const [base_generation, state] of [[first.generation_id, "published"], [older.ok ? older.generationId : older.reason, "reused"]]) {
+      const result = await computeRound({ ...revision(f, first), base_generation }, f.opts)
+      expect(result).toMatchObject(label === "minor" && complete ? { ok: true, state, clean: true, counts: first.counts, origin_available: false } : { ok: false, reason: "approval-not-justified" })
+      expect(Object.keys(result).filter(key => ["on_base", "rated"].includes(key))).toEqual([])
+    }
   }))
 
   test("LOCAL recovery requires the same known snapshot and coverage-only degradation does not change automatic matching", () => withFixture(async f => {

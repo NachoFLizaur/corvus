@@ -104,13 +104,19 @@ async function liveCoverage(data: Fixture, runId: string, presentationOnly = fal
   }
 }
 
+async function refuseApproval(args: Value, options: Parameters<typeof computeRound>[1]): Promise<Value> {
+  const rejected = await computeRound(args, options)
+  assert(!rejected.ok && rejected.reason === "approval-not-justified", JSON.stringify(rejected))
+  return event("corvus_review_verdict", { op: "compute", ...args }, rejected)
+}
+
 export async function installSavedRound(data: Fixture, settings: { live?: boolean; degraded?: boolean; recovered?: boolean; revision?: boolean;
   reuse?: boolean; posted?: boolean; edit?: boolean; lightGap?: boolean; seeded?: boolean; candidate?: CandidateRequest; reported?: Map<string, { finding: Value }[]>;
   editDisclosure?: boolean; editNote?: string; rejectedRevision?: "event-action-mismatch" | "revision-gains-identities"; staleRevision?: boolean;
-  keepLock?: boolean; keepCoverage?: boolean; scope?: "full" | "delta"; deltaBase?: string; done?: Value } = {}) {
+  refused?: "fresh" | "revision"; keepLock?: boolean; keepCoverage?: boolean; scope?: "full" | "delta"; deltaBase?: string; done?: Value } = {}) {
   const { input, root, events } = data, local = input.intake === "local", namespace = relative(input.fixture, root), runId = "run-1"
   const options = { ...savedRoundOptions(input), stateDirectory: input.fixture, caller: "corvus-review-auto",
-    ...(settings.candidate ? { decisionSource: () => ({ ok: true as const, aliases: [], reported: settings.reported }) as never } : {}), // These cases test presentation, not decisions.
+    ...(settings.candidate ? { decisionSource: () => ({ ok: true as const, aliases: [], ...(settings.candidate!.body.includes("Origin: ") ? { on_base: ["logic-standards-plain-std-001"], rated: { "logic-standards-plain-std-001": settings.refused === "fresh" ? 4 : 3 } } : {}), reported: settings.reported }) as never } : {}), // These cases test presentation, not decisions.
     historyProvider: createHistoryProvider(local ? undefined : { ok: true, author: "reviewer", reviews: settings.lightGap ? [{ id: 1, user: "reviewer",
       state: "COMMENTED", commit_id: input.head, submitted_at: "2026-12-22T00:00:00Z", html_url: "https://github.com/owner/repo/pull/8#pullrequestreview-1",
       body: `<!-- corvus-review v2 path=${namespace} head=${input.head} round=1 -->\nLight review` }] : [], api_calls: 1 }) }
@@ -142,9 +148,10 @@ export async function installSavedRound(data: Fixture, settings: { live?: boolea
     const computeArgs = { reviewRoot: namespace, ...identity, config: {}, intent: "fresh" as const, runId, code_head: input.head,
       evidence: captured ? { evidence_id: output(captured).evidence_id } : { unavailable: "repository-unavailable" }, scope: settings.scope ?? "full",
       ...(settings.scope === "delta" ? { delta_base: settings.deltaBase ?? history.delta_base ?? undefined } : {}) }
+    const refused = settings.refused !== "fresh" ? [] : [call({ op: "write_candidate", candidate: { ...candidate, event: "APPROVE" } }), await refuseApproval(computeArgs, options), call({ op: "write_candidate", candidate })]
     const computed = await computeRound(computeArgs, options)
     assert(computed.ok, JSON.stringify(computed))
-    const sealed = [event("corvus_review_verdict", { op: "compute", ...computeArgs }, computed)]
+    const sealed = [...refused, event("corvus_review_verdict", { op: "compute", ...computeArgs }, computed)]
     if (settings.recovered) sealed.push(event("corvus_review_verdict", { op: "compute", ...computeArgs }, await computeRound(computeArgs, options)))
     if (settings.staleRevision) {
       const args = { reviewRoot: namespace, ...identity, config: {}, intent: "revision" as const, runId, code_head: input.head,
@@ -166,6 +173,10 @@ export async function installSavedRound(data: Fixture, settings: { live?: boolea
       } else revised.push(call({ op: "write_candidate", candidate }))
       const revisionArgs = { reviewRoot: namespace, ...identity, config: {}, intent: "revision" as const, runId, code_head: input.head,
         round: computed.round, base_generation: computed.generation_id }
+      if (settings.refused === "revision") {
+        candidate.body = candidate.body.replace("**minor**", "**critical**")
+        revised.push(call({ op: "write_candidate", candidate }), await refuseApproval(revisionArgs, options), call({ op: "write_candidate", candidate: Object.assign(candidate, { event: "COMMENT" }) }))
+      }
       final = await computeRound(revisionArgs, options)
       assert(final.ok, JSON.stringify(final))
       sealed.push(...revised, event("corvus_review_verdict", { op: "compute", ...revisionArgs }, final))
@@ -284,7 +295,7 @@ export async function resealPresentedRound(data: Fixture, candidate: CandidateRe
   return saved
 }
 
-export async function installResumedRound(data: Fixture, explicitRecovery = false, omitEvidence = false) {
+export async function installResumedRound(data: Fixture, explicitRecovery = false, omitEvidence = false, refused = false) {
   const { input, root, events } = data, namespace = relative(input.fixture, root), runId = "resume-1"
   const options = { ...savedRoundOptions(input), stateDirectory: input.fixture, caller: "corvus-review-auto",
     historyProvider: createHistoryProvider({ ok: true, author: "reviewer", reviews: [], api_calls: 1 }) }
@@ -312,12 +323,13 @@ export async function installResumedRound(data: Fixture, explicitRecovery = fals
     }
     reads.push(call({ op: "read_facts" }))
     const started = call({ op: "begin", target: "candidate", ...select, base: { round: index.round, generation_id: index.generation_id } })
-    const body = reads.filter(item => args(item).field === "body" && args(item).comment === undefined).map(item => output(item).text).join("") + "\nPresentation clarification."
+    const body = reads.filter(item => args(item).field === "body" && args(item).comment === undefined).map(item => output(item).text).join("").replace("**minor**", "**critical**") + "\nPresentation clarification."
     const staging_id = output(started).staging_id
     const candidateCalls = [started, call({ op: "append", staging_id, field: "body", text: body, part: 0, parts: 1 }),
       call({ op: "finalize", staging_id, expected_comments: index.comments })]
     const revisionArgs = { reviewRoot: namespace, ...select, intent: "revision" as const, config: {}, runId,
       round: index.round, base_generation: index.generation_id }
+    if (refused) candidateCalls.push(await refuseApproval(revisionArgs, options), call({ op: "write_candidate", candidate: { ...JSON.parse(readFileSync(join(root, "candidate.json"), "utf8")), event: "COMMENT" } }))
     const computed = await computeRound(revisionArgs, options); assert(computed.ok, JSON.stringify(computed))
     const payloadOptions = fixturePayloadOptions(data), candidatePath = join(root, "candidate.json"), artifactPath = join(root, "post-request.json")
     const measured = measureFile(candidatePath, payloadOptions), frozen = freeze(candidatePath, artifactPath, payloadOptions); assert(frozen.ok)

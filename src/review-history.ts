@@ -42,6 +42,8 @@ export function readRoundVerdict(current: CurrentGeneration): RoundVerdict {
       const count = (value.counts as RoundCounts).total[label as keyof RoundCounts["total"]]
       return Number.isSafeInteger(count) && count >= 0
     }) || !Array.isArray(value.history_view.recorded_observations) || !Array.isArray(value.history_view.acknowledgements)) return fail("invalid-generation-verdict")
+  if (!Array.isArray(value.on_base) || !value.on_base.every(id => typeof id === "string")) delete value.on_base
+  if (!object(value.rated) || !Object.values(value.rated).every(positive)) delete value.rated
   return value as unknown as RoundVerdict
 }
 

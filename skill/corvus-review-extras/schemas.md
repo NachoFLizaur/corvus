@@ -28,12 +28,12 @@ Reviewers send every field except id, severity and related_to. The originals and
 | base_sha, head_sha, code_head; branch, default_branch, merge_base, dirty | Lowercase 40-hex OIDs: head_sha is observed tip, code_head is newest non-review-state commit from pr.metadata/head/local and review identity; LOCAL base_sha = merge_base, with branch (string or null if detached), default_branch, merge_base and dirty from `pr.local`; these four local-only fields are null in PR |
 | review_root, task; legacy_root? | sync.resolve root string, task string or null, optional read-only legacy root; see [state layouts](state.md#namespace-and-lock) |
 | base_branch, head_branch, author, title; labels, reviewers_requested, linked_issues | Evidence strings; string lists respectively |
-| description; self_review | Complete PR description verbatim from metadata.body, including an empty string; null only when unavailable (distinguished in rail_inputs); self_review is true, false, or unknown evidence for notices, not an action cap |
-| state, is_merged, is_draft, mergeable | open/closed/merged; booleans; mergeable may be null; draft/merged are notice evidence, with CLOSED/MERGED still excluding delivery at R5 |
+| description; self_review | Complete PR description verbatim from metadata.body, including an empty string; null only when unavailable (distinguished in rail_inputs); self_review is true, false, or unknown |
+| state, is_merged, is_draft, mergeable | open/closed/merged; booleans; mergeable may be null |
 | ci_status, ci_checks | pass/fail/pending/none; list of `{name, status: pass|fail|pending, url}` |
 | files_changed, additions, deletions, changed_files | Non-negative counts, path list |
 | flags | Boolean is_large_pr, missing_description, has_ci_failures, is_draft, has_breaking_labels |
-| rail_inputs | identity_trust, config_trust, is_draft, is_merged, self_review and triage records, each `{value, evidence}`; unavailable values explicit unknown; state/identity records supply notices, not action caps |
+| rail_inputs | identity_trust, config_trust, is_draft, is_merged, self_review and triage records, each `{value, evidence}`; unavailable values explicit unknown |
 | prior_corvus_review | Always `{review_id: integer|null, reviewed_head_sha: lowercase 40-hex|null, url: string|null, review_series_round: positive integer|null, dispositions: [<PriorReviewDisposition>]}` |
 | verified_facts_path, verified_facts | Validated series path and knowledge object from [state](state.md#series-knowledge); unavailable metadata fields use schema-empty values with explicit rail_inputs gaps, never confirmed absence |
 | config, config_provenance | [Configuration](config.md#defaults-and-validation) |
@@ -108,11 +108,11 @@ REVIEW_DOCUMENT:
   overflow_log: [<{finding_id, axis, operation: collapsed|counted, original_body: string}>] # compatibility field; [] for new synthesis, preserve prior audits on resume
   edit_history: [<EditEntry>]
 ```
-Stats contains total_findings, blockers, criticals, majors, minors, nitpicks, praises, thoughts, notes, actionable, suppressed. `suppressed` is the number of findings dropped for that reason; dropped findings are in no other total. The sealed verdict counts candidate identities under [Persist at R3](state.md#persist-at-r3). [R3](../corvus-review-r3/SKILL.md#share-across-axes) owns how shared defects count. Verdict uses [convergence](SKILL.md#convergence-and-continuation), independently of action and posting.
+Stats contains total_findings, blockers, criticals, majors, minors, nitpicks, praises, thoughts, notes, actionable, suppressed. `suppressed` is the number of findings dropped for that reason; dropped findings are in no other total. The sealed verdict counts candidate identities under [Persist at R3](state.md#persist-at-r3). [R3](../corvus-review-r3/SKILL.md#share-across-axes) owns how shared defects count.
 
 InlineComment is `{finding_id, axis, dimension, path, line, start_line: integer|null, side: RIGHT, body}`. `line` is the range's ending line; `start_line` exists only for a multi-line span.
 
-EditEntry records operation, finding_id, axis, dimension, and before/after Finding values as applicable. The document stays in-session only; `findings` holds the presented findings in full. [Saved Rounds](state.md#saved-rounds) owns what is saved.
+EditEntry records operation, finding_id, axis, dimension, and before/after Finding values as applicable. `findings` holds the presented findings in full. [Saved Rounds](state.md#saved-rounds) owns what is saved.
 
 ## REVIEW_ACTION — R4
 
@@ -138,11 +138,11 @@ POST_REQUEST:
     - {path: "<repository-relative path>", line: <positive safe integer>, side: RIGHT, start_line?: <positive safe integer less than line>, start_side?: RIGHT, body: <opaque non-empty string>}
 ```
 
-Multi-line comments include paired `start_line` and `start_side` before body; omit both for single-line comments. No wrapper, schema_version, repository, changed_files, or internal identity keys enter the JSON file. Preserve axis/dimension/ID in rendered strings. For full-review roots only, persistence still removes the retired line-start labels `[pass:…][unit:…]` and `[tier:…]` from review and inline bodies; fenced blocks and mid-line text stay literal. Light bypasses this.
+Multi-line comments include paired `start_line` and `start_side` before body; omit both for single-line comments. No wrapper, schema_version, repository, changed_files, or internal identity keys enter the JSON file. Preserve axis/dimension/ID in rendered strings.
 
-The tool serializes in the listed key order as UTF-8 JSON, two-space indentation, LF line endings, no BOM, and one final LF (equivalent to `JSON.stringify(payload, null, 2) + "\n"`). Array order (Standards then Spec) and all other decoded values are preserved. Escape strings as JSON data, never shell text. Map APPROVE→APPROVE, REQUEST_CHANGES→REQUEST_CHANGES, COMMENT_ONLY→COMMENT; commit_id is PR_CONTEXT.code_head, body projects review_body, comments project inline_comments with only the API keys above. Authorization binds the previewed artifact, not the candidate.
+The tool serializes in the listed key order as UTF-8 JSON, two-space indentation, LF line endings, no BOM, and one final LF (equivalent to `JSON.stringify(payload, null, 2) + "\n"`). Array order (Standards then Spec) and all other decoded values are preserved. Escape strings as JSON data, never shell text. Map COMMENT_ONLY→COMMENT and the other actions unchanged; commit_id is PR_CONTEXT.code_head, body projects review_body, comments project inline_comments with only the API keys above. Authorization binds the previewed artifact, not the candidate.
 
-Posting-size limits are owned by `corvus_review_payload` (`LIMITS`), reported with measurements/violations in code points and UTF-8 bytes. A larger review stays one artifact with one digest and is sent in parts under [Freeze at R4](state.md#freeze-at-r4); nothing is trimmed. Freeze's `parts` count stays in-session, outside the descriptor.
+Posting-size limits are owned by `corvus_review_payload` (`LIMITS`), reported with measurements/violations in code points and UTF-8 bytes. [Freeze at R4](state.md#freeze-at-r4) says how a larger review is sent. Freeze's `parts` count stays in-session, outside the descriptor.
 
 R5 sends only the closed POST_ARTIFACT descriptor below. The writer carries these field sets inline because it has no skill access:
 | Object | Fields / mapping |

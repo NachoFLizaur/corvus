@@ -158,6 +158,16 @@ describe("caller-selected payload storage", () => {
     if (!frozen.ok) throw new Error(JSON.stringify(frozen))
     expect(preview(fullArtifact, frozen.sha256, { reviewStateRoot: state })).toMatchObject({ ok: true, event: "APPROVE" })
   }))
+  test.each(["sealed", "unsealed", "unknown"] as const)("a full APPROVE freezes only when sealed and keeps the artifact otherwise: %s", sealed => withFixture(({ opts }) => {
+    const root = join(opts.reviewStateRoot, "reviews/pr42"), [candidatePath, artifactPath] = ["candidate.json", "post-request.json"].map(leaf => join(root, leaf)); fs.mkdirSync(root, { recursive: true })
+    for (const event of ["APPROVE", "COMMENT", "REQUEST_CHANGES"] as const) {
+      fs.writeFileSync(candidatePath, canonicalize({ ...candidate(), event })); fs.writeFileSync(artifactPath, "preserved\n")
+      const refused = event === "APPROVE" && sealed !== "sealed", seal = { sealed, sealed_reason: "reason" }
+      const result = freeze(candidatePath, artifactPath, { ...opts, storageClass: "full", sealStatus: () => ({ ...seal, generation_id: "g", manifest_digest: "f".repeat(64) }) as never })
+      expect([result, fs.readFileSync(artifactPath, "utf8") === "preserved\n"]).toMatchObject([refused ? { ok: false, reason: "approval-not-saved", ...seal, expected: expect.stringContaining("COMMENT") } : { ok: true, ...seal }, refused])
+    }
+  }))
+
   test("light measure/freeze/preview stay in the class; full cannot enter it or redirect its bytes", () => withFixture(({ opts }) => {
     const directory = join(opts.reviewStateRoot, "workspace")
     const root = join(directory, ".corvus/tasks/example/reviews/pr42")

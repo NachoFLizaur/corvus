@@ -58,6 +58,7 @@ ADR-0010's persisted-original/alias clauses. Detection topology, distinct-defect
 presentation, filtering authority and freeze → preview → authorization stay with
 their existing owners because changing storage does not change those decisions.
 Amended by [ADR-0018](0018-split-large-reviews-into-posts.md): nothing is fitted or capped any more, so the pre-fit candidate below is simply the saved candidate, and the clauses on fitting, `presentation-caps-exceeded` and `revision-analysis-mismatch` no longer apply. The delivery `reason` can also start with a note that a review is only partly posted.
+Amended by [ADR-0021](0021-base-problems-do-not-block.md): origin counts exist for problems on the base, `clean` leaves majors on the base out, freeze refuses an unsaved `APPROVE`, and a revision may change the event to COMMENT or to the one in `action_override`.
 
 ## Context and Problem
 

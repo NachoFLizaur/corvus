@@ -6,12 +6,13 @@ import yaml from "js-yaml"
 import { assembleControls, candidateConvergedOpening, canonicalControlsBytes, FRESH_DECISION_KEYS, validFreshDecisionTypes,
   validateControls, type FreshDecisions, type ReviewControls } from "./review-controls"
 import { unitLabel, type CoverageSource } from "./review-coverage"
-import { decisionsForSeal, noteSeal } from "./review-detection"
+import { decisionsForSeal, IDS_SHOWN, noteSeal } from "./review-detection"
 import { REVIEW_ATTEMPTS_FILE } from "./review-storage-class"
 import { documentSnapshot, isUnitPlan, matchesIdentity, VerdictError, type Identity, type UnitTuple } from "./review-document-shape"
 import { EVIDENCE_SEAL_REASONS, readSealedEvidence, resolveSealingEvidence, type ReferenceEvidence } from "./review-evidence-binding"
 import { IDENTITY_UNAVAILABLE_REASONS, PATCH_UNAVAILABLE_REASONS } from "./review-evidence-identity"
 import { readLineage } from "./review-evidence-reads"
+import { FINDING_LABELS } from "./review-finding-id"
 import { deriveReceiptIdentity, isTrustedGeneration, ROUND_VERDICT_SCHEMA } from "./review-generation-contract"
 import {
   publishGeneration, readCurrentGeneration, recoverGenerations, requireGenerationLock,
@@ -64,7 +65,9 @@ export type RoundInputs = { candidate: string; controls: string; plan: string | 
 export type RoundVerdict = {
   schema: typeof ROUND_VERDICT_SCHEMA; ok: true; round: number; revision: number; attempt_id: string; inputs: RoundInputs
   counts: RoundCounts
-  full: boolean; complete: boolean; clean: boolean; coverage: string[]; origin_available: false
+  full: boolean; complete: boolean; clean: boolean; coverage: string[]; origin_available: boolean; on_base?: string[]
+  /** The severity of each shown finding that a reviewer or an earlier revision rated higher than this text does. */
+  rated?: Record<string, number>
   history_view: HistoryView; history_view_digest: string
   refuse_delta: boolean; refuse_reason?: string; missing_history: boolean; history_source: HistoryView["history_source"]
   history_diagnostic?: HistoryView["history_diagnostic"]; gaps: HistoryGap[]; last_gap_round: number | null
@@ -227,6 +230,20 @@ function resultOf(verdict: RoundVerdict, args: RoundComputeInput,
       ...(!verdict.presentation_agreement.ok ? ["presentation-disagreement"] : [])])] }
 }
 
+/** What stands against an APPROVE. A trusted override lifts the severity part, never missing coverage. */
+function approvalRefusal(candidate: CandidateRequest, { complete, coverage, on_base, rated }: Pick<RoundVerdict, "complete" | "coverage" | "on_base" | "rated">, override: unknown, base?: CurrentGeneration) {
+  if (candidate.event !== "APPROVE") return
+  const ids = override === "APPROVE" ? [] : candidateFindingIdentities(candidate).identities.flatMap(({ finding_id: id, label }) => {
+    const severity = Math.max(FINDING_LABELS[label], rated?.[id] ?? 0)
+    return severity > FINDING_LABELS.major || severity === FINDING_LABELS.major && !on_base?.includes(id) ? [id] : []
+  })
+  if (complete && !ids.length) return
+  const expected = [...(complete ? [] : [`a complete round for an APPROVE; missing here: ${coverage.slice(0, IDS_SHOWN).join(", ")}`]),
+    ...(ids.length ? ["no blocker, critical or introduced major among the findings of an APPROVE, neither as shown nor as a reviewer rated it; a major that was there before needs the line `Origin: already on the base` right below its first line, and no HTML or open code span in that first line"] : []),
+    "otherwise send COMMENT with all findings and their labels as they are"].join("; ")
+  return { ok: false as const, reason: "approval-not-justified", total: ids.length, ids: ids.slice(0, IDS_SHOWN), expected, ...(base ? { round: base.round, generation_id: base.generationId } : {}) }
+}
+
 /** Candidate, lock and attempt ownership precede publication; missing coverage degrades the seal, while invalid candidates and unsafe writes reject. */
 export async function computeRound(input: unknown, opts: RoundComputeOptions): Promise<RoundComputeResult> {
   const refresh: CandidateRefresh = {}
@@ -260,9 +277,11 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         const latest = inventory.allocations.find(row => row.allocationId === receipt.allocation_id)
         let staged: Buffer | undefined; try { staged = regularBytes(resolve(location.path, "candidate.json"), opts) } catch (error) { if (reviewIoCode(error) !== "ENOENT") throw error }
         if (!latest || !isTrustedGeneration(latest, inventory.receipts) || latest.manifest.base_generation?.generation_id !== args.base_generation || !staged?.equals(latest.members["candidate.json"])) return fail("stale-generation")
-        return resultOf(savedVerdict(latest), args, { ...latest, state: "recovered", durability: "flushed" })
-      }
-      base = selected
+        if (candidateFrom(staged).event !== "APPROVE") return resultOf(savedVerdict(latest), args, { ...latest, state: "recovered", durability: "flushed" })
+        // History may have changed since that save, so an approval is checked like a new revision of it.
+        base = latest
+        args.base_generation = latest.generationId
+      } else base = selected
       args.attempt_id = base.manifest.attempt_id
     } else {
       const attempts = inventory.allocations.filter((row): row is CurrentGeneration => isTrustedGeneration(row, inventory.receipts) && row.receipt.attempt_id === args.attempt_id)
@@ -272,9 +291,9 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
     const candidatePath = resolve(location.path, "candidate.json"), stagedBytes = regularBytes(candidatePath, opts)
     let candidateBytes = stagedBytes, candidate = candidateFrom(stagedBytes)
     let controls: ReviewControls, controlsBytes: Buffer, plan: UnitTuple[] | undefined, planBytes: Uint8Array | undefined, evidence: ReferenceEvidence
-    let priorVerdict: RoundVerdict | undefined
+    let priorVerdict: RoundVerdict | undefined, onBase: string[] | undefined, ratings: Record<string, number> | undefined
     let freshHistory: HistoryView | undefined, round = args.round!
-    if (base) priorVerdict = savedVerdict(base)
+    if (base) { priorVerdict = savedVerdict(base); onBase = priorVerdict.on_base }
     const assemble = ({ plan, reason }: ReturnType<typeof headPlan>, resolved: ReturnType<typeof resolveSealingEvidence>, history: HistoryView, delta: ReviewControls["analysis"]["delta"]) => assembleControls({
       decisions: parsed, attempt: args.attempt_id, head: args.code_head, identity, candidate, ...resolved, name: args.name!, branch: args.branch ?? null, plan, planReason: reason, history, delta,
       config: args.config, autonomous: opts.caller === "corvus-review-auto", stateDirectory: opts.stateDirectory ?? "", runId: args.runId, coverageSource: opts.coverageSource })
@@ -285,7 +304,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       const same = saved.ok && candidateBytes.equals(base.members["candidate.json"]) && Buffer.from(base.members["unit-plan.json"] ?? []).equals(captured.bytes ?? Buffer.alloc(0)) && Buffer.from(base.members["evidence.json"]).equals(resolved.evidence.member)
         && decided(saved.controls).equals(decided(assemble(captured, resolved, priorVerdict!.history_view, saved.controls.analysis.delta)))
         && (!resolved.evidence.ok || noteSeal(opts.stateDirectory ?? "", resolved.evidence.evidence_id, { round: base.round, revision: priorVerdict!.revision, generation_id: base.generationId }, true))
-      return same ? resultOf(priorVerdict!, args, { ...base, state: "recovered", durability: "flushed" }) : { ok: false, reason: "attempt-already-published", round: base.round, generation_id: base.generationId }
+      return same ? approvalRefusal(candidate, priorVerdict!, args.config.action_override, base) ?? resultOf(priorVerdict!, args, { ...base, state: "recovered", durability: "flushed" }) : { ok: false, reason: "attempt-already-published", round: base.round, generation_id: base.generationId }
     }
     if (args.intent === "revision") {
       const inherited = validateControls(JSON.parse(Buffer.from(base!.members["controls.json"]).toString("utf8")))
@@ -299,12 +318,16 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
         plan = stored.unit_plan
       }
       evidence = inheritedEvidence(base!.members["evidence.json"])
-      if (candidate.event !== controls.analysis.event) return fail("event-action-mismatch")
+      if (candidate.event !== controls.analysis.event) {
+        if (candidate.event !== "COMMENT" && candidate.event !== args.config.action_override) return fail("event-action-mismatch")
+        Object.assign(controls.analysis, { event: candidate.event, action: candidate.event === "COMMENT" ? "COMMENT_ONLY" : candidate.event })
+      }
       const old = candidateFindingIdentities(candidateFrom(base!.members["candidate.json"])), next = candidateFindingIdentities(candidate)
       if (!old.ok) return fail("invalid-generation-candidate")
       if (!next.ok) return fail("unbalanced-markdown")
       const existing = new Set(old.identities.map(row => row.finding_id)), gained = next.identities.filter(row => !existing.has(row.finding_id)).map(row => row.finding_id)
       if (gained.length) return { ok: false, reason: "revision-gains-identities", ids: gained }
+      ratings = Object.fromEntries(old.identities.map(({ finding_id: id, label }) => [id, Math.max(FINDING_LABELS[label], priorVerdict!.rated?.[id] ?? 0)]))
     } else {
       const resolved = resolveSealingEvidence(opts.stateDirectory, args.runId, args.evidence)
       evidence = resolved.evidence
@@ -331,10 +354,11 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       if (evidence.ok) {
         const shown = candidateFindingIdentities(candidate)
         if (!shown.ok) return fail("unbalanced-markdown")
-        const decided = (opts.decisionSource ?? decisionsForSeal)(opts.stateDirectory ?? "", evidence.evidence_id, shown.identities.map(row => row.finding_id))
-        if (!decided.ok) return decided
-        controls.analysis.aliases = decided.aliases
-        const listed = <T extends { body: string }>(document: T): T => ({ ...document, body: addReported(document.body, decided.reported) })
+        const findings = (opts.decisionSource ?? decisionsForSeal)(opts.stateDirectory ?? "", evidence.evidence_id, shown.identities.map(row => row.finding_id))
+        if (!findings.ok) return findings
+        onBase = findings.on_base; ratings = findings.rated
+        controls.analysis.aliases = findings.aliases
+        const listed = <T extends { body: string }>(document: T): T => ({ ...document, body: addReported(document.body, findings.reported) })
         const before = canonicalize(candidate)
         candidate = { ...listed(candidate), comments: candidate.comments.map(listed) }
         if (canonicalize(candidate) !== before) candidateBytes = Buffer.from(canonicalize(candidate))
@@ -352,11 +376,14 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       return { ok: false, reason: "marker-round-mismatch", round }
     }
     if (args.intent === "revision") controls = { ...controls, presentation: { ...controls.presentation, converged_opening: candidateConvergedOpening(candidate) } }
-    const derived = deriveRoundEvidence({ candidate, controls, plan, evidence, round, priorCoverage: priorVerdict?.coverage })
+    const derived = deriveRoundEvidence({ candidate, controls, plan, evidence, round, priorCoverage: priorVerdict?.coverage, on_base: onBase })
     if (!derived.ok) return derived
     const full = args.intent === "revision" ? priorVerdict!.full : derived.full && controls.analysis.scope === "full"
     const completion = deriveRoundCompletion({ full, coverage: derived.coverage, controls, evidence, plan,
       predecessor: roundPredecessor(history, round, inventory), admitted: !evaluateHistoryAdmission(history, round, args.forceDelta).refuse_delta })
+    const higher = derived.identities.flatMap(({ finding_id: id, label }) => (ratings?.[id] ?? 0) > FINDING_LABELS[label] ? [[id, ratings![id]]] : []), rated = higher.length ? Object.fromEntries(higher) : undefined
+    const refusal = approvalRefusal(candidate, { ...completion, on_base: derived.on_base, rated }, args.config.action_override, base)
+    if (refusal) return refusal
     history = acknowledgeHistory(history, { round, full, fresh: args.intent === "fresh" && !base })
     const historyDigest = historyViewDigest(history)
     const decision = evaluateRoundHistory(history, { round, full, complete: completion.complete, counts: derived.counts }, args.forceDelta)
@@ -376,7 +403,7 @@ export async function computeRound(input: unknown, opts: RoundComputeOptions): P
       && (controls.presentation.verdict_claim === "converged") === decision.converged, ...controls.presentation, computed_converged: decision.converged }
     const verdict: RoundVerdict = { schema: ROUND_VERDICT_SCHEMA, ok: true, round, revision, attempt_id: args.attempt_id, inputs,
       counts: derived.counts, full, complete: completion.complete, clean: roundCountsClean(derived.counts),
-      coverage: completion.coverage, origin_available: false,
+      coverage: completion.coverage, origin_available: derived.counts.origin_available, ...(derived.on_base ? { on_base: derived.on_base } : {}), ...(rated ? { rated } : {}),
       history_view: history, history_view_digest: historyDigest, ...decision, recorded_observations: history.recorded_observations,
       acknowledgements: history.acknowledgements, presentation_agreement }
     const members: GenerationMembers = { "candidate.json": candidateBytes, "controls.json": controlsBytes, "evidence.json": evidence.member, "verdict.json": canonical(verdict),
